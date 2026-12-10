@@ -30,6 +30,10 @@ Taking the seat is not done here: stop the on-board runtime by hand, or let
 
 Exit status: 0 when it stopped as it was asked, 2 when it refused to start,
 4 when a guard stopped it, 3 on an error.
+
+A frame goes out as soon as it is due, built from the latest joint state; the
+loop never waits for a new state first. The rate it reaches is printed every
+second: it is what the board's ROS 2 carries, which can be below the rate asked.
 """
 
 from __future__ import annotations
@@ -459,7 +463,8 @@ class Sender:
         state_hz = (self.state_count - self._report_state) / elapsed
         dry = "  [dry-run: nothing leaves this process]" if self.args.dry_run else ""
         self._say(
-            f"{now - self.started:6.1f} s  sent {self.sent} ({sent_hz:.0f} Hz)  "
+            f"{now - self.started:6.1f} s  sent {self.sent} ({sent_hz:.0f} Hz of "
+            f"{self.args.rate:g} asked)  "
             f"state {state_hz:.0f} Hz, age {(now - self.state_time) * 1000:.0f} ms{dry}"
         )
         self._report_time, self._report_sent, self._report_state = now, self.sent, self.state_count

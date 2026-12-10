@@ -1,5 +1,6 @@
 """The Q1 scripts without ROS 2: a frame carries damping only, and a start needs a clear entry."""
 import importlib.util
+import sys
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -141,3 +142,110 @@ def test_probe_counts_every_node_but_the_caller(probe):
     assert probe.other_nodes(publishers, None) == ["omo_q1_sender", "runtime"]
     assert probe.other_nodes(publishers, "omo_q1_sender") == ["runtime"]
     assert probe.other_nodes([], None) == []
+
+
+class Clock:
+    """A clock the test moves: sleeping advances it, nothing really waits."""
+
+    def __init__(self):
+        self.now = 100.0
+
+    def monotonic(self):
+        return self.now
+
+    def sleep(self, seconds):
+        self.now += seconds
+
+
+class Graph:
+    """A node whose writer list and node count change at scripted times, in seconds."""
+
+    def __init__(self, clock, changes):
+        self.clock, self.changes = clock, changes
+
+    def _state(self):
+        elapsed, writers, nodes = self.clock.now - 100.0, [], 1
+        for at, writers_then, nodes_then in self.changes:
+            if elapsed < at:
+                break
+            writers, nodes = writers_then, nodes_then
+        return writers, nodes
+
+    def get_publishers_info_by_topic(self, topic):
+        return [SimpleNamespace(node_name=name) for name in self._state()[0]]
+
+    def get_node_names_and_namespaces(self):
+        return [("me", "/")] + [(f"node{i}", "/") for i in range(self._state()[1] - 1)]
+
+    def destroy_node(self):
+        pass
+
+
+class Rclpy:
+    """Just enough of ROS 2 for the probe's main."""
+
+    def __init__(self, node):
+        self.node = node
+
+    def init(self):
+        pass
+
+    def create_node(self, name):
+        return self.node
+
+    def ok(self):
+        return True
+
+    def shutdown(self):
+        pass
+
+
+def settle(probe, changes):
+    """What the probe decides on a scripted graph, and the clock: how long it took."""
+    clock = Clock()
+    return clock, probe._settle(
+        Graph(clock, changes), probe.parse_args([]), clock.monotonic, clock.sleep
+    )
+
+
+def test_a_writer_that_takes_seconds_to_appear_is_counted(probe):
+    # Measured on the board: the list starts empty, and the writer appears after 2.3 s.
+    clock, (writers, seen) = settle(
+        probe, [(0, [], 10), (1.5, [], 14), (2.3, ["runtime"], 22), (2.8, ["runtime"], 24)]
+    )
+    assert (writers, seen) == (["runtime"], True)
+    assert 3.2 <= clock.now - 100.0 <= 3.7  # once its list is stable, not after the whole wait
+
+
+def test_a_writer_that_comes_and_goes_before_the_wait_ends_is_zero(probe):
+    clock, verdict = settle(probe, [(0, [], 10), (2.3, ["runtime"], 22), (2.9, [], 24)])
+    assert verdict == ([], True)
+    assert clock.now - 100.0 >= probe.parse_args([]).max_wait
+
+
+def test_zero_is_only_given_after_the_whole_wait(probe):
+    clock, verdict = settle(probe, [(0, [], 10), (1.0, [], 24)])
+    assert verdict == ([], True)
+    assert clock.now - 100.0 >= probe.parse_args([]).max_wait
+
+
+def test_a_node_list_still_changing_at_the_end_gives_no_verdict(probe):
+    clock, verdict = settle(probe, [(0, [], 10), (5.5, [], 12), (5.9, [], 13)])
+    assert verdict == (None, True)
+
+
+def test_a_writer_list_still_changing_at_the_end_gives_no_verdict(probe):
+    clock, verdict = settle(probe, [(0, [], 24), (5.0, ["runtime"], 24), (5.6, [], 24)])
+    assert verdict == (None, True)
+
+
+def test_the_probe_prints_a_count_or_nothing(probe, monkeypatch, capsys):
+    for changes, out, code in (
+        ([(0, [], 24)], "0\n", 0),
+        ([(0, [], 10), (5.9, [], 13)], "", probe.EXIT_UNREADABLE),
+        ([(0, [], 1)], "", probe.EXIT_UNREADABLE),  # alone in the graph: nothing to read
+    ):
+        clock = Clock()
+        monkeypatch.setitem(sys.modules, "rclpy", Rclpy(Graph(clock, changes)))
+        assert probe.main([], clock=clock.monotonic, sleep=clock.sleep) == code
+        assert capsys.readouterr().out == out
