@@ -76,7 +76,14 @@ ownership:
   resources: null # what else the adapter needs on the device
 
 protection:
+  # Required of every adapter, and verified on the device before any output:
+  # the sender ends the command itself once its frame expires on the adapter
+  # clock, and goes to the declared stop behavior. It cannot wait for a stop
+  # frame — a host that is interrupted cannot send one (ROS 2 Humble, a real
+  # board, 2026-12-11).
   sender_watchdog: null # what the sender does when commands stop arriving
+  # Measure it for this model; do not assume one. Where the device has none,
+  # the sender's own expiry is all that is left when the host goes silent.
   hal_or_hardware_watchdog: null # the device's own protection, once verified
   stop_receipt: null # how a stop is confirmed
 
