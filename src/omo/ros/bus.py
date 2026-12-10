@@ -45,7 +45,12 @@ def topic_name(namespace: str, topic: str) -> str:
 
 
 class RosBus:
-    def __init__(self, node, namespace: str = "/omo"):
+    """``publish`` names the topics this node will publish. Their publishers
+    are made here and not at the first message: a publisher made at its
+    first message sends that message before the other side knows it exists,
+    and whether it is delivered is then the middleware's to decide."""
+
+    def __init__(self, node, namespace: str = "/omo", *, publish: tuple[str, ...] = ()):
         from rclpy.executors import SingleThreadedExecutor
         from std_msgs.msg import String
 
@@ -54,7 +59,8 @@ class RosBus:
         self._namespace = namespace
         self._executor = SingleThreadedExecutor()
         self._executor.add_node(node)
-        self._publishers: dict[str, object] = {}
+        self._handled = 0  # callbacks that ran, subscriptions' and timers' alike
+        self._publishers: dict[str, object] = {topic: self._publisher(topic) for topic in publish}
 
     def name(self, topic: str) -> str:
         return topic_name(self._namespace, topic)
@@ -66,26 +72,38 @@ class RosBus:
     def publish(self, topic: str, text: str, *, keep: bool = False) -> None:
         publisher = self._publishers.get(topic)
         if publisher is None:
-            publisher = self._node.create_publisher(self._string, self.name(topic), _qos(topic))
-            self._publishers[topic] = publisher
+            publisher = self._publishers[topic] = self._publisher(topic)
         publisher.publish(self._string(data=text))
+
+    def _publisher(self, topic: str):
+        return self._node.create_publisher(self._string, self.name(topic), _qos(topic))
 
     def subscribe(
         self, topic: str, callback: Callable[[str], None], *, keep: bool = False
     ) -> None:
         # ``keep`` needs no code here: the subscription's durability policy is
         # what hands a late subscriber the kept message.
-        self._node.create_subscription(
-            self._string,
-            self.name(topic),
-            lambda message: callback(message.data),
-            _qos(topic),
-        )
+        def on_message(message) -> None:
+            self._handled += 1
+            callback(message.data)
+
+        self._node.create_subscription(self._string, self.name(topic), on_message, _qos(topic))
 
     def every(self, period: float, callback: Callable[[], None]) -> None:
-        self._node.create_timer(period, lambda _timer: callback())
+        # The callback gets nothing whatever rclpy hands a timer: on Humble
+        # that is nothing, and one that took the timer raised on its first
+        # period (2026-12-10).
+        def on_period(*_ignored) -> None:
+            self._handled += 1
+            callback()
+
+        self._node.create_timer(period, on_period)
 
     def spin(self, seconds: float) -> None:
+        """Until a callback ran or ``seconds`` passed. Whoever spins is waiting
+        for a message: running the whole length whatever arrived held the
+        host back through most of a control period on a real board
+        (2026-12-10)."""
         if not seconds > 0:
             raise ValueError(f"seconds must be positive, not {seconds!r}")
         deadline = self.now + seconds
@@ -93,7 +111,10 @@ class RosBus:
             remaining = deadline - self.now
             if remaining <= 0:
                 return
+            handled = self._handled
             self._executor.spin_once(timeout_sec=remaining)
+            if self._handled != handled:
+                return
 
     def spin_forever(self) -> None:
         """Until the node is shut down."""

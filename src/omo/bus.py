@@ -26,7 +26,9 @@ class Bus(Protocol):
     """``now`` is the clock every wait is measured on. ``keep`` asks a
     publisher that a subscriber joining later still get the message, and a
     subscriber that it get the last kept one. Nothing is delivered where it
-    is published: a callback runs inside ``spin`` and must not spin itself."""
+    is published: a callback runs inside ``spin`` and must not spin itself.
+    ``spin`` runs for at most ``seconds``; it may end sooner, once a callback
+    ran."""
 
     @property
     def now(self) -> float: ...

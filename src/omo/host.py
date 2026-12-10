@@ -28,6 +28,7 @@ from .contract import (
     ACTIVE,
     CONTROL,
     EFFORT,
+    IDLE,
     POSITION_PD,
     STOP,
     CommandFrame,
@@ -200,7 +201,8 @@ class ControlHost:
                 *started, "the adapter is silent: no state arrived for this control period",
                 sequence=frame.sequence, receipt=receipt,
             )
-        if period.status != ACTIVE:  # the adapter ended the command itself
+        if period.status != ACTIVE and not _before_the_frame(period, receipt):
+            # the adapter ended the command itself
             return self._fault(
                 *started, f"the adapter {period.status}: {period.reason}",
                 sequence=frame.sequence, receipt=receipt, period=period,
@@ -389,3 +391,15 @@ class ControlHost:
         receipt = adapter.command(frame)
         adapter.release()
         return receipt
+
+
+def _before_the_frame(period: PeriodReport, receipt: Receipt) -> bool:
+    """Whether a period's report was sampled before the adapter took the
+    frame its receipt answers. Only an idle report can be: the adapter is
+    active from the moment it accepts a control frame, and both stamps are
+    read on its clock. An adapter that runs its own periods publishes one
+    such state whenever its period falls between the frame's state and the
+    frame — over ROS 2 that happened to the first command of a run
+    (2026-12-10), and reading it as a verdict stopped every run at its first
+    tick."""
+    return period.status == IDLE and period.stamp <= receipt.stamp

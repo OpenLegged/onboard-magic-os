@@ -11,8 +11,8 @@ from omo import transport
 from omo._errors import AdapterError
 from omo.botlab_project import CompiledProject
 from omo.bus import INFO, RESET, STATE, MemoryBus
-from omo.contract import ACTIVE, STOPPED
-from omo.host import FAULT, STANDBY, ControlHost
+from omo.contract import ACTIVE, IDLE, STOPPED, PeriodReport
+from omo.host import FAULT, RUNNING, STANDBY, ControlHost
 from omo.remote import RemoteAdapter
 from omo.sim import SimAdapter
 from omo.sim.node import SimNode
@@ -82,6 +82,51 @@ class GarblesAfterCommand(SimNode):
     def _on_command(self, text: str) -> None:
         super()._on_command(text)
         self._bus.publish(STATE, "not a state")
+
+
+class RunsItsPeriodFirst(SimNode):
+    """A sim node that runs one period before it takes its first command:
+    over ROS 2 on 2026-12-10 the adapter's own period fell between the
+    reset's state and that command's arrival. That period is the one the bus
+    timer would have run, so the timer does not run it again."""
+
+    def __init__(self, bus, project, **options):
+        super().__init__(bus, project, **options)
+        self._first = True
+        self._ran = False
+
+    def _on_command(self, text: str) -> None:
+        if self._first:
+            self._first = False
+            self._ran = True
+            SimNode._on_period(self)
+        super()._on_command(text)
+
+    def _on_period(self) -> None:
+        if self._ran:
+            self._ran = False
+            return
+        super()._on_period()
+
+
+class SaysIdleAfterItTookTheFrame(SimNode):
+    """A sim node that takes a command, runs its period, and then reports
+    itself idle: that state is newer than the receipt, so it is a verdict."""
+
+    def __init__(self, bus, project, **options):
+        super().__init__(bus, project, **options)
+        self._taken = False
+
+    def _on_command(self, text: str) -> None:
+        super()._on_command(text)
+        self._taken = True
+
+    def _on_period(self) -> None:
+        super()._on_period()
+        if self._taken:
+            self._taken = False
+            idle = dataclasses.replace(self.adapter.state(), status=IDLE, reason=None)
+            self._bus.publish(STATE, transport.encode_state(idle))
 
 
 def hosted(sim: Loopback, project, **options) -> ControlHost:
@@ -177,6 +222,38 @@ def test_a_command_that_cannot_live_a_control_period_is_a_fault(tmp_path):
             host.tick()
             assert host.state == FAULT
             assert host.reason == "the adapter stopped: command 1 expired at 0.01 s"
+
+
+def test_a_first_command_that_arrives_after_the_adapters_next_period_is_not_a_fault(tmp_path):
+    with (
+        Loopback(tmp_path / "sim", node=RunsItsPeriodFirst) as sim,
+        hosted(sim, tmp_path / "host") as host,
+    ):
+        host.start()
+        first = host.tick()
+        # the period ran before the frame was taken: its state is older than the receipt says
+        assert (first.period, first.receipt.stamp) == (PeriodReport(1, 0.02, IDLE, None), 0.02)
+        assert host.state == RUNNING
+
+        for _ in range(39):
+            assert host.tick().period.status == ACTIVE
+        host.stop()
+
+        assert (host.state, host.reason, host.accepted, host.rejected) == (STANDBY, None, 40, 0)
+        assert (sim.adapter.status, sim.adapter.reason) == (STOPPED, "stop command 40")
+
+
+def test_an_adapter_that_reports_idle_after_it_took_the_frame_is_a_fault(tmp_path):
+    with (
+        Loopback(tmp_path / "sim", node=SaysIdleAfterItTookTheFrame) as sim,
+        hosted(sim, tmp_path / "host") as host,
+    ):
+        host.start()
+        report = host.tick()
+        assert host.state == FAULT
+        assert host.reason == "the adapter idle: None"
+        assert (report.receipt.accepted, report.receipt.stamp, report.period.stamp) == (True, 0.0, 0.02)
+        assert (sim.adapter.status, sim.adapter.reason) == (STOPPED, "stop command 1")
 
 
 def test_a_state_that_cannot_be_read_stops_the_host_before_any_command(tmp_path):

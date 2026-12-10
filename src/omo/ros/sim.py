@@ -4,7 +4,7 @@ the physics should run; ``omo ros host`` on the same project drives it.
 
 from __future__ import annotations
 
-from ..bus import COMMAND, RECEIPT, RESET, STATE
+from ..bus import COMMAND, INFO, RECEIPT, RESET, STATE
 from .bus import RosBus, require_ros
 
 
@@ -20,7 +20,7 @@ def run(project, *, namespace: str = "/omo", target_id: str = "sim") -> int:
     rclpy.init()
     node = Node("omo_sim")
     try:
-        bus = RosBus(node, namespace)
+        bus = RosBus(node, namespace, publish=(INFO, STATE, RECEIPT))
         sim = SimNode(bus, compiled, target_id=target_id)
         print(
             f"{compiled.name}: {len(sim.adapter.joints)} joints "

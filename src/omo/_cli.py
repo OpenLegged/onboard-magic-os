@@ -94,7 +94,7 @@ def _cmd_ros_sim(args: argparse.Namespace) -> int:
 
 
 def _cmd_ros_host(args: argparse.Namespace) -> int:
-    from .bus import COMMAND, STATE
+    from .bus import COMMAND, RESET, STATE
     from .host import STANDBY, ControlHost
     from .remote import RemoteAdapter
     from .ros.bus import RosBus, require_ros
@@ -105,7 +105,7 @@ def _cmd_ros_host(args: argparse.Namespace) -> int:
     rclpy.init()
     node = Node("omo_host")
     try:
-        bus = RosBus(node, args.namespace)
+        bus = RosBus(node, args.namespace, publish=(COMMAND, RESET))
         adapter = RemoteAdapter(bus, timeout_s=args.timeout)
         with ControlHost(args.project, adapter=adapter) as host:
             _describe(host)
