@@ -1,0 +1,83 @@
+# Adapter manifest template.
+#
+# Copy this directory, name it after the adapter, and fill in what has been
+# verified. A value that is not verified yet stays null: the field is then
+# "pending", `python -m omo adapter check <dir>` lists it, and the runtime
+# refuses to start output until the list is empty. Nothing is defaulted, and
+# a field may not be removed to skip the check.
+#
+# Never write vendor message definitions, vendor command names or paths,
+# gains, or anything tied to one device (serial number, addresses, accounts,
+# calibration) into a committed manifest. Those are supplied on the device.
+#
+# Field reference: docs/s1-config-and-lifecycle.md, section 2.1.
+
+adapter:
+  id: null # lower-case letters, digits, "-" and "_"; the package is loaded by this name
+  version: null # version of the adapter package
+  interface_version: null # adapter interface the package is written for; currently 1
+
+robot:
+  model: null # model name as the vendor prints it
+  hardware_revision: null
+  model_asset: null # URDF/MJCF the adapter uses: path, version, hash, body frame
+
+capabilities:
+  command_modes: null # a non-empty subset of [effort, position_pd], only what the device supports
+  sensors: null # for example [joint_state, imu]
+
+joints:
+  canonical_order: null # canonical joint names, in the order commands are framed
+  vendor_map: null # canonical name -> vendor name, one entry per canonical joint
+  groups: null # for example {legs: [...], waist: [...], arms: [...]}
+  state_space: null # space the reported joint state is in
+  command_space: null # space the command entry expects
+  transmission_plugin: null # what converts between the two; "identity" when they are the same
+
+limits:
+  position: null # per joint or group: [min, max]
+  velocity: null
+  effort: null
+  gains: null # allowed kp/kd ranges
+  slew: null # maximum change of the command per second
+
+behaviors:
+  standby: null # what the motors do once control is held and no task runs: mode, gains, pose
+  stop: null # the stop behavior verified on the device
+  hold: null
+  stand: null
+
+io:
+  joint_state: null # entry, message type and field layout of the joint state
+  imu: null
+  joint_command: null
+  rates: null # state and command rates, measured
+  qos: null
+  clocks: null # how device timestamps map to the host clock
+  freshness: null # maximum age of each required input
+
+ownership:
+  command_timeout_s: null # timeout of every command below
+  poll_interval_s: null # how often acquire and release ask again
+  acquire:
+    probe: null # command that prints the number of other writers on the command entry
+    settle_timeout_s: null # how long acquire waits for that count to reach zero
+  release:
+    timeout_s: null # how long release waits for each started writer to report running
+  # Every other writer of the command entry, with the commands that own it.
+  # active_if exits 0 while the writer is running. Commands are argument
+  # lists and run without a shell. One entry, once verified:
+  #   - id: vendor_controller
+  #     active_if: [systemctl, is-active, --quiet, vendor-controller.service]
+  #     stop: [sudo, systemctl, stop, vendor-controller.service]
+  #     start: [sudo, systemctl, start, vendor-controller.service]
+  vendor_writers: null # [] only when the entry has no other writer at all
+  resources: null # what else the adapter needs on the device
+
+protection:
+  sender_watchdog: null # what the sender does when commands stop arriving
+  hal_or_hardware_watchdog: null # the device's own protection, once verified
+  stop_receipt: null # how a stop is confirmed
+
+selfcheck: null # read-only checks run before any output
+calibration_schema: null # schema of the per-device calibration the adapter needs
