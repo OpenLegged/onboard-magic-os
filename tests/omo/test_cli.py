@@ -88,3 +88,12 @@ def test_sim_reports_a_project_that_cannot_be_opened(tmp_path, capsys):
     captured = capsys.readouterr()
     assert captured.out == ""
     assert "omo: error: project directory not found:" in captured.err
+
+
+def test_the_ros_commands_say_when_ros_is_missing(monkeypatch, capsys, tmp_path):
+    monkeypatch.setitem(sys.modules, "rclpy", None)
+    for node in ("host", "sim"):
+        assert main(["ros", node, str(tmp_path / "missing")]) == 1
+        captured = capsys.readouterr()
+        assert captured.out == ""
+        assert captured.err.startswith("omo: error: ROS 2 is not available to this interpreter")

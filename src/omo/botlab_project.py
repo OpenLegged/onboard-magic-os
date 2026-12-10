@@ -143,5 +143,48 @@ class CompiledProject:
         self._step_index = 0
         self._last_action = None
 
+    def reflect(self, state, actuation) -> None:
+        """Write a state measured by an adapter in another process into the
+        physics, so the graph computes on what that adapter measured and not
+        on a copy that never moved. ``actuation`` maps each commanded joint
+        to where the model keeps it.
+
+        Only a model whose every joint the state carries can be mirrored.
+        Any other joint — a floating base, a passive one — would be read at
+        its start value while looking current, so such a project is refused.
+        """
+        import mujoco
+
+        model, data = self.physics.model, self.physics.data
+        named = {
+            joint: mujoco.mj_id2name(model, mujoco.mjtObj.mjOBJ_JOINT, joint)
+            for joint in range(model.njnt)
+        }
+        left = sorted(
+            repr(name) if name else f"joint {joint}, which has no name"
+            for joint, name in named.items()
+            if name not in actuation
+        )
+        if left:
+            raise ProjectNotSupported(
+                "the model has joints the state does not carry ("
+                + ", ".join(left)
+                + "); over a transport OMO mirrors commanded joints only"
+            )
+        carried = sorted(sample.name for sample in state.joints)
+        if carried != sorted(actuation):
+            raise ProjectNotSupported(
+                f"the state names {carried} and the adapter declares {sorted(actuation)}"
+            )
+        for sample in state.joints:
+            entry = actuation[sample.name]
+            data.qpos[entry.qpos] = sample.position
+            data.qvel[entry.dof] = sample.velocity
+            data.ctrl[entry.actuator] = sample.effort
+        data.time = state.stamp
+        # Everything the graph reads beyond positions and velocities —
+        # sensors, site poses — follows from the state written above.
+        mujoco.mj_forward(model, data)
+
     def close(self) -> None:
         self._run.close()

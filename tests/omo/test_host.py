@@ -11,15 +11,10 @@ from omo._errors import HostError
 from omo.contract import CONTROL, POSITION_PD, STOP, InputStatus, PositionPd
 from omo.host import DISCONNECTED, FAULT, NOT_READY, RUNNING, STANDBY, ControlHost
 from omo.sim import ACTIVE, STOPPED, SimAdapter
-from tests.omo.conftest import CUSTOM_CONTROLLER, NO_PLAN_MAIN, write_arm_project
+from tests.omo.conftest import CUSTOM_CONTROLLER, FAR, NO_PLAN_MAIN, native, write_arm_project
 
 pytest.importorskip("mujoco")
 pytest.importorskip("onnxruntime")
-from botlab import open_headless  # noqa: E402
-
-# Far enough from the start to saturate both joints, so the torque clip is
-# part of what the comparison with the native runner covers.
-FAR = (0.9, -1.4)
 
 
 def f32(value):
@@ -52,17 +47,6 @@ class Blind(Recording):
 @pytest.fixture()
 def recording(monkeypatch):
     monkeypatch.setattr(host_module, "SimAdapter", Recording)
-
-
-def native(project, steps=40):
-    """What the native runner produces: state and torque after each step."""
-    records = []
-    with open_headless(project) as run:
-        for _ in range(steps):
-            run.step()
-            data = run.physics.data
-            records.append(np.concatenate([data.qpos, data.qvel, data.ctrl]))
-    return np.array(records)
 
 
 def through_omo(project, steps=40):

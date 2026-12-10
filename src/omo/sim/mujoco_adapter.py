@@ -20,25 +20,27 @@ from dataclasses import dataclass
 
 from .._errors import AdapterError
 from ..contract import (
+    ACTIVE,
+    FAULT,
+    IDLE,
     MODES,
     STOP,
+    STOPPED,
+    Actuation,
     CommandFrame,
     Gate,
     ImuSample,
     InputStatus,
     JointLimits,
     JointSample,
+    PeriodReport,
     Range,
+    Receipt,
     RobotState,
     Target,
     check_frame,
     torque,
 )
-
-IDLE = "idle"
-ACTIVE = "active"
-STOPPED = "stopped"
-FAULT = "fault"
 
 
 @dataclass(frozen=True)
@@ -51,36 +53,10 @@ class ImuSensors:
     orientation: str | None = None
 
 
-@dataclass(frozen=True)
-class Actuation:
-    """Where the model keeps one commanded joint."""
-
-    actuator: int
-    qpos: int
-    dof: int
-
-
-@dataclass(frozen=True)
-class Receipt:
-    """What the adapter did with one frame, read on its own clock."""
-
-    accepted: bool
-    sequence: int | None
-    reason: str | None
-    stamp: float
-
-
-@dataclass(frozen=True)
-class PeriodReport:
-    """One control period after ``decimation`` physics substeps."""
-
-    sequence: int
-    stamp: float
-    status: str
-    reason: str | None
-
-
 class SimAdapter:
+    #: The project and this adapter share one MuJoCo state: nothing to mirror.
+    remote = False
+
     def __init__(
         self,
         model,
@@ -191,8 +167,8 @@ class SimAdapter:
             sample = ImuSample(orientation, gyro, acceleration)
             inputs.append(InputStatus("imu", _finite(*orientation, *gyro, *acceleration)))
         return RobotState(
-            self.target_id, self._generation, self._periods, self.time,
-            joints, tuple(inputs), sample,
+            self.target_id, self._generation, self._periods, self.time, self._status,
+            joints, tuple(inputs), sample, self._reason,
         )
 
     # -- commands -----------------------------------------------------------

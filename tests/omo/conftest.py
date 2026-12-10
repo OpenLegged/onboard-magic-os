@@ -201,3 +201,24 @@ def write_arm_project(directory, *, floating=False, order=(0, 1), mapping=None,
     )
     (directory / "main.py").write_text(main, encoding="utf-8")
     return directory
+
+
+# Far enough from the start to saturate both joints, so the torque clip is
+# part of what a comparison with the native runner covers.
+FAR = (0.9, -1.4)
+
+
+def native(project, steps=40):
+    """What the native runner produces: state and torque after each step.
+    Everything OMO runs the same project through is compared with this."""
+    import numpy as np
+
+    from botlab import open_headless
+
+    records = []
+    with open_headless(project) as run:
+        for _ in range(steps):
+            run.step()
+            data = run.physics.data
+            records.append(np.concatenate([data.qpos, data.qvel, data.ctrl]))
+    return np.array(records)

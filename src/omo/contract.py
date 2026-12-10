@@ -22,6 +22,14 @@ EFFORT = "effort"
 POSITION_PD = "position_pd"
 MODES = (EFFORT, POSITION_PD)
 
+# What the adapter is doing with the session's command. Every state carries
+# it, so a host on the other side of a transport learns when the adapter
+# ended a command itself.
+IDLE = "idle"
+ACTIVE = "active"
+STOPPED = "stopped"
+FAULT = "fault"
+
 
 @dataclass(frozen=True)
 class Range:
@@ -42,6 +50,26 @@ class JointLimits:
     effort: Range | None = None
     kp: Range | None = None
     kd: Range | None = None
+
+
+@dataclass(frozen=True)
+class Actuation:
+    """Where the model keeps one commanded joint."""
+
+    actuator: int
+    qpos: int
+    dof: int
+
+
+@dataclass(frozen=True)
+class AdapterInfo:
+    """What an adapter is, as it tells the other side of a transport: who it
+    is and which joints it commands, in order, with where each lives in the
+    model. Sent once, and again after every reset."""
+
+    target_id: str
+    joints: tuple[str, ...]
+    actuation: Mapping[str, Actuation]
 
 
 @dataclass(frozen=True)
@@ -77,15 +105,20 @@ class InputStatus:
 class RobotState:
     """The robot as the adapter sees it. ``generation`` changes on every
     reset, ``sequence`` counts the adapter's control periods and ``stamp``
-    is the adapter clock — the clock a command's expiry is read against."""
+    is the adapter clock — the clock a command's expiry is read against.
+    ``status`` and ``reason`` say what the adapter is doing with the
+    session's command, so a host that is not in the adapter's process still
+    hears when the adapter ended it."""
 
     target_id: str
     generation: int
     sequence: int
     stamp: float
+    status: str
     joints: tuple[JointSample, ...]
     inputs: tuple[InputStatus, ...]
     imu: ImuSample | None = None
+    reason: str | None = None
 
 
 @dataclass(frozen=True)
@@ -149,6 +182,27 @@ class Gate:
     joints: Mapping[str, JointLimits]
     session: str | None = None
     last_sequence: int = -1
+
+
+@dataclass(frozen=True)
+class Receipt:
+    """What the adapter did with one frame, read on its own clock."""
+
+    accepted: bool
+    sequence: int | None
+    reason: str | None
+    stamp: float
+
+
+@dataclass(frozen=True)
+class PeriodReport:
+    """How one control period ended: its number on the adapter, the adapter
+    clock, and what became of the command."""
+
+    sequence: int
+    stamp: float
+    status: str
+    reason: str | None
 
 
 def torque(mode: str, target: Target, position: float, velocity: float) -> float:
@@ -324,8 +378,9 @@ def _count(value) -> bool:
 
 
 def _number(value) -> bool:
-    return (
-        isinstance(value, (int, float))
-        and not isinstance(value, bool)
-        and math.isfinite(value)
-    )
+    if not isinstance(value, (int, float)) or isinstance(value, bool):
+        return False
+    try:
+        return math.isfinite(value)
+    except OverflowError:  # an integer too large for a float is not a finite one
+        return False

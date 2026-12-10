@@ -3,9 +3,10 @@
 The host never writes an actuator. One control step reads the adapter's
 state, runs the project's graph against the simulated physics state, turns
 the graph's output into one :class:`CommandFrame`, hands it to the adapter
-and lets the adapter advance physics. Here host and adapter share a process
-and the MuJoCo state (pure simulation); the process and ROS split keeps this
-sequence of calls.
+and lets the adapter advance physics. With the default adapter, host and
+adapter share a process and the MuJoCo state; with a remote adapter the
+same calls cross a bus and the project's physics only mirrors the state the
+adapter reports.
 
 Lifecycle: the host opens in standby, or in ``not_ready`` when the project
 cannot be a command source. ``start`` issues a session, ``tick`` runs one
@@ -24,16 +25,19 @@ from dataclasses import dataclass
 from ._errors import HostError
 from .botlab_project import CompiledProject, ComputeResult, ProjectNotSupported
 from .contract import (
+    ACTIVE,
     CONTROL,
     EFFORT,
     POSITION_PD,
     STOP,
     CommandFrame,
     Effort,
+    PeriodReport,
     PositionPd,
+    Receipt,
     RobotState,
 )
-from .sim import ACTIVE, PeriodReport, Receipt, SimAdapter
+from .sim import SimAdapter
 
 DISCONNECTED = "disconnected"
 NOT_READY = "not_ready"
@@ -71,8 +75,11 @@ class ControlHost:
     """Drive one BotLab project through one adapter.
 
     ``adapter`` defaults to a :class:`SimAdapter` on the project's own MuJoCo
-    state. ``validity_s`` is how long a command stays executable after the
-    state it was computed from; two control periods by default.
+    state. An adapter in another process offers the same calls
+    (:class:`omo.remote.RemoteAdapter`) and reports ``remote``: the project's
+    physics is then a mirror of the state it sends. ``validity_s`` is how
+    long a command stays executable after the state it was computed from;
+    two control periods by default.
     """
 
     def __init__(
@@ -170,6 +177,8 @@ class ControlHost:
                 *started, f"input {invalid[0]!r} is not valid; no normal command was sent"
             )
         try:
+            if adapter.remote:  # the state came from elsewhere: mirror it before the graph reads
+                self._project.reflect(state, adapter.actuation)
             result = self._project.compute()
             frame = self._command(result, state)
         except ProjectNotSupported as error:
@@ -186,6 +195,11 @@ class ControlHost:
             )
         self.accepted += 1
         period = adapter.advance()
+        if period is None:  # a remote adapter said nothing for a whole period
+            return self._fault(
+                *started, "the adapter is silent: no state arrived for this control period",
+                sequence=frame.sequence, receipt=receipt,
+            )
         if period.status != ACTIVE:  # the adapter ended the command itself
             return self._fault(
                 *started, f"the adapter {period.status}: {period.reason}",

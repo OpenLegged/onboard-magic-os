@@ -1,0 +1,274 @@
+"""Host and adapter in two halves with a bus between them: the chain of
+``omo sim``, with every state and every command crossing a transport."""
+from __future__ import annotations
+
+import dataclasses
+
+import numpy as np
+import pytest
+
+from omo import transport
+from omo._errors import AdapterError
+from omo.botlab_project import CompiledProject
+from omo.bus import INFO, RESET, STATE, MemoryBus
+from omo.contract import ACTIVE, STOPPED
+from omo.host import FAULT, STANDBY, ControlHost
+from omo.remote import RemoteAdapter
+from omo.sim import SimAdapter
+from omo.sim.node import SimNode
+from tests.omo.conftest import FAR, native, write_arm_project
+
+pytest.importorskip("mujoco")
+pytest.importorskip("onnxruntime")
+
+
+class Loopback:
+    """The simulated robot on one end of a bus. ``record`` starts writing
+    its physics down after every period; call it once the host is built, so
+    the periods before the host's opening reset are not written."""
+
+    def __init__(self, project, *, node=SimNode, **options):
+        self.bus = MemoryBus()
+        self.project = CompiledProject(write_arm_project(project, **options))
+        self.node = node(self.bus, self.project)
+        self.records = []
+
+    @property
+    def adapter(self) -> SimAdapter:
+        return self.node.adapter
+
+    def record(self) -> None:
+        def on_state(_text: str) -> None:
+            data = self.adapter.data
+            self.records.append(np.concatenate([data.qpos, data.qvel, data.ctrl]))
+
+        self.bus.subscribe(STATE, on_state)
+
+    def close(self) -> None:
+        self.project.close()
+
+    def __enter__(self) -> Loopback:
+        return self
+
+    def __exit__(self, *_exc) -> None:
+        self.close()
+
+
+class GoneAfterAnswering(SimNode):
+    """A sim node that acknowledges one command and is then gone."""
+
+    def __init__(self, bus, project, **options):
+        super().__init__(bus, project, **options)
+        self.bus = bus
+
+    def _on_command(self, text: str) -> None:
+        super()._on_command(text)
+        self.bus.cut()
+
+
+class LosesAJoint(SimNode):
+    """A sim node whose states after the first carry one joint fewer than it
+    declared."""
+
+    def _on_period(self) -> None:
+        super()._on_period()
+        state = self.adapter.state()
+        self._bus.publish(STATE, transport.encode_state(dataclasses.replace(state, joints=state.joints[:1])))
+
+
+class GarblesAfterCommand(SimNode):
+    """A sim node that answers a command and then sends what is not a state."""
+
+    def _on_command(self, text: str) -> None:
+        super()._on_command(text)
+        self._bus.publish(STATE, "not a state")
+
+
+def hosted(sim: Loopback, project, **options) -> ControlHost:
+    return ControlHost(write_arm_project(project, **options), adapter=RemoteAdapter(sim.bus))
+
+
+@pytest.mark.parametrize(("order", "mapping"), [((0, 1), None), ((1, 0), [1, 0])])
+def test_over_a_bus_the_chain_reproduces_the_native_torque_sequence(tmp_path, order, mapping):
+    options = dict(order=order, mapping=mapping, target=FAR)
+    reference = native(write_arm_project(tmp_path / "native", **options))
+    with (
+        Loopback(tmp_path / "sim", **options) as sim,
+        hosted(sim, tmp_path / "host", **options) as host,
+    ):
+        sim.record()
+        summary = host.run(0.8)
+    assert (summary.state, summary.steps, summary.accepted, summary.rejected) == (STANDBY, 40, 40, 0)
+    assert summary.seconds == pytest.approx(0.8)
+    assert len(sim.records) == 40
+    assert np.array_equal(np.array(sim.records), reference)
+
+
+def test_the_adapter_is_known_only_through_what_it_sent(tmp_path):
+    with Loopback(tmp_path / "sim") as sim, hosted(sim, tmp_path / "host") as host:
+        remote = host.adapter
+        # 2 is the reset that opened the run, done on the adapter
+        assert (remote.target_id, remote.generation, remote.status, remote.time) == ("sim", 2, "idle", 0.0)
+        assert remote.joints == sim.adapter.joints
+        assert dict(remote.actuation) == dict(sim.adapter.actuation)
+        assert (remote.joint_of(0), remote.joint_of(1), remote.joint_of(9)) == ("joint0", "joint1", None)
+
+
+def test_the_hosts_stop_ends_the_command_on_the_adapter(tmp_path):
+    with Loopback(tmp_path / "sim") as sim, hosted(sim, tmp_path / "host") as host:
+        assert host.adapter.command("stop").reason == "frame: not a CommandFrame"  # refused here, not sent
+        host.start()
+        host.tick()
+        assert (sim.adapter.status, host.adapter.session) == (ACTIVE, host.session)
+
+        receipt = host.stop()
+
+        assert (receipt.accepted, receipt.sequence) == (True, 1)
+        assert host.adapter.session is None
+        assert (sim.adapter.status, sim.adapter.reason) == (STOPPED, "stop command 1")
+        sim.adapter.advance()
+        assert sim.adapter.data.ctrl.tolist() == [0.0, 0.0]  # motors off at the next update
+
+
+def test_a_reset_runs_on_the_adapter(tmp_path):
+    with Loopback(tmp_path / "sim") as sim, hosted(sim, tmp_path / "host") as host:
+        assert host.run(0.1).steps == 5
+        assert sim.adapter.time == pytest.approx(0.1)
+
+        host.reset()
+
+        assert (host.adapter.generation, sim.adapter.generation) == (3, 3)
+        assert sim.adapter.time <= sim.node.period  # restored to the start; its own clock went on
+        again = host.run(0.1)
+        assert (again.state, again.seconds, sim.adapter.time) == (STANDBY, pytest.approx(0.1), pytest.approx(0.12))
+
+
+def test_a_reset_request_for_an_older_generation_is_ignored(tmp_path):
+    with Loopback(tmp_path / "sim") as sim:
+        current = sim.adapter.generation
+        sim.bus.publish(RESET, transport.encode_reset(current - 1))
+        sim.bus.spin(0.01)
+        assert sim.adapter.generation == current
+
+        sim.bus.publish(RESET, transport.encode_reset(current))
+        sim.bus.spin(0.01)
+        assert sim.adapter.generation == current + 1
+
+
+def test_a_refusal_on_the_adapter_faults_the_host(tmp_path):
+    options = dict(ctrlrange=' ctrlrange="-3 3"')
+    with Loopback(tmp_path / "sim", **options) as sim, hosted(sim, tmp_path / "host", **options) as host:
+        host.start()
+        report = host.tick()
+        refusal = "joint 'joint0': the torque range [-5, 5] is wider than the effort range [-3, 3]"
+        assert (host.state, host.reason) == (FAULT, f"command 1 was refused: {refusal}")
+        assert (report.receipt.accepted, report.receipt.reason, report.period) == (False, refusal, None)
+        assert sim.adapter.data.ctrl.tolist() == [0.0, 0.0]  # a refused command never reaches the motors
+        assert (sim.adapter.status, sim.adapter.reason) == (STOPPED, "stop command 1")
+
+
+def test_a_command_that_cannot_live_a_control_period_is_a_fault(tmp_path):
+    with Loopback(tmp_path / "sim") as sim:
+        host = ControlHost(
+            write_arm_project(tmp_path / "host"), adapter=RemoteAdapter(sim.bus), validity_s=0.01
+        )
+        with host:
+            host.start()
+            host.tick()
+            assert host.state == FAULT
+            assert host.reason == "the adapter stopped: command 1 expired at 0.01 s"
+
+
+def test_a_state_that_cannot_be_read_stops_the_host_before_any_command(tmp_path):
+    with Loopback(tmp_path / "sim") as sim, hosted(sim, tmp_path / "host") as host:
+        def garble(text: str) -> None:
+            if text != "not a state":  # whatever the adapter sends, this follows it
+                sim.bus.publish(STATE, "not a state")
+
+        sim.bus.subscribe(STATE, garble)
+        sim.bus.spin(0.02)  # one period later, the latest state is not one
+        host.start()
+        report = host.tick()
+        assert host.state == FAULT
+        assert host.reason == "input 'state' is not valid; no normal command was sent"
+        assert (report.receipt, host.accepted) == (None, 0)
+        assert (sim.adapter.status, sim.adapter.reason) == (STOPPED, "stop command 0")  # the stop still named its generation
+
+
+def test_a_state_after_the_command_that_is_not_readable_is_the_adapters_fault(tmp_path):
+    with (
+        Loopback(tmp_path / "sim", node=GarblesAfterCommand) as sim,
+        hosted(sim, tmp_path / "host") as host,
+    ):
+        host.start()
+        report = host.tick()
+        assert host.state == FAULT
+        assert host.reason == "the adapter fault: a state it sent is not readable"
+        assert (report.sequence, report.receipt.accepted, report.period.status) == (1, True, "fault")
+        assert (sim.adapter.status, sim.adapter.reason) == (STOPPED, "stop command 1")
+
+
+def test_a_state_that_lost_a_joint_is_not_mirrored(tmp_path):
+    with (
+        Loopback(tmp_path / "sim", node=LosesAJoint) as sim,
+        hosted(sim, tmp_path / "host") as host,
+    ):
+        host.start()
+        assert host.tick().ended is None  # the state after the reset is whole
+        report = host.tick()
+        assert host.state == FAULT
+        assert host.reason == "the state names ['joint0'] and the adapter declares ['joint0', 'joint1']"
+        assert (report.sequence, report.receipt, host.accepted) == (None, None, 1)
+
+
+def test_an_adapter_that_stops_answering_ends_the_run(tmp_path):
+    with Loopback(tmp_path / "sim") as sim:
+        host = ControlHost(
+            write_arm_project(tmp_path / "host"), adapter=RemoteAdapter(sim.bus, timeout_s=0.2)
+        )
+        with host:
+            host.start()
+            host.tick()
+            sim.bus.cut()
+            report = host.tick()
+            assert host.state == FAULT
+            assert host.reason == "command 2 was refused: no receipt from the adapter within 0.2 s"
+            assert (report.receipt.accepted, report.period) == (False, None)
+
+
+def test_no_state_after_an_accepted_command_is_a_silent_adapter(tmp_path):
+    with (
+        Loopback(tmp_path / "sim", node=GoneAfterAnswering) as sim,
+        hosted(sim, tmp_path / "host") as host,
+    ):
+        host.start()
+        report = host.tick()
+        assert host.state == FAULT
+        assert host.reason == "the adapter is silent: no state arrived for this control period"
+        assert (report.sequence, report.receipt.accepted, report.period) == (1, True, None)
+
+
+def test_a_model_with_a_joint_the_state_does_not_carry_is_refused(tmp_path):
+    options = dict(floating=True)
+    with Loopback(tmp_path / "sim", **options) as sim, hosted(sim, tmp_path / "host", **options) as host:
+        host.start()
+        report = host.tick()
+        assert host.state == FAULT
+        assert host.reason == (
+            "the model has joints the state does not carry (joint 0, which has no name); "
+            "over a transport OMO mirrors commanded joints only"
+        )
+        assert (report.sequence, report.receipt, host.accepted) == (None, None, 0)
+        assert sim.adapter.status == STOPPED  # nothing ran, and the stop frame still went through
+
+
+def test_an_adapter_that_never_answers_cannot_be_hosted():
+    with pytest.raises(AdapterError, match="no description and first state from the adapter within 0.2 s"):
+        RemoteAdapter(MemoryBus(), timeout_s=0.2)
+
+
+def test_an_adapter_whose_description_is_not_understood_cannot_be_hosted():
+    bus = MemoryBus()
+    bus.publish(INFO, "{}", keep=True)
+    with pytest.raises(AdapterError, match="the adapter's description is not understood: target_id"):
+        RemoteAdapter(bus)
