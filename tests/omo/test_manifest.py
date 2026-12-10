@@ -13,7 +13,23 @@ from omo.adapter.manifest import (
 )
 from tests.omo.conftest import Q1, TEMPLATE, complete_document, remove_field, set_field
 
-PUBLIC_SECTIONS = ("adapter", "robot", "capabilities")
+# Cleared for the public repository by the user on 2026-12-10: the stop and
+# start commands of the two other writers. Anything else vendor-specific fails
+# the Q1 test below.
+Q1_WRITERS = [
+    {
+        "id": "onboard_runtime",
+        "active_if": ["systemctl", "is-active", "--quiet", "q1-sim2real-runtime.service"],
+        "stop": ["sudo", "systemctl", "stop", "q1-sim2real-runtime.service"],
+        "start": ["sudo", "systemctl", "start", "q1-sim2real-runtime.service"],
+    },
+    {
+        "id": "vendor_motion_control",
+        "active_if": None,
+        "stop": ["aima", "em", "stop-app", "mc"],
+        "start": ["aima", "em", "start-app", "mc"],
+    },
+]
 
 
 def schema_paths(schema, path=""):
@@ -162,7 +178,7 @@ def test_load_reports_an_unreadable_or_broken_file(tmp_path):
         load_manifest(broken)
 
 
-def test_q1_placeholder_is_not_ready_and_carries_only_public_facts():
+def test_q1_placeholder_is_not_ready_and_carries_only_cleared_facts():
     manifest = load_manifest(Q1)
     assert manifest.id == "q1"
     assert manifest.document["adapter"]["interface_version"] == ADAPTER_INTERFACE_VERSION
@@ -171,9 +187,22 @@ def test_q1_placeholder_is_not_ready_and_carries_only_public_facts():
     assert manifest.ownership is None
     filled = {section for section in SCHEMA
               if any(value is not None for value in _leaves(manifest.document[section]))}
-    assert filled == set(PUBLIC_SECTIONS)
+    assert filled == {"adapter", "robot", "capabilities", "ownership"}
+    filled_keys = {
+        (section, key)
+        for section in ("adapter", "robot", "capabilities")
+        for key, value in manifest.document[section].items()
+        if value is not None
+    }
     # The command mode waits until it is verified where the device runs the PD.
-    assert manifest.document["capabilities"]["command_modes"] is None
+    assert filled_keys == {
+        ("adapter", "id"), ("adapter", "version"), ("adapter", "interface_version"),
+        ("robot", "model"), ("capabilities", "sensors"),
+    }
+    ownership = manifest.document["ownership"]
+    assert ownership["vendor_writers"] == Q1_WRITERS
+    rest = {key: value for key, value in ownership.items() if key != "vendor_writers"}
+    assert all(value is None for value in _leaves(rest))
 
 
 def _leaves(value):

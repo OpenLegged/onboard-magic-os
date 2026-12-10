@@ -32,7 +32,7 @@ def test_check_json_names_every_pending_field(capsys):
     report = json.loads(capsys.readouterr().out)
     assert report["adapter"] == {"id": "q1", "version": "0.0.0", "interface_version": 1}
     assert report["ready"] is False
-    assert "ownership.vendor_writers" in report["pending"]
+    assert "ownership.vendor_writers[1].active_if" in report["pending"]
 
 
 def test_check_fails_naming_the_offending_field(tmp_path, capsys):

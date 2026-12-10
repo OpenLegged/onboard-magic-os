@@ -4,8 +4,8 @@
 # 即待核实。`python -m omo adapter check adapters/q1` 列出待核实项，清单不清空
 # 就不会输出。
 #
-# 原厂的命令、路径、消息定义、增益，以及绑定单台设备的信息，不写进本仓库：
-# 它们在设备上提供。
+# 停止/启动命令已确认可以公开。原厂消息定义原文、增益，以及绑定单台设备的信息，
+# 不写进本仓库。
 
 adapter: {id: q1, version: 0.0.0, interface_version: 1}
 robot: {model: Q1_v2d0, hardware_revision: null, model_asset: null}
@@ -38,7 +38,18 @@ ownership:
   poll_interval_s: null
   acquire: {probe: null, settle_timeout_s: null}
   release: {timeout_s: null}
-  vendor_writers: null
+  # 会写关节指令的两个进程，各走自己的管理接口。命令来自 2026-12-10 的只读核查，
+  # OMO 还没有在机上执行过。
+  # 原厂应用管理器列出的清单不反映运行状态，原厂运控"是否在运行"的检查命令待核实。
+  vendor_writers:
+    - id: onboard_runtime
+      active_if: [systemctl, is-active, --quiet, q1-sim2real-runtime.service]
+      stop: [sudo, systemctl, stop, q1-sim2real-runtime.service]
+      start: [sudo, systemctl, start, q1-sim2real-runtime.service]
+    - id: vendor_motion_control
+      active_if: null
+      stop: [aima, em, stop-app, mc]
+      start: [aima, em, start-app, mc]
   resources: null
 
 protection: {sender_watchdog: null, hal_or_hardware_watchdog: null, stop_receipt: null}

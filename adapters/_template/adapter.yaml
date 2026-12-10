@@ -6,9 +6,10 @@
 # refuses to start output until the list is empty. Nothing is defaulted, and
 # a field may not be removed to skip the check.
 #
-# Never write vendor message definitions, vendor command names or paths,
+# Commit vendor command names only where that is cleared for the model (it is
+# for the Q1 stop/start commands). Never commit vendor message definitions,
 # gains, or anything tied to one device (serial number, addresses, accounts,
-# calibration) into a committed manifest. Those are supplied on the device.
+# calibration); those are supplied on the device.
 #
 # Field reference: docs/s1-config-and-lifecycle.md, section 2.1.
 
