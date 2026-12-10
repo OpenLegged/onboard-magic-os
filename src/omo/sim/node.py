@@ -13,11 +13,27 @@ from .. import transport
 from .._errors import AdapterError
 from ..botlab_project import CompiledProject
 from ..bus import COMMAND, INFO, RECEIPT, RESET, STATE, Bus
-from ..contract import AdapterInfo
+from ..contract import CONTROL, AdapterInfo
 from .mujoco_adapter import SimAdapter
 
 
 class SimNode:
+    """The simulated robot as the other end of a bus has it.
+
+    A generation — from the start and from every reset — does not move until
+    the host's first control frame of it was taken: until then the period
+    timer publishes the state and nothing else. So a run over a wire begins
+    as the lockstep run does, from the reset state under the first frame,
+    whatever phase the timer is in and however long the wire takes. Without
+    this the timer, which a reset does not re-phase, ran one uncontrolled
+    period before the first frame whenever that frame was slower than its
+    next tick — and on a slow wire it saw that frame expire outright (a real
+    board, 2026-12-11: 2 of 27 runs refused at their first tick, 9 of 12
+    ending 1.2e-4 off the native result). A device cannot wait like this;
+    its adapter's own expiry is what stands between a silent host and the
+    motors.
+    """
+
     def __init__(self, bus: Bus, project: CompiledProject, *, target_id: str = "sim"):
         self._bus = bus
         self._project = project
@@ -32,6 +48,7 @@ class SimNode:
             raise AdapterError(f"the control period is {self.period:g} s; it must be positive")
         bus.subscribe(COMMAND, self._on_command)
         bus.subscribe(RESET, self._on_reset)
+        self._waiting = True  # for the first control frame of this generation
         self._describe()
         bus.every(self.period, self._on_period)
 
@@ -47,7 +64,10 @@ class SimNode:
         self._bus.publish(STATE, transport.encode_state(adapter.state()))
 
     def _on_command(self, text: str) -> None:
-        receipt = self._adapter.command(transport.decode_frame(text))
+        frame = transport.decode_frame(text)
+        receipt = self._adapter.command(frame)
+        if receipt.accepted and frame.kind == CONTROL:
+            self._waiting = False
         self._bus.publish(RECEIPT, transport.encode_receipt(receipt))
 
     def _on_reset(self, text: str) -> None:
@@ -58,8 +78,17 @@ class SimNode:
             return
         self._project.reset()
         self._adapter.reset()
+        self._waiting = True
         self._describe()
 
     def _on_period(self) -> None:
+        if self._waiting:
+            self._bus.publish(STATE, transport.encode_state(self._adapter.state()))
+            return
+        self._run_period()
+
+    def _run_period(self) -> None:
+        """One control period of physics, then its state — whether or not the
+        generation is still waiting."""
         self._adapter.advance()
         self._bus.publish(STATE, transport.encode_state(self._adapter.state()))

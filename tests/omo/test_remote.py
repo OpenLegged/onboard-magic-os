@@ -10,13 +10,13 @@ import pytest
 from omo import transport
 from omo._errors import AdapterError
 from omo.botlab_project import CompiledProject
-from omo.bus import INFO, RESET, STATE, MemoryBus
+from omo.bus import COMMAND, INFO, RECEIPT, RESET, STATE, MemoryBus
 from omo.contract import ACTIVE, IDLE, STOPPED, PeriodReport
 from omo.host import FAULT, RUNNING, STANDBY, ControlHost
 from omo.remote import RemoteAdapter
 from omo.sim import SimAdapter
 from omo.sim.node import SimNode
-from tests.omo.conftest import FAR, native, write_arm_project
+from tests.omo.conftest import FAR, control, native, write_arm_project
 
 pytest.importorskip("mujoco")
 pytest.importorskip("onnxruntime")
@@ -85,10 +85,12 @@ class GarblesAfterCommand(SimNode):
 
 
 class RunsItsPeriodFirst(SimNode):
-    """A sim node that runs one period before it takes its first command:
-    over ROS 2 on 2026-12-10 the adapter's own period fell between the
-    reset's state and that command's arrival. That period is the one the bus
-    timer would have run, so the timer does not run it again."""
+    """A sim node that runs one period before it takes its first command, as
+    an adapter with a device behind it does — the simulated robot itself
+    waits for that frame. Over ROS 2 on 2026-12-10 the adapter's own period
+    fell between the reset's state and that command's arrival. That period is
+    the one the bus timer would have run, so the timer does not run it
+    again."""
 
     def __init__(self, bus, project, **options):
         super().__init__(bus, project, **options)
@@ -99,7 +101,7 @@ class RunsItsPeriodFirst(SimNode):
         if self._first:
             self._first = False
             self._ran = True
-            SimNode._on_period(self)
+            self._run_period()
         super()._on_command(text)
 
     def _on_period(self) -> None:
@@ -127,6 +129,17 @@ class SaysIdleAfterItTookTheFrame(SimNode):
             self._taken = False
             idle = dataclasses.replace(self.adapter.state(), status=IDLE, reason=None)
             self._bus.publish(STATE, transport.encode_state(idle))
+
+
+class SaysItsStateAgain(SimNode):
+    """A sim node that sends its state once more as it answers a command,
+    before its period runs: what a simulated adapter waiting for its first
+    frame sends every period — over a transport it can be the next state the
+    host sees after its command."""
+
+    def _on_command(self, text: str) -> None:
+        super()._on_command(text)
+        self._bus.publish(STATE, transport.encode_state(self._adapter.state()))
 
 
 def hosted(sim: Loopback, project, **options) -> ControlHost:
@@ -181,11 +194,78 @@ def test_a_reset_runs_on_the_adapter(tmp_path):
         assert sim.adapter.time == pytest.approx(0.1)
 
         host.reset()
+        sim.bus.spin(3 * sim.node.period)  # its own period went on; nothing moves until a frame comes
 
         assert (host.adapter.generation, sim.adapter.generation) == (3, 3)
-        assert sim.adapter.time <= sim.node.period  # restored to the start; its own clock went on
-        again = host.run(0.1)
-        assert (again.state, again.seconds, sim.adapter.time) == (STANDBY, pytest.approx(0.1), pytest.approx(0.12))
+        assert sim.adapter.time == 0.0  # restored to the start, and held there
+        host.start()
+        for _ in range(5):
+            host.tick()
+        assert sim.adapter.time == pytest.approx(0.1)
+        host.stop()
+
+
+def test_nothing_moves_before_the_first_frame_of_a_generation_and_a_late_one_is_taken(tmp_path):
+    """Over ROS 2 the first frame had only the time up to the adapter's next
+    tick plus one period, and on a slow wire it expired there (a real board,
+    2026-12-11)."""
+    with Loopback(tmp_path / "sim") as sim:
+        states = []
+        sim.bus.subscribe(STATE, states.append)
+        sim.bus.spin(0.105)  # five of the adapter's own periods, nobody computing
+
+        assert sim.adapter.time == 0.0
+        assert len(states) == 5  # still published every period: a host that joins late finds a live adapter
+
+        receipts = []
+        sim.bus.subscribe(RECEIPT, lambda text: receipts.append(transport.decode_receipt(text)))
+        frame = control(generation=sim.adapter.generation, expires_at=0.04)  # two periods, long gone by the bus clock
+        sim.bus.publish(COMMAND, transport.encode_frame(frame))
+        sim.bus.spin(0.01)
+
+        assert [(receipt.accepted, receipt.stamp) for receipt in receipts] == [(True, 0.0)]
+        assert sim.adapter.status == ACTIVE
+        sim.bus.spin(sim.node.period)
+        assert sim.adapter.time == pytest.approx(0.02)  # the first period ran under that frame
+
+
+@pytest.mark.parametrize("periods", [1, 2, 3])
+def test_a_run_starts_from_the_reset_state_however_many_periods_passed_before_it(tmp_path, periods):
+    """The adapter's own period ran between the reset's state and the host's
+    first frame — here one to three times; over ROS 2 that is a timer a reset
+    does not re-phase plus a slow wire (a real board, 2026-12-11)."""
+    options = dict(target=FAR)
+    reference = native(write_arm_project(tmp_path / "native", **options))
+    with Loopback(tmp_path / "sim", **options) as sim, hosted(sim, tmp_path / "host", **options) as host:
+        sim.record()
+        for _ in range(periods):
+            sim.bus.spin(sim.node.period)
+
+        host.start()
+        first = host.tick()
+        assert (first.stamp, first.receipt.stamp) == (0.0, 0.0)  # from the reset state, taken at the adapter's clock 0
+        for _ in range(39):
+            assert host.tick().period.status == ACTIVE
+        host.stop()
+        assert (host.state, host.accepted, host.rejected) == (STANDBY, 40, 0)
+
+    assert len(sim.records) == 40 + periods
+    assert not np.array(sim.records[:periods]).any()  # its own periods before the first frame: nothing moved
+    assert np.array_equal(np.array(sim.records[periods:]), reference)
+
+
+def test_the_same_state_again_is_not_the_state_after_the_last_one(tmp_path):
+    with (
+        Loopback(tmp_path / "sim", node=SaysItsStateAgain) as sim,
+        hosted(sim, tmp_path / "host") as host,
+    ):
+        sim.bus.spin(0.015)  # the adapter's next period falls after this tick, not inside it
+        host.start()
+        first = host.tick()
+
+        assert first.receipt.accepted
+        assert first.period == PeriodReport(1, 0.02, ACTIVE, None)  # the period ran; the state was not merely repeated
+        assert host.state == RUNNING
 
 
 def test_a_reset_request_for_an_older_generation_is_ignored(tmp_path):
@@ -210,6 +290,7 @@ def test_a_refusal_on_the_adapter_faults_the_host(tmp_path):
         assert (report.receipt.accepted, report.receipt.reason, report.period) == (False, refusal, None)
         assert sim.adapter.data.ctrl.tolist() == [0.0, 0.0]  # a refused command never reaches the motors
         assert (sim.adapter.status, sim.adapter.reason) == (STOPPED, "stop command 1")
+        assert sim.adapter.time == 0.0  # a generation whose only control frame was refused is waiting still
 
 
 def test_a_command_that_cannot_live_a_control_period_is_a_fault(tmp_path):

@@ -47,6 +47,7 @@ class RemoteAdapter:
         self._session: str | None = None
         self._arrivals = 0  # states received, readable or not
         self._seen = 0  # the ones the host already has
+        self._last: RobotState  # the last state the host went by: what the next one must be after
         self._garbled = False  # one of them could not be read since the last tick
         bus.subscribe(INFO, self._on_info, keep=True)
         bus.subscribe(STATE, self._on_state)
@@ -55,6 +56,7 @@ class RemoteAdapter:
             lambda: self._info is not None and self._state is not None,
             "description and first state from the adapter",
         )
+        self._last = self._state
 
     # -- what the adapter is ------------------------------------------------
 
@@ -110,6 +112,7 @@ class RemoteAdapter:
         if not isinstance(frame, CommandFrame):
             return Receipt(False, None, "frame: not a CommandFrame", self.time)
         self._seen = self._arrivals
+        self._last = self._state
         self._receipt = None
         self._bus.publish(COMMAND, transport.encode_frame(frame))
         answered = self._await(
@@ -125,16 +128,25 @@ class RemoteAdapter:
         return self._receipt
 
     def advance(self) -> PeriodReport | None:
-        """Wait for the state after the last one. ``None`` when none came in
-        time: to the host, a silent adapter. A state since the last call that
-        could not be read is reported as a fault on the adapter's side:
-        nothing is computed from it and nothing waits for a better one."""
+        """Wait for the state after the last one — after it by the adapter's
+        own count, not merely the next to arrive: an adapter that waits for
+        its first frame sends the same state again every period
+        (:class:`omo.sim.node.SimNode`), and over a transport nothing orders
+        such a state against the receipt, so it can be the next to arrive.
+        ``None`` when none came in time: to the host, a silent adapter. A
+        state since the last call that could not be read is reported as a
+        fault on the adapter's side: nothing is computed from it and nothing
+        waits for a better one."""
+        last = self._last
         if not self._await(
-            lambda: self._arrivals > self._seen, "the next state from the adapter", required=False
+            lambda: self._arrivals > self._seen
+            and (self._garbled or not _same_moment(last, self._state)),
+            "the next state from the adapter",
+            required=False,
         ):
             return None
         self._seen = self._arrivals
-        state = self._state
+        self._last = state = self._state
         if self._garbled:
             self._garbled = False
             return PeriodReport(state.sequence, state.stamp, FAULT, "a state it sent is not readable")
@@ -157,6 +169,7 @@ class RemoteAdapter:
         )
         self._session = None
         self._seen = self._arrivals
+        self._last = self._state
         self._garbled = False
         return self._state.generation
 
@@ -197,6 +210,14 @@ class RemoteAdapter:
         self._receipt = receipt or Receipt(
             False, None, "the receipt from the adapter is not understood", self.time
         )
+
+
+def _same_moment(last: RobotState, now: RobotState) -> bool:
+    """Whether two states tell of one control period on the adapter: a state
+    is after another when its generation, its period or its clock moved."""
+    return (now.generation, now.sequence, now.stamp) == (
+        last.generation, last.sequence, last.stamp,
+    )
 
 
 def _unreadable(state: RobotState) -> bool:
