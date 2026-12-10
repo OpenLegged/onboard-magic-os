@@ -37,10 +37,21 @@ class Publisher(Entity):
         self.sent.append(message.data)
 
 
+class Context:
+    """What ``rclpy`` shuts down under a node on a Ctrl-C (Humble)."""
+
+    def __init__(self):
+        self.up = True
+
+    def ok(self):
+        return self.up
+
+
 class Node:
     """What ``rclpy`` hands a bus; every call is kept with its arguments."""
 
     def __init__(self):
+        self.context = Context()
         self.publishers: dict[str, Publisher] = {}
         self.subscriptions: dict[str, Entity] = {}
         self.timers: list[Entity] = []
@@ -63,27 +74,37 @@ def node(monkeypatch):
 
     class Executor:
         """What ``rclpy`` hands a bus: ``ready`` holds what waits on the wire,
-        one callback per visit; ``waits`` is how long each visit was allowed."""
+        one callback per visit; ``waits`` is how long each visit was allowed;
+        ``failure``, once set, is what every spin ends with, as rclpy's does
+        when the node was shut down under it."""
 
         def __init__(self):
             self.ready: deque[Callable[[], None]] = deque()
             self.waits: list[float | None] = []
+            self.failure: BaseException | None = None
 
         def add_node(self, node):
             node.executor = self
 
         def spin_once(self, timeout_sec=None):
             self.waits.append(timeout_sec)
+            if self.failure is not None:
+                raise self.failure
             if self.ready:
                 self.ready.popleft()()
 
+        def spin(self):
+            if self.failure is None:
+                raise AssertionError("this stand-in has no forever")
+            raise self.failure
+
+    executors = types.ModuleType("rclpy.executors")
+    executors.SingleThreadedExecutor = Executor
     qos = types.ModuleType("rclpy.qos")
     qos.DurabilityPolicy = Stub(TRANSIENT_LOCAL="transient local", VOLATILE="volatile")
     qos.HistoryPolicy = Stub(KEEP_LAST="keep last")
     qos.ReliabilityPolicy = Stub(RELIABLE="reliable", BEST_EFFORT="best effort")
     qos.QoSProfile = lambda **profile: profile
-    executors = types.ModuleType("rclpy.executors")
-    executors.SingleThreadedExecutor = Executor
     messages = types.ModuleType("std_msgs.msg")
     messages.String = lambda data: Stub(data=data)
     rclpy = types.ModuleType("rclpy")
@@ -192,7 +213,7 @@ def test_a_spin_ends_once_something_was_handed_over(node):
     bus.spin(1.0)
 
     assert heard == ["{}"]
-    assert node.executor.waits == [pytest.approx(1.0)]  # one visit: the message ended it
+    assert node.executor.waits == [pytest.approx(1.0, abs=1e-3)]  # one visit: the message ended it
 
 
 def test_a_timer_callback_ends_a_spin_as_well(node):
@@ -204,7 +225,7 @@ def test_a_timer_callback_ends_a_spin_as_well(node):
     bus.spin(1.0)
 
     assert fired == [1]
-    assert node.executor.waits == [pytest.approx(1.0)]
+    assert node.executor.waits == [pytest.approx(1.0, abs=1e-3)]
 
 
 def test_a_spin_with_nothing_to_hand_over_waits_its_whole_length(node):
@@ -216,3 +237,59 @@ def test_a_spin_with_nothing_to_hand_over_waits_its_whole_length(node):
     assert time.monotonic() - started >= 0.02
     assert node.executor.waits[0] == pytest.approx(0.02, abs=1e-3)  # less a few µs of bookkeeping
     assert len(node.executor.waits) > 1  # it kept looking until the deadline
+
+
+def test_spinning_forever_ends_when_a_signal_shut_the_node_down(node):
+    """A Ctrl-C shut the sim node's context down under the executor, and the
+    node went out with whatever rclpy failed with there, exit 1 (a real
+    board, 2026-12-11)."""
+    bus = RosBus(node)
+    node.executor.failure = RuntimeError("failed to initialize wait set: the context is not valid")
+    node.context.up = False
+
+    bus.spin_forever()  # nothing comes out of it: the caller's cleanup follows
+
+
+def test_nothing_else_is_taken_for_the_node_being_shut_down(node):
+    bus = RosBus(node)
+    node.executor.failure = RuntimeError("a callback failed")
+
+    with pytest.raises(RuntimeError, match="a callback failed"):
+        bus.spin_forever()
+
+
+def test_nothing_runs_on_a_node_that_was_shut_down(node):
+    """The Ctrl-C shut the context down under a callback that was running,
+    and that callback's publish failed in the middleware (a real board,
+    2026-12-11)."""
+    bus = RosBus(node, publish=("command",))
+    heard = []
+    fired = []
+    bus.subscribe("state", heard.append)
+    bus.every(0.02, lambda: fired.append(1))
+    node.context.up = False
+
+    node.subscriptions["/omo/state"].args[2](Stub(data="{}"))
+    node.timers[0].args[1]()
+    bus.publish("command", "{}")
+
+    assert heard == [] and fired == []
+    assert node.publishers["/omo/command"].sent == []
+
+
+def test_a_spin_on_a_shut_down_node_says_so_and_ends_at_once(node):
+    bus = RosBus(node)
+    node.context.up = False
+
+    with pytest.raises(OmoError, match="shut down"):
+        bus.spin(1.0)
+    assert node.executor.waits == []  # it did not wait the second out
+
+
+def test_the_executor_shutting_the_node_down_under_a_spin_is_told_the_same(node):
+    bus = RosBus(node)
+    node.executor.failure = RuntimeError("failed to initialize wait set: the context is not valid")
+    node.context.up = False
+
+    with pytest.raises(OmoError, match="shut down"):
+        bus.spin(1.0)

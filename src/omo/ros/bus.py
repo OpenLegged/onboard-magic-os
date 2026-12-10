@@ -44,11 +44,20 @@ def topic_name(namespace: str, topic: str) -> str:
     return f"/{root}/{topic}" if root else f"/{topic}"
 
 
+#: What a spin ends with once the node was shut down.
+_SHUT_DOWN = "this node is shut down; nothing more goes out on it or comes in"
+
+
 class RosBus:
     """``publish`` names the topics this node will publish. Their publishers
     are made here and not at the first message: a publisher made at its
     first message sends that message before the other side knows it exists,
-    and whether it is delivered is then the middleware's to decide."""
+    and whether it is delivered is then the middleware's to decide.
+
+    A node whose context was shut down — on Humble a Ctrl-C does that under
+    whatever the node is doing at that moment — is a bus that is down:
+    nothing published from then on goes out, no callback runs,
+    :meth:`spin` ends with an error and :meth:`spin_forever` returns."""
 
     def __init__(self, node, namespace: str = "/omo", *, publish: tuple[str, ...] = ()):
         from rclpy.executors import SingleThreadedExecutor
@@ -70,6 +79,8 @@ class RosBus:
         return time.monotonic()
 
     def publish(self, topic: str, text: str, *, keep: bool = False) -> None:
+        if not self._up():
+            return
         publisher = self._publishers.get(topic)
         if publisher is None:
             publisher = self._publishers[topic] = self._publisher(topic)
@@ -84,8 +95,9 @@ class RosBus:
         # ``keep`` needs no code here: the subscription's durability policy is
         # what hands a late subscriber the kept message.
         def on_message(message) -> None:
-            self._handled += 1
-            callback(message.data)
+            if self._up():
+                self._handled += 1
+                callback(message.data)
 
         self._node.create_subscription(self._string, self.name(topic), on_message, _qos(topic))
 
@@ -94,8 +106,9 @@ class RosBus:
         # that is nothing, and one that took the timer raised on its first
         # period (2026-12-10).
         def on_period(*_ignored) -> None:
-            self._handled += 1
-            callback()
+            if self._up():
+                self._handled += 1
+                callback()
 
         self._node.create_timer(period, on_period)
 
@@ -106,19 +119,44 @@ class RosBus:
         (2026-12-10)."""
         if not seconds > 0:
             raise ValueError(f"seconds must be positive, not {seconds!r}")
+        self._require_up()
         deadline = self.now + seconds
         while True:
             remaining = deadline - self.now
             if remaining <= 0:
                 return
             handled = self._handled
-            self._executor.spin_once(timeout_sec=remaining)
+            try:
+                self._executor.spin_once(timeout_sec=remaining)
+            except Exception as error:
+                if not self._up():
+                    raise OmoError(_SHUT_DOWN) from error
+                raise
             if self._handled != handled:
                 return
 
     def spin_forever(self) -> None:
-        """Until the node is shut down."""
-        self._executor.spin()
+        """Until the node is shut down. A Ctrl-C in the node's terminal is
+        that, and on Humble it does not come as ``KeyboardInterrupt``: the
+        context is shut down under whatever the executor is doing, and the
+        executor fails right there — in its wait, in a callback or on its
+        next wait set (a real board, 2026-12-11). It is the end asked for,
+        and not a failure."""
+        try:
+            self._executor.spin()
+        except Exception:
+            if self._up():
+                raise
+
+    def _up(self) -> bool:
+        """Whether the node can still talk. On Humble a Ctrl-C shuts its
+        context down under whatever it is doing at that moment, and the next
+        publish fails in the middleware (a real board, 2026-12-11)."""
+        return self._node.context.ok()
+
+    def _require_up(self) -> None:
+        if not self._up():
+            raise OmoError(_SHUT_DOWN)
 
 
 def _qos(topic: str):
