@@ -5,6 +5,9 @@
   the runtime does not start output with a pending manifest. The exit status
   is 0 when complete, 2 when fields are pending and 1 when the manifest is
   invalid.
+- ``omo sim PROJECT --seconds N`` — run a BotLab project through the whole
+  chain in simulation: control graph, typed command, MuJoCo adapter. The exit
+  status is 0 when the run ended in standby and 1 when it faulted.
 
 Nothing here knows about a specific robot.
 """
@@ -46,6 +49,30 @@ def _cmd_adapter_check(args: argparse.Namespace) -> int:
     return 0 if manifest.ready else 2
 
 
+def _cmd_sim(args: argparse.Namespace) -> int:
+    from .host import STANDBY, ControlHost
+
+    try:
+        with ControlHost(args.project) as host:
+            project = host.project
+            adapter = host.adapter
+            print(
+                f"{project.name}: {len(adapter.joints)} joints ({', '.join(adapter.joints)}), "
+                f"control {project.control_hz} Hz, physics {project.physics_hz} Hz"
+            )
+            summary = host.run(args.seconds)
+    except (OmoError, RuntimeError, ValueError, FileNotFoundError) as error:
+        print(f"omo: error: {error}", file=sys.stderr)
+        return 1
+    print(
+        f"ran {summary.seconds:g} s: {summary.steps} control steps, "
+        f"{summary.accepted} commands accepted, {summary.rejected} refused"
+    )
+    print(f"host: {summary.state}" + (f" — {summary.reason}" if summary.reason else ""))
+    print("joints: " + " ".join(f"{name}={value:+.6f}" for name, value in summary.joints.items()))
+    return 0 if summary.state == STANDBY else 1
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="omo", description="Onboard Magic OS device runtime.")
     commands = parser.add_subparsers(dest="command", required=True)
@@ -58,6 +85,13 @@ def build_parser() -> argparse.ArgumentParser:
     check.add_argument("path", help="adapter package directory, or the manifest file")
     check.add_argument("--json", action="store_true", help="print a JSON document")
     check.set_defaults(func=_cmd_adapter_check)
+
+    sim = commands.add_parser("sim", help="run a BotLab project through the chain in simulation")
+    sim.add_argument("project", help="BotLab project directory")
+    sim.add_argument(
+        "--seconds", type=float, default=2.0, help="simulated time to run (default: 2)"
+    )
+    sim.set_defaults(func=_cmd_sim)
     return parser
 
 

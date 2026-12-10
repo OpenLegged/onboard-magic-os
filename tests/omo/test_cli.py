@@ -1,9 +1,10 @@
-"""``python -m omo``: the check command and its exit statuses."""
+"""``python -m omo``: the check and sim commands and their exit statuses."""
 import json
 import os
 import subprocess
 import sys
 
+import pytest
 import yaml
 
 from omo._cli import main
@@ -55,3 +56,35 @@ def test_module_entry_point_runs_the_cli():
     assert done.returncode == 2
     assert done.stdout.startswith("adapter q1 0.0.0 (interface 1)\nready: no\n")
     assert done.stderr == ""
+
+
+def arm_project(directory, **options) -> str:
+    pytest.importorskip("mujoco")
+    pytest.importorskip("onnxruntime")
+    from tests.omo.conftest import write_arm_project
+
+    return str(write_arm_project(directory, **options))
+
+
+def test_sim_runs_a_project_through_the_chain(tmp_path, capsys):
+    assert main(["sim", arm_project(tmp_path / "arm"), "--seconds", "0.1"]) == 0
+    out = capsys.readouterr().out
+    assert out.startswith(
+        "OMO arm: 2 joints (joint0, joint1), control 50 Hz, physics 200 Hz\n"
+    )
+    assert "ran 0.1 s: 5 control steps, 5 commands accepted, 0 refused\nhost: standby\n" in out
+    assert "joints: joint0=" in out
+
+
+def test_sim_reports_a_fault_with_a_non_zero_status(tmp_path, capsys):
+    project = arm_project(tmp_path / "arm", ctrlrange=' ctrlrange="-3 3"')
+    assert main(["sim", project, "--seconds", "0.1"]) == 1
+    out = capsys.readouterr().out
+    assert "host: fault — command 1 was refused: joint 'joint0': the torque range [-5, 5] is wider than the effort range [-3, 3]\n" in out
+
+
+def test_sim_reports_a_project_that_cannot_be_opened(tmp_path, capsys):
+    assert main(["sim", str(tmp_path / "missing")]) == 1
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert "omo: error: project directory not found:" in captured.err
