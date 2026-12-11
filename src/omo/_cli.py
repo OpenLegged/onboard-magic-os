@@ -11,6 +11,13 @@
 - ``omo ros sim PROJECT`` — the same MuJoCo adapter as a ROS 2 node, and
   ``omo ros host PROJECT --seconds N`` — the same control host driving it
   over ROS 2, from another process or another machine. Needs ROS 2.
+- ``omo ros relay --to HOST:PORT`` — between that host's ROS 2 topics and a
+  byte stream, so that it drives an adapter that is not on ROS 2: the
+  simulated robot behind ``omo wire sim``, or ``--listen`` to wait for it.
+  Needs ROS 2.
+- ``omo wire sim PROJECT`` — the same adapter behind a byte stream, and
+  ``omo wire host PROJECT --to HOST:PORT --seconds N`` — the same control
+  host over it, from another process or another machine. Needs no ROS 2.
 
 Nothing here knows about a specific robot.
 """
@@ -120,6 +127,63 @@ def _cmd_ros_host(args: argparse.Namespace) -> int:
     return 0 if summary.state == STANDBY else 1
 
 
+def _cmd_ros_relay(args: argparse.Namespace) -> int:
+    from .ros.bus import require_ros
+    from .ros.relay import run
+
+    try:
+        require_ros()
+        return run(
+            _address(args.listen or args.to),
+            listen=args.listen is not None,
+            namespace=args.namespace,
+        )
+    except _OPEN_FAILURES as error:
+        return _error(error)
+
+
+def _cmd_wire_sim(args: argparse.Namespace) -> int:
+    from .wire.sim import run
+
+    try:
+        return run(
+            args.project, address=_address(args.listen), pace=args.pace, target_id=args.target_id
+        )
+    except _OPEN_FAILURES as error:
+        return _error(error)
+
+
+def _cmd_wire_host(args: argparse.Namespace) -> int:
+    from .host import STANDBY, ControlHost
+    from .remote import RemoteAdapter
+    from .wire.bus import WireBus
+
+    try:
+        address = _address(args.to)
+        bus = WireBus()
+        bus.dial(*address)
+        try:
+            adapter = RemoteAdapter(bus, timeout_s=args.timeout)
+            with ControlHost(args.project, adapter=adapter) as host:
+                _describe(host)
+                print(f"adapter: {adapter.target_id} at {address[0]}:{address[1]}")
+                summary = host.run(args.seconds)
+        finally:
+            bus.close()
+    except _OPEN_FAILURES as error:
+        return _error(error)
+    _print_summary(summary)
+    return 0 if summary.state == STANDBY else 1
+
+
+def _address(text: str) -> tuple[str, int]:
+    """``host:port``, as the wire takes it."""
+    host, _, port = text.rpartition(":")
+    if not host or not port.isdigit() or not 0 <= int(port) < 65536:
+        raise OmoError(f"{text!r} is not a host:port")
+    return host, int(port)
+
+
 def _error(error: BaseException) -> int:
     print(f"omo: error: {error}", file=sys.stderr)
     return 1
@@ -165,6 +229,54 @@ def build_parser() -> argparse.ArgumentParser:
         help="seconds to wait for one answer from the adapter (default: 1)",
     )
     ros_host.set_defaults(func=_cmd_ros_host)
+    ros_relay = nodes.add_parser(
+        "relay", help="between the host's ROS 2 topics and a byte stream: the adapter's end of it"
+    )
+    where = ros_relay.add_mutually_exclusive_group(required=True)
+    where.add_argument("--listen", metavar="HOST:PORT", help="wait for the adapter's stream here")
+    where.add_argument("--to", metavar="HOST:PORT", help="the adapter's stream, host:port")
+    ros_relay.add_argument("--namespace", default="/omo", help="topic namespace (default: /omo)")
+    ros_relay.set_defaults(func=_cmd_ros_relay)
+
+    from .sim.node import FRAME, PERIOD
+
+    wire = commands.add_parser(
+        "wire", help="run the chain over a byte stream, host and adapter apart; needs no ROS 2"
+    )
+    wires = wire.add_subparsers(dest="wire_command", required=True)
+    wire_sim = wires.add_parser(
+        "sim", help="the MuJoCo adapter behind a byte stream: it owns the physics"
+    )
+    wire_sim.add_argument("project", help="BotLab project directory")
+    wire_sim.add_argument(
+        "--listen",
+        default="127.0.0.1:0",
+        help="address to wait on, host:port (default: 127.0.0.1:0, a free port)",
+    )
+    wire_sim.add_argument(
+        "--target-id", default="sim", help="the id the adapter answers to (default: sim)"
+    )
+    wire_sim.add_argument(
+        "--pace",
+        choices=(PERIOD, FRAME),
+        default=PERIOD,
+        help="period: the period timer runs the physics, in real time; "
+        "frame: each control frame runs one period, in lockstep (default: period)",
+    )
+    wire_sim.set_defaults(func=_cmd_wire_sim)
+    wire_host = wires.add_parser(
+        "host", help="the control host: it drives the adapter over the stream"
+    )
+    wire_host.add_argument("project", help="BotLab project directory, the same one")
+    wire_host.add_argument("--to", required=True, help="the adapter's address, host:port")
+    wire_host.add_argument("--seconds", type=float, default=2.0, help="time to run (default: 2)")
+    wire_host.add_argument(
+        "--timeout",
+        type=float,
+        default=1.0,
+        help="seconds to wait for one answer from the adapter (default: 1)",
+    )
+    wire_host.set_defaults(func=_cmd_wire_host)
     return parser
 
 

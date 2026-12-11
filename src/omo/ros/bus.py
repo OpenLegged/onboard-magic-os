@@ -47,6 +47,10 @@ def topic_name(namespace: str, topic: str) -> str:
 #: What a spin ends with once the node was shut down.
 _SHUT_DOWN = "this node is shut down; nothing more goes out on it or comes in"
 
+#: How long :meth:`RosBus.spin_forever` waits before it looks whether the bus
+#: was closed.
+_SLICE = 0.1
+
 
 class RosBus:
     """``publish`` names the topics this node will publish. Their publishers
@@ -57,7 +61,13 @@ class RosBus:
     A node whose context was shut down — on Humble a Ctrl-C does that under
     whatever the node is doing at that moment — is a bus that is down:
     nothing published from then on goes out, no callback runs,
-    :meth:`spin` ends with an error and :meth:`spin_forever` returns."""
+    :meth:`spin` ends with an error and :meth:`spin_forever` returns.
+
+    :meth:`close` ends a bus that is spinning, from another thread, and
+    leaves the node to whoever made it: a relay ends this way when the
+    adapter's stream is gone. It waits in slices, so that the end is never
+    more than :data:`_SLICE` away, whatever the middleware does or does not
+    wake a waiting executor for."""
 
     def __init__(self, node, namespace: str = "/omo", *, publish: tuple[str, ...] = ()):
         from rclpy.executors import SingleThreadedExecutor
@@ -69,6 +79,7 @@ class RosBus:
         self._executor = SingleThreadedExecutor()
         self._executor.add_node(node)
         self._handled = 0  # callbacks that ran, subscriptions' and timers' alike
+        self._closed = False
         self._publishers: dict[str, object] = {topic: self._publisher(topic) for topic in publish}
 
     def name(self, topic: str) -> str:
@@ -84,7 +95,18 @@ class RosBus:
         publisher = self._publishers.get(topic)
         if publisher is None:
             publisher = self._publishers[topic] = self._publisher(topic)
-        publisher.publish(self._string(data=text))
+        try:
+            publisher.publish(self._string(data=text))
+        except Exception:
+            if self._up():
+                raise
+            # Shut down between the look above and the publish: the node is
+            # done, and nothing more goes out on it.
+
+    def close(self) -> None:
+        """End a bus that is spinning, from any thread. The node stays its
+        owner's to destroy: this shuts nothing down."""
+        self._closed = True
 
     def _publisher(self, topic: str):
         return self._node.create_publisher(self._string, self.name(topic), _qos(topic))
@@ -136,17 +158,18 @@ class RosBus:
                 return
 
     def spin_forever(self) -> None:
-        """Until the node is shut down. A Ctrl-C in the node's terminal is
-        that, and on Humble it does not come as ``KeyboardInterrupt``: the
-        context is shut down under whatever the executor is doing, and the
-        executor fails right there — in its wait, in a callback or on its
-        next wait set (a real board, 2026-12-11). It is the end asked for,
-        and not a failure."""
-        try:
-            self._executor.spin()
-        except Exception:
-            if self._up():
-                raise
+        """Until the node is shut down or the bus is closed. A Ctrl-C in the
+        node's terminal is the first, and on Humble it does not come as
+        ``KeyboardInterrupt``: the context is shut down under whatever the
+        executor is doing, and the executor fails right there — in its wait,
+        in a callback or on its next wait set (a real board, 2026-12-11). It
+        is the end asked for, and not a failure."""
+        while self._up() and not self._closed:
+            try:
+                self.spin(_SLICE)
+            except OmoError:
+                if self._up():
+                    raise
 
     def _up(self) -> bool:
         """Whether the node can still talk. On Humble a Ctrl-C shuts its

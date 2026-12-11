@@ -1,8 +1,10 @@
 """``python -m omo``: the check and sim commands and their exit statuses."""
 import json
 import os
+import socket
 import subprocess
 import sys
+import time
 
 import pytest
 import yaml
@@ -90,10 +92,71 @@ def test_sim_reports_a_project_that_cannot_be_opened(tmp_path, capsys):
     assert "omo: error: project directory not found:" in captured.err
 
 
+def free_port() -> int:
+    with socket.socket() as spare:
+        spare.bind(("127.0.0.1", 0))
+        return spare.getsockname()[1]
+
+
+def test_wire_host_drives_wire_sim_from_another_process_in_lockstep(tmp_path, capsys):
+    project = arm_project(tmp_path / "arm")
+    address = f"127.0.0.1:{free_port()}"
+    env = {**os.environ, "PYTHONPATH": str(ROOT / "src")}
+    # -u: its lines reach a pipe as they are printed
+    sim = subprocess.Popen(
+        [sys.executable, "-u", "-m", "omo", "wire", "sim", project, "--listen", address, "--pace", "frame"],
+        env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+    )
+    try:
+        deadline = time.monotonic() + 15
+        while True:  # the robot is up once it takes a connection — one that goes again right here
+            try:
+                socket.create_connection(("127.0.0.1", int(address.split(":")[1])), timeout=0.2).close()
+                break
+            except OSError:
+                assert sim.poll() is None
+                assert time.monotonic() < deadline, "the simulated robot did not come up"
+                time.sleep(0.02)
+        assert main(["wire", "host", project, "--to", address, "--seconds", "0.1"]) == 0
+        out = capsys.readouterr().out
+    finally:
+        sim.terminate()
+        said, _ = sim.communicate(timeout=5)
+
+    assert said.startswith(
+        "OMO arm: 2 joints (joint0, joint1), control period 20 ms\n"
+        f"waiting for a host on {address}; one control period per control frame, in lockstep\n"
+    )
+    assert out.startswith(
+        "OMO arm: 2 joints (joint0, joint1), control 50 Hz, physics 200 Hz\n"
+    )
+    assert f"adapter: sim at {address}\n" in out
+    assert "ran 0.1 s: 5 control steps, 5 commands accepted, 0 refused\nhost: standby\n" in out
+    # the chain in one process ends at the same place
+    assert main(["sim", project, "--seconds", "0.1"]) == 0
+    together = capsys.readouterr().out
+    assert out[out.index("joints:"):] == together[together.index("joints:"):]
+
+
+def test_wire_host_says_when_the_adapter_cannot_be_reached(tmp_path, capsys):
+    project = arm_project(tmp_path / "arm")
+    assert main(["wire", "host", project, "--to", "127.0.0.1:1"]) == 1
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert captured.err.startswith("omo: error: cannot reach 127.0.0.1:1: ")
+    assert main(["wire", "host", project, "--to", "nowhere"]) == 1
+    assert capsys.readouterr().err == "omo: error: 'nowhere' is not a host:port\n"
+
+
 def test_the_ros_commands_say_when_ros_is_missing(monkeypatch, capsys, tmp_path):
     monkeypatch.setitem(sys.modules, "rclpy", None)
-    for node in ("host", "sim"):
-        assert main(["ros", node, str(tmp_path / "missing")]) == 1
+    commands = (
+        ("host", str(tmp_path / "missing")),
+        ("sim", str(tmp_path / "missing")),
+        ("relay", "--to", "127.0.0.1:1"),
+    )
+    for command in commands:
+        assert main(["ros", *command]) == 1
         captured = capsys.readouterr()
         assert captured.out == ""
         assert captured.err.startswith("omo: error: ROS 2 is not available to this interpreter")

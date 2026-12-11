@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import importlib
 import sys
+import threading
 import time
 import types
 from collections import deque
@@ -29,12 +30,21 @@ class Entity:
 
 
 class Publisher(Entity):
-    def __init__(self, *args):
+    """What ``rclpy`` makes for a topic. ``fails``, once set, is what every
+    publish ends in — as it does once the node was shut down."""
+
+    def __init__(self, node, *args):
         super().__init__(*args)
+        self.node = node
         self.sent: list[str] = []
+        self.fails: Callable[[object], None] | None = None
 
     def publish(self, message):
         self.sent.append(message.data)
+        if self.fails is not None:
+            self.fails(message)
+        if self.node.graph is not None:
+            self.node.graph.offer(self, message.data)
 
 
 class Context:
@@ -55,48 +65,89 @@ class Node:
         self.publishers: dict[str, Publisher] = {}
         self.subscriptions: dict[str, Entity] = {}
         self.timers: list[Entity] = []
+        self.graph = None  # the stand-in for the middleware, if nodes should reach each other
+        self.executor = None
 
     def create_publisher(self, message_type, topic, qos):
-        self.publishers[topic] = publisher = Publisher(message_type, topic, qos)
+        self.publishers[topic] = publisher = Publisher(self, message_type, topic, qos)
         return publisher
 
     def create_subscription(self, message_type, topic, callback, qos):
         self.subscriptions[topic] = Entity(message_type, topic, callback, qos)
+        if self.graph is not None:
+            self.graph.joined(self, topic)
 
     def create_timer(self, period, callback):
         self.timers.append(Entity(period, callback))
 
 
-@pytest.fixture
-def node(monkeypatch):
-    """A node, under a stand-in for ``rclpy`` and ``std_msgs``: the shapes the
-    bus uses, with names the tests can read back."""
+class Graph:
+    """What the middleware does between the nodes on it: a published message
+    reaches each subscription of every other node in that node's next spin,
+    and one published as kept reaches a subscription made later. Nodes that
+    are not on one graph do not reach each other."""
+
+    def __init__(self, *nodes: Node):
+        self.nodes = nodes
+        self.kept: dict[str, str] = {}  # topic -> the last message published to be kept
+        for node in nodes:
+            node.graph = self
+
+    def offer(self, publisher: Publisher, text: str) -> None:
+        _type, topic, profile = publisher.args
+        if profile["durability"] == "transient local":
+            self.kept[topic] = text
+        for node in self.nodes:
+            if node is not publisher.node and topic in node.subscriptions:
+                self.hand(node, topic, text)
+
+    def joined(self, node: Node, topic: str) -> None:
+        if topic in self.kept:
+            self.hand(node, topic, self.kept[topic])
+
+    @staticmethod
+    def hand(node: Node, topic: str, text: str) -> None:
+        """One message waiting on the wire of ``node``: its next spin takes it."""
+        callback = node.subscriptions[topic].args[2]
+        node.executor.hand(lambda: callback(Stub(data=text)))
+
+
+def stand_in(monkeypatch) -> type[Node]:
+    """Put the stand-in for ``rclpy`` and ``std_msgs`` in place for the test:
+    the shapes the bus uses, with names the tests can read back. It makes
+    nodes."""
 
     class Executor:
         """What ``rclpy`` hands a bus: ``ready`` holds what waits on the wire,
-        one callback per visit; ``waits`` is how long each visit was allowed;
-        ``failure``, once set, is what every spin ends with, as rclpy's does
-        when the node was shut down under it."""
+        one callback per visit; ``waits`` is how long each visit was allowed.
+        A visit waits as rclpy's does — until something is ready or its time
+        is up — and ``failure``, once set, is what every visit ends with, as
+        rclpy's do when the node was shut down under them."""
 
         def __init__(self):
             self.ready: deque[Callable[[], None]] = deque()
             self.waits: list[float | None] = []
             self.failure: BaseException | None = None
+            self._wake = threading.Condition()
 
         def add_node(self, node):
             node.executor = self
 
+        def hand(self, callback: Callable[[], None]) -> None:
+            """One more callback waiting on the wire: the next visit runs it."""
+            with self._wake:
+                self.ready.append(callback)
+                self._wake.notify()
+
         def spin_once(self, timeout_sec=None):
             self.waits.append(timeout_sec)
+            with self._wake:
+                if self.failure is None:
+                    self._wake.wait_for(lambda: self.ready, timeout_sec)
             if self.failure is not None:
                 raise self.failure
             if self.ready:
                 self.ready.popleft()()
-
-        def spin(self):
-            if self.failure is None:
-                raise AssertionError("this stand-in has no forever")
-            raise self.failure
 
     executors = types.ModuleType("rclpy.executors")
     executors.SingleThreadedExecutor = Executor
@@ -119,7 +170,13 @@ def node(monkeypatch):
         ("std_msgs.msg", messages),
     ):
         monkeypatch.setitem(sys.modules, name, module)
-    return Node()
+    return Node
+
+
+@pytest.fixture
+def node(monkeypatch):
+    """A node, under the stand-in for ``rclpy`` and ``std_msgs``."""
+    return stand_in(monkeypatch)()
 
 
 def test_the_shell_imports_without_ros_2(monkeypatch):
@@ -236,7 +293,7 @@ def test_a_spin_with_nothing_to_hand_over_waits_its_whole_length(node):
 
     assert time.monotonic() - started >= 0.02
     assert node.executor.waits[0] == pytest.approx(0.02, abs=1e-3)  # less a few µs of bookkeeping
-    assert len(node.executor.waits) > 1  # it kept looking until the deadline
+    assert len(node.executor.waits) == 1  # one visit, which nothing ended sooner
 
 
 def test_spinning_forever_ends_when_a_signal_shut_the_node_down(node):
@@ -293,3 +350,67 @@ def test_the_executor_shutting_the_node_down_under_a_spin_is_told_the_same(node)
 
     with pytest.raises(OmoError, match="shut down"):
         bus.spin(1.0)
+
+
+def test_a_closed_bus_ends_its_spin_forever_from_another_thread(node):
+    """A relay ends its ROS 2 side this way once the adapter's stream is gone
+    (``omo.wire.relay``). The middleware is not asked to wake a waiting
+    executor: the bus looks for itself, once a slice."""
+    bus = RosBus(node)
+    spinning = threading.Thread(target=bus.spin_forever, daemon=True)
+    spinning.start()
+    time.sleep(0.03)
+
+    bus.close()
+
+    spinning.join(5)
+    assert not spinning.is_alive()
+    assert max(node.executor.waits) <= 0.1
+    assert node.context.up  # the node is its maker's to destroy: closing the bus shuts nothing down
+
+
+def test_a_publish_that_lands_on_a_shut_down_node_is_not_a_failure(node):
+    """The context was shut down between the bus's look and its publish —
+    under a callback, and from another thread through a relay — and the
+    middleware failed the publish (a real board, 2026-12-11)."""
+    bus = RosBus(node, publish=("state",))
+
+    def shut_down_under(message):
+        node.context.up = False
+        raise RuntimeError("publisher's context is invalid")
+
+    node.publishers["/omo/state"].fails = shut_down_under
+    bus.publish("state", "{}")  # the node is done, and nothing more goes out on it
+
+    def breaks(message):
+        raise RuntimeError("the middleware broke")
+
+    node.context.up = True
+    node.publishers["/omo/state"].fails = breaks
+    with pytest.raises(RuntimeError, match="the middleware broke"):  # a node that is up owes it
+        bus.publish("state", "{}")
+
+
+def test_two_nodes_on_one_graph_reach_each_other_as_the_middleware_has_it(monkeypatch):
+    """The stand-in for the middleware itself, for chains that cross nodes:
+    what one node publishes reaches the other's subscription in its next
+    spin, and what was kept reaches a subscription made later."""
+    make = stand_in(monkeypatch)
+    adapter, host = make(), make()
+    Graph(adapter, host)
+    left = RosBus(adapter, publish=("info",))
+    left.publish("info", "what it is", keep=True)  # nobody listens yet
+    left.publish("command", "goes nowhere: no node takes it")
+
+    heard = []
+    right = RosBus(host)
+    right.subscribe("info", heard.append, keep=True)
+    right.subscribe("state", heard.append)
+    assert heard == []  # nothing is delivered where it is subscribed: in a spin
+    right.spin(0.05)
+    assert heard == ["what it is"]  # the kept one, and not the command nobody took
+
+    left.publish("state", "where it is")
+    right.spin(0.05)
+    assert heard == ["what it is", "where it is"]
+    assert adapter.publishers["/omo/command"].sent == ["goes nowhere: no node takes it"]

@@ -2,9 +2,11 @@
 has it. This side owns the physics and never computes a command; the host on
 the other side computes and never touches physics.
 
-The bus paces it: one control period of physics per call of the period
-timer, then the state is published. Over ROS 2 that is real time; over a
-:class:`omo.bus.MemoryBus` the clock moves only when the host waits.
+The period timer paces it: one control period of physics per call, then the
+state is published. Over ROS 2 and over a wire that is real time; over a
+:class:`omo.bus.MemoryBus` the clock moves only when the host waits. Or the
+host's frames do (``pace=FRAME``): lockstep, the same run whatever the
+clocks are like.
 """
 
 from __future__ import annotations
@@ -15,6 +17,12 @@ from ..botlab_project import CompiledProject
 from ..bus import COMMAND, INFO, RECEIPT, RESET, STATE, Bus
 from ..contract import CONTROL, AdapterInfo
 from .mujoco_adapter import SimAdapter
+
+#: What runs the next control period. ``PERIOD``: the period timer, as a
+#: device has it. ``FRAME``: every control frame taken runs one period, and
+#: nothing moves between two frames.
+PERIOD = "period"
+FRAME = "frame"
 
 
 class SimNode:
@@ -32,9 +40,23 @@ class SimNode:
     ending 1.2e-4 off the native result). A device cannot wait like this;
     its adapter's own expiry is what stands between a silent host and the
     motors.
+
+    ``pace`` is what runs the next control period. The period timer, by
+    default. With ``FRAME`` every control frame taken runs one period and
+    nothing moves between two frames: lockstep, so a run over a real
+    transport is step for step the run in one process, however loaded the
+    machine and however slow the wire. The timer still publishes the state
+    once a period, so a host that joins late finds a live adapter. Lockstep
+    is for a simulated robot — a device's motors do not wait for the next
+    frame.
     """
 
-    def __init__(self, bus: Bus, project: CompiledProject, *, target_id: str = "sim"):
+    def __init__(
+        self, bus: Bus, project: CompiledProject, *, target_id: str = "sim", pace: str = PERIOD
+    ):
+        if pace not in (PERIOD, FRAME):
+            raise AdapterError(f"pace must be {PERIOD!r} or {FRAME!r}, not {pace!r}")
+        self._paced_by_frame = pace == FRAME
         self._bus = bus
         self._project = project
         self._adapter = SimAdapter(
@@ -68,6 +90,10 @@ class SimNode:
         receipt = self._adapter.command(frame)
         if receipt.accepted and frame.kind == CONTROL:
             self._waiting = False
+            if self._paced_by_frame:
+                # Its state goes out before the receipt: a state newer than
+                # the receipt is a verdict on the frame.
+                self._run_period()
         self._bus.publish(RECEIPT, transport.encode_receipt(receipt))
 
     def _on_reset(self, text: str) -> None:
@@ -82,7 +108,7 @@ class SimNode:
         self._describe()
 
     def _on_period(self) -> None:
-        if self._waiting:
+        if self._waiting or self._paced_by_frame:
             self._bus.publish(STATE, transport.encode_state(self._adapter.state()))
             return
         self._run_period()
