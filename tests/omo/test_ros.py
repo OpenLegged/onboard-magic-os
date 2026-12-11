@@ -14,6 +14,7 @@ from collections.abc import Callable
 
 import pytest
 
+from omo._cli import main
 from omo._errors import OmoError
 from omo.bus import TOPICS
 from omo.ros.bus import POLICY, RosBus, require_ros, topic_name
@@ -168,6 +169,8 @@ def stand_in(monkeypatch) -> type[Node]:
     rclpy.__path__ = []
     rclpy.init = lambda *args, **options: None
     rclpy.try_shutdown = lambda *args, **options: None
+    signals = types.ModuleType("rclpy.signals")
+    signals.SignalHandlerOptions = Stub(NO="none", ALL="rclpy's own")
     node = types.ModuleType("rclpy.node")
     node.Node = Node
     std_msgs = types.ModuleType("std_msgs")
@@ -176,6 +179,7 @@ def stand_in(monkeypatch) -> type[Node]:
         ("rclpy", rclpy),
         ("rclpy.executors", executors),
         ("rclpy.qos", qos),
+        ("rclpy.signals", signals),
         ("rclpy.node", node),
         ("std_msgs", std_msgs),
         ("std_msgs.msg", messages),
@@ -201,6 +205,20 @@ def test_a_missing_ros_2_is_named_with_what_to_do(monkeypatch):
     monkeypatch.setitem(sys.modules, "rclpy", None)
     with pytest.raises(OmoError, match="ROS 2 is not available to this interpreter; start it from a ROS 2 shell"):
         require_ros()
+
+
+def test_the_ros_host_keeps_the_interrupt_for_itself(monkeypatch, capsys, tmp_path):
+    """rclpy's own handler shuts the context down under the node (Humble), and
+    the host's stop frame cannot be sent from a bus that is gone: it asks for
+    no handler, and ends the run on the interrupt as on a stop."""
+    stand_in(monkeypatch)
+    asked = []
+    monkeypatch.setattr(sys.modules["rclpy"], "init", lambda *args, **options: asked.append(options))
+    assert main(["ros", "host", str(tmp_path / "missing"), "--timeout", "0.2"]) == 1
+    assert asked == [{"signal_handler_options": sys.modules["rclpy.signals"].SignalHandlerOptions.NO}]
+    assert capsys.readouterr().err == (
+        "omo: error: no description and first state from the adapter within 0.2 s\n"
+    )
 
 
 def test_every_topic_has_its_policy_written_down():

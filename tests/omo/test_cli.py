@@ -1,14 +1,18 @@
 """``python -m omo``: the check and sim commands and their exit statuses."""
 import json
 import os
+import re
+import signal
 import socket
 import subprocess
 import sys
+import threading
 import time
 
 import pytest
 import yaml
 
+from omo import manage
 from omo._cli import main
 from tests.omo.conftest import Q1, ROOT, TEMPLATE, complete_document, remove_field
 
@@ -136,6 +140,96 @@ def test_wire_host_drives_wire_sim_from_another_process_in_lockstep(tmp_path, ca
     assert main(["sim", project, "--seconds", "0.1"]) == 0
     together = capsys.readouterr().out
     assert out[out.index("joints:"):] == together[together.index("joints:"):]
+
+
+def a_host_process(project: str, address: str, *options: str) -> subprocess.Popen:
+    """``omo wire host`` as the service starts it — through the keeper's guard,
+    so that it takes an interrupt whatever this test process does with one —
+    its lines reaching the pipe as they are printed."""
+    return subprocess.Popen(
+        [sys.executable, "-c", manage._ORPHAN_GUARD, sys.executable, "-u", "-m", "omo", "wire", "host",
+         project, "--to", address, *options],
+        env={**os.environ, "PYTHONPATH": str(ROOT / "src")},
+        stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+    )
+
+
+def end(*processes) -> None:
+    for process in processes:
+        if process is not None and process.poll() is None:
+            process.kill()
+
+
+def test_an_interrupted_wire_host_sends_its_stop_frame_and_says_how_the_run_ended(tmp_path):
+    project = arm_project(tmp_path / "arm")
+    address = f"127.0.0.1:{free_port()}"
+    # -u: its lines reach a pipe as they are printed
+    sim = subprocess.Popen(
+        [sys.executable, "-u", "-m", "omo", "wire", "sim", project, "--listen", address, "--pace", "period"],
+        env={**os.environ, "PYTHONPATH": str(ROOT / "src")},
+        stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+    )
+    host = None
+    said: list[str] = []
+    try:
+        deadline = time.monotonic() + 20
+        while True:  # the robot is up once it takes a connection
+            try:
+                socket.create_connection(("127.0.0.1", int(address.split(":")[1])), timeout=0.2).close()
+                break
+            except OSError:
+                assert sim.poll() is None
+                assert time.monotonic() < deadline, "the simulated robot did not come up"
+                time.sleep(0.02)
+        host = a_host_process(project, address, "--seconds", "3")
+        threading.Thread(target=lambda: said.extend(host.stdout), daemon=True).start()
+        deadline = time.monotonic() + 20
+        while "adapter: sim at" not in "".join(said):
+            assert host.poll() is None, "".join(said)
+            assert time.monotonic() < deadline, "the host did not start"
+            time.sleep(0.02)
+        time.sleep(0.5)  # into the run, well before its three seconds
+        host.send_signal(signal.SIGINT)
+        try:
+            host.wait(timeout=20)
+        except subprocess.TimeoutExpired:
+            raise AssertionError("the host did not take the interrupt: " + "".join(said))
+    finally:
+        end(host, sim)
+    out = "".join(said)
+    assert host.returncode == 130, out
+    assert "Traceback" not in out
+    ran = re.search(r"^ran ([0-9.]+) s: (\d+) control steps, (\d+) commands accepted, 0 refused$", out, re.M)
+    assert ran and 0 < float(ran.group(1)) < 3, out  # early, and said so
+    steps, accepted = int(ran.group(2)), int(ran.group(3))
+    assert accepted > 0 and steps - accepted in (0, 1), out  # the interrupt may have cut a step
+    assert f"host: standby — stopped by an interrupt\njoints: joint0=" in out
+
+
+def test_an_interrupt_while_the_host_is_still_opening_is_taken_as_such(tmp_path):
+    project = arm_project(tmp_path / "arm")
+    with socket.socket() as silent:  # a stream that says nothing: the host waits on the robot
+        silent.bind(("127.0.0.1", 0))
+        silent.listen(1)
+        silent.settimeout(20)
+        host = a_host_process(project, f"127.0.0.1:{silent.getsockname()[1]}", "--timeout", "30")
+        connection = None
+        try:
+            # It has dialled, and now waits for the robot's description — on a stream kept open.
+            connection, _ = silent.accept()
+            host.send_signal(signal.SIGINT)
+            try:
+                host.wait(timeout=20)
+            except subprocess.TimeoutExpired:
+                raise AssertionError("the host did not take the interrupt")
+        finally:
+            end(host)
+            if connection is not None:
+                connection.close()
+    out, _ = host.communicate()
+    # Nothing was commanded, so there was nothing to stop: said so, and no traceback.
+    assert host.returncode == 130, out
+    assert out == "host: opening — stopped by an interrupt\n"
 
 
 def test_wire_host_says_when_the_adapter_cannot_be_reached(tmp_path, capsys):

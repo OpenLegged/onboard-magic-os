@@ -104,6 +104,20 @@ def _cmd_ros_sim(args: argparse.Namespace) -> int:
         return _error(error)
 
 
+def _stopped_by_an_interrupt(host) -> int:
+    """Ctrl-C, or the service that started this host ending its run: the host
+    sends its stop frame as a run's end does and says what it did — no
+    traceback. 130 is what a shell reports for Ctrl-C. A host still opening
+    (``None``) commanded nothing, so it has nothing to take back."""
+    from .host import RUNNING, STOPPING
+
+    if host is not None and host.state in (RUNNING, STOPPING):
+        _print_summary(host.interrupt())
+    else:
+        print(f"host: {'opening' if host is None else host.state} — stopped by an interrupt")
+    return 130
+
+
 def _cmd_ros_host(args: argparse.Namespace) -> int:
     from .bus import COMMAND, RESET, STATE
     from .host import STANDBY, ControlHost
@@ -112,16 +126,26 @@ def _cmd_ros_host(args: argparse.Namespace) -> int:
 
     rclpy = require_ros()
     from rclpy.node import Node
+    from rclpy.signals import SignalHandlerOptions
 
-    rclpy.init()
+    # The interrupt is taken here, not by rclpy: its handler shuts the context
+    # down under the node, and the host's stop frame cannot be sent from a bus
+    # that is gone — the adapter would end the last command by expiry instead.
+    rclpy.init(signal_handler_options=SignalHandlerOptions.NO)
     node = Node("omo_host")
+    host = None
     try:
         bus = RosBus(node, args.namespace, publish=(COMMAND, RESET))
         adapter = RemoteAdapter(bus, timeout_s=args.timeout)
         with ControlHost(args.project, adapter=adapter) as host:
-            _describe(host)
-            print(f"adapter: state on {bus.name(STATE)}, commands on {bus.name(COMMAND)}")
-            summary = host.run(args.seconds)
+            try:
+                _describe(host)
+                print(f"adapter: state on {bus.name(STATE)}, commands on {bus.name(COMMAND)}")
+                summary = host.run(args.seconds)
+            except KeyboardInterrupt:  # answered before the host is closed, with its summary
+                return _stopped_by_an_interrupt(host)
+    except KeyboardInterrupt:
+        return _stopped_by_an_interrupt(host)
     except _OPEN_FAILURES as error:
         return _error(error)
     finally:
@@ -178,6 +202,7 @@ def _cmd_wire_host(args: argparse.Namespace) -> int:
     from .remote import RemoteAdapter
     from .wire.bus import WireBus
 
+    host = None
     try:
         address = _address(args.to)
         bus = WireBus()
@@ -185,11 +210,16 @@ def _cmd_wire_host(args: argparse.Namespace) -> int:
         try:
             adapter = RemoteAdapter(bus, timeout_s=args.timeout)
             with ControlHost(args.project, adapter=adapter) as host:
-                _describe(host)
-                print(f"adapter: {adapter.target_id} at {address[0]}:{address[1]}")
-                summary = host.run(args.seconds)
+                try:
+                    _describe(host)
+                    print(f"adapter: {adapter.target_id} at {address[0]}:{address[1]}")
+                    summary = host.run(args.seconds)
+                except KeyboardInterrupt:  # answered before the host is closed, with its summary
+                    return _stopped_by_an_interrupt(host)
         finally:
             bus.close()
+    except KeyboardInterrupt:
+        return _stopped_by_an_interrupt(host)
     except _OPEN_FAILURES as error:
         return _error(error)
     _print_summary(summary)

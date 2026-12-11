@@ -217,6 +217,26 @@ def test_run_reports_what_happened(tmp_path):
             host.run(0)
 
 
+def test_an_interrupt_ends_the_run_as_a_stop_does_and_says_so(tmp_path, recording):
+    with ControlHost(write_arm_project(tmp_path / "arm")) as host:
+        host.start()
+        for _ in range(5):
+            host.tick()
+        summary = host.interrupt()
+        # Its stop frame went out — the sixth frame, after five commands — and the robot was
+        # released: as after a run.
+        assert [frame.kind for frame in host.adapter.frames] == [CONTROL] * 5 + [STOP]
+        assert (host.adapter.status, host.adapter.session) == (STOPPED, None)
+        assert host.state == STANDBY
+        assert (summary.seconds, summary.steps) == (pytest.approx(0.1), 5)
+        assert (summary.accepted, summary.rejected) == (5, 0)
+        assert (summary.state, summary.reason) == (STANDBY, "stopped by an interrupt")
+        assert list(summary.joints) == ["joint0", "joint1"]
+        # Nothing going, there is no run to end.
+        with pytest.raises(HostError, match="cannot interrupt while the host is standby"):
+            host.interrupt()
+
+
 def test_closing_a_running_host_stops_first(tmp_path):
     host = ControlHost(write_arm_project(tmp_path / "arm"))
     host.start()

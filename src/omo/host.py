@@ -119,6 +119,7 @@ class ControlHost:
             self.steps = 0
             self.accepted = 0
             self.rejected = 0
+            self._began: float | None = None  # the adapter's clock when the run began
             if self._state == STANDBY:
                 self._reset_all()
         except BaseException:
@@ -162,6 +163,7 @@ class ControlHost:
             raise HostError("the previous run completed; reset before starting another")
         self._session = secrets.token_hex(8)
         self._sequence = 0
+        self._began = self.adapter.time
         self._state = RUNNING
         return self._session
 
@@ -241,7 +243,6 @@ class ControlHost:
         is still going. A fault ends it early and is reported, not raised."""
         if isinstance(seconds, bool) or not isinstance(seconds, (int, float)) or not seconds > 0:
             raise HostError(f"seconds must be a positive number, not {seconds!r}")
-        started = self.adapter.time
         self.start()
         for _ in range(math.floor(seconds * self._project.control_hz + 1e-9)):
             if self._state != RUNNING:
@@ -249,10 +250,27 @@ class ControlHost:
             self.tick()
         if self._state == RUNNING:
             self.stop()
+        return self._summary(self._reason)
+
+    def interrupt(self) -> RunSummary:
+        """A run ended by an interrupt — Ctrl-C on this host, or the service
+        that started it ending the run: stopped as ``stop`` does, its stop
+        frame sent, and reported as a run's end is — early, and said so."""
+        if self._state == RUNNING:
+            self.stop()
+        elif self._state == STOPPING:  # interrupted on its way out: the frame may not have gone
+            self._send_stop()
+            self._state = STANDBY
+        else:
+            raise HostError(f"cannot interrupt while the host is {self._state}")
+        return self._summary("stopped by an interrupt")
+
+    def _summary(self, reason: str | None) -> RunSummary:
         final = self.adapter.state()
+        began = final.stamp if self._began is None else self._began
         return RunSummary(
-            final.stamp - started, self.steps, self.accepted, self.rejected,
-            self._state, self._reason, {item.name: item.position for item in final.joints},
+            final.stamp - began, self.steps, self.accepted, self.rejected,
+            self._state, reason, {item.name: item.position for item in final.joints},
         )
 
     def close(self) -> None:
