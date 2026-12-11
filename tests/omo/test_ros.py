@@ -60,7 +60,9 @@ class Context:
 class Node:
     """What ``rclpy`` hands a bus; every call is kept with its arguments."""
 
-    def __init__(self):
+    def __init__(self, *args):
+        self.name = args[0] if args else None  # the name a command gives its node
+        self.destroyed = False
         self.context = Context()
         self.publishers: dict[str, Publisher] = {}
         self.subscriptions: dict[str, Entity] = {}
@@ -79,6 +81,10 @@ class Node:
 
     def create_timer(self, period, callback):
         self.timers.append(Entity(period, callback))
+
+    def destroy_node(self):
+        self.destroyed = True
+        self.context.up = False
 
 
 class Graph:
@@ -160,12 +166,17 @@ def stand_in(monkeypatch) -> type[Node]:
     messages.String = lambda data: Stub(data=data)
     rclpy = types.ModuleType("rclpy")
     rclpy.__path__ = []
+    rclpy.init = lambda *args, **options: None
+    rclpy.try_shutdown = lambda *args, **options: None
+    node = types.ModuleType("rclpy.node")
+    node.Node = Node
     std_msgs = types.ModuleType("std_msgs")
     std_msgs.__path__ = []
     for name, module in (
         ("rclpy", rclpy),
         ("rclpy.executors", executors),
         ("rclpy.qos", qos),
+        ("rclpy.node", node),
         ("std_msgs", std_msgs),
         ("std_msgs.msg", messages),
     ):

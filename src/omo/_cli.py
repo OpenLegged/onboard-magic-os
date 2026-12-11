@@ -15,6 +15,10 @@
   byte stream, so that it drives an adapter that is not on ROS 2: the
   simulated robot behind ``omo wire sim``, or ``--listen`` to wait for it.
   Needs ROS 2.
+- ``omo ros serve --listen HOST:PORT`` — the device's service for the
+  full-controller HIL: that relay's stream, and on it the management of the
+  control host's runs (``omo.manage``) — the page deploys a project, starts
+  and stops ``omo ros host`` on it, and reads what it printed. Needs ROS 2.
 - ``omo wire sim PROJECT`` — the same adapter behind a byte stream, and
   ``omo wire host PROJECT --to HOST:PORT --seconds N`` — the same control
   host over it, from another process or another machine. Needs no ROS 2.
@@ -127,6 +131,22 @@ def _cmd_ros_host(args: argparse.Namespace) -> int:
     return 0 if summary.state == STANDBY else 1
 
 
+def _cmd_ros_serve(args: argparse.Namespace) -> int:
+    from .ros.bus import require_ros
+    from .ros.serve import run
+
+    try:
+        require_ros()
+        return run(
+            _address(args.listen),
+            Path(args.root).expanduser(),
+            namespace=args.namespace,
+            timeout=args.timeout,
+        )
+    except _OPEN_FAILURES as error:
+        return _error(error)
+
+
 def _cmd_ros_relay(args: argparse.Namespace) -> int:
     from .ros.bus import require_ros
     from .ros.relay import run
@@ -237,6 +257,25 @@ def build_parser() -> argparse.ArgumentParser:
     where.add_argument("--to", metavar="HOST:PORT", help="the adapter's stream, host:port")
     ros_relay.add_argument("--namespace", default="/omo", help="topic namespace (default: /omo)")
     ros_relay.set_defaults(func=_cmd_ros_relay)
+    ros_serve = nodes.add_parser(
+        "serve",
+        help="the device's service for the full-controller HIL: that relay, and the control "
+        "host's runs managed over the same stream",
+    )
+    ros_serve.add_argument("--listen", metavar="HOST:PORT", required=True, help="wait for the adapter's stream here")
+    ros_serve.add_argument(
+        "--root",
+        default="~/.omo/serve",
+        help="where deployments and run records are kept (default: ~/.omo/serve)",
+    )
+    ros_serve.add_argument("--namespace", default="/omo", help="topic namespace (default: /omo)")
+    ros_serve.add_argument(
+        "--timeout",
+        type=float,
+        default=5.0,
+        help="seconds a started control host waits for one answer from the adapter (default: 5)",
+    )
+    ros_serve.set_defaults(func=_cmd_ros_serve)
 
     from .sim.node import FRAME, PERIOD
 

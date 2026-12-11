@@ -16,6 +16,9 @@ once, into JSON files the port's tests read:
     omo-models.json    the commanded joints a model declares, or why not
     omo-adapter.json   the MuJoCo adapter: receipts, states, resets, step by step
     omo-run.json       a scripted run: the state after every control period
+    omo-bundle.json    a deployment's archive, file by file (the page builds
+                       the same bytes: the digest that names a deployment
+                       is of them), and the names a deployment refuses
 
 A port's test compares text, not parsed values: what reaches the other side
 of a bus is text. Everything is generated from the package, so a change in
@@ -43,6 +46,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+import hashlib
 import json
 import math
 import random
@@ -51,7 +55,7 @@ from pathlib import Path
 
 import mujoco
 
-from omo import transport
+from omo import manage, transport
 from omo._errors import AdapterError
 from omo.contract import (
     CONTROL,
@@ -800,6 +804,72 @@ def run_file() -> dict:
     }
 
 
+# -- omo-bundle.json ------------------------------------------------------------
+
+
+#: Bytes, as a file of a deployment holds them: text as text, the rest by name.
+def held(content: bytes) -> dict | str:
+    try:
+        return content.decode("utf-8")
+    except UnicodeDecodeError:
+        return {"base64": base64.b64encode(content).decode()}
+
+
+def bundle_case(name: str, files: list[tuple[str, str | bytes]]) -> dict:
+    files = [(path, content.encode("utf-8") if isinstance(content, str) else content) for path, content in files]
+    archive = manage.pack_archive(files)
+    return {
+        "name": name,
+        "files": [[path, held(content)] for path, content in files],
+        "bytes": len(archive),
+        "sha256": hashlib.sha256(archive).hexdigest(),
+        "archive": base64.b64encode(archive).decode(),
+    }
+
+
+def bundle_file() -> dict:
+    """The device's archive of a deployment, for the page to build the same:
+    one block and many, text and bytes, a name the header has to split, a
+    name not in ASCII, and — refused on both sides — the names a deployment
+    does not take."""
+    cases = [
+        bundle_case("page", [
+            ("main.py", b"from botlab import Simulation\n"),
+            ("controller.py", "robot = Robot('assets/robot.xml')\n"),
+            ("assets/robot.xml", b"<mujoco/>\n"),
+        ]),
+        bundle_case("bytes", [
+            ("main.py", "print('héllo')\n".encode()),
+            ("assets/robot.xml", b"<mujoco/>\n"),
+            ("models/policy.onnx", bytes(range(256)) * 3),
+            ("a/deep/path/with/a/long/name/and/more/than/one/hundred/characters/in/all/weights.bin", b"\x00\x01\x02"),
+            ("empty.txt", b""),
+            ("资产/机器人.xml", b"<mujoco/>\n"),
+        ]),
+        bundle_case("past-one-record", [
+            ("main.py", b"x" * 10239),
+            ("assets/robot.xml", bytes(range(256)) * 200),
+            ("controller.py", b"\n" * 1024),
+        ]),
+    ]
+    rng = random.Random(20261211)
+    many = [(f"pkg/module{number}.py", bytes(rng.getrandbits(8) for _ in range(rng.randint(0, 900)))) for number in range(60)]
+    cases.append(bundle_case("many", many))
+    refused = [
+        "", "/etc/passwd", "../out.py", "a/../b", "./a", "a//b", "a/./b", "a\\b", "a/",
+        "x" * 256, "x/" + "c" * 101, "c" * 101,
+    ]
+    for name in refused:
+        try:
+            manage.pack_archive([(name, b"x")])
+        except manage.Refused:
+            continue
+        raise AssertionError(f"{name!r} was not refused")
+    return {"cases": cases, "refused": refused, "chunk": manage.CHUNK, "limits": {
+        "archive": manage.MAX_ARCHIVE, "files": manage.MAX_FILES, "path": manage.MAX_PATH,
+    }}
+
+
 FILES = {
     "omo-format.json": format_file,
     "omo-gate.json": gate_file,
@@ -807,6 +877,7 @@ FILES = {
     "omo-models.json": lambda: {"cases": model_cases()},
     "omo-adapter.json": adapter_file,
     "omo-run.json": run_file,
+    "omo-bundle.json": bundle_file,
 }
 
 

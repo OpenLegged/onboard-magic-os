@@ -154,6 +154,7 @@ def test_the_ros_commands_say_when_ros_is_missing(monkeypatch, capsys, tmp_path)
         ("host", str(tmp_path / "missing")),
         ("sim", str(tmp_path / "missing")),
         ("relay", "--to", "127.0.0.1:1"),
+        ("serve", "--listen", "127.0.0.1:1"),
     )
     for command in commands:
         assert main(["ros", *command]) == 1
