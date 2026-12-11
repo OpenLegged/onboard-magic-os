@@ -478,6 +478,43 @@ def test_the_page_stops_a_run_with_an_interrupt_and_a_stubborn_one_is_made_to(tm
         held.close()
 
 
+def guarded(command):
+    """The keeper's command as its own goes out: started through the guard."""
+    def started(folder: Path, seconds: float, timeout: float) -> list[str]:
+        return [sys.executable, "-c", manage._ORPHAN_GUARD, *command(folder, seconds, timeout)]
+
+    return started
+
+
+def test_the_host_takes_the_interrupt_the_service_was_started_without(tmp_path):
+    # Started in the background by a shell without job control, a service inherits
+    # SIGINT ignored — and a host it started would too: the page's stop would
+    # wait its whole time on an interrupt nobody takes, and end it as one made to.
+    held = Managed(tmp_path / "ignored", command=guarded(a_host("import sys, time; time.sleep(float(sys.argv[1]))")))
+    held.connect()
+    held.deploy()
+    was = signal.signal(signal.SIGINT, signal.SIG_IGN)
+    try:
+        run = held.ask("start", project="omo-arm", seconds=30)["run"]
+    finally:
+        signal.signal(signal.SIGINT, was)
+    assert run["state"] == "running"
+    time.sleep(0.3)
+    ended = held.ask("stop", wait=20)["run"]
+    assert (ended["id"], ended["ended"], ended["by"], ended["signal"]) == (run["id"], "stopped", "page", signal.SIGINT)
+    assert held.hear("run.ended")["run"] == ended
+    held.close()
+
+
+def test_the_hosts_command_is_omo_ros_host_through_the_guard(tmp_path):
+    command = manage.host_command(tmp_path, 1.5, 5.0)
+    assert command == [
+        sys.executable, "-u", "-c", manage._ORPHAN_GUARD,
+        sys.executable, "-u", "-m", "omo", "ros", "host", str(tmp_path),
+        "--seconds", "1.5", "--timeout", "5.0", "--namespace", "/omo",
+    ]
+
+
 def test_a_run_past_its_time_and_the_grace_is_made_to_end(tmp_path):
     held = Managed(tmp_path / "late", command=a_host("import time; time.sleep(60)"), grace=0.5)
     held.connect()

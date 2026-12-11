@@ -78,12 +78,17 @@ MAX_SECONDS = 24 * 3600
 _ID = re.compile(r"[A-Za-z0-9_-]{1,80}")
 _SHA256 = re.compile(r"[0-9a-f]{64}")
 
-# A child of this service is told at once if the service dies — on Linux, by
-# the kernel — so that no control host outlives the service that started it,
-# whatever ended that one.
+# A child of this service takes the interrupt as a host should, whatever
+# disposition this service was started with: started in the background by a
+# shell without job control, it inherited one ignored — and so would its host,
+# on which the page's stop would wait its whole time for nothing. On Linux the
+# child is told at once too if the service dies, by the kernel, so that no
+# control host outlives the service that started it, whatever ended that one.
 _ORPHAN_GUARD = (
     "import ctypes, os, signal, sys\n"
-    "ctypes.CDLL(None).prctl(1, signal.SIGINT, 0, 0, 0)  # PR_SET_PDEATHSIG\n"
+    "signal.signal(signal.SIGINT, signal.SIG_DFL)\n"
+    "if sys.platform.startswith('linux'):\n"
+    "    ctypes.CDLL(None).prctl(1, signal.SIGINT, 0, 0, 0)  # PR_SET_PDEATHSIG\n"
     "os.execvp(sys.argv[1], sys.argv[1:])\n"
 )
 
@@ -377,12 +382,11 @@ def _version() -> str:
 def host_command(folder: Path, seconds: float, timeout: float, namespace: str = "/omo") -> list[str]:
     """``omo ros host`` on a deployed project, from this service's own
     interpreter and environment — so it speaks to the relay that started it,
-    on the same graph, and nowhere else."""
+    on the same graph, and nowhere else. Started through the guard, that it
+    takes an interrupt whatever this service does with one."""
     host = [sys.executable, "-u", "-m", "omo", "ros", "host", str(folder)]
     host += ["--seconds", repr(seconds), "--timeout", repr(timeout), "--namespace", namespace]
-    if sys.platform.startswith("linux"):
-        return [sys.executable, "-c", _ORPHAN_GUARD, *host]
-    return host
+    return [sys.executable, "-u", "-c", _ORPHAN_GUARD, *host]
 
 
 # -- the keeper -----------------------------------------------------------------
