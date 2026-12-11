@@ -39,6 +39,7 @@ from .contract import (
     RobotState,
 )
 from .sim import SimAdapter
+from .timings import TimingReport, Timings
 
 DISCONNECTED = "disconnected"
 NOT_READY = "not_ready"
@@ -70,6 +71,8 @@ class RunSummary:
     state: str
     reason: str | None
     joints: dict[str, float]
+    #: What the run cost on the host's own clock, step by step; ``None`` when no step began.
+    timings: TimingReport | None = None
 
 
 class ControlHost:
@@ -120,6 +123,7 @@ class ControlHost:
             self.accepted = 0
             self.rejected = 0
             self._began: float | None = None  # the adapter's clock when the run began
+            self._timings: Timings | None = None  # the run's, on this host's clock
             if self._state == STANDBY:
                 self._reset_all()
         except BaseException:
@@ -164,6 +168,7 @@ class ControlHost:
         self._session = secrets.token_hex(8)
         self._sequence = 0
         self._began = self.adapter.time
+        self._timings = Timings(1 / self._project.control_hz)
         self._state = RUNNING
         return self._session
 
@@ -174,6 +179,7 @@ class ControlHost:
         state = adapter.state()
         self.steps += 1
         started = (self.steps, state.stamp)
+        self._timings.began()
         invalid = [item.name for item in state.inputs if not item.valid]
         if invalid:
             return self._fault(
@@ -189,7 +195,9 @@ class ControlHost:
         except Exception as error:
             self._fault(*started, f"the controller raised {type(error).__name__}: {error}")
             raise
+        self._timings.computed()
         receipt = adapter.command(frame)
+        self._timings.answered()
         if not receipt.accepted:
             self.rejected += 1
             return self._fault(
@@ -271,6 +279,7 @@ class ControlHost:
         return RunSummary(
             final.stamp - began, self.steps, self.accepted, self.rejected,
             self._state, reason, {item.name: item.position for item in final.joints},
+            None if self._timings is None else self._timings.report(),
         )
 
     def close(self) -> None:

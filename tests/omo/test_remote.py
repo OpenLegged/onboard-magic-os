@@ -204,6 +204,10 @@ def test_over_a_bus_the_chain_reproduces_the_native_torque_sequence(tmp_path, or
         summary = host.run(0.8)
     assert (summary.state, summary.steps, summary.accepted, summary.rejected) == (STANDBY, 40, 40, 0)
     assert summary.seconds == pytest.approx(0.8)
+    # Timed on the host's own clock, a step at a time: each of the 40 had its compute and its answer.
+    timings = summary.timings
+    assert (timings.steps, timings.compute.count, timings.answer.count) == (40, 40, 40)
+    assert timings.period.count == 39 and timings.period_s == pytest.approx(0.02)
     assert len(sim.records) == 40
     assert np.array_equal(np.array(sim.records), reference)
 

@@ -80,6 +80,15 @@ def test_sim_runs_a_project_through_the_chain(tmp_path, capsys):
     )
     assert "ran 0.1 s: 5 control steps, 5 commands accepted, 0 refused\nhost: standby\n" in out
     assert "joints: joint0=" in out
+    # What the run cost on the host's clock: every step counted, the late ones by name of their yardstick.
+    assert re.search(
+        r"^timings: 5 steps, 20\.0 ms each by the project; step to step .+; "
+        r"state to command median [0-9.]+ / p99 [0-9.]+ / max [0-9.]+ ms, 0 over 20\.0 ms; "
+        r"command to receipt median [0-9.]+ / p99 [0-9.]+ / max [0-9.]+ ms$",
+        out,
+        re.M,
+    )
+    assert out.rstrip("\n").split("\n")[-1].startswith("timings: ")
 
 
 def test_sim_reports_a_fault_with_a_non_zero_status(tmp_path, capsys):
@@ -136,10 +145,12 @@ def test_wire_host_drives_wire_sim_from_another_process_in_lockstep(tmp_path, ca
     )
     assert f"adapter: sim at {address}\n" in out
     assert "ran 0.1 s: 5 control steps, 5 commands accepted, 0 refused\nhost: standby\n" in out
-    # the chain in one process ends at the same place
     assert main(["sim", project, "--seconds", "0.1"]) == 0
     together = capsys.readouterr().out
-    assert out[out.index("joints:"):] == together[together.index("joints:"):]
+    # the chain in one process ends at the same place, at its joints; what the run cost is each's own
+    assert out[out.index("joints:") : out.index("timings:")] == together[
+        together.index("joints:") : together.index("timings:")
+    ]
 
 
 def a_host_process(project: str, address: str, *options: str) -> subprocess.Popen:

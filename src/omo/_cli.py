@@ -80,6 +80,8 @@ def _print_summary(summary) -> None:
     )
     print(f"host: {summary.state}" + (f" — {summary.reason}" if summary.reason else ""))
     print("joints: " + " ".join(f"{name}={value:+.6f}" for name, value in summary.joints.items()))
+    if summary.timings is not None:
+        print(f"timings: {summary.timings}")
 
 
 def _cmd_sim(args: argparse.Namespace) -> int:
