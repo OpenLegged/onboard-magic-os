@@ -11,7 +11,7 @@ from omo import transport
 from omo._errors import AdapterError
 from omo.botlab_project import CompiledProject
 from omo.bus import COMMAND, INFO, RECEIPT, RESET, STATE, MemoryBus
-from omo.contract import ACTIVE, IDLE, STOPPED, PeriodReport
+from omo.contract import ACTIVE, CONTROL, IDLE, STOPPED, PeriodReport
 from omo.host import FAULT, RUNNING, STANDBY, ControlHost
 from omo.remote import RemoteAdapter
 from omo.sim import SimAdapter
@@ -140,6 +140,52 @@ class SaysItsStateAgain(SimNode):
     def _on_command(self, text: str) -> None:
         super()._on_command(text)
         self._bus.publish(STATE, transport.encode_state(self._adapter.state()))
+
+
+class DeliversEachCommandTwice(SimNode):
+    """A sim node that hands the adapter each control command, and with the
+    next one the one before it again: a command frame the transport delivered
+    twice, its second copy a period late. The adapter refuses the copy as it
+    arrives; the answer to the command itself comes a moment later, as on a
+    transport — the two are never in one read."""
+
+    def __init__(self, bus, project, **options):
+        super().__init__(bus, project, **options)
+        self._last = None
+        self._held = None
+
+    def _on_command(self, text: str) -> None:
+        if transport.decode_frame(text).kind == CONTROL:
+            if self._last is not None:
+                super()._on_command(self._last)
+            self._last = self._held = text
+            return
+        super()._on_command(text)
+
+    def _on_period(self) -> None:
+        held, self._held = self._held, None
+        if held is not None:
+            super()._on_command(held)
+        super()._on_period()
+
+
+class AnswersADeliveredTwiceWithNothingMore(SimNode):
+    """A sim node that, asked for its second control command, says only that
+    the first is old — and nothing of the second."""
+
+    def __init__(self, bus, project, **options):
+        super().__init__(bus, project, **options)
+        self._control = 0
+        self._first = None
+
+    def _on_command(self, text: str) -> None:
+        if transport.decode_frame(text).kind == CONTROL:
+            self._control += 1
+            if self._control == 2:
+                super()._on_command(self._first)
+                return
+            self._first = text
+        super()._on_command(text)
 
 
 def hosted(sim: Loopback, project, **options) -> ControlHost:
@@ -392,6 +438,49 @@ def test_an_adapter_that_stops_answering_ends_the_run(tmp_path):
             assert host.state == FAULT
             assert host.reason == "command 2 was refused: no receipt from the adapter within 0.2 s"
             assert (report.receipt.accepted, report.period) == (False, None)
+
+
+def test_a_command_frame_delivered_twice_is_refused_once_and_costs_the_run_nothing(tmp_path):
+    """Its copy a period late is an old sequence to the adapter, and the
+    refusal of it is not the answer to the command then in flight: taken for
+    one, it ended the run as a refusal of a command that was in fact taken."""
+    reference = native(write_arm_project(tmp_path / "native"), steps=5)
+    with (
+        Loopback(tmp_path / "sim", node=DeliversEachCommandTwice) as sim,
+        hosted(sim, tmp_path / "host") as host,
+    ):
+        sim.record()
+        answered = []
+        sim.bus.subscribe(RECEIPT, lambda text: answered.append(transport.decode_receipt(text)))
+        summary = host.run(0.1)
+
+    assert (summary.state, summary.steps, summary.accepted, summary.rejected) == (STANDBY, 5, 5, 0)
+    copies = [receipt for receipt in answered if not receipt.accepted]
+    assert [(receipt.sequence, receipt.reason) for receipt in copies] == [
+        (before, f"old sequence {before}: the last applied is {before}; a resend does not extend a command")
+        for before in (1, 2, 3, 4)
+    ]
+    assert [receipt.sequence for receipt in answered if receipt.accepted] == [1, 2, 3, 4, 5, 5]
+    assert len(sim.records) == 5 and np.array_equal(np.array(sim.records), reference)
+
+
+def test_a_receipt_that_answers_another_command_is_no_answer(tmp_path):
+    with (
+        Loopback(tmp_path / "sim", node=AnswersADeliveredTwiceWithNothingMore) as sim,
+        ControlHost(
+            write_arm_project(tmp_path / "host"), adapter=RemoteAdapter(sim.bus, timeout_s=0.2)
+        ) as host,
+    ):
+        host.start()
+        assert host.tick().receipt.accepted
+        report = host.tick()
+
+        assert host.state == FAULT
+        assert host.reason == (
+            "command 2 was refused: no receipt from the adapter within 0.2 s; the last one answered command 1"
+        )
+        assert (report.receipt.accepted, report.receipt.sequence, report.period) == (False, 2, None)
+        assert (sim.adapter.status, sim.adapter.reason) == (STOPPED, "stop command 2")
 
 
 def test_no_state_after_an_accepted_command_is_a_silent_adapter(tmp_path):

@@ -44,6 +44,8 @@ class RemoteAdapter:
         self._joint_of: dict[int, str] = {}
         self._state: RobotState | None = None
         self._receipt: Receipt | None = None
+        self._in_flight: int | None = None  # the sequence of the command waiting for its receipt
+        self._stray: Receipt | None = None  # the last receipt meanwhile that answered another command
         self._session: str | None = None
         self._arrivals = 0  # states received, readable or not
         self._seen = 0  # the ones the host already has
@@ -108,20 +110,27 @@ class RemoteAdapter:
     def command(self, frame: CommandFrame) -> Receipt:
         """Send one frame and wait for its receipt. An adapter that does not
         answer in time is reported as one that refused: the host stops
-        either way."""
+        either way. A receipt is the answer only when it names this frame's
+        sequence: one that names another command — a frame the transport
+        delivered twice, refused the second time — is set aside, and the wait
+        goes on."""
         if not isinstance(frame, CommandFrame):
             return Receipt(False, None, "frame: not a CommandFrame", self.time)
         self._seen = self._arrivals
         self._last = self._state
         self._receipt = None
+        self._stray = None
+        self._in_flight = frame.sequence
         self._bus.publish(COMMAND, transport.encode_frame(frame))
         answered = self._await(
             lambda: self._receipt is not None, f"a receipt for command {frame.sequence}", required=False
         )
+        self._in_flight = None
         if not answered:
+            said = "" if self._stray is None else f"; the last one answered command {self._stray.sequence}"
             self._receipt = Receipt(
                 False, frame.sequence,
-                f"no receipt from the adapter within {self._timeout:g} s", self.time,
+                f"no receipt from the adapter within {self._timeout:g} s{said}", self.time,
             )
         if self._receipt.accepted and frame.kind == CONTROL:
             self._session = frame.session
@@ -207,9 +216,17 @@ class RemoteAdapter:
 
     def _on_receipt(self, text: str) -> None:
         receipt = transport.decode_receipt(text)
-        self._receipt = receipt or Receipt(
+        receipt = receipt or Receipt(
             False, None, "the receipt from the adapter is not understood", self.time
         )
+        if (
+            self._in_flight is not None
+            and receipt.sequence is not None
+            and receipt.sequence != self._in_flight
+        ):
+            self._stray = receipt
+            return
+        self._receipt = receipt
 
 
 def _same_moment(last: RobotState, now: RobotState) -> bool:
