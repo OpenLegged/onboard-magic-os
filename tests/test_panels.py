@@ -101,6 +101,22 @@ def test_panels_do_not_change_control_plan(project_dir):
     assert after.project_digest != before.project_digest
 
 
+def test_hil_runtime_channels_survive_release_without_changing_the_control_plan(project_dir):
+    channels = [
+        "runtime:hilInferenceCalls",
+        "runtime:hilInferenceMs",
+        "runtime:hilComputeMs",
+        "runtime:hilReceiptMs",
+    ]
+    before = load_project(project_dir)
+    _declare_panels(project_dir, {"watch": {"watch": channels}, "metrics": {"tiles": channels}})
+    after = load_project(project_dir)
+    expected = {**DEFAULT_PANELS, "watch": channels, "tiles": channels}
+    assert after.manifest["panels"] == expected
+    assert _published_manifest(create_release_zip(after))["panels"] == expected
+    assert after.compiled_plan == before.compiled_plan
+
+
 def test_explicit_empty_panels_disable_legacy_filename_discovery(project_dir):
     (project_dir / "config").mkdir()
     (project_dir / "config/watch.yaml").write_text("watch: [qpos:0]\n", encoding="utf-8")

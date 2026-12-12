@@ -102,6 +102,15 @@ PYTHONPATH=src python -m omo adapter check adapters/q1 --json
 
 板端控制帧可附带 `telemetry`，供网页显示项目指标、控制输入回读、状态机输出、累计推理次数及单次耗时。当前控制器计算耗时和上帧回执等待耗时均用板卡单调时钟测得。网页只消费已接受帧的显示数据，按实际控制步和物理步统计频率、耗时分布及实时倍率。网页 HIL 的板端不保存逐步耗时历史。
 
+在 `project(panels=...)` 的监控曲线和指标面板中，可选用以下 HIL 变量。面板声明只影响显示，不改变控制图。
+
+| 变量 | 含义 |
+| --- | --- |
+| `runtime:hilInferenceCalls` | 本次运行累计成功的模型推理次数 |
+| `runtime:hilInferenceMs` | 最近一次成功的模型推理耗时（毫秒） |
+| `runtime:hilComputeMs` | 当前帧在板端的控制器计算耗时（毫秒） |
+| `runtime:hilReceiptMs` | 板端等待上一帧指令回执的耗时（毫秒），首帧无此值 |
+
 | BotLab 项目输出 | `CommandFrame.mode` | 交给网页的内容 |
 | --- | --- | --- |
 | `control=` | `mujoco_ctrl` | 每个执行器的原生控制值，含义由模型定义 |
