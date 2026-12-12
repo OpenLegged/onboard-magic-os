@@ -340,12 +340,8 @@ class LocalRuntimeSession:
             for name, processor, slot in self._metric_bindings
         })
 
-    def _publish_command_nodes(self):
-        """Hand the page the registered plans' obs-commands nodes: it derives
-        the controls HUD, claimed keys, touch buttons and parameter rows from
-        them exactly as the browser bridge does for a local run."""
-        if self._display is None:
-            return
+    def command_plans(self):
+        """Registered input bindings for the browser's keys, touch controls and HUD."""
 
         def command_nodes(nodes):
             return [
@@ -355,15 +351,17 @@ class LocalRuntimeSession:
             ]
 
         if self._groups:
-            plans = [
+            return [
                 {"owner": entry["robot_id"], "nodes": command_nodes(entry["nodes"])}
                 for entry in self._groups
             ]
-        elif self._plan_nodes is not None:
-            plans = [{"owner": None, "nodes": command_nodes(self._plan_nodes)}]
-        else:
-            return
-        self._display.publish_intro({"type": "commandNodes", "plans": plans})
+        if self._plan_nodes is not None:
+            return [{"owner": None, "nodes": command_nodes(self._plan_nodes)}]
+        return []
+
+    def _publish_command_nodes(self):
+        if self._display is not None and (plans := self.command_plans()):
+            self._display.publish_intro({"type": "commandNodes", "plans": plans})
 
     def _publish_readback(self):
         """The command vector the policies just saw, by parameter name, when it
@@ -1191,7 +1189,7 @@ class LocalRuntimeSession:
     # primitives below, so a phase added here cannot silently skip the
     # headless verification path (or vice versa).
 
-    def reset_for_run(self, placement="initial"):
+    def reset_for_run(self, placement="initial", *, reset_physics=True):
         """The reset preamble every rollout performs before its first step."""
         from ._command_input import reset_input_state
         from ._observations import clear_pose_velocity_states
@@ -1208,14 +1206,14 @@ class LocalRuntimeSession:
         reset_input_state()
         if self._executor is not None:
             self._executor.reset()
-        self._physics.reset(placement)
+        if reset_physics:
+            self._physics.reset(placement)
 
-    def plan_step(self, step_index, last_action):
-        """Advance one compiled-plan control step.
+    def compute_plan(self, step_index, last_action, *, fill_observations=None):
+        """Evaluate the compiled controller without advancing physics.
 
-        ``last_action`` is the previous step's returned action (``None``
-        before the first). Returns ``(frame, action, ctrl, substep_pd)``
-        where ``action`` is a float32 copy safe to retain and feed back.
+        A remote simulator supplies observations from its own sampled state.
+        Both paths use the same clock, graph, metrics and output buffers.
         """
         import numpy as np
 
@@ -1230,9 +1228,12 @@ class LocalRuntimeSession:
             index = step_index - self._plan_step_offset
             frame = Frame(dt, index * dt, index)
             self._current_frame = frame
-            self._physics.fill_observations(
-                self._executor, last_action=last_action, parameters=self._fill_parameters,
-            )
+            if fill_observations is None:
+                self._physics.fill_observations(
+                    self._executor, last_action=last_action, parameters=self._fill_parameters,
+                )
+            else:
+                fill_observations(last_action, self._fill_parameters)
             self._in_plan_step = True
             try:
                 self._executor.step(frame=frame)
@@ -1242,6 +1243,8 @@ class LocalRuntimeSession:
                 break
             reason, spec = self._pending_plan_reset
             self._pending_plan_reset = None
+            if fill_observations is not None:
+                raise RuntimeError("[botlab] external physics must handle resets between runs")
             if attempt:
                 raise RuntimeError("[botlab] controller requested reset again on its first reset frame")
             start_time = self.requestReset(reason, spec)
@@ -1258,6 +1261,21 @@ class LocalRuntimeSession:
         self._publish_plan_metrics()
         action = np.array(self._policy_action(), dtype=np.float32)
         ctrl, substep_pd = self._control_payload()
+        return frame, action, ctrl, substep_pd
+
+    def complete_plan_step(self):
+        self._completed_steps += 1
+        self.completed = (self._active_step_limit is not None
+                          and self._completed_steps >= self._active_step_limit)
+
+    def plan_step(self, step_index, last_action):
+        """Advance one compiled-plan control step.
+
+        ``last_action`` is the previous step's returned action (``None``
+        before the first). Returns ``(frame, action, ctrl, substep_pd)``
+        where ``action`` is a float32 copy safe to retain and feed back.
+        """
+        frame, action, ctrl, substep_pd = self.compute_plan(step_index, last_action)
         self._physics.step_substeps(
             self.decimation, ctrl=ctrl, substep_pd=substep_pd,
             observer=self._substep_observer,
@@ -1265,9 +1283,7 @@ class LocalRuntimeSession:
         self._physics.after_control_step()
         if self._recorder is not None:
             self._recorder.record_step(self._physics)
-        self._completed_steps += 1
-        self.completed = (self._active_step_limit is not None
-                          and self._completed_steps >= self._active_step_limit)
+        self.complete_plan_step()
         return frame, action, ctrl, substep_pd
 
     def custom_step(self, step_index):

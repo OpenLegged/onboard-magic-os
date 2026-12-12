@@ -27,20 +27,20 @@ from .contract import (
     CONTROL,
     FAULT,
     IDLE,
-    MODES,
-    POSITION_PD,
+    PROJECT_MODES,
     PROTOCOL,
+    SIM_DATA_SHAPES,
     STOP,
     STOPPED,
+    TARGET_TYPES,
+    WIRE_MODES,
     Actuation,
     AdapterInfo,
     CommandFrame,
-    Effort,
     ImuSample,
     InputStatus,
     JointLimits,
     JointSample,
-    PositionPd,
     Range,
     Receipt,
     RobotState,
@@ -49,8 +49,6 @@ from .contract import (
 #: The input a host finds invalid in a state that could not be read.
 UNREADABLE = "state"
 
-_PD_FIELDS = tuple(PositionPd.__dataclass_fields__)
-_EFFORT_FIELDS = tuple(Effort.__dataclass_fields__)
 _VECTORS = (("orientation", 4), ("angular_velocity", 3), ("linear_acceleration", 3))
 
 
@@ -102,6 +100,10 @@ def encode_state(state: RobotState) -> str:
                 "qpos": [_number(v) for v in state.qpos],
                 "qvel": [_number(v) for v in state.qvel],
             } if state.qpos is not None and state.qvel is not None else {}),
+            **({
+                "sim_data": {name: [_number(v) for v in values] for name, values in state.sim_data.items()},
+            } if state.sim_data is not None else {}),
+            **({"controls": state.controls} if state.controls is not None else {}),
             **({"session": state.session} if state.session is not None or state.qpos is not None else {}),
         }
     )
@@ -193,7 +195,9 @@ def decode_info(text: str) -> AdapterInfo:
     elif protocol == PROTOCOL:
         if _number(period) is None or _number(step) is None or not 0 < step <= period:
             problem = "control_period/timestep"
-        elif not (isinstance(modes, list) and modes and all(mode in MODES for mode in modes)):
+        elif not (isinstance(modes, list) and modes and all(mode in WIRE_MODES for mode in modes)):
+            problem = "modes"
+        elif any(mode in PROJECT_MODES for mode in modes) and not set(modes) <= set(PROJECT_MODES):
             problem = "modes"
     if problem is not None:
         raise AdapterError(f"the adapter's description is not understood: {problem}")
@@ -260,11 +264,31 @@ def decode_state(text: str) -> RobotState:
             qpos, qvel = (tuple(float(x) for x in row) for row in coords)
         else:
             bad = True
+    sim_data = None
+    if "sim_data" in document:
+        fields = document["sim_data"]
+        if (qpos is None or not isinstance(fields, dict)
+                or any(name not in SIM_DATA_SHAPES or not isinstance(values, list)
+                       or any(_number(x) is None for x in values) for name, values in fields.items())):
+            bad = True
+        else:
+            sim_data = {name: tuple(map(float, values)) for name, values in fields.items()}
+    controls = None
+    if "controls" in document:
+        if qpos is None:
+            bad = True
+        else:
+            try:
+                from botlab._runtime._display import parse_input_snapshot
+
+                controls = parse_input_snapshot(document["controls"])
+            except (ImportError, ValueError, OverflowError):
+                bad = True
     if bad:
         inputs.append(InputStatus(UNREADABLE, False))
     return RobotState(
         target_id, counts[0], counts[1], float(stamp), status,
-        tuple(joints), tuple(inputs), imu, reason, qpos, qvel, session,
+        tuple(joints), tuple(inputs), imu, reason, qpos, qvel, session, sim_data, controls,
     )
 
 
@@ -295,10 +319,7 @@ def decode_receipt(text: str) -> Receipt | None:
 def encode_frame(frame: CommandFrame) -> str:
     targets = []
     for name, target in frame.targets:
-        if isinstance(target, Effort):
-            body = {field: _number(getattr(target, field)) for field in _EFFORT_FIELDS}
-        else:
-            body = {field: _number(getattr(target, field)) for field in _PD_FIELDS}
+        body = {field: _number(getattr(target, field)) for field in target.__dataclass_fields__}
         targets.append([name, body])
     return _dump(
         {
@@ -316,8 +337,11 @@ def encode_frame(frame: CommandFrame) -> str:
     )
 
 
-def encode_reset(generation: int) -> str:
-    return _dump({"generation": generation})
+def encode_reset(generation: int, *, project=None) -> str:
+    request = {"generation": generation}
+    if project is not None:
+        request["project"] = project
+    return _dump(request)
 
 
 def decode_frame(text: str):
@@ -353,6 +377,38 @@ def decode_reset(text: str) -> int | None:
     return generation if len(document) == 1 and _count(generation) else None
 
 
+def decode_web_reset(text: str) -> tuple[int, dict | None] | None:
+    """The browser also accepts the controller's input and observation subscription."""
+    document = _object(text)
+    generation = document.get("generation")
+    if not _count(generation):
+        return None
+    if len(document) == 1:
+        return generation, None
+    project = document.get("project")
+    if (len(document) != 2 or not isinstance(project, dict) or set(project) != {"plans", "fields"}):
+        return None
+    fields, plans = project["fields"], project["plans"]
+    if (not isinstance(fields, list) or any(not _text(name) or name not in SIM_DATA_SHAPES for name in fields)
+            or len(set(fields)) != len(fields) or not isinstance(plans, list) or len(plans) != 1):
+        return None
+    plan = plans[0]
+    if (not isinstance(plan, dict) or set(plan) != {"owner", "nodes"}
+            or plan["owner"] is not None or not isinstance(plan["nodes"], list)):
+        return None
+    for node in plan["nodes"]:
+        if (not isinstance(node, dict) or set(node) != {"id", "type", "data"}
+                or not _text(node["id"]) or node["type"] != "obs-commands" or not isinstance(node["data"], dict)):
+            return None
+    # Node data is opaque here. An overflowing JSON exponent must not break
+    # forwarding when the bridge serializes the updated page generation.
+    try:
+        _dump(project)
+    except (ValueError, RecursionError):
+        return None
+    return generation, project
+
+
 # -- internals ----------------------------------------------------------------
 
 
@@ -370,12 +426,10 @@ def _target(item, mode):
     """``(name, target)`` for a well-shaped entry, else ``None``."""
     if not (isinstance(item, list) and len(item) == 2 and _text(item[0]) and isinstance(item[1], dict)):
         return None
-    if mode == POSITION_PD:
-        fields, build = _PD_FIELDS, PositionPd
-    elif mode == "effort":
-        fields, build = _EFFORT_FIELDS, Effort
-    else:
+    if not isinstance(mode, str) or mode not in TARGET_TYPES:
         return None
+    build = TARGET_TYPES[mode]
+    fields = build.__dataclass_fields__
     if set(item[1]) != set(fields):
         return None
     return (item[0], build(**{field: item[1][field] for field in fields}))

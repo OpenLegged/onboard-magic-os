@@ -1,14 +1,7 @@
-"""The compute half of a compiled BotLab project, without the physics step.
+"""Bind external observations to the embedded BotLab controller.
 
-``botlab.open_headless`` assembles a project's runtime, and
-``LocalRuntimeSession.plan_step`` computes the plan and advances physics in
-one call. OMO splits the two: the host only computes, the adapter owns
-physics. This module calls the same upstream pieces in the same order, so a
-project run through OMO produces the same torque sequence as the native
-runner.
-
-Upstream has no public compute-only step, so this reaches private attributes
-of ``LocalRuntimeSession``. Keep every private access here.
+The runtime evaluates the same compiled plan used by local simulation.
+Only the adapter advances physics.
 """
 
 from __future__ import annotations
@@ -17,7 +10,7 @@ import math
 from dataclasses import dataclass
 
 from ._errors import AdapterError, OmoError
-from .observations import Observations
+from .observations import Observations, simulation_fields
 from .output import OutputLayout
 
 
@@ -85,6 +78,11 @@ class CompiledProject:
         which registers no compiled plan."""
         return self._run.session._executor is not None
 
+    def snapshot_fields(self):
+        """Extra arrays selected by the simulation project's own queries."""
+        executor = self._run.session._executor
+        return simulation_fields(executor.observation_bindings) if executor is not None else set()
+
     def requests_own_resets(self) -> bool:
         """True when the plan asks for a reset while running
         (``resetOnChange``)."""
@@ -114,6 +112,10 @@ class CompiledProject:
         self.output = OutputLayout(model, session._control_payload(), info)
         self.observations = Observations(model, self.output, session._executor.observation_bindings)
 
+    def web_subscription(self):
+        """Tell the page which user inputs and simulation samples this project reads."""
+        return {"plans": self._run.session.command_plans(), "fields": sorted(self.observations.sim_fields)}
+
     @property
     def action(self):
         """The policy's latest action for numerical comparisons."""
@@ -125,13 +127,8 @@ class CompiledProject:
         Parameters persist like BotLab's sliders. Set a mapped command to
         None to release its override. The caller owns time and physics.
         """
-        import numpy as np
-
-        from botlab.sdk._runtime_types import Frame
-
         session = self._run.session
-        executor = session._executor
-        if executor is None:
+        if not self.has_plan():
             raise ProjectNotSupported(
                 "the project registered no controller plan; OMO runs graph projects "
                 "(PolicyController), not Python Controller.step projects"
@@ -150,41 +147,26 @@ class CompiledProject:
                 self._run.clear_command(name)
             else:
                 self._run.set_command(name, value)
-        if session._active_step_limit is None and session._run_step_limit is not None:
-            session._active_step_limit = session._run_step_limit(session._fill_parameters)
-        index = self._step_index - session._plan_step_offset
-        frame = Frame(dt, index * dt, index)
-        session._current_frame = frame
-        self.observations.fill(
-            state, self._last_action, session._fill_parameters, simulation=simulation
-        )
-        session._in_plan_step = True
-        try:
-            executor.step(frame=frame)
-        finally:
-            session._in_plan_step = False
-        if session._pending_plan_reset is not None:
-            session._pending_plan_reset = None
-            raise ProjectNotSupported(
-                "the controller asked for a reset while running; OMO resets only between runs"
-            )
-        self._last_action = np.array(session._policy_action(), dtype=np.float32)
-        control, pd = session._control_payload()
-        self._step_index += 1
-        session._completed_steps += 1
-        session.completed = (
-            session._active_step_limit is not None
-            and session._completed_steps >= session._active_step_limit
-        )
-        return ComputeResult(
-            frame.index, frame.time, control, pd, session.completed
-        )
 
-    def reset(self) -> None:
-        """The native runner's reset preamble, physics included."""
-        self._run.session.reset_for_run()
+        def fill(last_action, read_parameter):
+            self.observations.fill(state, last_action, read_parameter, simulation=simulation)
+
+        frame, self._last_action, control, pd = session.compute_plan(
+            self._step_index, self._last_action, fill_observations=fill,
+        )
+        self._step_index += 1
+        session.complete_plan_step()
+        return ComputeResult(frame.index, frame.time, control, pd, session.completed)
+
+    def reset(self, *, reset_physics=True) -> None:
+        """Reset the plan. A remote simulator owns its own physics reset."""
+        if hasattr(self, "observations"):
+            self.observations.release_controls()
+        self._run.session.reset_for_run(reset_physics=reset_physics)
         self._step_index = 0
         self._last_action = None
 
     def close(self) -> None:
+        if hasattr(self, "observations"):
+            self.observations.release_controls()
         self._run.close()

@@ -3,13 +3,13 @@
 The adapter wraps an existing ``MjModel``/``MjData`` pair, so a controller
 reading that state sees exactly what the adapter produced. It alone writes
 ``data.ctrl`` and advances physics. Every physics substep it evaluates the
-active command once on the current state, writes the torque, then steps:
+active command once on the current state, writes ctrl, then steps:
 ``position_pd`` is computed per substep, here and nowhere else. It never
 edits joint state — a reset is a separate call, not a command.
 
 The adapter clock is simulated time (``data.time``), so in a lockstep run a
-command's expiry is exact. When no valid command is active every commanded
-joint gets zero torque.
+command's expiry is exact. Native actuators execute their MJCF dynamics.
+With no valid command, actuation is disabled for those substeps.
 """
 
 from __future__ import annotations
@@ -25,6 +25,9 @@ from ..contract import (
     FAULT,
     IDLE,
     MODES,
+    MUJOCO_CTRL,
+    SIM_DATA_CORE,
+    SIM_DATA_SHAPES,
     STOP,
     STOPPED,
     Actuation,
@@ -80,7 +83,7 @@ class SimAdapter:
         self.target_id = target_id
         self.decimation = decimation
         self.timestep = float(model.opt.timestep)
-        read = read_joints(mujoco, model)
+        read, self.modes = read_joints(mujoco, model)
         self.actuation: Mapping[str, Actuation] = {name: entry for name, (entry, _) in read.items()}
         self.limits: Mapping[str, JointLimits] = {name: limits for name, (_, limits) in read.items()}
         self._joint_of_actuator = {entry.actuator: name for name, entry in self.actuation.items()}
@@ -113,7 +116,7 @@ class SimAdapter:
     @property
     def gate(self) -> Gate:
         return Gate(
-            self.target_id, self._generation, MODES, self.limits,
+            self.target_id, self._generation, self.modes, self.limits,
             self._session, self._last_sequence,
         )
 
@@ -145,7 +148,8 @@ class SimAdapter:
                 name,
                 float(data.qpos[entry.qpos]),
                 float(data.qvel[entry.dof]),
-                float(data.ctrl[entry.actuator]),
+                float(data.qfrc_actuator[entry.dof] if self.modes == (MUJOCO_CTRL,)
+                      else data.ctrl[entry.actuator]),
             )
             for name, entry in self.actuation.items()
         )
@@ -172,12 +176,24 @@ class SimAdapter:
             joints, tuple(inputs), sample, self._reason,
         )
 
-    def snapshot(self) -> RobotState:
-        """Full simulation state for a v2 peer, including passive coordinates."""
+    def snapshot(self, *, fields=()) -> RobotState:
+        """Copy the simulator's control-boundary samples, including requested query buffers."""
+        requested = set(fields)
+        if unknown := requested.difference(SIM_DATA_SHAPES):
+            raise AdapterError(f"unknown simulation fields: {sorted(unknown)}")
+        velocities = {}
+        if any(name.startswith("body_") for name in requested):
+            from botlab._runtime._observations._queries import _derived_body_velocities
+
+            velocities = _derived_body_velocities(self.model, self.data)
         return dataclasses.replace(
             self.state(),
             qpos=tuple(float(x) for x in self.data.qpos),
             qvel=tuple(float(x) for x in self.data.qvel),
+            sim_data={
+                name: tuple(map(float, (velocities[name] if name in velocities else getattr(self.data, name)).flat))
+                for name in SIM_DATA_SHAPES if name in SIM_DATA_CORE or name in requested
+            },
             session=self.session,
         )
 
@@ -207,9 +223,9 @@ class SimAdapter:
         for _ in range(self.decimation):
             self._substep()
         self._periods += 1
-        if self._imu is not None:
-            # Sensors describe the state before the last integration; refresh
-            # them so the controller reads one consistent state.
+        if self._imu is not None and self.modes == MODES:
+            # A direct-drive device emulator can request a synchronous IMU.
+            # Native simulations always report the actual mj_step sample.
             self._mujoco.mj_forward(self.model, self.data)
         return PeriodReport(self._periods, self.time, self._status, self._reason)
 
@@ -244,6 +260,21 @@ class SimAdapter:
         if active is not None and self.time >= active.expires_at:
             self._end(STOPPED, f"command {active.sequence} expired at {active.expires_at:g} s")
             active = None
+        if self.modes == (MUJOCO_CTRL,):
+            if active is None:
+                # ctrl=0 would drive a position servo toward zero. Suppress
+                # actuation for this step only, including any filter state.
+                flags = self.model.opt.disableflags
+                try:
+                    self.model.opt.disableflags = flags | int(self._mujoco.mjtDisableBit.mjDSBL_ACTUATION)
+                    self._mujoco.mj_step(self.model, data)
+                finally:
+                    self.model.opt.disableflags = flags
+            else:
+                for name, entry in self.actuation.items():
+                    data.ctrl[entry.actuator] = self._targets[name].ctrl
+                self._mujoco.mj_step(self.model, data)
+            return
         torques = {}
         for name, entry in self.actuation.items():
             if active is None:
@@ -265,11 +296,12 @@ class SimAdapter:
         self._mujoco.mj_step(self.model, data)
 
 
-def read_joints(mujoco, model) -> dict[str, tuple[Actuation, JointLimits]]:
-    """Every joint a direct-torque actuator drives: where it lives in the
-    model and which limits the compiled model declares for it."""
+def read_joints(mujoco, model) -> tuple[dict[str, tuple[Actuation, JointLimits]], tuple[str, ...]]:
+    """A raw control vector has one meaning across both ends of a simulation.
+    Only a model made entirely of unit torque drives can take joint torques."""
     scalar = (int(mujoco.mjtJoint.mjJNT_HINGE), int(mujoco.mjtJoint.mjJNT_SLIDE))
     read: dict[str, tuple[Actuation, JointLimits]] = {}
+    modes = MODES
     for actuator in range(model.nu):
         if int(model.actuator_trntype[actuator]) != int(mujoco.mjtTrn.mjTRN_JOINT):
             continue
@@ -285,36 +317,32 @@ def read_joints(mujoco, model) -> dict[str, tuple[Actuation, JointLimits]]:
                 f"joint {name!r}: driven by actuators {read[name][0].actuator} and {actuator}; "
                 "OMO needs one actuator per joint"
             )
-        _require_direct_torque(mujoco, model, actuator, name)
+        direct = _direct_torque(mujoco, model, actuator)
+        if not direct:
+            modes = (MUJOCO_CTRL,)
         entry = Actuation(
             actuator, int(model.jnt_qposadr[joint]), int(model.jnt_dofadr[joint])
         )
-        read[name] = (entry, _joint_limits(model, joint, actuator))
+        read[name] = (entry, _joint_limits(model, joint, actuator, direct))
     if not read:
         raise AdapterError("the model has no joint actuator; nothing to control")
-    return read
+    return read, modes
 
 
-def _require_direct_torque(mujoco, model, actuator: int, name: str) -> None:
-    """OMO writes a joint torque, so the actuator must map ``ctrl`` to that
-    torque one to one. Anything else — a position servo, a gear, a filter —
-    would apply its own transform on top of the command."""
-    direct = (
+def _direct_torque(mujoco, model, actuator: int) -> bool:
+    return (
         int(model.actuator_dyntype[actuator]) == int(mujoco.mjtDyn.mjDYN_NONE)
         and int(model.actuator_gaintype[actuator]) == int(mujoco.mjtGain.mjGAIN_FIXED)
         and float(model.actuator_gainprm[actuator, 0]) == 1.0
         and int(model.actuator_biastype[actuator]) == int(mujoco.mjtBias.mjBIAS_NONE)
         and float(model.actuator_gear[actuator, 0]) == 1.0
     )
-    if not direct:
-        raise AdapterError(
-            f"actuator {actuator} of joint {name!r}: not a direct torque actuator; "
-            "use <motor>, so the torque OMO writes is the joint torque"
-        )
 
 
-def _joint_limits(model, joint: int, actuator: int) -> JointLimits:
+def _joint_limits(model, joint: int, actuator: int, direct: bool) -> JointLimits:
     position = _range(model.jnt_range[joint]) if model.jnt_limited[joint] else None
+    if not direct:
+        return JointLimits(position=position)
     spans = []
     if model.actuator_ctrllimited[actuator]:
         spans.append(model.actuator_ctrlrange[actuator])

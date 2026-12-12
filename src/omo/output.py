@@ -10,12 +10,17 @@ from .contract import (
     CONTROL,
     EFFORT,
     MODES,
+    MUJOCO_CTRL,
     POSITION_PD,
+    PROJECT_MODES,
+    SUBSTEP_PD,
     CommandFrame,
     Effort,
     Gate,
+    MujocoCtrl,
     PositionPd,
     RobotState,
+    SubstepPd,
     check_frame,
 )
 from .sim.mujoco_adapter import read_joints
@@ -27,19 +32,29 @@ class OutputLayout:
     def __init__(self, model, payload, info=None):
         import mujoco
 
-        entries = read_joints(mujoco, model)
+        entries, modes = read_joints(mujoco, model)
         self.actuation = {name: pair[0] for name, pair in entries.items()}
         self.limits = {name: pair[1] for name, pair in entries.items()}
         if len(entries) != model.nu:
-            raise AdapterError("the project needs one direct actuator per commanded joint")
+            raise AdapterError("the project needs one joint actuator per commanded joint")
         if info and (info.actuation != self.actuation or info.joints != tuple(entries)):
             raise AdapterError("the backend joint order or actuator indices differ from the project")
         control, pd = payload
-        self.mode = POSITION_PD if pd is not None else EFFORT
+        if info and any(mode in PROJECT_MODES for mode in info.modes):
+            # The browser owns physics. Forward the project's own buffers, with
+            # no conversion to hardware targets or second layer of PD limits.
+            self.mode = SUBSTEP_PD if pd is not None else MUJOCO_CTRL
+        elif modes == (MUJOCO_CTRL,):
+            if pd is not None:
+                raise AdapterError("software position PD requires direct torque actuators; "
+                                   "use control= for native MuJoCo actuators")
+            self.mode = MUJOCO_CTRL
+        else:
+            self.mode = POSITION_PD if pd is not None else EFFORT
         if info and self.mode not in info.modes:
             raise AdapterError(f"backend does not support {self.mode}")
         targets = self.targets(control, pd)  # check addressing before computing any commands
-        if pd is not None:
+        if self.mode == POSITION_PD:
             # The target buffer is not initialized until the graph has run.
             # Validate only the static constraints, including PD torque bounds.
             probe = CommandFrame("check", 0, "check", "omo", "check", 0, 1.0, CONTROL,
@@ -53,11 +68,12 @@ class OutputLayout:
                     raise AdapterError(problem)
 
     def targets(self, control, pd):
-        if self.mode == EFFORT:
+        if self.mode in (EFFORT, MUJOCO_CTRL):
             if control is None or len(control) != len(self.actuation) or pd is not None:
-                raise AdapterError("raw control must provide one effort per actuator")
+                raise AdapterError("raw control must provide one value per actuator")
+            target = MujocoCtrl if self.mode == MUJOCO_CTRL else Effort
             return tuple(
-                (name, Effort(float(control[entry.actuator])))
+                (name, target(float(control[entry.actuator])))
                 for name, entry in self.actuation.items()
             )
         if pd is None or control is not None or len(pd["target"]) != len(self.actuation):
@@ -72,11 +88,12 @@ class OutputLayout:
             entry = self.actuation[name]
             if (int(pd["qpos_indices"][slot]), int(pd["qvel_indices"][slot])) != (entry.qpos, entry.dof):
                 raise AdapterError(f"the plan reads joint {name!r} at the wrong model indices")
-            targets.append((name, PositionPd(
-                q_des=float(pd["target"][slot]), dq_des=0.0,
-                kp=float(pd["kps"][slot]), kd=float(pd["kds"][slot]), tau_ff=0.0,
-                tau_min=float(pd["effort_min"][slot]), tau_max=float(pd["effort_max"][slot]),
-            )))
+            target, kp, kd, low, high = (
+                float(pd[field][slot]) for field in ("target", "kps", "kds", "effort_min", "effort_max")
+            )
+            value = (SubstepPd(target, kp, kd, low, high) if self.mode == SUBSTEP_PD
+                     else PositionPd(target, 0.0, kp, kd, 0.0, low, high))
+            targets.append((name, value))
         return tuple(targets)
 
     def frame(self, state: RobotState, result, *, session, sequence, validity_s,

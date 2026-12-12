@@ -21,6 +21,10 @@ STOP = "stop"
 EFFORT = "effort"
 POSITION_PD = "position_pd"
 MODES = (EFFORT, POSITION_PD)
+# A simulation capability. Never include it in the hardware mode set.
+MUJOCO_CTRL = "mujoco_ctrl"
+SUBSTEP_PD = "substep_pd"
+PROJECT_MODES = (MUJOCO_CTRL, SUBSTEP_PD)
 PROTOCOL = 2
 
 # What the adapter is doing with the session's command. Every state carries
@@ -107,6 +111,38 @@ class InputStatus:
     valid: bool
 
 
+# Simulation state arrays, flattened in the simulator's native order.
+# The pair is (model dimension, elements per row). Geometry and other
+# potentially large arrays are requested only by projects that read them.
+SIM_DATA_CORE = {
+    "ctrl": ("nu", 1),
+    "sensordata": ("nsensordata", 1),
+    "xquat": ("nbody", 4),
+    "xpos": ("nbody", 3),
+    "qfrc_actuator": ("nv", 1),
+    "actuator_force": ("nu", 1),
+    "cvel": ("nbody", 6),
+}
+SIM_DATA_SHAPES = {
+    **SIM_DATA_CORE,
+    "xmat": ("nbody", 9),
+    "body_linvel_world": ("nbody", 3),
+    "body_linvel_local": ("nbody", 3),
+    "body_angvel_world": ("nbody", 3),
+    "body_angvel_local": ("nbody", 3),
+    "geom_xpos": ("ngeom", 3),
+    "geom_xmat": ("ngeom", 9),
+    "site_xpos": ("nsite", 3),
+    "site_xmat": ("nsite", 9),
+    "actuator_length": ("nu", 1),
+    "actuator_velocity": ("nu", 1),
+    "qfrc_applied": ("nv", 1),
+    "qfrc_bias": ("nv", 1),
+    "qfrc_passive": ("nv", 1),
+    "qfrc_constraint": ("nv", 1),
+}
+
+
 @dataclass(frozen=True)
 class RobotState:
     """The robot as the adapter sees it. ``generation`` changes on every
@@ -130,6 +166,10 @@ class RobotState:
     qpos: tuple[float, ...] | None = None
     qvel: tuple[float, ...] | None = None
     session: str | None = None
+    # Dynamic buffers sampled by the simulator at the same control boundary.
+    sim_data: Mapping[str, tuple[float, ...]] | None = None
+    # Optional browser input snapshot for this simulation step only.
+    controls: tuple[dict, ...] | None = None
 
 
 @dataclass(frozen=True)
@@ -155,7 +195,29 @@ class Effort:
     tau: float
 
 
-Target = PositionPd | Effort
+@dataclass(frozen=True)
+class MujocoCtrl:
+    """One raw data.ctrl value. Its units and limits belong to the MJCF actuator."""
+
+    ctrl: float
+
+
+@dataclass(frozen=True)
+class SubstepPd:
+    """One slot of BotLab's project-declared substep PD buffers."""
+
+    target: float
+    kp: float
+    kd: float
+    effort_min: float
+    effort_max: float
+
+
+Target = PositionPd | Effort | MujocoCtrl | SubstepPd
+TARGET_TYPES = {
+    EFFORT: Effort, POSITION_PD: PositionPd, MUJOCO_CTRL: MujocoCtrl, SUBSTEP_PD: SubstepPd,
+}
+WIRE_MODES = tuple(TARGET_TYPES)
 
 
 @dataclass(frozen=True)
@@ -235,6 +297,8 @@ def torque(mode: str, target: Target, position: float, velocity: float) -> float
     """
     if mode == EFFORT:
         return float(target.tau)
+    if mode != POSITION_PD:
+        raise ValueError(f"{mode!r} does not specify a joint torque")
     tau = (
         target.kp * (target.q_des - position)
         + target.kd * (target.dq_des - velocity)
@@ -310,6 +374,14 @@ def _check_targets(frame: CommandFrame, gate: Gate) -> str | None:
 
 def _check_target(name: str, target: Target, limits: JointLimits) -> str | None:
     where = f"joint {name!r}"
+    if isinstance(target, MujocoCtrl):
+        # The gate checked that ctrl is finite. MuJoCo applies ctrlrange and
+        # forcerange at different stages, neither is the joint position range.
+        return None
+    if isinstance(target, SubstepPd):
+        if target.effort_min > target.effort_max:
+            return f"{where}: effort_min exceeds effort_max"
+        return None
     if isinstance(target, Effort):
         return _outside(where, "tau", target.tau, limits.effort)
     for field, limit in (
@@ -364,8 +436,8 @@ def _malformed(frame: CommandFrame) -> str | None:
         if frame.mode != "" or frame.targets != ():
             return "frame: a stop frame carries no mode and no targets"
         return None
-    if frame.mode not in MODES:
-        return f"frame.mode: {frame.mode!r} is not one of {', '.join(MODES)}"
+    if frame.mode not in WIRE_MODES:
+        return f"frame.mode: {frame.mode!r} is not one of {', '.join(WIRE_MODES)}"
     if not isinstance(frame.targets, (tuple, list)) or not frame.targets:
         return "frame.targets: must be a non-empty list of (joint name, target)"
     for item in frame.targets:
@@ -382,7 +454,7 @@ def _malformed(frame: CommandFrame) -> str | None:
 
 
 def _malformed_target(mode: str, name: str, target) -> str | None:
-    expected = PositionPd if mode == POSITION_PD else Effort
+    expected = TARGET_TYPES[mode]
     if not isinstance(target, expected):
         return f"joint {name!r}: {mode} frames carry {expected.__name__} targets"
     for field in expected.__dataclass_fields__:

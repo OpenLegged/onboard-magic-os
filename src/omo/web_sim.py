@@ -13,7 +13,16 @@ from dataclasses import replace
 from . import transport
 from ._errors import AdapterError
 from .bus import COMMAND, INFO, RECEIPT, RESET, STATE
-from .contract import IDLE, STOP, CommandFrame, Gate, InputStatus, JointLimits, Receipt
+from .contract import (
+    IDLE,
+    PROJECT_MODES,
+    STOP,
+    CommandFrame,
+    Gate,
+    InputStatus,
+    JointLimits,
+    Receipt,
+)
 from .contract import check_frame as validate
 from .manage import Refused
 
@@ -87,6 +96,8 @@ class WebSimulation:
                 info = transport.decode_info(text)
                 if info.protocol != 2:
                     raise AdapterError("web simulation requires protocol 2")
+                if set(info.modes) != set(PROJECT_MODES):
+                    raise AdapterError("web HIL requires BotLab project outputs, update the BotLab page")
                 if info.target_id != "sim":
                     raise AdapterError("expected the web simulation target")
             except AdapterError as error:
@@ -127,6 +138,11 @@ class WebSimulation:
                     or not all(item.valid for item in state.inputs)
                     or state.qpos is None or state.qvel is None):
                 self._reason = "incomplete simulation sample"
+            elif state.sim_data and any(
+                    len(state.sim_data[name]) != len(info.actuation)
+                    for name in ("ctrl", "actuator_force", "actuator_length", "actuator_velocity")
+                    if name in state.sim_data):
+                self._reason = "simulation actuator buffers do not match the adapter"
             elif any(a.qpos >= len(state.qpos) or a.dof >= len(state.qvel)
                      for a in info.actuation.values()):
                 self._reason = "joint mapping exceeds state dimensions"
@@ -136,8 +152,8 @@ class WebSimulation:
                 self._reason = "joint sample disagrees with model coordinates"
             elif previous is not None and state.sequence == previous.sequence:
                 # A heartbeat can report a stop, but cannot rewrite physics.
-                if (state.qpos, state.qvel, state.joints, state.imu) != (
-                        previous.qpos, previous.qvel, previous.joints, previous.imu):
+                if (state.qpos, state.qvel, state.joints, state.imu, state.sim_data) != (
+                        previous.qpos, previous.qvel, previous.joints, previous.imu, previous.sim_data):
                     self._reason = "simulation sample changed without a step"
                 elif any(not item.valid for item in previous.inputs):
                     self._reason = "a fresh simulation sample is required"
@@ -196,7 +212,10 @@ class WebSimulation:
 
     def _reset(self, text):
         with self._lock:
-            requested = transport.decode_reset(text)
+            request = transport.decode_web_reset(text)
+            if request is None:
+                return
+            requested, project = request
             if (self._connected() and self.state is not None and requested == self.state.generation
                     and (not self._stop or self._confirmed)):
-                self.page.publish(RESET, transport.encode_reset(requested - self._offset))
+                self.page.publish(RESET, transport.encode_reset(requested - self._offset, project=project))

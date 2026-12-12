@@ -786,14 +786,14 @@ def test_the_service_carries_the_graph_to_the_stream_and_is_managed_on_it(tmp_pa
             Actuation,
             AdapterInfo,
             CommandFrame,
-            Effort,
             InputStatus,
             JointSample,
+            MujocoCtrl,
             RobotState,
         )
         from omo.transport import encode_frame, encode_info, encode_state
 
-        info = AdapterInfo("sim", ("arm",), {"arm": Actuation(0, 0, 0)}, 2, 0.02, 0.005, ("effort",))
+        info = AdapterInfo("sim", ("arm",), {"arm": Actuation(0, 0, 0)}, 2, 0.02, 0.005, ("mujoco_ctrl", "substep_pd"))
         sample = RobotState("sim", 1, 0, 0, "idle", (JointSample("arm", 0, 0, 0),),
                             (InputStatus("joint_state", True),),
                             qpos=(0.0,), qvel=(0.0,))
@@ -805,7 +805,7 @@ def test_the_service_carries_the_graph_to_the_stream_and_is_managed_on_it(tmp_pa
                 break
         assert states and json.loads(states[0])["generation"] == 1
         frame = CommandFrame("sim", 1, "example", "c", "task", 1, 0.04,
-                             mode="effort", targets=(("arm", Effort(0.0)),))
+                             mode="mujoco_ctrl", targets=(("arm", MujocoCtrl(0.0)),))
         side.publish(COMMAND, encode_frame(frame))
         until(lambda: commands)
         assert commands[0] == encode_frame(frame)

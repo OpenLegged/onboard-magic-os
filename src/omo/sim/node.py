@@ -17,7 +17,7 @@ from .. import transport
 from .._errors import AdapterError
 from ..botlab_project import CompiledProject
 from ..bus import COMMAND, INFO, RECEIPT, RESET, STATE, Bus
-from ..contract import CONTROL, MODES, PROTOCOL, AdapterInfo, CommandFrame
+from ..contract import CONTROL, PROTOCOL, AdapterInfo, CommandFrame
 from .mujoco_adapter import SimAdapter
 
 #: What runs the next control period. ``PERIOD``: the period timer, as a
@@ -61,6 +61,7 @@ class SimNode:
         self._paced_by_frame = pace == FRAME
         self._bus = bus
         self._project = project
+        self._fields = project.snapshot_fields()
         self._adapter = SimAdapter(
             project.physics.model,
             project.physics.data,
@@ -85,13 +86,13 @@ class SimNode:
         adapter = self._adapter
         info = AdapterInfo(
             adapter.target_id, adapter.joints, adapter.actuation,
-            PROTOCOL, self.period, adapter.timestep, MODES, adapter.limits,
+            PROTOCOL, self.period, adapter.timestep, adapter.modes, adapter.limits,
         )
         self._bus.publish(INFO, transport.encode_info(info), keep=True)
         self._publish_state()
 
     def _publish_state(self) -> None:
-        self._bus.publish(STATE, transport.encode_state(self._adapter.snapshot()))
+        self._bus.publish(STATE, transport.encode_state(self._adapter.snapshot(fields=self._fields)))
 
     def _on_command(self, text: str) -> None:
         frame = transport.decode_frame(text)

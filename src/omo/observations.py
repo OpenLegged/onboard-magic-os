@@ -1,17 +1,19 @@
 """Bind a measured state to the graph, without stepping an engine.
 
-A simulator can provide generalized coordinates. A recording of a real robot
-has only its declared measurements: an IMU does not measure absolute position
-or base velocity. Check the distinction before the first inference.
+The simulator owns all dynamic state, including samples taken before the
+last integration. A recording of a real robot has only its declared
+measurements. Check the distinction before the first inference.
 """
 
 from __future__ import annotations
 
 import math
-from types import SimpleNamespace
+from collections.abc import Mapping
+from dataclasses import dataclass
+from types import MappingProxyType, SimpleNamespace
 
 from ._errors import AdapterError
-from .contract import ACTIVE, IDLE, RobotState
+from .contract import ACTIVE, IDLE, PROJECT_MODES, SIM_DATA_CORE, SIM_DATA_SHAPES, RobotState
 
 _IMU = {"obs-base-ang-vel", "obs-projected-gravity", "obs-imu"}
 _MEASURED = _IMU | {"obs-actions", "obs-dof-pos", "obs-dof-vel", "obs-constant", "obs-commands"}
@@ -21,17 +23,72 @@ def _unit_quaternion(values):
     return len(values) == 4 and math.isclose(math.hypot(*values), 1.0, abs_tol=1e-4)
 
 
+def _set_controls(samples):
+    from botlab._runtime import _command_input
+
+    by_type = {sample["type"]: sample for sample in samples}
+    _command_input.set_pressed_keys(by_type.get("keys", {}).get("pressed", ()))
+    _command_input.set_gamepads(by_type.get("gamepad", {}).get("pads", ()))
+    touch = by_type.get("touch", {})
+    _command_input.set_touch(touch.get("active", False), touch.get("pressed", ()))
+
+
+@dataclass(frozen=True)
+class _SimulationData:
+    """Read-only view for SDK observation readers. No physics or cached samples."""
+
+    qpos: tuple[float, ...]
+    qvel: tuple[float, ...]
+    time: float
+    fields: Mapping[str, tuple[float, ...]]
+
+    def __getattr__(self, name):
+        if name in self.fields:
+            return self.fields[name]
+        # The last-action reader probes ctrl for its length only, and falls
+        # back to model.nu. Explicit queries are checked before any reader.
+        if name == "ctrl" or name not in SIM_DATA_SHAPES:
+            raise AttributeError(name)
+        raise AdapterError(f"missing simulation field sim_data.{name}")
+
+
+def _query_fields(query):
+    from botlab._runtime._observations import _queries as sdk
+
+    if query in sdk._ROW_QUERIES:
+        field = sdk._ROW_QUERIES[query][1]
+        if field in sdk.SNAPSHOT_FIELDS:
+            raise AdapterError(f"{query} requires unavailable contact snapshot {field}")
+    elif query in sdk._SENSOR_QUERIES:
+        field = "sensordata"
+    else:
+        field = (sdk._RAW_QUERIES.get(query) or sdk._JOINT_QUERIES.get(query)
+                 or sdk._SCALAR_ENTITY_QUERIES.get(query))
+    if field in ("qpos", "qvel"):
+        return set()
+    if field not in SIM_DATA_SHAPES:
+        raise AdapterError(f"unsupported simulation query {query!r}")
+    return {field}
+
+
+def simulation_fields(bindings):
+    """Dynamic arrays the simulator needs to include beyond its core sample."""
+    fields = set()
+    for binding in bindings:
+        if binding["type"] == "obs-mujoco-query":
+            fields.update(_query_fields(binding["data"].get("query")))
+    return fields
+
+
 class Observations:
     def __init__(self, model, layout, bindings):
         import mujoco
 
-        from botlab._runtime._observations._queries import _ROW_QUERIES, SNAPSHOT_FIELDS
-
         self.model = model
         self.layout = layout
         self.bindings = bindings
-        self._mirror = None
-        self._needs_forward = False
+        self._browser_input = False
+        self.sim_fields = simulation_fields(bindings)
         self._unmeasured = []
         self._needs_imu = False
         self._quaternions = []
@@ -50,23 +107,28 @@ class Observations:
         for binding in bindings:
             kind, config = binding["type"], binding["data"]
             query = config.get("query")
-            if kind == "obs-mujoco-query" and query in _ROW_QUERIES:
-                field = _ROW_QUERIES[query][1]
-                if field in SNAPSHOT_FIELDS:
-                    raise AdapterError(f"{query} requires unavailable contact snapshot {field}")
             if kind in ("obs-camera", "obs-height-scan"):
                 raise AdapterError(f"{kind} needs an external sensor stream not supplied by this backend")
             if kind in _IMU:
                 self._needs_imu = True
             pose = kind == "obs-commands" and config.get("poseVelocityCommand") in (True, "true", 1, "1")
-            if kind not in _MEASURED or kind in _IMU or pose:
-                self._needs_forward = True
-            if (kind not in _MEASURED or config.get("targetKind") == "body"
-                    or config.get("gravityTargetKind") == "body" or pose):
+            body = config.get("targetKind") == "body" or config.get("gravityTargetKind") == "body"
+            if kind == "obs-projected-gravity" and body:
+                self.sim_fields.add("xquat")
+            if kind not in _MEASURED or body or pose:
                 self._unmeasured.append(query or kind)
 
-    def validate(self, state: RobotState, *, simulation: bool) -> None:
+    def validate(self, state: RobotState, *, simulation: bool, before_subscription: bool = False) -> None:
         layout = self.layout.actuation
+        if state.controls is not None:
+            if not simulation:
+                raise AdapterError("browser controls require a simulation state")
+            from botlab._runtime._display import parse_input_snapshot
+
+            try:
+                parse_input_snapshot(state.controls)
+            except (ValueError, OverflowError) as error:
+                raise AdapterError(f"invalid simulation controls: {error}") from error
         if (not isinstance(state.target_id, str) or not state.target_id
                 or any(type(n) is not int or n < 0 for n in (state.generation, state.sequence))
                 or (state.session is not None and (not isinstance(state.session, str) or not state.session))):
@@ -100,9 +162,26 @@ class Observations:
                 )
             if not all(map(math.isfinite, (*state.qpos, *state.qvel))):
                 raise AdapterError("non-finite simulation coordinates")
+            fields = {} if state.sim_data is None else state.sim_data
+            if not isinstance(fields, Mapping):
+                raise AdapterError("sim_data must be a mapping")
+            # Before the first web reset, the page only knows the common sample.
+            required = self.sim_fields.intersection(SIM_DATA_CORE) if before_subscription else self.sim_fields
+            if missing := required.difference(fields):
+                raise AdapterError("missing simulation fields: " + ", ".join(f"sim_data.{k}" for k in sorted(missing)))
+            for name, values in fields.items():
+                if name not in SIM_DATA_SHAPES:
+                    raise AdapterError(f"unknown simulation field sim_data.{name}")
+                dimension, width = SIM_DATA_SHAPES[name]
+                size = getattr(self.model, dimension) * width
+                if (not isinstance(values, tuple) or len(values) != size
+                        or not all(map(math.isfinite, values))):
+                    raise AdapterError(f"simulation requires finite sim_data.{name}[{size}]")
             if any(not _unit_quaternion(state.qpos[i:i + 4]) for i in self._quaternions):
                 raise AdapterError("invalid floating base or ball-joint quaternion")
         else:
+            if state.sim_data is not None or self.layout.mode in PROJECT_MODES:
+                raise AdapterError("MuJoCo buffers require a simulation state")
             if self._missing:
                 raise AdapterError("missing measured passive joints: " + ", ".join(self._missing))
             if self._unmeasured:
@@ -125,43 +204,52 @@ class Observations:
     def fill(self, state, last_action, parameters, *, simulation):
         import numpy as np
 
-        from botlab._runtime._observations import fill_observation
-        from botlab._runtime._observations._kinematics import projected_gravity_from_quaternion
-        from botlab._runtime._observations._values import transform_vector
-
         self.validate(state, simulation=simulation)
         if state.status not in (IDLE, ACTIVE):
             raise AdapterError(f"cannot compute from a {state.status} state")
         model = self.model
-        if simulation and self._needs_forward:
-            import mujoco
-
-            if self._mirror is None:
-                self._mirror = mujoco.MjData(model)
-            data = self._mirror
-            data.time = state.stamp
-            data.qpos[:] = state.qpos
-            data.qvel[:] = state.qvel
-            for joint in state.joints:
-                data.ctrl[self.layout.actuation[joint.name].actuator] = joint.effort
-            # Derive kinematics and model sensor readings in a scratch buffer.
-            # Only the backend advances time or modifies the simulation.
-            mujoco.mj_forward(model, data)
+        if simulation:
+            data = _SimulationData(state.qpos, state.qvel, state.stamp, MappingProxyType(state.sim_data or {}))
         else:
             data = SimpleNamespace(
-                qpos=np.full(model.nq, np.nan), qvel=np.full(model.nv, np.nan), ctrl=np.empty(model.nu),
+                qpos=np.full(model.nq, np.nan), qvel=np.full(model.nv, np.nan),
             )
-            if simulation:
-                data.qpos[:] = state.qpos
-                data.qvel[:] = state.qvel
             for joint in state.joints:
                 entry = self.layout.actuation[joint.name]
                 data.qpos[entry.qpos], data.qvel[entry.dof] = joint.position, joint.velocity
-                data.ctrl[entry.actuator] = joint.effort
         context = {"model": model, "data": data, "last_action": last_action, "parameters": parameters}
+        if state.controls is not None:
+            # Input sources are shared by the native runtime. Scope raw
+            # samples to this observation pass, retaining normal node ramps.
+            self._browser_input = True
+            try:
+                _set_controls(state.controls)
+                self._fill_bindings(state, context)
+            finally:
+                _set_controls(())
+        else:
+            self._fill_bindings(state, context)
+
+    def release_controls(self):
+        if self._browser_input:
+            from botlab._runtime._command_input import release_command_node
+
+            for binding in self.bindings:
+                if binding["type"] == "obs-commands":
+                    release_command_node(binding["nodeId"])
+            self._browser_input = False
+
+    def _fill_bindings(self, state, context):
+        import numpy as np
+
+        from botlab._runtime._observations import fill_observation
+        from botlab._runtime._observations._kinematics import projected_gravity_from_quaternion
+        from botlab._runtime._observations._values import transform_vector
+
         for binding in self.bindings:
             kind = binding["type"]
-            if state.imu is not None and kind in _IMU and binding["data"].get("targetKind") != "body":
+            if (state.imu is not None and kind in _IMU and binding["data"].get("targetKind") != "body"
+                    and binding["data"].get("gravityTargetKind") != "body"):
                 imu = state.imu
                 if kind == "obs-imu":
                     vector = (*imu.orientation, *imu.angular_velocity)

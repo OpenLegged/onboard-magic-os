@@ -12,9 +12,9 @@ from omo.contract import (
     Actuation,
     AdapterInfo,
     CommandFrame,
-    Effort,
     InputStatus,
     JointSample,
+    MujocoCtrl,
     Receipt,
     RobotState,
 )
@@ -22,12 +22,12 @@ from omo.manage import Refused
 from omo.ros.serve import _inspection, run
 from omo.web_sim import WebSimulation
 
-INFO_V2 = AdapterInfo("sim", ("j",), {"j": Actuation(0, 0, 0)}, 2, 0.02, 0.005, ("effort",))
+INFO_V2 = AdapterInfo("sim", ("j",), {"j": Actuation(0, 0, 0)}, 2, 0.02, 0.005, ("mujoco_ctrl", "substep_pd"))
 INITIAL = RobotState("sim", 1, 0, 0, "idle", (JointSample("j", 0, 0, 0),),
                      (InputStatus("joint_state", True),),
                      qpos=(0.0,), qvel=(0.0,))
 FRAME = CommandFrame("sim", 1, "session", "c", "task", 1, 0.04,
-                     mode="effort", targets=(("j", Effort(0.0)),))
+                     mode="mujoco_ctrl", targets=(("j", MujocoCtrl(0.0)),))
 
 
 class Page(MemoryBus):
@@ -164,3 +164,55 @@ def test_stop_supersedes_control_and_only_confirmed_stop_permits_reset(accepted)
     bus.spin(0.01)
     page.spin(0.01)
     assert commands == [FRAME, stop] and bool(resets) == accepted
+
+
+@pytest.mark.parametrize("modes", [("effort", "position_pd"), ("mujoco_ctrl",), ("substep_pd",)])
+def test_web_hil_requires_both_project_output_modes(modes):
+    page = Page()
+    sim = WebSimulation(MemoryBus(), page)
+    page.publish(INFO, transport.encode_info(replace(INFO_V2, modes=modes)))
+    page.spin(0.01)
+    with pytest.raises(Refused, match="BotLab project outputs"):
+        sim.check_ready()
+
+
+@pytest.mark.parametrize("raw", [True, False])
+def test_project_outputs_cross_the_web_node_unchanged(tmp_path, raw):
+    from contextlib import closing
+
+    pytest.importorskip("mujoco")
+    pytest.importorskip("onnxruntime")
+    from omo.botlab_project import CompiledProject
+    from omo.contract import MODES, PROJECT_MODES, Gate, SubstepPd, check_frame
+    from omo.sim import SimAdapter
+    from tests.omo.conftest import ARM_CONTROLLER, write_arm_project
+
+    # Test both raw motor commands and project PD. In ordinary simulation the
+    # MJCF, not an extra host-side gate, limits what reaches the joint.
+    source = ARM_CONTROLLER.replace("target=", "control=") if raw else ARM_CONTROLLER
+    path = write_arm_project(tmp_path / "arm", target=(1.5, -2.0),
+                             ctrlrange=' ctrlrange="-0.5 0.5"', controller=source)
+    page, bus = Page(), MemoryBus()
+    web = WebSimulation(bus, page)
+    seen = []
+    page.subscribe(COMMAND, lambda text: seen.append(transport.decode_frame(text)))
+    with closing(CompiledProject(path)) as project:
+        adapter = SimAdapter(project.physics.model, project.physics.data)
+        info = AdapterInfo("sim", adapter.joints, adapter.actuation, 2, 0.02, 0.005,
+                           PROJECT_MODES, adapter.limits)
+        page.publish(INFO, transport.encode_info(info))
+        page.publish(STATE, transport.encode_state(adapter.snapshot()))
+        page.spin(0.01)
+        web.check_ready()
+        project.prepare(web.info)
+        project.reset()
+        result = project.compute(web.state, simulation=True)
+        frame = project.output.frame(web.state, result, session="test", sequence=1, validity_s=0.04)
+        expected = MujocoCtrl(1.5) if raw else SubstepPd(1.5, 10, 0.5, -5, 5)
+        assert frame.targets[0] == ("joint0", expected)
+        hardware = Gate("sim", frame.generation, MODES, adapter.limits)
+        assert "not supported" in check_frame(frame, hardware, now=0)
+        bus.publish(COMMAND, transport.encode_frame(frame))
+        bus.spin(0.01)
+        page.spin(0.01)
+        assert seen == [frame]

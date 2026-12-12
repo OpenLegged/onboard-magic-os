@@ -203,14 +203,14 @@ class RemoteAdapter:
         reset, which is how every run opens."""
         self._session = None
 
-    def reset(self) -> int:
+    def reset(self, *, project=None) -> int:
         """Start a new generation on the adapter and follow it there. The
         physics is the adapter's to restore."""
         before = self.generation
         self._reset_to = before + 1
         self._error = None
         try:
-            self._bus.publish(RESET, transport.encode_reset(before))
+            self._bus.publish(RESET, transport.encode_reset(before, project=project))
             self._await(
                 lambda: self._error is not None or self._state.generation == before + 1,
                 f"generation {before + 1} from the adapter after the reset",

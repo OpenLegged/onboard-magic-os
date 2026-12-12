@@ -32,6 +32,12 @@ ssh -t -o ExitOnForwardFailure=yes -o ServerAliveInterval=15 -L 127.0.0.1:50060:
 
 同一个 `onboard-magic-os` wheel 提供 `omo`、`botlab`、`botlab-agent` 和 `botlab-hil-gateway`。已有项目继续使用 `from botlab import ...`。请用独立的 Python 3.10+ 环境安装，避免与旧的 `botlab-python` 同时写入 `botlab/`。
 
+## 网页 HIL 与离线仿真
+
+网页 HIL 沿用 BotLab 项目的输出定义。板卡运行控制图，将 `control=` 的执行器输入或 `target=` 的 PD 目标与参数交给网页。网页沿用普通仿真的物理步进逻辑，并通过通用仿真节点回传原始状态快照。OMO 不另算力矩或重建仿真状态。
+
+离线检查可信项目可用 `omo sim PROJECT --seconds 1`。它使用本机 MuJoCo，适合验证机型接口。两种仿真的[指令模式和适用条件](docs/s1-config-and-lifecycle.md#网页-hil-与离线仿真)有所不同。
+
 ## BotLab Python SDK and CLI
 
 BotLab's Python SDK and command-line interface. Declare robot projects with

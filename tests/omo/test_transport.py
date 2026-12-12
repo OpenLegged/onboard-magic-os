@@ -181,7 +181,7 @@ HUGE = 10**400
     ({"generation": -1}, "frame.generation: must be a non-negative integer"),
     ({"session": ""}, "frame.session: must be a non-empty string"),
     ({"kind": "halt"}, "frame.kind: 'halt' is not one of control, stop"),
-    ({"mode": "velocity"}, "frame.mode: 'velocity' is not one of effort, position_pd"),
+    ({"mode": "velocity"}, "frame.mode: 'velocity' is not one of effort, position_pd, mujoco_ctrl, substep_pd"),
     ({"targets": []}, "frame.targets: must be a non-empty list of (joint name, target)"),
     ({"targets": [["joint0"]]},
      "frame.targets: each entry is a (joint name, target) pair"),

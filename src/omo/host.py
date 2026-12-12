@@ -20,6 +20,7 @@ from .botlab_project import CompiledProject, ProjectNotSupported
 from .contract import (
     ACTIVE,
     IDLE,
+    PROJECT_MODES,
     STOP,
     CommandFrame,
     PeriodReport,
@@ -170,7 +171,8 @@ class ControlHost:
         """Run one control period: state, graph, command, adapter."""
         self._require(RUNNING, "tick")
         adapter = self.adapter
-        state = adapter.state() if adapter.remote else adapter.snapshot()
+        state = (adapter.state() if adapter.remote
+                 else adapter.snapshot(fields=self._project.observations.sim_fields))
         self.steps += 1
         started = (self.steps, state.stamp)
         self._timings.began()
@@ -302,16 +304,26 @@ class ControlHost:
 
     def _readiness(self) -> str | None:
         try:
-            self._project.prepare(self.adapter.info if self.adapter.remote else None)
+            info = self.adapter.info if self.adapter.remote else None
+            self._project.prepare(info)
+            # A native SimNode can advertise mujoco_ctrl alone. Only the
+            # browser advertises both raw control and per-substep project PD.
+            self._web_hil = info is not None and set(info.modes) == set(PROJECT_MODES)
             if self.adapter.remote:
-                self._project.observations.validate(self.adapter.state(), simulation=True)
+                self._project.observations.validate(
+                    self.adapter.state(), simulation=True, before_subscription=self._web_hil,
+                )
         except (ProjectNotSupported, AdapterError) as error:
             return str(error)
         return None
 
     def _reset_all(self) -> None:
-        self._project.reset()
-        generation = self.adapter.reset()
+        self._project.reset(reset_physics=not self.adapter.remote)
+        if self._web_hil:
+            generation = self.adapter.reset(project=self._project.web_subscription())
+            self._project.observations.validate(self.adapter.state(), simulation=True)
+        else:
+            generation = self.adapter.reset()
         self._binding = (self.adapter.target_id, generation)
         self.stop_confirmed = None
         self.released = False

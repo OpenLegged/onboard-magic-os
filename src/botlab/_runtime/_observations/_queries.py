@@ -199,7 +199,7 @@ def _next_address(addresses, current, total):
 
 
 def _data_field(model, data, field):
-    if field in _DERIVED_FIELDS:
+    if field in _DERIVED_FIELDS and not hasattr(data, field):
         return _derived_body_velocities(model, data)[field]
     try:
         return getattr(data, field)

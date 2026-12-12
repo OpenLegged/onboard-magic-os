@@ -126,7 +126,7 @@ def test_a_joint_without_a_declared_limit_takes_any_finite_value():
      "frame.kind: 'brake' is not one of control, stop"),
     (CommandFrame("sim", 1, "s1", "omo", "run", 1, 1.0, STOP, POSITION_PD, ()),
      "frame: a stop frame carries no mode and no targets"),
-    (frame(mode="velocity"), "frame.mode: 'velocity' is not one of effort, position_pd"),
+    (frame(mode="velocity"), "frame.mode: 'velocity' is not one of effort, position_pd, mujoco_ctrl, substep_pd"),
     (frame(targets=()), "frame.targets: must be a non-empty list of (joint name, target)"),
     (frame(targets=(("hip", pd()), ("knee",))),
      "frame.targets: each entry is a (joint name, target) pair"),

@@ -231,20 +231,12 @@ def test_an_imu_that_cannot_be_read_refuses_the_adapter():
         build(arm(sensors=SENSORS), imu=ImuSensors(gyro="accel", accelerometer="gyro"))
 
 
-NOT_DIRECT = (
-    "actuator 0 of joint 'joint0': not a direct torque actuator; use <motor>, "
-    "so the torque OMO writes is the joint torque"
-)
-
-
 @pytest.mark.parametrize(("actuators", "problem"), [
-    ('<position joint="joint0"/>', NOT_DIRECT),
-    ('<motor joint="joint0" gear="2"/>', NOT_DIRECT),
     ('<motor joint="joint0"/><motor joint="joint0"/>',
      "joint 'joint0': driven by actuators 0 and 1; OMO needs one actuator per joint"),
     ("", "the model has no joint actuator; nothing to control"),
 ])
-def test_only_one_direct_torque_actuator_per_joint_is_accepted(actuators, problem):
+def test_only_one_actuator_per_joint_is_accepted(actuators, problem):
     with pytest.raises(AdapterError, match=problem):
         build(arm(actuators))
 
@@ -285,3 +277,40 @@ def test_a_torque_that_is_not_finite_turns_the_motors_off():
 def test_the_decimation_must_be_a_positive_integer():
     with pytest.raises(AdapterError, match="decimation must be a positive integer, not 0"):
         build(decimation=0)
+
+
+@pytest.mark.parametrize("drive", [
+    '<position joint="joint0" kp="0.55" ctrlrange="-10 10" forcerange="-0.96 0.96"/>',
+    '<velocity joint="joint0" kv="0.85"/>',
+    '<motor joint="joint0" gear="2"/>',
+    '<general joint="joint0" dyntype="filter" dynprm="0.05" gainprm="2"/>',
+])
+def test_raw_ctrl_matches_mujoco_in_a_mixed_model_and_expires_without_driving(drive):
+    from omo import transport
+    from omo.contract import MUJOCO_CTRL, MujocoCtrl
+
+    adapter = build(arm(drive + '<motor joint="joint1"/>', SENSORS), decimation=4,
+                    imu=ImuSensors(gyro="gyro", accelerometer="accel", orientation="quat"))
+    assert adapter.modes == (MUJOCO_CTRL,)
+    assert not adapter.command(control()).accepted
+    assert not adapter.command(control(mode=EFFORT)).accepted
+    # Legal servo inputs can exceed the joint's angle and output force limits.
+    frame = control(mode=MUJOCO_CTRL, expires_at=adapter.timestep * 4,
+                    targets=(("joint1", MujocoCtrl(-0.2)), ("joint0", MujocoCtrl(1.5))))
+    carried = transport.decode_frame(transport.encode_frame(frame))
+    assert carried == frame and adapter.command(carried).accepted
+    reference = mujoco.MjData(adapter.model)
+    reference.ctrl[:] = [1.5, -0.2]
+    for _ in range(4):
+        mujoco.mj_step(adapter.model, reference)
+    assert adapter.advance().status == ACTIVE
+    assert adapter.data.qpos.tolist() == pytest.approx(reference.qpos)
+    assert adapter.data.qvel.tolist() == pytest.approx(reference.qvel)
+    state = adapter.snapshot()
+    assert state.sim_data["ctrl"] == (1.5, -0.2)
+    assert state.joints[0].effort == pytest.approx(reference.qfrc_actuator[0])
+    flags = adapter.model.opt.disableflags
+    assert adapter.advance().status == STOPPED
+    assert adapter.model.opt.disableflags == flags
+    assert all(j.effort == 0 for j in adapter.state().joints)
+    assert not build().command(frame).accepted

@@ -188,6 +188,47 @@ def _parse_command(raw):
         if not isinstance(playing, bool):
             raise DisplayCommandError("play.playing must be a boolean")
         return {"type": kind, "id": _optional_id(message), "playing": playing}
+    if kind == "drag":
+        # Playing drag: the page's spring force on a body (MuJoCo world frame)
+        # for the next control step's substeps; no further ``drag`` = release.
+        _exact_keys(message, ("bodyID", "force", "point"))
+        return {
+            "type": kind,
+            "id": _optional_id(message),
+            "bodyID": _non_negative_integer(message["bodyID"], "drag.bodyID"),
+            "force": _finite_vector(message["force"], 3, "drag.force"),
+            "point": _finite_vector(message["point"], 3, "drag.point"),
+        }
+    if kind == "place":
+        # Paused drag: shift a body (mocap or root free joint) by ``offset``.
+        _exact_keys(message, ("bodyID", "offset"))
+        return {
+            "type": kind,
+            "id": _optional_id(message),
+            "bodyID": _non_negative_integer(message["bodyID"], "place.bodyID"),
+            "offset": _finite_vector(message["offset"], 3, "place.offset"),
+        }
+    return _parse_input_command(message)
+
+
+def parse_input_snapshot(messages):
+    """Only physical input, with at most one sample per source."""
+    if not isinstance(messages, (list, tuple)) or len(messages) > 3:
+        raise DisplayCommandError("controls must be an array of at most three input samples")
+    samples = {}
+    for message in messages:
+        if not isinstance(message, dict):
+            raise DisplayCommandError("each input sample must be an object")
+        sample = _parse_input_command(message)
+        if sample["type"] in samples:
+            raise DisplayCommandError("duplicate input sample")
+        sample.pop("id")  # Input snapshots do not acknowledge display requests.
+        samples[sample["type"]] = sample
+    return tuple(samples.values())
+
+
+def _parse_input_command(message):
+    kind = message.get("type")
     if kind == "keys":
         _exact_keys(message, ("pressed",))
         pressed = message["pressed"]
@@ -231,26 +272,6 @@ def _parse_command(raw):
             "id": _optional_id(message),
             "active": active,
             "pressed": sorted(set(pressed)),
-        }
-    if kind == "drag":
-        # Playing drag: the page's spring force on a body (MuJoCo world frame)
-        # for the next control step's substeps; no further ``drag`` = release.
-        _exact_keys(message, ("bodyID", "force", "point"))
-        return {
-            "type": kind,
-            "id": _optional_id(message),
-            "bodyID": _non_negative_integer(message["bodyID"], "drag.bodyID"),
-            "force": _finite_vector(message["force"], 3, "drag.force"),
-            "point": _finite_vector(message["point"], 3, "drag.point"),
-        }
-    if kind == "place":
-        # Paused drag: shift a body (mocap or root free joint) by ``offset``.
-        _exact_keys(message, ("bodyID", "offset"))
-        return {
-            "type": kind,
-            "id": _optional_id(message),
-            "bodyID": _non_negative_integer(message["bodyID"], "place.bodyID"),
-            "offset": _finite_vector(message["offset"], 3, "place.offset"),
         }
     raise DisplayCommandError(f"unknown command type: {kind!r}")
 

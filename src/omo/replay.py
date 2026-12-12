@@ -6,7 +6,7 @@ import secrets
 
 from ._errors import AdapterError
 from .botlab_project import CompiledProject
-from .contract import ACTIVE, IDLE, MODES, CommandFrame, Gate, RobotState, check_frame
+from .contract import ACTIVE, IDLE, MODES, MUJOCO_CTRL, CommandFrame, Gate, RobotState, check_frame
 
 
 class ReplayController:
@@ -50,8 +50,9 @@ class ReplayController:
             state, result, session=self._session, sequence=self._sequence + 1,
             validity_s=2 / self.control_hz,
         )
+        modes = (MUJOCO_CTRL,) if state.qpos is not None and layout.mode == MUJOCO_CTRL else MODES
         problem = check_frame(
-            frame, Gate(state.target_id, state.generation, MODES, layout.limits), now=state.stamp
+            frame, Gate(state.target_id, state.generation, modes, layout.limits), now=state.stamp
         )
         if problem:
             raise AdapterError(problem)
