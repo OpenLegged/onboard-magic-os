@@ -12,7 +12,7 @@
 部署前一起确认部署场景和连接令牌的来源：由用户自定义，还是由 AI 随机生成。当前对话中已明确的信息直接采用，不重复询问；未明确的事项必须等待用户答复，期间只做只读检查。部署场景如下：
 
 - **A. 本机试跑（无板卡）**：同一台电脑起网关 + agent，浏览器连 `ws://127.0.0.1:50060`。
-- **B. 真实 Linux 板卡（板卡 HIL 需 Python ≥3.11，系统 Python 更旧时传独立 CPython，见第 4 步），网线/局域网连着用户本机且 SSH 可达**：网关 + agent 都跑在板卡回环，本机一条 `ssh -L` 隧道把网关投到本机回环，浏览器仍连 `ws://127.0.0.1:50060`。板卡装包一律**离线装**（第 4 步），不要求板卡出网。本流程要求 SSH 可达；无法连接时先恢复 SSH 链路。
+- **B. 真实 Linux 板卡（板卡 HIL 需 Python ≥3.10，系统 Python 更旧时传独立 CPython，见第 4 步），网线/局域网连着用户本机且 SSH 可达**：网关 + agent 都跑在板卡回环，本机一条 `ssh -L` 隧道把网关投到本机回环，浏览器仍连 `ws://127.0.0.1:50060`。板卡装包一律**离线装**（第 4 步），不要求板卡出网。本流程要求 SSH 可达；无法连接时先恢复 SSH 链路。
 
 令牌选择按用户答复执行：
 
@@ -22,19 +22,17 @@
 
 ## 1. 组件检查（只读）
 
-- `which botlab-hil-gateway botlab-agent botlab`；若存在，看脚本 shebang 定位所属 Python 环境（`~/.local/share/uv/tools/<name>/bin/python` = uv tool 安装），用对应方式查版本（`uv tool list` / `python3 -m pip show botlab-python`）。
-- 若本机有该仓库 checkout，`git fetch origin main` 后 `git rev-list --count HEAD..origin/main`，>0 才需要更新。
+- `which botlab-hil-gateway botlab-agent botlab`；若存在，看脚本 shebang 定位所属 Python 环境（`~/.local/share/uv/tools/<name>/bin/python` = uv tool 安装），用对应方式查版本（`uv tool list` / `python3 -m pip show onboard-magic-os`）。
+- 先用 `omo --version` 核对 OMO 发行版本，再用 `botlab --version` 核对网页兼容版本。
 - 用 `importlib.util.find_spec` 探测工具环境内 `websockets` / `numpy` / `onnxruntime` 是否齐备，缺哪个补哪个 extras。
 
 ## 2. 安装 / 更新
 
-- 源：PyPI `botlab-python>=0.4.1`；需未发布修复时才用 git 源 `git+https://github.com/OpenLegged/botlab-python.git@main`
-- ⚠️ **git 源构建必须前缀 `BOTLAB_ALLOW_MISSING_UI=1`**：UI 快照（`src/botlab/ui`）是生成产物不进 git，否则构建钩子拒绝出包。HIL 场景用不到 UI，此为官方支持用法。
-- 本地 checkout 若含 `src/botlab/ui`，可直接从该目录安装（同一提交、免开关、保留 UI，严格更优）。
+- 在匹配的 OMO 源码根目录运行命令。场景 A 使用独立 Python ≥3.10 虚拟环境，执行 `python3 -m pip install ".[gateway,target]"`。本流程只覆盖模型推理。完整控制器 HIL 见[离线安装、连接与回退](install-release.md)。
 - extras：`[gateway]` = websockets（网关机）；`[target]` = numpy + onnxruntime + websockets（设备端推理必需，缺了 agent 能注册但跑不了模型）；`[runtime]` = 本地 MuJoCo 仿真，HIL 不需要。
 - **板卡等无外网机器一律离线装**：助手机构建本包 wheel + 按目标机标签下载依赖 wheel，scp 后 `pip install --no-index --find-links`（完整命令见第 4 步）。不要靠临时共享网络或蹭 Wi-Fi 在线装。
-- **HIL 硬门槛 Python ≥3.11**：`websockets>=17.1` 的 Requires-Python 是 ≥3.11，且拨号代码（`hil/wsstream.py`）传 17.1 才有的 `legacy=True`，降到 16.x 会直接 TypeError。板卡系统 Python 更旧时用独立 CPython（第 4 步）。离线装的 wheel 的 cp/ABI 标签必须与板卡 venv 实际 Python 一致（cp310 wheel 在 3.12 venv 里 pip 视而不见，报 `from versions: none`）。
-- 系统 pip 受限先建 venv；Windows 用 `py -3 -m pip`；uv 工具化环境用 `uv tool install --reinstall "botlab-python[...] @ <源>"`。
+- **HIL 硬门槛 Python ≥3.10**：`[gateway]` / `[target]` 的 `websockets>=16.0` 要求 ≥3.10（17.x 需 ≥3.11，3.10 上装 16.x；拨号代码（`hil/wsstream.py`）只在 websockets 认识 `legacy` 标志时才传）。板卡系统 Python 更旧时用独立 CPython（第 4 步）。离线装的 wheel 的 cp/ABI 标签必须与板卡 venv 实际 Python 一致（cp310 wheel 在 3.12 venv 里 pip 视而不见，报 `from versions: none`）。
+- 系统 pip 受限先建 venv；Windows 激活虚拟环境后用 `python -m pip`；uv 工具化环境用 `uv tool install --reinstall ".[gateway,target]"`。
 
 ## 3. 场景 A 命令（本机试跑）
 
@@ -63,35 +61,34 @@ frontmatter 的 `metadata.hardware` / `metadata.os` 与识别结果匹配，命�
 未命中则按本节通用命令走，跑通后欢迎按 `skills/README.md` 回来贡献一个。
 
 ```bash
-# 助手机（有外网 + 本仓库 checkout）：构建本包 wheel + 按板卡标签下载依赖 wheel
-# --python-version/--abi 必须等于板卡 venv 将使用的 Python 版本（示例 3.12/aarch64）
-uv build --wheel   # 本地 checkout 含 src/botlab/ui，免 BOTLAB_ALLOW_MISSING_UI
-python3 -m pip download -d botlab-pkgs --no-cache-dir --only-binary=:all: \
+# 在 OMO 源码根目录为新版本建空目录，按板卡 Python ABI 和架构下载依赖
+# 以下示例仅适用于 CPython 3.12 / aarch64 的目标
+python3 -m pip wheel --no-deps -w omo-model-wheels .
+python3 -m pip download -d omo-model-wheels --no-cache-dir --only-binary=:all: \
   --python-version 3.12 --abi cp312 --implementation cp \
   --platform manylinux2014_aarch64 --platform manylinux_2_17_aarch64 \
   --platform manylinux_2_27_aarch64 --platform manylinux_2_28_aarch64 \
-  numpy "onnxruntime>=1.18" "websockets>=17.1" "pyyaml>=6.0"
-cp dist/botlab_python-*.whl botlab-pkgs/
-scp -r botlab-pkgs <用户>@<板卡地址>:~/
+  numpy "onnxruntime>=1.18" "websockets>=16.0" "pyyaml>=6.0" "rfc8785>=0.1.4,<0.2"
+scp -r omo-model-wheels <用户>@<板卡地址>:~/
 
-# 板卡建 venv：系统 Python ≥3.11 时直接
-python3 -m venv ~/botlab-venv
-# 系统 Python <3.11（websockets>=17.1 要求 ≥3.11）或 venv 报缺 ensurepip 时，
+# 板卡建 venv：系统 Python ≥3.10 时直接
+python3 -m venv ~/omo-model-venv
+# 系统 Python <3.10 或 venv 报缺 ensurepip 时，
 # 先由助手机从 astral-sh/python-build-standalone releases 下载
 # cpython-3.12.*-<板卡架构>-install_only.tar.gz（自带 ensurepip）scp 到板卡，然后：
-mkdir -p ~/botlab-python && tar xzf cpython-*.tar.gz -C ~/botlab-python --strip-components=1
-~/botlab-python/bin/python3 -m venv ~/botlab-venv
+mkdir -p ~/botlab-cpython && tar xzf cpython-*.tar.gz -C ~/botlab-cpython --strip-components=1
+~/botlab-cpython/bin/python3 -m venv ~/omo-model-venv
 
 # 板卡：离线安装（全程不要求板卡出网）
-~/botlab-venv/bin/pip install --no-index --find-links ~/botlab-pkgs "botlab-python[gateway,target]"
+~/omo-model-venv/bin/pip install --no-index --find-links ~/omo-model-wheels --pre "onboard-magic-os[gateway,target]"
 
 # 板卡：一次性安装两个常驻 systemd 用户服务（令牌固定进 0600 环境文件，
 # 重启后自动回来，不再需要板卡终端；卸载用各自的 uninstall 子命令）
 # 令牌用第 0 步选定的值（自定义或随机生成），两条 install 必须用同一令牌：
 #   助手代跑用 env 前缀传入；用户手动跑则省略 env、按提示交互输入（不落 shell 历史）
-BOTLAB_HIL_GATEWAY_TOKEN=<令牌> ~/botlab-venv/bin/botlab-hil-gateway install \
+BOTLAB_HIL_GATEWAY_TOKEN=<令牌> ~/omo-model-venv/bin/botlab-hil-gateway install \
   --host 127.0.0.1 --port 50060
-BOTLAB_HIL_TOKEN=<令牌> ~/botlab-venv/bin/botlab-agent install \
+BOTLAB_HIL_TOKEN=<令牌> ~/omo-model-venv/bin/botlab-agent install \
   --gateway ws://127.0.0.1:50060 --device <设备ID> --enable-linger
 
 # `--enable-linger` 失败时安装器会打印需要的 sudo 命令：原样交给用户执行，
@@ -123,11 +120,10 @@ ssh -N -o ExitOnForwardFailure=yes -o ServerAliveInterval=15 \
 
 贴完整报错、分析根因后再行动，不盲目换端口或重装。已知坑速查：
 
-- `src/botlab/ui is missing` → git 源缺 UI 快照，安装命令加前缀 `BOTLAB_ALLOW_MISSING_UI=1`；
 - 端口相关报错 → 先 `lsof -iTCP:<port>` 查占用再决定，不要直接换端口；
 - agent 能注册但推理报错 → 缺 `[target]` extras（numpy/onnxruntime），补装即可。
 - 离线装报 `from versions: none` → wheel 的 cp/ABI 标签与板卡 venv 的 Python 不一致，按 venv 实际版本重新 `pip download`。
-- 装不上 `websockets>=17.1`（17.x Requires-Python ≥3.11）→ 板卡 Python 太旧，用独立 CPython 建 venv；不要降级 16.x（拨号传 `legacy=True` 会 TypeError）。
+- 装不上 `websockets>=16.0`（16.x Requires-Python ≥3.10）→ 板卡 Python 太旧，用独立 CPython 建 venv。
 - 浏览器连不上但板卡 agent 已注册 → 本机 `ssh -L` 隧道断了或本机 50060 被占，`lsof -nP -iTCP:50060` 查明后重跑隧道命令。
 - 板卡特有报错（系统时钟漂移、远端 `pkill` 自匹配、系统 Python 缺组件等）→ 先查 `skills/<硬件>/SKILL.md` 的实测坑清单，再按通用路径排查。
 

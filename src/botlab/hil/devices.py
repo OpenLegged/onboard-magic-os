@@ -31,7 +31,7 @@ Progress = Callable[[dict], None]
 _AGENT_PORT = 50052
 _HOST = re.compile(r"^[A-Za-z0-9][A-Za-z0-9.:%_-]{0,252}$")
 _USER = re.compile(r"^[A-Za-z_][A-Za-z0-9_.-]{0,63}\$?$")
-_REQUIREMENTS = ("numpy>=1.24,<3", "onnxruntime>=1.18,<2", "PyYAML>=6.0,<7")
+_REQUIREMENTS = ("numpy>=1.24,<3", "onnxruntime>=1.18,<2", "PyYAML>=6.0,<7", "rfc8785>=0.1.4,<0.2")
 
 
 def _run(argv, *, data=None, env=None, timeout=30, check=True):

@@ -10,373 +10,38 @@ Observation filling and contact timing arrive with the observation assembly
 integration; everything here is the physics half only.
 """
 
+import math
 import os
 import re
 
 import numpy as np
 
 from ..sdk._runtime_types import Frame
+from ._physics_ctrl import PreparedSubstepPd, compose_scoped_actions
 
-_ACTUATOR_TAG_PATTERN = re.compile(
-    r"<\s*(motor|position|velocity|intvelocity|damper|cylinder|muscle|adhesion|general)\b",
-    re.IGNORECASE,
-)
-
-
-def _xml_attr(value):
-    return (
-        str(value)
-        .replace("&", "&amp;")
-        .replace('"', "&quot;")
-        .replace("<", "&lt;")
-        .replace(">", "&gt;")
-    )
+# mujocoWorkerInitialPose.ts resetSimulationData, ``resetPlacement: 'nearby'``:
+# the respawn placement searches a 0.75 m grid (4 rings -> 81 candidates,
+# nearest first, ties by polar angle) around the robot's current XY.
+RESET_SEARCH_SPACING = 0.75
+RESET_SEARCH_RINGS = 4
+RESET_PENETRATION_TOLERANCE = 1e-3
 
 
-def _strip_xml_comments(xml):
-    return re.sub(r"<!--.*?-->", "", xml, flags=re.DOTALL)
+def _reset_candidate_offsets():
+    offsets = [
+        (x * RESET_SEARCH_SPACING, y * RESET_SEARCH_SPACING)
+        for x in range(-RESET_SEARCH_RINGS, RESET_SEARCH_RINGS + 1)
+        for y in range(-RESET_SEARCH_RINGS, RESET_SEARCH_RINGS + 1)
+    ]
+
+    def polar_angle(offset):
+        return (math.atan2(offset[1], offset[0]) + math.pi * 2) % (math.pi * 2)
+
+    offsets.sort(key=lambda offset: (offset[0] ** 2 + offset[1] ** 2, polar_angle(offset)))
+    return offsets
 
 
-def _read_xml_attrs(text):
-    attrs = {}
-    for match in re.finditer(r"([\w:.-]+)\s*=\s*\"([^\"]*)\"", text):
-        attrs[match.group(1)] = match.group(2)
-    return attrs
-
-
-def _auto_actuator_options(raw):
-    if raw is True:
-        return {
-            "enabled": True, "joint_names": None, "exclude": set(),
-            "strip_suffix": "_joint", "ctrl_range": None,
-            "ctrl_range_from_joint": True, "gear": None, "class_name": None,
-        }
-    if not raw:
-        return {
-            "enabled": False, "joint_names": None, "exclude": set(),
-            "strip_suffix": "_joint", "ctrl_range": None,
-            "ctrl_range_from_joint": True, "gear": None, "class_name": None,
-        }
-    if not isinstance(raw, dict):
-        raise ValueError("[mujocoAutoActuators] autoActuators must be true, false, or an object")
-
-    joint_names = raw.get("jointNames", raw.get("joints"))
-    if joint_names is not None:
-        if not isinstance(joint_names, list):
-            raise ValueError("[mujocoAutoActuators] autoActuators.jointNames must be a string array")
-        joint_names = [str(name).strip() for name in joint_names]
-        if any(not name for name in joint_names):
-            raise ValueError(
-                "[mujocoAutoActuators] autoActuators.jointNames must be non-empty strings"
-            )
-    exclude = raw.get("excludeJointNames", raw.get("excludeJoints", raw.get("exclude"))) or []
-    ctrl_range = raw.get("ctrlRange", raw.get("ctrlrange"))
-    if ctrl_range is not None and ctrl_range != "":
-        if isinstance(ctrl_range, str):
-            parts = [float(part) for part in re.split(r"[\s,]+", ctrl_range.strip())]
-        else:
-            if not isinstance(ctrl_range, list) or len(ctrl_range) != 2:
-                raise ValueError("[mujocoAutoActuators] autoActuators.ctrlRange must be a 2-number array")
-            parts = [float(part) for part in ctrl_range]
-        if len(parts) != 2:
-            raise ValueError("[mujocoAutoActuators] autoActuators.ctrlRange must contain two finite numbers")
-        ctrl_range = f"{parts[0]} {parts[1]}"
-    else:
-        ctrl_range = None
-    return {
-        "enabled": raw.get("enabled", True),
-        "joint_names": joint_names,
-        "exclude": {str(name).strip() for name in exclude},
-        "strip_suffix": str(raw.get("stripJointNameSuffix", raw.get("nameSuffixToStrip")) or "_joint"),
-        "ctrl_range": ctrl_range,
-        "ctrl_range_from_joint": raw.get("ctrlRangeFromJoint", True),
-        "gear": raw.get("gear"),
-        "class_name": raw.get("className", raw.get("class")),
-    }
-
-
-def inject_auto_actuators(xml, raw_config, label="MuJoCo XML"):
-    """Mirror mujocoAutoActuators.injectAutoActuators: add <motor> lines for
-    hinge/slide joints when the XML has no actuators of its own."""
-    options = _auto_actuator_options(raw_config)
-    if not options["enabled"]:
-        return xml
-    stripped = _strip_xml_comments(xml)
-    if _ACTUATOR_TAG_PATTERN.search(stripped):
-        return xml
-
-    joints = []
-    for match in re.finditer(r"<\s*joint\b([^<>]*)>", stripped, re.IGNORECASE):
-        attrs = _read_xml_attrs(match.group(1))
-        name = (attrs.get("name") or "").strip()
-        if not name:
-            continue
-        joint_type = (attrs.get("type") or "hinge").strip().lower()
-        if joint_type not in ("hinge", "slide"):
-            continue
-        joints.append((name, attrs))
-
-    by_name = {}
-    for name, attrs in joints:
-        if name in by_name:
-            raise ValueError(f'[mujocoAutoActuators] {label} has duplicate joint "{name}"')
-        by_name[name] = attrs
-
-    if options["joint_names"] is not None:
-        selected = []
-        for wanted in options["joint_names"]:
-            if wanted not in by_name:
-                raise ValueError(
-                    f'[mujocoAutoActuators] {label} is missing configured joint "{wanted}"'
-                )
-            selected.append((wanted, by_name[wanted]))
-    else:
-        selected = joints
-    selected = [(name, attrs) for name, attrs in selected if name not in options["exclude"]]
-    if not selected:
-        return xml
-
-    lines = []
-    for name, attrs in selected:
-        motor_name = name
-        suffix = options["strip_suffix"]
-        if suffix and motor_name.endswith(suffix):
-            motor_name = motor_name[: -len(suffix)] or motor_name
-        motor_attrs = [f'name="{_xml_attr(motor_name)}"', f'joint="{_xml_attr(name)}"']
-        ctrl_range = options["ctrl_range"]
-        if ctrl_range is None and options["ctrl_range_from_joint"]:
-            ctrl_range = (attrs.get("actuatorfrcrange") or "").strip() or None
-        if ctrl_range:
-            motor_attrs.append(f'ctrlrange="{_xml_attr(ctrl_range)}"')
-        if options["gear"]:
-            motor_attrs.append(f'gear="{_xml_attr(options["gear"])}"')
-        if options["class_name"]:
-            motor_attrs.append(f'class="{_xml_attr(options["class_name"])}"')
-        lines.append(f"    <motor {' '.join(motor_attrs)} />")
-    content = "\n".join(lines)
-
-    if re.search(r"<\s*actuator\b[^>]*/\s*>", xml, re.IGNORECASE):
-        return re.sub(
-            r"<\s*actuator\b[^>]*/\s*>",
-            f"<actuator>\n{content}\n  </actuator>",
-            xml,
-            count=1,
-            flags=re.IGNORECASE,
-        )
-    if re.search(r"<\s*/\s*actuator\s*>", xml, re.IGNORECASE):
-        return re.sub(
-            r"<\s*/\s*actuator\s*>", f"{content}\n  </actuator>", xml, count=1, flags=re.IGNORECASE
-        )
-    block = f"  <actuator>\n{content}\n  </actuator>"
-    if re.search(r"<\s*sensor\b", xml, re.IGNORECASE):
-        return re.sub(r"<\s*sensor\b", f"{block}\n  <sensor", xml, count=1, flags=re.IGNORECASE)
-    if re.search(r"<\s*/\s*mujoco\s*>", xml, re.IGNORECASE):
-        return re.sub(r"<\s*/\s*mujoco\s*>", f"{block}\n</mujoco>", xml, count=1, flags=re.IGNORECASE)
-    raise ValueError("[mujocoAutoActuators] cannot inject actuators: </mujoco> is missing")
-
-
-def ctrl_offset(total_length, ctrl_length, free_joint_prefix, field_name):
-    if total_length == ctrl_length + free_joint_prefix:
-        return free_joint_prefix
-    if total_length == ctrl_length:
-        return 0
-    raise ValueError(
-        f"[mujocoWorker] {field_name} length {total_length} is incompatible "
-        f"with ctrl length {ctrl_length}"
-    )
-
-
-def mapped_index(indices, index, source_length, field_name):
-    source_index = indices[index] if indices is not None else index
-    if (
-        not isinstance(source_index, (int, np.integer))
-        or source_index < 0
-        or source_index >= source_length
-    ):
-        raise ValueError(
-            f"[mujocoWorker] substep PD {field_name} index {source_index} is "
-            f"outside source length {source_length}"
-        )
-    return int(source_index)
-
-
-def compose_scoped_actions(layouts, actions, current_ctrl):
-    """Compose per-robot actions into one atomic (ctrl, substep_pd) payload.
-
-    ``layouts``: ``{robot_id: {"dimension", "qpos_offset", "qvel_offset",
-    "actuator_start"}}``（``MujocoPhysics.robot_layout``）；``actions``:
-    ``{robot_id: ("ctrl", values) | ("pd", view)}``，PD view 的索引是机器人
-    局部值，这里统一平移到组合模型的绝对下标。对照
-    src/domain/python/pythonScopedActions.ts 的 composePythonRobotActions。
-    """
-    full_ctrl = np.asarray(current_ctrl, dtype=np.float64).copy()
-    owners = {}
-    pd_parts = []
-    has_raw = False
-    for robot_id, (kind, payload) in actions.items():
-        layout = layouts[robot_id]
-        dimension = layout["dimension"]
-        actuator_start = layout["actuator_start"]
-        for index in range(actuator_start, actuator_start + dimension):
-            owner = owners.get(index)
-            if owner is not None:
-                raise RuntimeError(
-                    f"[botlab] Robot actuator scopes overlap at ctrl index "
-                    f"{index}: {owner}, {robot_id}"
-                )
-            owners[index] = robot_id
-        if kind == "ctrl":
-            vector = np.asarray(payload, dtype=np.float64).ravel()
-            if vector.shape[0] != dimension:
-                raise ValueError(
-                    f"[botlab] {robot_id} ctrl action must contain {dimension} values"
-                )
-            if not np.all(np.isfinite(vector)):
-                raise ValueError(f"[botlab] {robot_id} ctrl action must be finite")
-            full_ctrl[actuator_start : actuator_start + dimension] = vector
-            has_raw = True
-        else:
-            pd_parts.append((robot_id, layout, payload))
-
-    ctrl = full_ctrl if has_raw else None
-    if not pd_parts:
-        return ctrl, None
-
-    merged = {name: [] for name in (
-        "target", "kps", "kds", "effort_min", "effort_max",
-        "qpos_indices", "qvel_indices", "ctrl_indices",
-    )}
-    for robot_id, layout, view in pd_parts:
-        dimension = layout["dimension"]
-        identity = np.arange(dimension, dtype=np.int64)
-        for key, base in (
-            ("qpos_indices", layout["qpos_offset"]),
-            ("qvel_indices", layout["qvel_offset"]),
-            ("ctrl_indices", layout["actuator_start"]),
-        ):
-            local = view.get(key)
-            if local is None:
-                local = identity
-            else:
-                local = np.asarray(local, dtype=np.int64).ravel()
-                if local.shape[0] != dimension:
-                    raise ValueError(
-                        f"[botlab] {robot_id} substep PD {key} must contain "
-                        f"{dimension} values"
-                    )
-                if np.any(local < 0) or np.any(local >= dimension):
-                    raise ValueError(
-                        f"[botlab] {robot_id} substep PD {key} index is outside "
-                        f"robot action dimension {dimension}"
-                    )
-            merged[key].append(base + local)
-        for name in ("target", "kps", "kds", "effort_min", "effort_max"):
-            merged[name].append(np.asarray(view[name], dtype=np.float64).ravel())
-
-    payload = {
-        name: np.concatenate(merged[name])
-        for name in ("target", "kps", "kds", "effort_min", "effort_max")
-    }
-    payload["qpos_indices"] = np.concatenate(merged["qpos_indices"]).astype(np.int64)
-    payload["qvel_indices"] = np.concatenate(merged["qvel_indices"]).astype(np.int64)
-    payload["ctrl_indices"] = np.concatenate(merged["ctrl_indices"]).astype(np.int64)
-    return ctrl, payload
-
-
-class PreparedSubstepPd:
-    def __init__(self, pd, qpos, qvel, ctrl):
-        target = np.asarray(pd["target"], dtype=np.float64)
-        action_count = target.shape[0]
-        if action_count <= 0:
-            raise ValueError("[mujocoWorker] substep PD buffers must not be empty")
-
-        kps = np.asarray(pd["kps"], dtype=np.float64)
-        kds = np.asarray(pd["kds"], dtype=np.float64)
-        effort_min = np.asarray(pd["effort_min"], dtype=np.float64)
-        effort_max = np.asarray(pd["effort_max"], dtype=np.float64)
-        for name, buffer in (
-            ("kps", kps), ("kds", kds), ("effortMin", effort_min), ("effortMax", effort_max)
-        ):
-            if buffer.shape[0] != action_count:
-                raise ValueError(
-                    "[mujocoWorker] substep PD buffers must all match target length "
-                    f"{action_count}"
-                )
-
-        qpos_indices = pd.get("qpos_indices")
-        qvel_indices = pd.get("qvel_indices")
-        ctrl_indices = pd.get("ctrl_indices")
-        if qpos_indices is not None:
-            qpos_indices = np.asarray(qpos_indices, dtype=np.int64)
-        if qvel_indices is not None:
-            qvel_indices = np.asarray(qvel_indices, dtype=np.int64)
-        if ctrl_indices is not None:
-            ctrl_indices = np.asarray(ctrl_indices, dtype=np.int64)
-        for name, buffer in (
-            ("qposIndices", qpos_indices), ("qvelIndices", qvel_indices),
-            ("ctrlIndices", ctrl_indices),
-        ):
-            if buffer is not None and len(buffer) != action_count:
-                raise ValueError(
-                    "[mujocoWorker] substep PD buffers must all match target length "
-                    f"{action_count}"
-                )
-
-        explicit_index_count = sum(
-            buffer is not None for buffer in (qpos_indices, qvel_indices, ctrl_indices)
-        )
-        if explicit_index_count not in (0, 3):
-            raise ValueError(
-                "[mujocoWorker] substep PD absolute mapping requires qposIndices, "
-                "qvelIndices, and ctrlIndices"
-            )
-        uses_absolute_indices = explicit_index_count == 3
-        if not uses_absolute_indices and action_count != len(ctrl):
-            raise ValueError(
-                f"[mujocoWorker] legacy substep PD buffers must match ctrl length {len(ctrl)}"
-            )
-
-        qpos_offset = (
-            0 if uses_absolute_indices
-            else ctrl_offset(len(qpos), len(ctrl), 7, "qpos")
-        )
-        qvel_offset = (
-            0 if uses_absolute_indices
-            else ctrl_offset(len(qvel), len(ctrl), 6, "qvel")
-        )
-        qpos_source_length = len(qpos) - qpos_offset
-        qvel_source_length = len(qvel) - qvel_offset
-        for i in range(action_count):
-            mapped_index(qpos_indices, i, qpos_source_length, "qpos")
-            mapped_index(qvel_indices, i, qvel_source_length, "qvel")
-            mapped_index(ctrl_indices, i, len(ctrl), "ctrl")
-
-        self.target = target
-        self.kps = kps
-        self.kds = kds
-        self.effort_min = effort_min
-        self.effort_max = effort_max
-        self.qpos_indices = qpos_indices
-        self.qvel_indices = qvel_indices
-        self.ctrl_indices = ctrl_indices
-        self.qpos_offset = qpos_offset
-        self.qvel_offset = qvel_offset
-
-    def apply(self, qpos, qvel, ctrl):
-        qpos_index = self.qpos_indices
-        qvel_index = self.qvel_indices
-        ctrl_index = self.ctrl_indices
-        indices = np.arange(self.target.shape[0]) if qpos_index is None else qpos_index
-        vel_indices = indices if qvel_index is None else qvel_index
-        out_indices = indices if ctrl_index is None else ctrl_index
-        tau = (self.target - qpos[self.qpos_offset + indices]) * self.kps - qvel[
-            self.qvel_offset + vel_indices
-        ] * self.kds
-        if not np.all(np.isfinite(tau)):
-            bad = int(np.flatnonzero(~np.isfinite(tau))[0])
-            raise ValueError(f"[mujocoWorker] substep PD tau[{bad}] is not finite")
-        np.clip(tau, self.effort_min, self.effort_max, out=tau)
-        ctrl[out_indices] = tau
+RESET_CANDIDATE_OFFSETS = _reset_candidate_offsets()
 
 
 class MujocoPhysics:
@@ -435,6 +100,7 @@ class MujocoPhysics:
                 initial_qvel, data.qvel, "initialQvel"
             )
         self._pending = {}
+        self._drag = None
         self._physics_step_index = 0
         self._sensor_sequences = {}
         if robot_states is None:
@@ -583,6 +249,9 @@ class MujocoPhysics:
     def qvel(self):
         return self.data.qvel
 
+    def actuator_force(self):
+        return self.data.actuator_force
+
     def step_substeps(self, steps, ctrl=None, substep_pd=None, observer=None):
         data = self.data
         if (ctrl is not None or substep_pd is not None) and self._pending:
@@ -603,10 +272,19 @@ class MujocoPhysics:
             if substep_pd is not None else None
         )
         timestep = float(self.model.opt.timestep)
+        # The page's playing drag holds for exactly this control step's
+        # substeps (``dragForce`` in the worker); no new drag means release.
+        drag, self._drag = self._drag, None
         for _ in range(steps):
             if prepared is not None:
                 prepared.apply(data.qpos, data.qvel, data.ctrl)
             data.qfrc_applied[:] = 0
+            if drag is not None:
+                body_id, force, point = drag
+                self._mujoco.mj_applyFT(
+                    self.model, data, np.array(force), np.zeros(3), np.array(point),
+                    body_id, data.qfrc_applied,
+                )
             self._mujoco.mj_step(self.model, data)
             self._physics_step_index += 1
             if observer is not None:
@@ -627,11 +305,112 @@ class MujocoPhysics:
             self.data.ctrl,
         )
 
-    def reset(self):
+    def reset(self, placement="initial"):
+        if placement == "nearby":
+            self._reset_nearby()
+            return
+        if placement != "initial":
+            raise ValueError('[botlab] reset placement must be "initial" or "nearby"')
         self._mujoco.mj_resetData(self.model, self.data)
         self._pending = {}
+        self._drag = None
         self._physics_step_index = 0
         self._apply_initial_state()
+
+    def _has_robot_environment_penetration(self, candidate, robot_root_id):
+        """A contact deeper than the tolerance between a robot geom and a
+        non-robot one (``hasDeepRobotEnvironmentPenetration``)."""
+        geom_bodyid = self.model.geom_bodyid
+        body_rootid = self.model.body_rootid
+        for index in range(candidate.ncon):
+            contact = candidate.contact[index]
+            if contact.dist >= -RESET_PENETRATION_TOLERANCE:
+                continue
+            robot1 = int(body_rootid[int(geom_bodyid[int(contact.geom1)])]) == robot_root_id
+            robot2 = int(body_rootid[int(geom_bodyid[int(contact.geom2)])]) == robot_root_id
+            if robot1 != robot2:
+                return True
+        return False
+
+    def _reset_nearby(self):
+        """``resetSimulationData`` with ``resetPlacement: 'nearby'``: the
+        respawn placement. Keep the robot's current XY, settle on the nearest
+        grid spot where no robot geom penetrates the environment; every
+        candidate failing is an error, not a silent initial reset. No free
+        joint (fixed base) falls back to the initial placement like the worker."""
+        model, mujoco = self.model, self._mujoco
+        free = mujoco.mjtJoint.mjJNT_FREE
+        joint = next((j for j in range(model.njnt) if model.jnt_type[j] == free), -1)
+        if joint < 0:
+            self.reset()
+            return
+        data = self.data
+        qpos_adr = int(model.jnt_qposadr[joint])
+        body_id = int(model.jnt_bodyid[joint])
+        robot_root_id = int(model.body_rootid[body_id])
+        reset_x = float(data.qpos[qpos_adr])
+        reset_y = float(data.qpos[qpos_adr + 1])
+        if not (math.isfinite(reset_x) and math.isfinite(reset_y)):
+            raise RuntimeError("[mujocoWorker] Current freejoint position is invalid")
+        candidate = mujoco.MjData(model)
+        mujoco.mj_resetData(model, candidate)
+        candidate.qpos[:] = self._initial_qpos
+        candidate.qvel[:] = self._initial_qvel
+        configured_qpos = candidate.qpos.copy()
+        configured_qvel = candidate.qvel.copy()
+        for offset_x, offset_y in RESET_CANDIDATE_OFFSETS:
+            mujoco.mj_resetData(model, candidate)
+            candidate.qpos[:] = configured_qpos
+            candidate.qvel[:] = configured_qvel
+            candidate.qpos[qpos_adr] = reset_x + offset_x
+            candidate.qpos[qpos_adr + 1] = reset_y + offset_y
+            mujoco.mj_forward(model, candidate)
+            if self._has_robot_environment_penetration(candidate, robot_root_id):
+                continue
+            mujoco.mj_resetData(model, data)
+            data.qpos[:] = candidate.qpos
+            data.qvel[:] = candidate.qvel
+            data.ctrl[:] = candidate.ctrl
+            mujoco.mj_forward(model, data)
+            self._pending = {}
+            self._drag = None
+            self._physics_step_index = 0
+            return
+        raise RuntimeError(
+            f"[mujocoWorker] Reset could not find a collision-free position near "
+            f"({reset_x}, {reset_y}) after {len(RESET_CANDIDATE_OFFSETS)} candidates"
+        )
+
+    def set_drag(self, body_id, force, point):
+        """The page's playing drag (``dragForce`` in ``stepSimulation``): a
+        world-frame force at a world-frame point on ``body_id``, applied on
+        every substep of the next control step."""
+        if not 0 <= body_id < self.model.nbody:
+            raise ValueError(
+                f"[botlab] drag body {body_id} is outside the model's {self.model.nbody} bodies"
+            )
+        self._drag = (int(body_id), [float(value) for value in force], [float(value) for value in point])
+
+    def place_body(self, body_id, offset):
+        """``applyPausedDrag``: a paused drag shifts a mocap body's position, or
+        the position of the root body's free joint, by ``offset`` (MuJoCo world
+        frame). Bodies with neither are a no-op, like the worker."""
+        model, data = self.model, self.data
+        if not 0 <= body_id < model.nbody:
+            raise ValueError(
+                f"[botlab] place body {body_id} is outside the model's {model.nbody} bodies"
+            )
+        offset = [float(value) for value in offset]
+        mocap_id = int(model.body_mocapid[body_id])
+        if mocap_id >= 0:
+            data.mocap_pos[mocap_id] += offset
+        else:
+            root = int(model.body_rootid[body_id])
+            joint = int(model.body_jntadr[root])
+            if joint >= 0 and model.jnt_type[joint] == self._mujoco.mjtJoint.mjJNT_FREE:
+                address = int(model.jnt_qposadr[joint])
+                data.qpos[address : address + 3] += offset
+        self._mujoco.mj_forward(model, data)
 
     def should_stop(self):
         return False

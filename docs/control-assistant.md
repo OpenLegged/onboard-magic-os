@@ -11,7 +11,7 @@
 ## 0. 链路与前提
 
 - 用户已有浏览器页面，浏览器侧**无需安装任何东西**；本地要安装的只有
-  `botlab-python`（提供 `botlab` CLI 与通用中间件）。
+  `onboard-magic-os`（提供 `botlab` CLI 与通用中间件）。
 - 中间件是**通用的**：`botlab control serve` 一条命令启动，不含任何项目代码。
   项目的能力声明（capabilities）、动作表与控制经验由**页面在配对时上报**，
   中间件按描述符构建——因此**不需要检出被控制项目的源码**。
@@ -23,19 +23,14 @@
 ## 1. 组件检查（只读）
 
 - `which botlab`；若存在，看脚本 shebang 定位所属 Python 环境，用对应方式查版本
-  （`python3 -m pip show botlab-python`）。
+  （`python3 -m pip show onboard-magic-os`）。
 - 版本号不能区分是否含 `control`；以 `botlab control --help` 是否存在为准。
 
 ## 2. 安装 / 更新
 
-- 源：PyPI `botlab-python>=0.4.1`（`control` 子命令已随正式版发布）；需未发布修复时才用 git 源 `git+https://github.com/OpenLegged/botlab-python.git@main`
-- ⚠️ **git 源构建必须前缀 `BOTLAB_ALLOW_MISSING_UI=1`**：UI 快照（`src/botlab/ui`）是
-  生成产物不进 git，否则构建钩子拒绝出包。CLI 控制用不到 UI，此为官方支持用法。
-- 本地 checkout 若含 `src/botlab/ui`，可直接从该目录安装（同一提交、免开关、保留 UI，严格更优）。
-- 安装带 `serve` extra（中间件需要 aiohttp）：`pip install "botlab-python[serve]"`；
-  控制客户端本身标准库 only。缺 extra 时 `botlab control serve` 报
-  `missing_dependency`（exit 2），按提示补装即可。
-- 系统 pip 受限先建 venv；Windows 用 `py -3 -m pip`。
+- 在匹配的 OMO 源码根目录执行以下命令。使用 Python ≥3.10 的独立虚拟环境，避免与旧 SDK 重叠。CLI 控制不需要浏览器 runtime 归档。
+- 安装带 `serve` extra（中间件需要 aiohttp）：`python3 -m pip install ".[serve]"`；控制客户端本身标准库 only。缺 extra 时 `botlab control serve` 报 `missing_dependency`（exit 2），按提示补装即可。
+- 系统 pip 受限先建 venv；Windows PowerShell 激活虚拟环境后用 `python -m pip install ".[serve]"`。
 
 ## 3. 启动中间件并配对
 
@@ -98,8 +93,6 @@ botlab control state --json
 - `serve` 报 `missing_dependency` → 缺 serve extra，按第 2 步补装 aiohttp；
 - 中间件重启后旧命令全部被拒 → 实例身份（instance_id）已更换，属预期；重新配对即可，
   不要重放旧 session / episode / request ID；
-- CLI 安装报 `src/botlab/ui is missing` → git 源缺 UI 快照，安装命令加前缀
-  `BOTLAB_ALLOW_MISSING_UI=1`；
 - 端口相关报错 → 先 `lsof -nP -iTCP:8776` 查占用再决定，不要直接换端口。
 
 协议与托管背景见 [control-protocol.md](control-protocol.md) 与 [control-hosting.md](control-hosting.md)。

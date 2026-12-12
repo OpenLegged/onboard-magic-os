@@ -1,0 +1,847 @@
+"""Management of the control host on its device, over the adapter's own stream.
+
+The full-controller HIL has the simulated robot in the user's browser and the
+control program on the device. The browser reaches the device over one byte
+pipe — the BotLab gateway carries exactly one per link — and on that pipe
+the adapter's bus already speaks. So management speaks on the same stream,
+on topics of its own: the relay carries none of them to ROS 2, and
+:class:`Keeper` answers each request itself.
+
+A request is JSON with an ``id`` and an ``op``; its reply carries the ``id``
+and ``ok`` — with what was asked for, or with ``error``. What the device
+says unasked is a notice: an event, such as a run that ended.
+
+    status                  the service, what is deployed, the last run
+    projects.list/load      HIL project inventory and explicit build selection
+    projects.stage/commit/cancel, blob.put   the shared HIL artifact protocol
+    projects.remove         remove one inactive controller build
+    start                   one run of the control host on a deployed project
+    stop                    end the run: interrupt, then terminate, then kill
+    log                     what the run printed, from a line on
+
+A run outlives the link: it is the device's process, and its record — on
+disk — is what a page that comes back reads. Nothing is replayed: a request
+the link dropped on the way is lost, and the page asks again.
+
+Nothing here knows about a specific robot, and nothing here needs ROS 2: the
+keeper sits on the stream's side of any bus.
+"""
+
+from __future__ import annotations
+
+import io
+import json
+import os
+import platform
+import queue
+import re
+import signal
+import subprocess
+import sys
+import tarfile
+import tempfile
+import threading
+import time
+from collections import deque
+from collections.abc import Callable, Iterable
+from importlib import metadata
+from pathlib import Path
+
+from botlab.hil.artifacts import (
+    MAX_CONTROLLER_BYTES,
+    MAX_CONTROLLER_FILES,
+    UPLOAD_OPS,
+    ProjectStore,
+    dispatch_upload,
+)
+from botlab.hil.protocol import HilError
+
+from . import __version__
+from ._errors import OmoError
+
+#: The topic a request travels on, and the two the device answers on.
+REQUEST = "omo/manage/request"
+REPLY = "omo/manage/reply"
+EVENT = "omo/manage/event"
+
+#: One deployment chunk as it travels: raw bytes in base64 inside a JSON
+#: envelope, a third larger than the bytes — a quarter of the bus's longest
+#: message.
+CHUNK = 256 * 1024
+#: What one deployment may hold. The device's disk is the limit beyond this.
+MAX_ARCHIVE = MAX_CONTROLLER_BYTES
+MAX_FILES = MAX_CONTROLLER_FILES
+MAX_PATH = 255
+#: The run's last lines, kept in memory for a page that asks; the whole of it
+#: is in a file beside the run's record.
+KEPT_LINES = 200
+#: Runs kept on disk, a record and a log each; the oldest go first.
+KEPT_RUNS = 20
+#: How long a run gets to end on each signal.
+INTERRUPT_S = 5.0
+TERMINATE_S = 2.0
+KILL_S = 2.0
+#: Seconds past what it asked for, before a run still going is made to end: it
+#: may import, and wait for an adapter, before its first control period.
+GRACE_S = 120.0
+MAX_SECONDS = 24 * 3600
+
+_ID = re.compile(r"[A-Za-z0-9_-]{1,80}")
+_SHA256 = re.compile(r"[0-9a-f]{64}")
+
+# A child of this service takes the interrupt as a host should, whatever
+# disposition this service was started with: started in the background by a
+# shell without job control, it inherited one ignored — and so would its host,
+# on which the page's stop would wait its whole time for nothing. On Linux the
+# child is told at once too if the service dies, by the kernel, so that no
+# control host outlives the service that started it, whatever ended that one.
+_ORPHAN_GUARD = (
+    "import ctypes, os, signal, sys\n"
+    "signal.signal(signal.SIGINT, signal.SIG_DFL)\n"
+    "if sys.platform.startswith('linux'):\n"
+    "    ctypes.CDLL(None).prctl(1, signal.SIGINT, 0, 0, 0)  # PR_SET_PDEATHSIG\n"
+    "os.execvp(sys.argv[1], sys.argv[1:])\n"
+)
+
+
+class Refused(OmoError):
+    """A request the device answers with its reason, and does nothing for."""
+
+
+# -- the archive ---------------------------------------------------------------
+
+
+def _relative(name: str) -> str:
+    """A project-relative path, as the runtime opens one: no root, no way up,
+    no empty step, and the same bytes on every device."""
+    if not name or len(name) > MAX_PATH or "\\" in name or "\x00" in name or name.startswith("/"):
+        raise Refused(f"{name!r} is not a project-relative path")
+    try:
+        name.encode("utf-8")
+    except UnicodeEncodeError as error:
+        raise Refused(f"{name!r} is not UTF-8 text") from error
+    if any(part in ("", ".", "..") for part in name.split("/")):
+        raise Refused(f"{name!r} is not a project-relative path")
+    return name
+
+
+#: One block of an archive, and the record Python's ``tarfile`` pads one to.
+BLOCK = 512
+RECORD = 10240
+
+
+def _octal(number: int, width: int) -> bytes:
+    """A number as a tar header carries it: octal digits, then a NUL."""
+    return f"{number:0{width - 1}o}".encode("ascii") + b"\0"
+
+
+def _split(name: str) -> tuple[bytes, bytes]:
+    """A name past the header's 100 bytes, as ustar carries it: split at a
+    slash into a prefix of at most 155 bytes and a rest of at most 100 — at
+    the first slash that fits, as Python's ``tarfile`` splits it."""
+    parts = name.split("/")
+    for cut in range(1, len(parts)):
+        prefix, rest = "/".join(parts[:cut]).encode(), "/".join(parts[cut:]).encode()
+        if len(prefix) <= 155 and len(rest) <= 100:
+            return prefix, rest
+    raise Refused(f"{name!r} does not fit a tar header")
+
+
+def _header(name: str, size: int) -> bytes:
+    """A regular file's ustar header, written here rather than by
+    ``tarfile``: every field fixed — no owner, no time, nothing of the
+    machine that built it — so that a port in another language writes the
+    same bytes, whatever version reads them."""
+    if size >= 8**11:
+        raise Refused(f"{name!r} is too large for an archive: {size} bytes")
+    short = name.encode("utf-8")
+    prefix = b""
+    if len(short) > 100:
+        prefix, short = _split(name)
+    head = b"".join(
+        (
+            short.ljust(100, b"\0"),
+            _octal(0o644, 8),
+            _octal(0, 8),
+            _octal(0, 8),
+            _octal(size, 12),
+            _octal(0, 12),
+            b"        ",  # the checksum, over these bytes as they are with it blank
+            b"0",
+            b"\0" * 100,
+            b"ustar\x0000",
+            b"\0" * 32,
+            b"\0" * 32,
+            b"\0" * 8,  # a device's numbers: none, for a file
+            b"\0" * 8,
+            prefix.ljust(155, b"\0"),
+            b"\0" * 12,
+        )
+    )
+    assert len(head) == BLOCK
+    checksum = f"{sum(head):06o}".encode("ascii") + b"\0 "
+    return head[:148] + checksum + head[156:]
+
+
+def pack_archive(files: Iterable[tuple[str, bytes]]) -> bytes:
+    """The archive a deployment travels as: an uncompressed ustar archive of
+    regular files under their project-relative paths, saying nothing of who
+    built it or when. The archive is a blob. The HIL manifest identifies its build."""
+    out = bytearray()
+    for path, content in files:
+        name = _relative(path)
+        out += _header(name, len(content))
+        out += content
+        out += b"\0" * (-len(content) % BLOCK)
+    out += b"\0" * (2 * BLOCK)
+    out += b"\0" * (-len(out) % RECORD)
+    return bytes(out)
+
+
+def unpack_archive(data: bytes, where: Path) -> list[str]:
+    """Write the archive's files under ``where`` and name them. Regular files
+    only, each at a project-relative path, readable by anyone and writable by
+    its owner alone. A link, a device, a path out of the tree, a second file
+    at one path: the whole archive is refused, and what was written is for
+    the caller to remove — it is into an empty folder of its own that this
+    is asked to write."""
+    return _read_archive(io.BytesIO(data), where)
+
+
+def _read_archive(stream, where: Path | None) -> list[str]:
+    """Inspect before publishing a release. Unpack only for one private run."""
+    written: list[str] = []
+    size = 0
+    try:
+        with tarfile.open(fileobj=stream, mode="r:") as archive:
+            seen: set[str] = set()
+            directories: set[str] = set()
+            while True:
+                member = archive.next()
+                if member is None:
+                    break
+                if not member.isfile():
+                    raise Refused(f"{member.name!r} is not a regular file")
+                path = _relative(member.name)
+                if path in seen:
+                    raise Refused(f"two files at {path}")
+                parents = [path[:i] for i, char in enumerate(path) if char == "/"]
+                if path in directories or any(parent in seen for parent in parents):
+                    raise Refused(f"file and directory conflict at {path}")
+                directories.update(parents)
+                seen.add(path)
+                if len(seen) > MAX_FILES:
+                    raise Refused(f"more than {MAX_FILES} files")
+                size += member.size
+                if member.size < 0 or member.issparse() or size > MAX_ARCHIVE:
+                    raise Refused("invalid or oversized archive entry")
+                written.append(path)
+                if where is None:
+                    continue
+                source = archive.extractfile(member)
+                if source is None:
+                    raise Refused(f"{path} has no content")
+                target = where / path
+                target.parent.mkdir(parents=True, exist_ok=True)
+                left = member.size
+                with source, open(target, "wb") as out:
+                    while left > 0:
+                        piece = source.read(min(CHUNK, left))
+                        if not piece:
+                            raise Refused(f"{path} is shorter than it says it is")
+                        out.write(piece)
+                        left -= len(piece)
+                os.chmod(target, 0o644)
+    except tarfile.TarError as error:
+        raise Refused(f"not an archive: {error}") from error
+    except OSError as error:
+        raise Refused(f"cannot write the project: {error}") from error
+    return written
+
+
+# -- what is deployed, and what ran ---------------------------------------------
+
+
+def _controller(manifest: dict) -> dict:
+    if not isinstance(manifest, dict) or manifest.get("execution_kind") != "controller":
+        raise Refused("expected a controller deployment, not a model-service release")
+    return manifest
+
+
+def _check_archive(store: ProjectStore, manifest: dict, where: Path | None = None) -> None:
+    entry, = manifest["resources"]
+    path = store.object_path(entry["sha256"])
+    if not path.is_file() or path.stat().st_size != entry["size"]:
+        raise Refused("controller archive is missing or was not fully uploaded")
+    with path.open("rb") as stream:
+        files = _read_archive(stream, where)
+    if len(files) != entry["config"]["files"]:
+        raise Refused("controller file count differs from the deployment manifest")
+    if not {"main.py", "controller.py"}.issubset(files):
+        raise Refused("controller deployment requires main.py and controller.py")
+
+
+def _build(request: dict) -> tuple[str, str]:
+    """Never treat a payload digest, list order or stale selection as a build."""
+    if "sha256" in request:
+        raise Refused("use the HIL build_id instead of an archive sha256")
+    return (_text(request, "project_id", _ID, "the project's id"),
+            _text(request, "build_id", _SHA256, "a deployment build ID"))
+
+
+class _Run:
+    """A run going: its record as the page reads it, its process, what it
+    printed. ``done`` is set once the record says how it ended."""
+
+    def __init__(self, record: dict, process: subprocess.Popen, log, workspace) -> None:
+        self.workspace = workspace
+        self.record = record
+        self.process = process
+        self.log = log
+        self.done = threading.Event()
+        self.lines: deque[str] = deque(maxlen=KEPT_LINES)
+        self.printed = 0  # lines in all, kept or not
+        #: Who set out to end it — the page, the service, the watchdog — and
+        #: whether it took more than an interrupt.
+        self.ended_by: str | None = None
+        self.forced = False
+        self._lock = threading.Lock()
+
+    def feed(self, line: str) -> None:
+        with self._lock:
+            self.printed += 1
+            self.lines.append(line)
+            self.log.write(line + "\n")
+            self.log.flush()
+
+    def tail(self) -> list[list]:
+        """The lines kept, each with its number: the first of them is not the first of the run."""
+        with self._lock:
+            lines = list(self.lines)
+        first = self.printed - len(lines)
+        return [[first + index, line] for index, line in enumerate(lines)]
+
+
+def _version() -> str:
+    return __version__
+
+
+def _runtime_record() -> dict:
+    """Identify the running environment, even when two builds share a version."""
+    from botlab import __version__ as sdk
+
+    versions = {}
+    for name in ("numpy", "mujoco", "onnxruntime", "onnxruntime-gpu"):
+        try:
+            versions[name] = metadata.version(name)
+        except metadata.PackageNotFoundError:
+            continue
+    result = {"sdk": sdk, "python": platform.python_version(), "dependencies": versions}
+    # Read the activated venv once. A later upgrade may change the current link.
+    path = Path(sys.prefix).resolve() / "release.json"
+    if path.is_file():
+        record = json.loads(path.read_text(encoding="utf-8"))
+        for field in ("sha256", "wheelhouse_sha256"):
+            value = record.get(field)
+            if isinstance(value, str) and _SHA256.fullmatch(value):
+                result[field] = value
+    return result
+
+
+def host_command(folder: Path, seconds: float, timeout: float, namespace: str = "/omo") -> list[str]:
+    """``omo ros host`` on a deployed project, from this service's own
+    interpreter and environment — so it speaks to the relay that started it,
+    on the same graph, and nowhere else. Started through the guard, that it
+    takes an interrupt whatever this service does with one."""
+    host = [sys.executable, "-u", "-m", "omo", "ros", "host", str(folder)]
+    host += ["--seconds", repr(seconds), "--timeout", repr(timeout), "--namespace", namespace]
+    return [sys.executable, "-u", "-c", _ORPHAN_GUARD, *host]
+
+
+# -- the keeper -----------------------------------------------------------------
+
+
+def _text(request: dict, key: str, pattern: re.Pattern, what: str) -> str:
+    value = request.get(key)
+    if not isinstance(value, str) or not pattern.fullmatch(value):
+        raise Refused(f"{key} must be {what}")
+    return value
+
+
+def _number(request: dict, key: str, least: float, most: float) -> float:
+    value = request.get(key)
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not least <= value <= most:
+        raise Refused(f"{key} must be a number from {least:g} to {most:g}")
+    return value
+
+
+def _host_environment() -> dict[str, str]:
+    """Pass only runtime variables, never gateway credentials or SSH sockets."""
+    names = {"HOME", "USER", "LANG", "PATH", "TMPDIR", "PYTHONPATH", "LD_LIBRARY_PATH",
+             "DYLD_LIBRARY_PATH", "VIRTUAL_ENV", "AMENT_PREFIX_PATH", "COLCON_PREFIX_PATH",
+             "CMAKE_PREFIX_PATH", "CYCLONEDDS_URI", "FASTRTPS_DEFAULT_PROFILES_FILE"}
+    prefixes = ("ROS_", "RMW_", "MUJOCO_", "OMP_", "OPENBLAS_", "LC_")
+    env = {k: v for k, v in os.environ.items() if k in names or k.startswith(prefixes)}
+    env["PYTHONUNBUFFERED"] = "1"
+    return env
+
+
+def _how_it_ended(run: _Run, code: int) -> str:
+    """From the exit status and from who set out to end it. A run that was
+    interrupted ended by the page's word or the service's; one that had to be
+    terminated was made to."""
+    if code == 0:
+        return "finished"
+    if code in (-signal.SIGINT, 130) and not run.forced:
+        return "stopped"
+    if run.ended_by is not None or code in (-signal.SIGTERM, -signal.SIGKILL):
+        return "killed"
+    return "failed" if code == 1 else "crashed"
+
+
+def _why(run: _Run, ended: str, code: int) -> str | None:
+    """The host's own words where it had some: how its run ended, or the error
+    that stopped it opening. Otherwise what the status says."""
+    for line in reversed([kept[1] for kept in run.tail()]):
+        if line.startswith(("host: ", "omo: error: ")):
+            return line.split(" ", 1)[1]
+    if code == 0:
+        return None
+    if code < 0:
+        return f"ended by signal {-code}"
+    return f"exit code {code}"
+
+
+class Keeper:
+    """Answers management on ``bus`` — the adapter's side of the stream — for
+    the device this runs on. Requests are taken one at a time, on a thread of
+    their own: the bus's spin only hands them over. The control host it starts
+    is a process of this device, kept in the root and ended by the page's
+    word, by its own time running out, or by the service's end."""
+
+    def __init__(
+        self,
+        bus,
+        root: Path,
+        *,
+        command: Callable[[Path, float, float], list[str]] | None = None,
+        simulation=None,
+        inspection: Callable[[], dict] | None = None,
+        ros: str | None = None,
+        namespace: str = "/omo",
+        timeout: float = 5.0,
+        grace: float = GRACE_S,
+    ) -> None:
+        self._bus = bus
+        self._store = ProjectStore(root.resolve())
+        self._runs = self._store.root / "runs"
+        self._command = command or (
+            lambda folder, seconds, wait: host_command(folder, seconds, wait, namespace)
+        )
+        self._simulation = simulation
+        self._runtime = _runtime_record()
+        self._inspection = inspection
+        self._ros = ros
+        self._namespace = namespace
+        self._timeout = timeout
+        self._grace = grace
+        self._queue: queue.Queue = queue.Queue()
+        self._thread: threading.Thread | None = None
+        self._lock = threading.Lock()
+        self._run: _Run | None = None
+        self._last: dict | None = None
+        self._connection = None
+        self._owner = object()
+        self._ops = {
+            "status": self._status,
+            "inspect": self._inspect,
+            **dict.fromkeys(UPLOAD_OPS, self._upload),
+            "projects.list": lambda _: {"projects": self._store.list()},
+            "projects.load": self._load,
+            "projects.remove": self._remove,
+            "start": self._start,
+            "stop": self._stop,
+            "log": self._log,
+        }
+
+    def start(self) -> None:
+        self._runs.mkdir(parents=True, exist_ok=True)
+        self._sweep()
+        self._recall()
+        self._bus.subscribe(REQUEST, self._asked)
+        self._thread = threading.Thread(target=self._work, name="omo-manage", daemon=True)
+        self._thread.start()
+
+    def close(self) -> None:
+        """Answer what was asked, end a run that is going, and stop."""
+        thread = self._thread
+        if thread is None:
+            return
+        self._thread = None
+        self._queue.put(None)
+        thread.join(INTERRUPT_S + TERMINATE_S + KILL_S + 5)
+        with self._lock:
+            run = self._run
+        if run is not None:
+            self._end(run, "service")
+
+    @property
+    def running(self) -> bool:
+        with self._lock:
+            return self._run is not None
+
+    # -- what comes over the bus ----------------------------------------------
+
+    def _asked(self, text: str) -> None:
+        """A frame on the request topic: a request if it names itself, and
+        then queued; what does not is dropped — there is nobody to answer to."""
+        try:
+            request = json.loads(text)
+        except ValueError:
+            return
+        if (
+            not isinstance(request, dict)
+            or isinstance(request.get("id"), bool)
+            or not isinstance(request.get("id"), int)
+            or not isinstance(request.get("op"), str)
+        ):
+            return
+        self._queue.put((getattr(self._bus, "connection", 0), request))
+
+    def _work(self) -> None:
+        try:
+            while True:
+                try:
+                    asked = self._queue.get(timeout=0.5)
+                except queue.Empty:
+                    if self._connection is not None and not getattr(self._bus, "connected", True):
+                        self._store.cancel_stagings(self._owner)
+                        self._connection = None
+                    continue
+                if asked is None:
+                    break
+                connection, request = asked
+                if connection != getattr(self._bus, "connection", 0):
+                    continue
+                if self._connection != connection:
+                    self._store.cancel_stagings(self._owner)
+                    self._connection, self._owner = connection, object()
+                self._answer(request)
+        finally:
+            self._store.cancel_stagings(self._owner)
+
+    def _answer(self, request: dict) -> None:
+        try:
+            op = self._ops.get(request["op"])
+            if op is None:
+                raise Refused(f"no such request: {request['op']}")
+            answer = {"ok": True, **op(request)}
+        except (Refused, HilError) as error:
+            answer = {"ok": False, "error": str(error)}
+        except Exception as error:  # the service's own fault, said as whose it is
+            answer = {"ok": False, "error": f"the service failed: {type(error).__name__}: {error}"}
+        if self._connection == getattr(self._bus, "connection", 0):
+            self._bus.publish(REPLY, json.dumps({"id": request["id"], **answer}))
+
+    def _notice(self, event: str, **what) -> None:
+        """What the device says unasked — to whoever is listening, and to
+        nobody if the link is down: it is all in the record a page reads."""
+        self._bus.publish(EVENT, json.dumps({"event": event, **what}))
+
+    # -- the requests ----------------------------------------------------------
+
+    def _inspect(self, request: dict) -> dict:
+        # The operator chooses the profile locally. A network request can
+        # never name a file, execute a probe or acquire device authority.
+        if self._inspection is None:
+            raise Refused("no read-only profile configured")
+        return {"inspection": self._inspection()}
+
+    def _status(self, request: dict) -> dict:
+        with self._lock:
+            run = self._run.record if self._run is not None else self._last
+        return {
+            "service": "omo",
+            "capabilities": {
+                "simulation": self._simulation is not None,
+                "inspect": self._inspection is not None,
+                "hardware_output": False,
+                "projects": 1, "deploymentVersions": 1, "stagedDeploy": 1,
+            },
+            "simulation": self._simulation.status() if self._simulation is not None else None,
+            "version": _version(),
+            "runtime": self._runtime,
+            "python": platform.python_version(),
+            "ros": self._ros,
+            "namespace": self._namespace,
+            "root": str(self._store.root),
+            "chunk": CHUNK,
+            "projects": self._store.list(),
+            "run": run,
+        }
+
+    def _upload(self, request: dict) -> dict:
+        op = request["op"]
+        with self._store.transaction():
+            if op == "projects.stage":
+                _controller(request.get("manifest"))
+            elif op == "projects.commit":
+                manifest = self._store.staged_manifest(request.get("staging"), self._owner)
+                _check_archive(self._store, _controller(manifest))
+            return dispatch_upload(self._store, self._owner, request)
+
+    def _load(self, request: dict) -> dict:
+        project, build = _build(request)
+        with self._store.transaction():
+            _controller(self._store.manifest(project, build))
+            self._store.select(project, build)
+            return {"loaded": {"project_id": project, "build_id": build},
+                    "project": self._store.summary(project)}
+
+    def _remove(self, request: dict) -> dict:
+        project, build = _build(request)
+        with self._lock:
+            if self._run and self._run.record["build_id"] == build:
+                raise Refused("stop the active run before removing its deployment")
+        with self._store.transaction():
+            _controller(self._store.manifest(project, build))
+            return self._store.remove(project, build)
+
+    def _start(self, request: dict) -> dict:
+        project, build = _build(request)
+        seconds = _number(request, "seconds", 1e-3, MAX_SECONDS)
+        timeout = _number(request, "timeout", 0.1, 60.0) if "timeout" in request else self._timeout
+        if request.get("mode", "simulation") != "simulation":
+            raise Refused("the web service only starts simulations")
+        with self._lock:
+            if self._run is not None:
+                raise Refused(f"a run is going (run {self._run.record['id']})")
+        if self._simulation is not None:
+            self._simulation.check_ready()
+        number = self._next_run_number()
+        workspace = tempfile.TemporaryDirectory(prefix="controller-", dir=self._runs, ignore_cleanup_errors=True)
+        try:
+            # The release remains immutable. A running project never writes
+            # back to the store, including Python's generated bytecode.
+            with self._store.transaction():
+                deployed = _controller(self._store.manifest(project, build, verify_files=True))
+                _check_archive(self._store, deployed, Path(workspace.name))
+            with self._lock:
+                run = self._launch(deployed, workspace, seconds, timeout, number)
+                self._run = run
+                self._keep(run.record)
+        except BaseException:
+            workspace.cleanup()
+            raise
+        threading.Thread(target=self._watch, args=(run,), daemon=True).start()
+        return {"run": dict(run.record)}
+
+    def _launch(
+        self, deployed: dict, workspace: tempfile.TemporaryDirectory, seconds: float, timeout: float, number: int
+    ) -> _Run:
+        folder = Path(workspace.name)
+        log = open(self._runs / f"{number}.log", "w", encoding="utf-8")
+        try:
+            process = subprocess.Popen(
+                self._command(folder, seconds, timeout),
+                cwd=str(self._runs),  # Resolve the installed host before importing any project code.
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                bufsize=1,
+                env=_host_environment(),
+            )
+        except OSError as error:
+            log.close()
+            raise Refused(f"cannot start the control host: {error}") from error
+        record = {
+            "id": number,
+            "project": deployed["project"]["id"],
+            "name": deployed["project"]["name"],
+            "build_id": deployed["build_id"],
+            "project_digest": deployed["project_digest"],
+            "seconds": seconds,
+            "state": "running",
+            "mode": "simulation",
+            "namespace": self._namespace,
+            "version": __version__,
+            "runtime": self._runtime,
+            "ros": self._ros,
+            "simulation": self._simulation.status() if self._simulation is not None else None,
+            "pid": process.pid,
+            "started_at": time.time(),
+        }
+        return _Run(record, process, log, workspace)
+
+    def _next_run_number(self) -> int:
+        numbers = [0]
+        for meta in self._runs.glob("*.json"):
+            if meta.stem.isdigit():
+                numbers.append(int(meta.stem))
+        with self._lock:
+            if self._last is not None:
+                numbers.append(self._last["id"])
+        return max(numbers) + 1
+
+    def _stop(self, request: dict) -> dict:
+        with self._lock:
+            run = self._run
+        if run is None:
+            return {"run": self._last}
+        return {"run": self._end(run, "page")}
+
+    def _end(self, run: _Run, by: str) -> dict:
+        """End a run: its process is interrupted — as Ctrl-C would — and
+        given time to end by that; terminated, then killed, if it does not."""
+        run.ended_by = by
+        try:
+            run.process.send_signal(signal.SIGINT)
+            if not run.done.wait(INTERRUPT_S):
+                run.forced = True
+                self._force(run)
+        except OSError:
+            pass  # gone already: its record is being written
+        run.done.wait(KILL_S + 1)
+        return run.record
+
+    def _force(self, run: _Run) -> None:
+        """Terminate a run, and kill it if even that does not end it."""
+        try:
+            run.process.terminate()
+            if not run.done.wait(TERMINATE_S):
+                run.process.kill()
+        except OSError:
+            pass
+
+    def _log(self, request: dict) -> dict:
+        after = _number(request, "after", 0, 1e12) if "after" in request else 0
+        most = _number(request, "max", 1, KEPT_LINES) if "max" in request else KEPT_LINES
+        with self._lock:
+            run = self._run if self._run is not None else None
+            last = self._last
+        if run is not None:
+            tail, printed = run.tail(), run.printed
+        elif last is not None:
+            tail, printed = last.get("lines", []), (last.get("lines") or [[-1]])[-1][0] + 1
+        else:
+            tail, printed = [], 0
+        lines = [kept for kept in tail if kept[0] >= after][: int(most)]
+        return {"lines": lines, "printed": printed, "run": (run.record["id"] if run else (last or {}).get("id"))}
+
+    # -- the run, watched ------------------------------------------------------
+
+    def _watch(self, run: _Run) -> None:
+        """Read what the run prints until it ends, then write down how. Past
+        its time and the grace it is made to end whether or not it is still
+        printing: the watch is a timer of its own, not a wait after the last
+        line — a run hung before its first line is ended all the same."""
+        left = run.record["started_at"] + self._grace + run.record["seconds"] - time.time()
+        overdue = threading.Timer(max(0.0, left), self._overdue, args=(run,))
+        overdue.daemon = True
+        overdue.start()
+        assert run.process.stdout is not None
+        for line in run.process.stdout:
+            run.feed(line.rstrip("\n"))
+        try:
+            code = run.process.wait()
+        finally:
+            overdue.cancel()
+        run.log.close()
+        run.workspace.cleanup()
+        ended = _how_it_ended(run, code)
+        result = {"stop_confirmed": None, "released": None}
+        for _, line in reversed(run.tail()):
+            if line.startswith("omo-result: "):
+                try:
+                    report = json.loads(line.removeprefix("omo-result: "))
+                except ValueError:
+                    continue
+                if isinstance(report, dict):
+                    for key in result:
+                        if isinstance(report.get(key), bool):
+                            result[key] = report[key]
+                    break
+        if (self._simulation is not None and ended in ("finished", "stopped")
+                and result["stop_confirmed"] is None):
+            result["stop_confirmed"] = False
+        if result["stop_confirmed"] is False:
+            ended = "failed"
+        ended_at = time.time()
+        # A new record, whole: a page reading the old one never sees it half changed.
+        record = {
+            **run.record,
+            **result,
+            "state": "ended",
+            "ended": ended,
+            "by": run.ended_by,
+            "reason": ("simulation stop unconfirmed" if result["stop_confirmed"] is False
+                       else _why(run, ended, code)),
+            "exit_code": code if code >= 0 else None,
+            "signal": -code if code < 0 else None,
+            "ended_at": ended_at,
+            "wall": round(ended_at - run.record["started_at"], 3),
+            "lines": run.tail()[-8:],
+        }
+        with self._lock:
+            if self._run is run:
+                self._run = None
+            self._last = record
+            run.record = record
+            self._keep(record)
+        run.done.set()
+        self._notice("run.ended", run=record)
+
+    def _overdue(self, run: _Run) -> None:
+        """Still going past its time and the grace: its own end is not
+        coming — unless the page or the service is already ending it."""
+        if run.ended_by is not None:
+            return
+        run.ended_by, run.forced = "watchdog", True
+        self._force(run)
+
+    def _keep(self, record: dict) -> None:
+        """The record on disk; the runs before the last few are let go."""
+        try:
+            path = self._runs / f"{record['id']}.json"
+            half = path.with_name(f"{path.name}.half")
+            half.write_text(json.dumps(record), encoding="utf-8")
+            os.replace(half, path)
+            for old in self._runs.glob("*"):
+                if old.stem.isdigit() and int(old.stem) <= record["id"] - KEPT_RUNS:
+                    old.unlink(missing_ok=True)
+        except OSError:
+            pass  # the record is told over the stream all the same
+
+    def _recall(self) -> None:
+        """The last run's record is what a page is told of the last run —
+        here too, in a service that was started again since it ended."""
+        records = [meta for meta in self._runs.glob("*.json") if meta.stem.isdigit()]
+        if not records:
+            return
+        try:
+            record = json.loads(max(records, key=lambda meta: int(meta.stem)).read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return
+        if isinstance(record, dict) and isinstance(record.get("id"), int):
+            self._last = record
+
+    def _sweep(self) -> None:
+        """Runs an earlier service left going did not survive it: their record
+        says so now, instead of a run that is going and never ends."""
+        for meta in self._runs.glob("*.json"):
+            try:
+                record = json.loads(meta.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                continue
+            if not isinstance(record, dict) or record.get("state") != "running":
+                continue
+            record.update(
+                state="ended",
+                ended="lost",
+                reason="the service was restarted under it; it did not run on",
+                lines=record.get("lines", []),
+            )
+            meta.write_text(json.dumps(record), encoding="utf-8")

@@ -1,0 +1,56 @@
+# Fictional two-joint bench, with both read-only topics and a service to inspect.
+adapter: {id: bench, version: 1.0.0, interface_version: 1}
+robot: {model: ExampleArm, hardware_revision: A, model_asset: null}
+capabilities: {command_modes: [position_pd, effort], sensors: [joint_state, imu]}
+joints:
+  canonical_order: [joint0, joint1]
+  vendor_map: {joint0: A, joint1: B}
+  groups: {arm: [joint0, joint1]}
+  state_space: joint
+  command_space: joint
+  transmission_plugin: identity
+limits:
+  position: {joint0: [-2, 2], joint1: [-2, 2]}
+  velocity: {joint0: [-5, 5], joint1: [-5, 5]}
+  effort: {joint0: [-8, 8], joint1: [-8, 8]}
+  gains:
+    kp: {joint0: [0, 25], joint1: [0, 25]}
+    kd: {joint0: [0, 1], joint1: [0, 1]}
+  slew: null
+behaviors: {standby: null, stop: null, hold: null, stand: null}
+io:
+  joint_state:
+    node: /bench/driver
+    topic: /bench/joints
+    type: sensor_msgs/msg/JointState
+    fields: {stamp: header.stamp, name: name, position: position, velocity: velocity, effort: effort}
+    units: {position: rad, velocity: rad/s, effort: Nm}
+  imu:
+    node: /bench/driver
+    topic: /bench/imu
+    type: sensor_msgs/msg/Imu
+    fields: {stamp: header.stamp, orientation: orientation, angular_velocity: angular_velocity, linear_acceleration: linear_acceleration}
+    units: {angular_velocity: rad/s, linear_acceleration: m/s^2}
+  joint_command:
+    node: /bench/driver
+    topic: /bench/targets
+    type: example_msgs/msg/JointCommand
+  services:
+    status: {node: /bench/driver, service: /bench/status, type: std_srvs/srv/Trigger}
+  rates: {control_hz: 50}
+  qos:
+    joint_state: {reliability: best_effort, durability: volatile, depth: 1}
+    imu: {reliability: best_effort, durability: volatile, depth: 1}
+    joint_command: {reliability: reliable, durability: volatile, depth: 1}
+  clocks: {joint_state: ros, imu: ros}
+  freshness: {max_age_s: 0.1, max_skew_s: 0.01}
+ownership:
+  command_timeout_s: null
+  poll_interval_s: null
+  acquire: {probe: null, settle_timeout_s: null}
+  release: {timeout_s: null}
+  vendor_writers: null
+  resources: null
+protection: {sender_watchdog: null, hal_or_hardware_watchdog: null, stop_receipt: null}
+selfcheck: null
+calibration_schema: omo.calibration.v1

@@ -1,0 +1,149 @@
+"""Resolve expected ROS endpoints from YAML and compare them with a discovered graph."""
+
+from __future__ import annotations
+
+import re
+from dataclasses import asdict, dataclass
+from typing import Any
+
+from .._errors import AdapterError
+from ..adapter import Manifest
+
+INPUTS = ("joint_state", "imu")
+TOPICS = (*INPUTS, "joint_command")
+_NAME = re.compile(r"(?:/[A-Za-z_][A-Za-z0-9_]*)+")
+_TYPE = re.compile(r"[A-Za-z][A-Za-z0-9_]*/(msg|srv)/[A-Z][A-Za-z0-9_]*")
+
+
+@dataclass(frozen=True)
+class Endpoint:
+    role: str
+    direction: str
+    name: str
+    type: str | None
+    node: str | None
+    qos: dict | None
+
+
+def _endpoint(role, spec, qos, differences):
+    service = role.startswith("services.")
+    name_key, kind = ("service", "srv") if service else ("topic", "msg")
+    direction = "call" if service else "read" if role in INPUTS else "write"
+    path = f"io.{role}"
+    if not isinstance(spec, dict):
+        raise AdapterError(f"{path}: expected a mapping")
+    name, type_name, node = spec.get(name_key), spec.get("type"), spec.get("node")
+    if not isinstance(name, str) or not _NAME.fullmatch(name):
+        raise AdapterError(f"{path}.{name_key}: expected an absolute ROS name")
+    if type_name is None:
+        differences.append(f"{path}.type: unknown")
+    elif (not isinstance(type_name, str) or not (match := _TYPE.fullmatch(type_name))
+          or match[1] != kind):
+        raise AdapterError(f"{path}.type: expected package/{kind}/Type")
+    if node is None:
+        differences.append(f"{path}.node: unknown")
+    elif not isinstance(node, str) or not _NAME.fullmatch(node):
+        raise AdapterError(f"{path}.node: expected a fully qualified node name")
+    if spec.get("direction", direction) != direction:
+        raise AdapterError(f"{path}.direction: expected {direction}")
+    if not service:
+        if qos is None:
+            differences.append(f"io.qos.{role}: unknown")
+        elif (not isinstance(qos, dict)
+              or qos.get("reliability") not in ("best_effort", "reliable")
+              or qos.get("durability") not in ("volatile", "transient_local")
+              or type(qos.get("depth")) is not int or qos["depth"] < 1
+              or set(qos) != {"reliability", "durability", "depth"}):
+            raise AdapterError(f"io.qos.{role}: expected reliability, durability and depth")
+    return Endpoint(role, direction, name, type_name, node, qos)
+
+
+def describe(manifest: Manifest) -> dict[str, Any]:
+    """Offline view. Unknown fields stay visible, including on a partial profile."""
+    doc = manifest.document
+    io = doc["io"]
+    differences = []
+    endpoints = []
+    for role in TOPICS:
+        if io[role] is None:
+            differences.append(f"io.{role}: unknown")
+            continue
+        qos = (io["qos"] or {}).get(role)
+        endpoints.append(_endpoint(role, io[role], qos, differences))
+    for key, spec in (io.get("services") or {}).items():
+        endpoints.append(_endpoint(f"services.{key}", spec, None, differences))
+    if len({ep.name for ep in endpoints}) != len(endpoints):
+        raise AdapterError("io: two roles name the same endpoint")
+    endpoint_data = []
+    for ep in endpoints:
+        item = asdict(ep)
+        if ep.role in INPUTS:
+            item.update({k: io[ep.role].get(k) for k in ("fields", "units")})
+        endpoint_data.append(item)
+    return {
+        "adapter": doc["adapter"], "model": doc["robot"]["model"],
+        "pending": list(manifest.pending),
+        "endpoints": endpoint_data,
+        "freshness": {key: (io["freshness"] or {}).get(key)
+                      for key in ("max_age_s", "max_skew_s")},
+        "graph_checked": False,
+        "differences": differences,
+        "output_enabled": False,
+        "output_blocked": "read-only inspection; no hardware output or authority transfer",
+    }
+
+
+def _node_name(info) -> str:
+    return f"{info.node_namespace.rstrip('/')}/{info.node_name}"
+
+
+def _describe_peer(peer) -> dict:
+    qos = peer.qos_profile
+    return {
+        "node": _node_name(peer),
+        "type": peer.topic_type,
+        "reliability": qos.reliability.name.lower(),
+        "durability": qos.durability.name.lower(),
+        "depth": qos.depth,
+    }
+
+
+def inspect_graph(node, report: dict) -> None:
+    """Use only ROS graph calls. Command topics are inspected in both directions."""
+    differences = report["differences"]
+    nodes = {}
+    for name, namespace in node.get_node_names_and_namespaces():
+        nodes[f"{namespace.rstrip('/')}/{name}"] = (name, namespace)
+    for ep in report["endpoints"]:
+        name, role, expected = ep["name"], ep["role"], ep["node"]
+        if ep["direction"] == "call":
+            ep["observed"] = []
+            for full_name, node_id in nodes.items():
+                if expected is None or expected == full_name:
+                    for service, types in node.get_service_names_and_types_by_node(*node_id):
+                        if service == name:
+                            ep["observed"].extend({"node": full_name, "type": t} for t in types)
+        else:
+            publishers = node.get_publishers_info_by_topic(name)
+            peers = publishers
+            if ep["direction"] == "write":
+                ep["writers"] = [_node_name(peer) for peer in publishers]
+                if ep["writers"]:
+                    differences.append(f"{role}: existing writer(s): {', '.join(ep['writers'])}")
+                peers = node.get_subscriptions_info_by_topic(name)
+            elif len(peers) > 1:
+                differences.append(f"{role}: ambiguous source, {len(peers)} publishers")
+            ep["observed"] = [_describe_peer(peer) for peer in peers]
+        matching = [p for p in ep["observed"] if expected is None or expected == p["node"]]
+        if not matching:
+            differences.append(f"{role}: no {ep['direction']} peer {expected or '*'} on {name}")
+        for peer in matching:
+            if ep["type"] and ep["type"] != peer["type"]:
+                differences.append(f"{role}: type {peer['type']} != {ep['type']}")
+            if ep["qos"]:
+                # DDS discovery frequently returns depth 0 (unknown). Depth on
+                # the local reader controls buffering, not endpoint matching.
+                for key in ("reliability", "durability"):
+                    if ep["qos"][key] != peer[key]:
+                        differences.append(f"{role}: {key} {peer[key]} != {ep['qos'][key]}")
+    report["graph_checked"] = True

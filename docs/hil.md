@@ -141,8 +141,8 @@ supported; hiding board type in the manager does not remove that compatibility.
 Install the matching development artifacts on the host:
 
 ```bash
-pip install /path/to/botlab_python-<version>-py3-none-any.whl
-botlab ui fetch --archive /path/to/botlab-browser-runtime-<version>.zip
+pip install /path/to/onboard_magic_os-<omo-version>-py3-none-any.whl
+botlab ui fetch --archive /path/to/botlab-browser-runtime-<sdk-version>.zip
 ```
 
 Stop and restart any existing `botlab run` process after updating the SDK so the
@@ -186,8 +186,8 @@ botlab run --hil my-board
 ```
 
 `botlab deploy` builds and installs the current model-service artifact. The
-existing `botlab build` command still creates the ordinary browser release ZIP;
-it is not a separate HIL compile command. Use **Build** in the HIL run menu to
+existing `botlab build` command still writes the ordinary browser project
+archive (`project.botlab.zip`); it is not a separate HIL compile command. Use **Build** in the HIL run menu to
 build without deploying.
 
 `botlab run --hil my-board` preselects the target. It does not immediately execute
@@ -298,20 +298,35 @@ with `--root`. Do not use a symlink or a general-purpose system directory.
 │   ├── current                      # Selected build ID, stored as JSON
 │   ├── releases/<build-id>/
 │   │   ├── manifest.json
-│   │   ├── .deployment.json
-│   │   └── models/<sha256>.onnx
+│   │   └── .deployment.json
 │   └── runs/<session-id>.jsonl       # Run lifecycle events
+├── objects/<sha256>.bin             # Shared payloads, including controller archives
+├── runs/                            # OMO controller run records and logs
 ├── staging/                         # Incomplete uploads
 ├── cache/models/                    # Legacy direct-model session cache
 └── environments/                    # Reserved; per-project environments not implemented
 ```
 
-The first HIL build writes `.botlab/project.json` in the local project to give it
-a stable ID. Preserve this file when updating that project; it distinguishes
-same-name projects. Releases are content-addressed and checked before loading.
+The project's ID is the one in the local project's `botlab.identity.json` —
+the same file every project package carries (see "Runtime model" in the
+README). The first HIL build mints it if the project does not have it yet,
+exactly as `botlab run` / `botlab build` do, so a deployment is grouped under
+the same ID whichever machine builds the project. Preserve this file when
+updating that project; it distinguishes same-name projects, and the browser
+sources sent at start are compared against the project on disk, this file
+included. Releases are content-addressed and checked before loading.
 Deployment stages files, verifies their hashes and embedded weights, then
 atomically creates the release directory. Failed uploads leave previous releases
 available. Project deletion and local target removal are independent.
+
+OMO controller deployments use this same store when the Agent and OMO
+service share a root. Both default to `~/botlab`. The browser uses the same
+staging and version selection operations over the dedicated OMO pipe once
+opened. The HIL build ID covers the deployment manifest, including its
+project digest and resource hashes. A controller release has one project
+archive. Its hash identifies the blob. The OMO host starts only an explicit
+controller build from a private copy and records that build with the run.
+Selecting a model-service build does not implicitly select a controller.
 
 All deployed model-service projects currently share the provisioned Agent's
 fixed ONNX Runtime environment. Arbitrary project requirements and independent
@@ -337,7 +352,7 @@ connection. Neither service mode automatically starts a deployed project.
 ```text
 Browser: physics + controller graph
     ↕ local authenticated HTTP
-Mac: botlab-python Host, build/deploy, target inventory
+Mac: onboard-magic-os Host, build/deploy, target inventory
     ↕ verified SSH tunnel
 Linux: BotLab Agent, project store, isolated inference worker
     ↕
@@ -463,6 +478,33 @@ botlab-agent uninstall [--root ~/botlab]
   systemd user manager the install fails loudly instead of pretending.
 - Logs go to the journal: `journalctl --user -u <unit> -f`. Uninstall removes
   the unit and the token file; deployed projects under the root remain.
+
+#### Byte pipes
+
+A service on the board that speaks a protocol of its own — a control
+host's wire relay, which the BotLab page opens as the pipe `omo`, for one —
+is reached through the resident agent, which carries its bytes without
+reading them. Name the service where the agent is configured; its address
+must be on the board's loopback, like the gateway's:
+
+```bash
+BOTLAB_HIL_TOKEN=<token> botlab-agent connect \
+  --gateway ws://127.0.0.1:50060 --device rdk-x5-desk \
+  --backend onnxruntime --root ~/botlab \
+  --pipe omo=127.0.0.1:7401
+```
+
+`install` takes the same `--pipe` and writes it into the unit. The device
+description lists the names offered (`pipes`). A coordinator opens one with
+the JSON request `{"op": "pipe.open", "name": "omo"}` and receives
+`{"ok": true, "pipe": "omo"}`; a name the device does not offer, or a
+service that does not answer, is refused with `{"ok": false, "error": ...,
+"lease_preserved": true}` and the connection stays as it was. From the reply
+on, the connection carries the service's bytes in both directions, unframed —
+each read goes out as it came — until either end closes. Then the
+coordinator's channel is closed with it (`device agent disconnected`) and the
+agent dials the gateway again at once, as after a coordinator's normal
+goodbye. A service that stops reading for five seconds ends its pipe.
 
 Rules: gateway listeners and endpoints use loopback `ws://` only. Cross-machine
 traffic passes through SSH local port forwarding. The token is never stored in

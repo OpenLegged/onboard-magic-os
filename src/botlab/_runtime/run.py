@@ -7,11 +7,17 @@ resource, install the local runtime session (display on when
 registers the controller into the session — and finally drive the control
 loop. ``BOTLAB_STEPS`` caps control steps (headless runs and tests);
 without it the loop runs until the physics adapter stops it.
+``BOTLAB_RESULTS_DIR`` sends ``Simulation.write_result``'s output to another
+directory: ``botlab run --native`` sets it to the real project when this
+runner works on a scratch copy of it (after the editor's Run).
 """
 
 import os
 import runpy
+import signal
 import sys
+import threading
+import time
 
 
 def _require_runtime():
@@ -19,6 +25,23 @@ def _require_runtime():
 
     probe = probe_runtime_deps()
     require_runtime_deps(probe.available, probe.missing)
+
+
+def _follow_parent(poll_seconds: float = 0.5) -> None:
+    """Under ``botlab run --native`` the CLI owns this runner and interrupts it
+    on Ctrl+C. A CLI that dies without the chance (SIGKILL) would leave the
+    runner holding its display socket: a daemon thread notices the parent is
+    gone and interrupts the main thread the way Ctrl+C would. POSIX only:
+    ``os.getppid()`` on Windows keeps the creator's pid after it has exited,
+    so a CLI ended outright there leaves its runner running."""
+    parent = os.getppid()
+
+    def watch():
+        while os.getppid() == parent:
+            time.sleep(poll_seconds)
+        os.kill(os.getpid(), signal.SIGINT)
+
+    threading.Thread(target=watch, name="botlab-parent-watch", daemon=True).start()
 
 
 def _parse_args(argv):
@@ -139,11 +162,32 @@ def _load_model_with_transform(source, transform, mujoco_module, entry_transform
         return mujoco_module.MjModel.from_xml_path(str(root / source.relative_to(common)))
 
 
+def _assert_observation_bodies(state, model, mujoco_module):
+    """declared observation bodies must exist in the composed model.
+
+    The browser bridge does this at registration with the same message; the
+    native runner composes robots only and never merges ``Scene`` MJCF into the
+    model, so a body that lives in a scene resource is missing here by design.
+    """
+    observation = state.manifest().get("observation")
+    if observation is None:
+        return
+    for body in observation["worldBodies"]:
+        if mujoco_module.mj_name2id(model, mujoco_module.mjtObj.mjOBJ_BODY, body) < 0:
+            raise RuntimeError(
+                f'[botlab.run] observation body "{body}" was not found in the composed '
+                "scene; the native runner composes robots only and does not merge "
+                "Scene resources — run the project in the browser runtime for "
+                "scene bodies"
+            )
+
+
 def _build_physics(state, directory, path_resolver):
     import mujoco
 
     from ._compose import compose_entry_xml, load_extra_robot
-    from ._physics import MujocoPhysics, inject_auto_actuators
+    from ._physics import MujocoPhysics
+    from ._physics_xml import inject_auto_actuators
 
     robots = _robots(state)
     primary = robots[0]
@@ -184,6 +228,7 @@ def _build_physics(state, directory, path_resolver):
         mujoco,
         entry_transform=entry_transform if extras else None,
     )
+    _assert_observation_bodies(state, model, mujoco)
     # 物理步长以 project(physics_hz=…) 为准（浏览器 worker 同此契约）；XML 里
     # 显式声明了不同 timestep 是配置冲突，明确报错而不是跑错速度。
     physics_hz = state.manifest()["physics_hz"]
@@ -267,8 +312,8 @@ def main(argv=None):
 
         if os.environ.get("BOTLAB_DISPLAY", "").strip() not in ("", "0"):
             from ._display import DisplayServer
-            from .mujoco_scene import MujocoSceneProvider
 
+            _follow_parent()
             display = DisplayServer(
                 metadata={
                     "project": manifest["name"],
@@ -278,9 +323,6 @@ def main(argv=None):
                     "qvelDim": int(physics.data.qvel.shape[0]),
                 },
                 port=_display_port(os.environ),
-                scene_provider=MujocoSceneProvider(
-                    physics.model, physics.data, physics._mujoco, manifest["name"]
-                ),
             )
             display.start()
             print(
@@ -300,7 +342,7 @@ def main(argv=None):
             control_hz=manifest["control_hz"],
             physics_hz=manifest["physics_hz"],
             path_resolver=resolve,
-            project_directory=directory,
+            project_directory=os.environ.get("BOTLAB_RESULTS_DIR") or directory,
         )
         botlab_host.set_runtime_session(session)
         if report_path is not None:
@@ -360,7 +402,10 @@ def main(argv=None):
                 str(error) for error in cleanup_errors
             )
             if primary_error is not None:
-                primary_error.add_note(message)
+                if hasattr(primary_error, "add_note"):
+                    primary_error.add_note(message)
+                else:
+                    print(message, file=sys.stderr)
             elif len(cleanup_errors) == 1:
                 raise cleanup_errors[0]
             else:

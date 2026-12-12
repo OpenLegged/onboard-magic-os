@@ -11,6 +11,8 @@ import getpass
 import hashlib
 import os
 import platform
+import re
+import select
 import socket
 import socketserver
 import sys
@@ -20,13 +22,15 @@ import time
 import uuid
 from pathlib import Path
 
-from .artifacts import ProjectStore, resources_of
+from .artifacts import MODEL_KINDS, UPLOAD_OPS, ProjectStore, dispatch_upload, resources_of
 from .protocol import (
+    GATEWAY_LOOPBACK_HOSTS,
     LEASE_RELEASE_CLOSE_CODE,
     MAX_CHUNK_BYTES,
     MAX_MODEL_BYTES,
     SHA256,
     HilError,
+    endpoint_address,
     gateway_endpoint,
     ports,
     receive,
@@ -34,9 +38,24 @@ from .protocol import (
     tensors,
 )
 
+#: How long either direction of a pipe waits before it looks at whether the
+#: other end is still there.
+_PIPE_SLICE = 0.5
+_PIPE_DIAL_TIMEOUT = 5.0
+#: A device ID and a pipe name: letters, digits, ``_`` or ``-``, 1-64 of them.
+_NAME = re.compile(r"[a-zA-Z0-9_-]{1,64}")
+_CHUNK = 65536
+
+#: Why :func:`serve_stream` ended, when a byte pipe did it.
+PIPE_ENDED = "pipe ended"
+
+
+class PipeEnded(Exception):
+    """A byte pipe closed on this device's side. The connection goes with it."""
+
 
 class AgentState:
-    def __init__(self, models_dir: Path, backend, *, root: Path | None = None):
+    def __init__(self, models_dir: Path, backend, *, root: Path | None = None, pipes=None):
         self.models_dir = Path(models_dir).expanduser().resolve()
         self.models_dir.mkdir(parents=True, exist_ok=True)
         self.backend = backend
@@ -49,11 +68,14 @@ class AgentState:
         self.store = ProjectStore(root if root is not None else self.models_dir.parent / "botlab")
         self.loaded = None
         self.project_owner = None
+        #: Named byte pipes to services on this device: ``{name: (host, port)}``.
+        self.pipes = dict(pipes or {})
 
     def device(self):
         return {"hostname": platform.node(), "machine": platform.machine(),
                 "protocol": 1, "calls": self.calls, **self.backend.describe(),
                 "capabilities": {"projects": 1, "deploymentVersions": 1, "stagedDeploy": 1},
+                "pipes": sorted(self.pipes),
                 "loaded": self.loaded,
                 "state": "running" if self.session else "loaded" if self.loaded else "idle"}
 
@@ -87,6 +109,8 @@ class AgentState:
     def dispatch(self, owner, request):
         if request.get("op") == "infer":
             return self._infer(owner, request)
+        if request.get("op") == "pipe.open":
+            return self._open_pipe(owner, request)
         with self.lock:
             op = request.get("op")
             if op == "hello":
@@ -130,40 +154,27 @@ class AgentState:
         # existing ownership lease. The loaded release is protected below.
         if self.project_owner is not None and self.project_owner is not owner and op != "projects.remove":
             raise HilError("Target project is loaded by another connection")
-        if op == "projects.deploy":
+        if op in ("projects.deploy", "projects.stage"):
             backend = self.backend.describe().get("backend")
-            manifest = request.get("artifact", {}).get("manifest", {})
-            if manifest.get("backend") != backend:
+            envelope = request.get("artifact") if op == "projects.deploy" else request
+            manifest = envelope.get("manifest") if isinstance(envelope, dict) else None
+            if (not isinstance(manifest, dict) or manifest.get("backend") != backend
+                    or manifest.get("execution_kind") != "model-service"):
                 raise HilError(f"Deployment backend does not match target backend {backend}")
-            return self.store.deploy(request.get("artifact"))
-        if op == "projects.stage":
-            backend = self.backend.describe().get("backend")
-            manifest = request.get("manifest")
-            if not isinstance(manifest, dict) or manifest.get("backend") != backend:
-                raise HilError(f"Deployment backend does not match target backend {backend}")
-            return self.store.stage(manifest, owner)
-        if op == "blob.put":
-            staging, digest, encoded = request.get("staging"), request.get("sha256"), request.get("data")
-            if not isinstance(encoded, str) or len(encoded) > ((MAX_CHUNK_BYTES + 2) // 3) * 4:
-                raise HilError("Blob chunk must be base64 within the chunk limit")
-            try:
-                content = base64.b64decode(encoded, validate=True)
-            except ValueError as exc:
-                raise HilError("Invalid blob chunk base64") from exc
-            return self.store.put_blob(staging, digest, content, owner)
-        if op == "projects.commit":
-            return self.store.commit(request.get("staging"), owner)
-        if op == "projects.cancel":
-            return self.store.cancel(request.get("staging"), owner)
+            if op == "projects.deploy":
+                return self.store.deploy(envelope)
+        if op in UPLOAD_OPS:
+            return dispatch_upload(self.store, owner, request)
         if op == "projects.load":
-            manifest = self.store.manifest(request.get("project_id"), request.get("build_id"),
-                                           verify_files=True)
-            if manifest["backend"] != self.backend.describe().get("backend"):
-                raise HilError("Deployment backend does not match target backend")
-            selection = {"project_id": manifest["project"]["id"], "build_id": manifest["build_id"],
-                         "name": manifest["project"]["name"], "resources": resources_of(manifest),
-                         "project_digest": manifest["project_digest"]}
-            self.store.select(selection["project_id"], selection["build_id"])
+            with self.store.transaction():
+                manifest = self.store.manifest(request.get("project_id"), request.get("build_id"))
+                if (manifest["execution_kind"] != "model-service"
+                        or manifest["backend"] != self.backend.describe().get("backend")):
+                    raise HilError("Deployment backend does not match target backend")
+                selection = {"project_id": manifest["project"]["id"], "build_id": manifest["build_id"],
+                             "name": manifest["project"]["name"], "resources": resources_of(manifest),
+                             "project_digest": manifest["project_digest"]}
+                self.store.select(selection["project_id"], selection["build_id"])
             self.loaded, self.project_owner = selection, owner
             return {"loaded": self.loaded}
         if op == "projects.unload":
@@ -175,7 +186,16 @@ class AgentState:
                 build_id is None or self.loaded["build_id"] == build_id
             ):
                 raise HilError("Unload the project before deleting its loaded release")
-            return self.store.remove(project_id, build_id)
+            # A shared root may contain OMO releases with a live run. Only
+            # the OMO service can check that run's lifetime before removal.
+            with self.store.transaction():
+                if build_id is None:
+                    if any(item.get("execution_kind") == "controller"
+                           for item in self.store.summary(project_id)["releases"]):
+                        raise HilError("Manage controller releases through OMO")
+                elif self.store.manifest(project_id, build_id)["execution_kind"] == "controller":
+                    raise HilError("Manage controller releases through OMO")
+                return self.store.remove(project_id, build_id)
         raise HilError("Unknown project operation")
 
     def _infer(self, owner, request):
@@ -205,6 +225,30 @@ class AgentState:
             return {"session": session, "seq": seq, "outputs": result,
                     "inference_ms": elapsed, "calls": self.calls}
 
+    def _open_pipe(self, stream, request):
+        """Hand this connection to a byte pipe: a service on this device that
+        speaks its own protocol with the coordinator. The gateway relays
+        frames unopened, and so does the pipe — nothing here reads them. The
+        pipe owns the connection it was opened on: when either end closes,
+        the connection ends with it (:class:`PipeEnded`)."""
+        name = request.get("name")
+        if not isinstance(name, str) or name not in self.pipes:
+            known = ", ".join(sorted(self.pipes)) or "none"
+            raise HilError(f"No pipe named {name!r} on this device; it offers: {known}")
+        host, port = self.pipes[name]
+        try:
+            peer = socket.create_connection((host, port), timeout=_PIPE_DIAL_TIMEOUT)
+        except OSError as error:
+            raise HilError(f"Pipe {name!r} is not answering on {host}:{port}: {error}") from error
+        # Send each frame as soon as it is read: a control loop's reply must
+        # not wait for the acknowledgment of the one before it. The dial
+        # timeout stays: a service that stops reading for that long ends the
+        # pipe instead of holding its thread.
+        peer.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        send(stream, {"ok": True, "pipe": name})
+        carry(stream, peer)
+        raise PipeEnded(name)
+
     def _blob_get(self, request):
         digest, offset, length = request.get("sha256"), request.get("offset", 0), request.get("length")
         if type(length) is int and length > MAX_CHUNK_BYTES:
@@ -223,13 +267,14 @@ class AgentState:
         if len(self.models) >= 32:
             raise HilError("A session may load at most 32 models")
         if self.loaded:
-            entry = next((item for item in self.loaded["resources"] if item["sha256"] == digest), None)
+            entry = next((item for item in self.loaded["resources"]
+                          if item["sha256"] == digest and item["kind"] in MODEL_KINDS), None)
             if entry is None:
                 raise HilError("Model is not part of the loaded deployment; build and deploy this project again")
-            self.store.manifest(self.loaded["project_id"], self.loaded["build_id"], verify_files=True)
-            release = self.store.release_path(self.loaded["project_id"], self.loaded["build_id"])
-            path = self.store.blob_path(entry, release)
-            return self._load_path(digest, path)
+            with self.store.transaction():
+                self.store.manifest(self.loaded["project_id"], self.loaded["build_id"], verify_files=True)
+                release = self.store.release_path(self.loaded["project_id"], self.loaded["build_id"])
+                return self._load_path(digest, self.store.blob_path(entry, release))
         if not isinstance(encoded, str) or len(encoded) > ((MAX_MODEL_BYTES + 2) // 3) * 4:
             raise HilError("Model exceeds the 32 MiB limit")
         try:
@@ -275,8 +320,63 @@ class AgentServer(socketserver.ThreadingTCPServer):
         super().__init__(address, AgentHandler)
 
 
-def serve_stream(state: AgentState, stream) -> None:
-    """Run the dispatch loop over any socket-shaped stream (TCP or gateway)."""
+def carry(stream, peer) -> None:
+    """Carry bytes between the coordinator's stream and a pipe's socket until
+    one of them ends — and end both. Nothing is framed here: what is read
+    goes out as it came, and the receiver sees the same bytes in the same
+    order. The pipe's end closing raises :class:`PipeEnded`; the coordinator's
+    stream failing raises what it raised, so its close code is still read."""
+    gone, done = threading.Event(), threading.Event()
+
+    def uplink():
+        try:
+            while not done.is_set():
+                readable, _, _ = select.select([peer], [], [], _PIPE_SLICE)
+                if not readable:
+                    continue
+                chunk = peer.recv(_CHUNK)
+                if not chunk:
+                    break
+                stream.sendall(chunk)
+        except OSError:
+            pass
+        finally:
+            gone.set()
+
+    up = threading.Thread(target=uplink, daemon=True)
+    up.start()
+    try:
+        stream.settimeout(_PIPE_SLICE)
+        while not gone.is_set():
+            try:
+                chunk = stream.recv(_CHUNK)
+            except TimeoutError:
+                continue
+            if not chunk:
+                break
+            try:
+                peer.sendall(chunk)
+            except OSError:
+                break
+    finally:
+        # Both directions look in slices: an end closing under the other's
+        # read does not wake it everywhere (macOS leaves it asleep), so the
+        # socket is closed only once its reader has left.
+        try:
+            peer.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
+        done.set()
+        up.join(_PIPE_DIAL_TIMEOUT)
+        peer.close()
+    raise PipeEnded
+
+
+def serve_stream(state: AgentState, stream) -> str | None:
+    """Run the dispatch loop over any socket-shaped stream (TCP or gateway).
+
+    Returns :data:`PIPE_ENDED` when a byte pipe closed on this device's side,
+    ``None`` for every other end."""
     stream.settimeout(120)
     while True:
         try:
@@ -289,6 +389,8 @@ def serve_stream(state: AgentState, stream) -> None:
         try:
             result = state.dispatch(stream, message)
             send(stream, {"ok": True, **result})
+        except PipeEnded:
+            return PIPE_ENDED
         except Exception as exc:
             # Management ops validate their candidates before touching ownership
             # (selection before lease swap, staging before blob writes), so a
@@ -296,7 +398,7 @@ def serve_stream(state: AgentState, stream) -> None:
             # selection or dropping the link. All other execution/contract
             # failures terminate the lease.
             preserved = isinstance(message.get("op"), str) and any(
-                message["op"].startswith(prefix) for prefix in ("projects.", "blob.")
+                message["op"].startswith(prefix) for prefix in ("projects.", "blob.", "pipe.")
             ) and isinstance(exc, HilError)
             send(stream, {"ok": False, "error": str(exc),
                           **({"lease_preserved": True} if preserved else {})})
@@ -317,6 +419,29 @@ class AgentHandler(socketserver.BaseRequestHandler):
             self.server.state.disconnect(self.request)
 
 
+def _pipes(values) -> dict:
+    """``NAME=HOST:PORT`` entries as ``{name: (host, port)}``.
+
+    A pipe reaches a service on the device itself — loopback only, as the
+    gateway binds — so a coordinator cannot use the agent to go anywhere the
+    operator did not name."""
+    pipes = {}
+    for value in values or ():
+        name, _, address = (value or "").partition("=")
+        if not _NAME.fullmatch(name) or name in pipes:
+            raise HilError("Pipe names may contain letters, digits, _ or - (1-64 chars), "
+                           f"once each: {value!r}")
+        try:
+            host, port = endpoint_address(address)
+        except HilError as exc:
+            raise HilError(f"Pipe {name}: {exc}") from exc
+        if host not in GATEWAY_LOOPBACK_HOSTS:
+            raise HilError(f"Pipe {name}: {address} is not on this device; "
+                           "a pipe reaches a loopback service (NAME=HOST:PORT)")
+        pipes[name] = (host, port)
+    return pipes
+
+
 def _connect(options) -> int:
     """Resident outbound mode: dial the gateway and serve frames over WebSocket."""
     from .worker import WorkerBackend
@@ -324,11 +449,12 @@ def _connect(options) -> int:
 
     root = options.root.expanduser()
     state = AgentState(options.models_dir or root / "cache" / "models",
-                       WorkerBackend(options.backend, inference_timeout=options.inference_timeout), root=root)
+                       WorkerBackend(options.backend, inference_timeout=options.inference_timeout),
+                       root=root, pipes=options.pipes)
     token = os.environ.get("BOTLAB_HIL_TOKEN") or getpass.getpass("Gateway token: ")
     print(f"BotLab HIL agent: dialing out to {options.gateway} as device {options.device}", flush=True)
     while True:
-        released = False
+        released, ended = False, None
         try:
             stream = connect_gateway(options.gateway, "agent", options.device, token)
         except HilError as exc:
@@ -339,7 +465,7 @@ def _connect(options) -> int:
             print(f"BotLab HIL agent: registered as {options.device} ({options.backend})", flush=True)
             dropped = False
             try:
-                serve_stream(state, stream)
+                ended = serve_stream(state, stream)
             except (OSError, EOFError, ValueError):
                 dropped = True
             finally:
@@ -350,9 +476,15 @@ def _connect(options) -> int:
                 print("BotLab HIL agent: lease released by the coordinator" if released
                       else "BotLab HIL agent: gateway link dropped",
                       file=sys.stderr, flush=True)
+            elif ended == PIPE_ENDED:
+                # The gateway is still there; only the service behind the
+                # pipe went — the next coordinator should not wait out a
+                # backoff for it.
+                print("BotLab HIL agent: a pipe closed on this device; dialing again",
+                      file=sys.stderr, flush=True)
         if options.retry_interval <= 0:
             return 0
-        if not released:
+        if not released and ended != PIPE_ENDED:
             time.sleep(options.retry_interval)
 
 
@@ -368,13 +500,12 @@ def _install(options) -> int:
     a 0600 EnvironmentFile, so a reboot brings the agent back without a login
     (with lingering) or at first login (without).
     """
-    import re
-
     from .service import check_env_token, install_service
 
     gateway_endpoint(options.gateway)
-    if not re.fullmatch(r"[a-zA-Z0-9_-]{1,64}", options.device):
+    if not _NAME.fullmatch(options.device):
         raise HilError("Device ID may only contain letters, digits, _ or - (1-64 chars)")
+    _pipes(options.pipe)
     token = check_env_token("BOTLAB_HIL_TOKEN",
                             os.environ.get("BOTLAB_HIL_TOKEN") or getpass.getpass("Gateway token: "))
     root = options.root.expanduser().absolute()
@@ -385,7 +516,8 @@ def _install(options) -> int:
         _agent_unit(root), f"BotLab HIL gateway agent ({options.device})",
         [sys.executable, "-m", "botlab.hil.agent", "connect",
          "--gateway", options.gateway, "--device", options.device,
-         "--root", str(root), "--backend", options.backend],
+         "--root", str(root), "--backend", options.backend,
+         *[part for pipe in options.pipe for part in ("--pipe", pipe)]],
         root / "agent" / "gateway-token.env", {"BOTLAB_HIL_TOKEN": token},
         network_online=True, enable_linger=options.enable_linger)
     _report_install(summary)
@@ -415,6 +547,12 @@ def _uninstall(options) -> int:
     return 0
 
 
+def _add_pipe(parser):
+    parser.add_argument("--pipe", action="append", default=[], metavar="NAME=HOST:PORT",
+                        help="a byte pipe to a service on this device, by name, which the "
+                             "coordinator opens with pipe.open (repeatable)")
+
+
 def main(argv=None):
     argv = list(sys.argv[1:] if argv is None else argv)
     if argv[:1] == ["connect"]:
@@ -430,9 +568,11 @@ def main(argv=None):
         parser.add_argument("--retry-interval", type=float, default=5.0,
                             help="seconds between gateway reconnection attempts; a normal "
                                  "coordinator release redials immediately; 0 exits on loss")
+        _add_pipe(parser)
         options = parser.parse_args(argv[1:])
         try:
             options.gateway = gateway_endpoint(options.gateway)
+            options.pipes = _pipes(options.pipe)
         except HilError as exc:
             print(f"botlab-agent connect: {exc}", file=sys.stderr)
             return 1
@@ -449,6 +589,7 @@ def main(argv=None):
             parser.add_argument("--enable-linger", action="store_true",
                                 help="also enable user lingering so the service starts at "
                                      "boot without a login (may need sudo)")
+            _add_pipe(parser)
         parser.add_argument("--root", type=Path, default=Path("~/botlab"),
                             help="Agent and project storage root (keys the unit name)")
         options = parser.parse_args(argv[1:])
@@ -467,11 +608,18 @@ def main(argv=None):
     parser.add_argument("--backend", default="onnxruntime", help="onnxruntime or module:factory")
     parser.add_argument("--inference-timeout", type=float, default=3.0,
                         help="Backend inference deadline in seconds")
+    _add_pipe(parser)
     options = parser.parse_args(argv)
+    try:
+        pipes = _pipes(options.pipe)
+    except HilError as exc:
+        print(f"botlab-agent serve: {exc}", file=sys.stderr)
+        return 1
     from .worker import WorkerBackend
     root = options.root.expanduser()
     state = AgentState(options.models_dir or root / "cache" / "models",
-                       WorkerBackend(options.backend, inference_timeout=options.inference_timeout), root=root)
+                       WorkerBackend(options.backend, inference_timeout=options.inference_timeout),
+                       root=root, pipes=pipes)
     with AgentServer((options.host, options.port), state) as server:
         print(f"BotLab HIL agent: {options.host}:{server.server_address[1]} ({options.backend})", flush=True)
         try:

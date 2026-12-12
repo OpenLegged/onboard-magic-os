@@ -10,6 +10,7 @@ with parameter overrides that take effect mid-rollout.
 
 from __future__ import annotations
 
+import sys
 from pathlib import Path
 
 import pytest
@@ -45,7 +46,7 @@ from botlab import Model, PolicyController, Robot, concat, project
 
 project("Headless Duck", control_hz=50, physics_hz=200,
         parameters={"gain": {"default": 1.0, "range": [0.0, 2.0]}})
-robot = Robot("robot.xml", config={
+robot = Robot("assets/robot.xml", config={
     "actionDimension": 1,
     "jointQposOffset": 0,
     "jointQvelOffset": 0,
@@ -54,7 +55,7 @@ robot = Robot("robot.xml", config={
     "defaultJointPositions": [0.0],
     "actionScale": 1.0,
 })
-actor = Model("policy.onnx")
+actor = Model("assets/policy.onnx")
 
 def create_controller(sim):
     observation = concat([robot.commands("gain")])
@@ -73,11 +74,15 @@ MAIN = (
 
 
 def _pendulum_project(directory: Path, model_bytes: bytes) -> Path:
+    # The project layout the editor and the packager's loader (load_project)
+    # both require: binary resources under assets/, sources outside it.
     directory.mkdir(parents=True, exist_ok=True)
     (directory / "controller.py").write_text(CONTROLLER, encoding="utf-8")
     (directory / "main.py").write_text(MAIN, encoding="utf-8")
-    (directory / "robot.xml").write_text(PENDULUM_MJCF, encoding="utf-8")
-    (directory / "policy.onnx").write_bytes(model_bytes)
+    assets = directory / "assets"
+    assets.mkdir()
+    (assets / "robot.xml").write_text(PENDULUM_MJCF, encoding="utf-8")
+    (assets / "policy.onnx").write_bytes(model_bytes)
     return directory
 
 
@@ -97,12 +102,8 @@ MAPPED_CONTROLLER = CONTROLLER.replace(
 
 @pytest.fixture()
 def mapped_pendulum_project(tmp_path: Path) -> Path:
-    directory = tmp_path / "mapped"
-    directory.mkdir(parents=True, exist_ok=True)
+    directory = _pendulum_project(tmp_path / "mapped", IDENTITY_ONNX)
     (directory / "controller.py").write_text(MAPPED_CONTROLLER, encoding="utf-8")
-    (directory / "main.py").write_text(MAIN, encoding="utf-8")
-    (directory / "robot.xml").write_text(PENDULUM_MJCF, encoding="utf-8")
-    (directory / "policy.onnx").write_bytes(IDENTITY_ONNX)
     return directory
 
 
@@ -262,7 +263,7 @@ def test_close_evicts_sessions_for_a_reexported_model(tmp_path: Path):
     project = _pendulum_project(tmp_path / "proj", IDENTITY_ONNX)
     with open_headless(project) as run:
         assert float(run.step().action[0]) == 1.0
-    (project / "policy.onnx").write_bytes(NEGATE_ONNX)
+    (project / "assets/policy.onnx").write_bytes(NEGATE_ONNX)
     with open_headless(project) as run:
         assert float(run.step().action[0]) == -1.0
 
@@ -295,6 +296,29 @@ def test_run_load_motion_works_after_close_and_cwd_moves(tmp_path: Path, monkeyp
     monkeypatch.chdir(tmp_path)  # away from the project directory
 
     assert run.load_motion("walk.npz")["frame_count"] == 4
+
+
+def test_close_warns_when_pool_cleanup_fails(tmp_path, monkeypatch):
+    from botlab._runtime._processors import _model
+
+    class _Pool:
+        def clear(self):
+            raise RuntimeError("pool boom")
+
+    monkeypatch.setattr(_model, "shared_session_pool", lambda: _Pool())
+    run = HeadlessRun.__new__(HeadlessRun)
+    run._closed = False
+    run._directory = tmp_path
+    run._original_directory = str(Path.cwd())
+    run._original_path = list(sys.path)
+
+    class _Session:
+        def close(self):
+            pass
+
+    run.session = _Session()
+    with pytest.warns(UserWarning, match="pool cleanup failed"):
+        run.close()
 
 
 def test_option_switch_reset_discards_old_history_and_restarts_clock(pendulum_project):
@@ -339,14 +363,14 @@ def test_compiled_motion_reset_switch_replays_fresh_run(pendulum_project, limite
     source = path.read_text().replace('concat, project', 'concat, project, Motion, clock, history')
     source = source.replace('{"default": 1.0, "range": [0.0, 2.0]}',
                             '{"default": 0, "options": [{"label": "A", "value": 0}, {"label": "B", "value": 2}]}')
-    source = source.replace('def create_controller(sim):', 'motions = {0: Motion("a.npz"), 2: Motion("b.npz")}\n\ndef create_controller(sim):')
+    source = source.replace('def create_controller(sim):', 'motions = {0: Motion("assets/a.npz"), 2: Motion("assets/b.npz")}\n\ndef create_controller(sim):')
     source = source.replace('concat([robot.commands("gain")])', 'history(clock(unit="steps") + robot.commands("gain"), 2)[[0]]')
     source = source.replace('PolicyController(robot, control=control)', 'PolicyController(robot, control=control, reset_on_change={"parameter": "gain", "motions": motions})')
     if limited:
         source = source.replace('reset_on_change={', 'end_after_steps={"parameter": "gain", "steps": {0: 7, 2: 12}}, reset_on_change={')
     path.write_text(source)
-    write_motion_npz(pendulum_project / 'a.npz', dofs=1)
-    write_motion_npz(pendulum_project / 'b.npz', dofs=1)
+    write_motion_npz(pendulum_project / 'assets/a.npz', dofs=1)
+    write_motion_npz(pendulum_project / 'assets/b.npz', dofs=1)
     assert not load_project(pendulum_project).plan_has_modifier
     with open_headless(pendulum_project) as run:
         run.set_parameter('gain', 2)

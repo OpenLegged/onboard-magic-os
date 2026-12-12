@@ -140,6 +140,13 @@ reachable across machines:
   registers, serves the same dispatch loop as TCP mode, and redials after
   lease termination or link loss (`--retry-interval`, default 5 s). The token
   arrives via `BOTLAB_HIL_TOKEN` or a hidden prompt — never argv.
+- **Byte pipes** (`--pipe NAME=HOST:PORT`, loopback only; `hil.md`): the
+  agent also hands the device channel to a service on the board that speaks
+  a protocol of its own. The coordinator sends
+  `{"op": "pipe.open", "name": NAME}`; from the reply on, the connection
+  carries that service's bytes in both directions, unframed, until either
+  end closes. Neither the agent nor the gateway reads them, so the service's
+  protocol — receipts included — is entirely its business.
 - **Coordinator** (`transport: "gateway"` targets): endpoints accept only
   loopback `ws://` with an explicit port (`gateway_endpoint` in
   `botlab.hil.protocol`). For a board, connect to the local end of the SSH
@@ -173,6 +180,9 @@ tenant routing, and any receipt/retry semantics on the inference path.
   semantics (dedup, eviction, control generation, unsafe discovery).
 - `tests/test_hil_gateway.py` — H1 functional tier: relay transparency,
   exclusive pairing, takeover, stale-session rejection and loopback endpoint rules.
+- `tests/test_hil_pipe.py` — byte pipes: bytes carried unframed both ways, a
+  refused open keeps the connection, a pipe's end closes the coordinator and
+  the agent redials at once, pipe configuration.
 - microduck-project `tests/test_control_api.py`, `tests/test_control_service.py`
   — middleware conformance, including extension-surface and frozen-envelope
   rejection tests.
