@@ -11,6 +11,7 @@ and a receipt for each command it sent.
 from __future__ import annotations
 
 import dataclasses
+import math
 from collections.abc import Callable, Mapping
 
 from . import transport
@@ -19,9 +20,13 @@ from .bus import COMMAND, INFO, RECEIPT, RESET, STATE, Bus
 from .contract import (
     CONTROL,
     FAULT,
+    IDLE,
+    PROTOCOL,
+    STOP,
     Actuation,
     AdapterInfo,
     CommandFrame,
+    InputStatus,
     PeriodReport,
     Receipt,
     RobotState,
@@ -32,25 +37,28 @@ _STEP = 0.01
 
 
 class RemoteAdapter:
-    #: The project's physics is only a mirror of the state this adapter reports.
+    #: The host consumes the received state without advancing its local physics.
     remote = True
 
     def __init__(self, bus: Bus, *, timeout_s: float = 1.0):
         self._bus = bus
         self._timeout = float(timeout_s)
-        if not self._timeout > 0:
+        if not math.isfinite(self._timeout) or not self._timeout > 0:
             raise AdapterError(f"timeout_s must be positive, not {timeout_s!r}")
         self._info: AdapterInfo | None = None
         self._joint_of: dict[int, str] = {}
         self._state: RobotState | None = None
         self._receipt: Receipt | None = None
-        self._in_flight: int | None = None  # the sequence of the command waiting for its receipt
+        self._in_flight: CommandFrame | None = None
+        self._interrupted = False
         self._stray: Receipt | None = None  # the last receipt meanwhile that answered another command
         self._session: str | None = None
+        self._reset_to: int | None = None
+        self._error: str | None = None
+        self._received_at = bus.now
         self._arrivals = 0  # states received, readable or not
         self._seen = 0  # the ones the host already has
         self._last: RobotState  # the last state the host went by: what the next one must be after
-        self._garbled = False  # one of them could not be read since the last tick
         bus.subscribe(INFO, self._on_info, keep=True)
         bus.subscribe(STATE, self._on_state)
         bus.subscribe(RECEIPT, self._on_receipt)
@@ -59,6 +67,12 @@ class RemoteAdapter:
             "description and first state from the adapter",
         )
         self._last = self._state
+        if self._info.target_id != self._state.target_id:
+            raise AdapterError("the description and first state name different targets")
+
+    @property
+    def info(self) -> AdapterInfo:
+        return self._info
 
     # -- what the adapter is ------------------------------------------------
 
@@ -105,27 +119,49 @@ class RemoteAdapter:
         """The latest state as it arrived. Nothing is read again."""
         if self._state is None:
             raise AdapterError("no state from the adapter yet")
+        error = self._error
+        if not error and self._bus.now - self._received_at > self._timeout:
+            error = "the state expired"
+        if error:
+            return dataclasses.replace(
+                self._state, status=FAULT, reason=error,
+                inputs=(*self._state.inputs, InputStatus(transport.UNREADABLE, False)),
+            )
         return self._state
+
+    def request_interrupt(self) -> None:
+        """Defer SIGINT until outside a bus callback or transport critical section."""
+        self._interrupted = True
+
+    def _checkpoint(self) -> None:
+        if self._interrupted and not (self._in_flight and self._in_flight.kind == STOP):
+            self._interrupted = False
+            raise KeyboardInterrupt
 
     def command(self, frame: CommandFrame) -> Receipt:
         """Send one frame and wait for its receipt. An adapter that does not
         answer in time is reported as one that refused: the host stops
-        either way. A receipt is the answer only when it names this frame's
-        sequence: one that names another command — a frame the transport
-        delivered twice, refused the second time — is set aside, and the wait
-        goes on."""
+        either way. Only a receipt for this target, generation, session,
+        operation and sequence can acknowledge the frame."""
         if not isinstance(frame, CommandFrame):
             return Receipt(False, None, "frame: not a CommandFrame", self.time)
         self._seen = self._arrivals
         self._last = self._state
         self._receipt = None
         self._stray = None
-        self._in_flight = frame.sequence
-        self._bus.publish(COMMAND, transport.encode_frame(frame))
-        answered = self._await(
-            lambda: self._receipt is not None, f"a receipt for command {frame.sequence}", required=False
-        )
-        self._in_flight = None
+        if frame.kind == CONTROL and (
+            self._error or self._bus.now - self._received_at > self._timeout
+        ):
+            return Receipt(False, frame.sequence, self._error or "the state expired", self.time)
+        self._in_flight = frame
+        try:
+            self._checkpoint()
+            self._bus.publish(COMMAND, transport.encode_frame(frame))
+            answered = self._await(
+                lambda: self._receipt is not None, f"a receipt for command {frame.sequence}", required=False
+            )
+        finally:
+            self._in_flight = None
         if not answered:
             said = "" if self._stray is None else f"; the last one answered command {self._stray.sequence}"
             self._receipt = Receipt(
@@ -148,17 +184,17 @@ class RemoteAdapter:
         waits for a better one."""
         last = self._last
         if not self._await(
-            lambda: self._arrivals > self._seen
-            and (self._garbled or not _same_moment(last, self._state)),
+            lambda: self._error is not None or (
+                self._arrivals > self._seen and not _same_moment(last, self._state)
+            ),
             "the next state from the adapter",
             required=False,
         ):
             return None
         self._seen = self._arrivals
         self._last = state = self._state
-        if self._garbled:
-            self._garbled = False
-            return PeriodReport(state.sequence, state.stamp, FAULT, "a state it sent is not readable")
+        if self._error:
+            return PeriodReport(state.sequence, state.stamp, FAULT, self._error)
         return PeriodReport(state.sequence, state.stamp, state.status, state.reason)
 
     def release(self) -> None:
@@ -171,15 +207,21 @@ class RemoteAdapter:
         """Start a new generation on the adapter and follow it there. The
         physics is the adapter's to restore."""
         before = self.generation
-        self._bus.publish(RESET, transport.encode_reset(before))
-        self._await(
-            lambda: self._state.generation > before,
-            f"generation {before + 1} from the adapter after the reset",
-        )
+        self._reset_to = before + 1
+        self._error = None
+        try:
+            self._bus.publish(RESET, transport.encode_reset(before))
+            self._await(
+                lambda: self._error is not None or self._state.generation == before + 1,
+                f"generation {before + 1} from the adapter after the reset",
+            )
+            if self._error:
+                raise AdapterError(self._error)
+        finally:
+            self._reset_to = None
         self._session = None
         self._seen = self._arrivals
         self._last = self._state
-        self._garbled = False
         return self._state.generation
 
     # -- internals ----------------------------------------------------------
@@ -189,6 +231,7 @@ class RemoteAdapter:
         raises; an optional one returns ``False``."""
         limit = self._bus.now + self._timeout
         while not done():
+            self._checkpoint()
             if self._bus.now >= limit:
                 if required:
                     raise AdapterError(f"no {what} within {self._timeout:g} s")
@@ -197,33 +240,73 @@ class RemoteAdapter:
         return True
 
     def _on_info(self, text: str) -> None:
-        info = transport.decode_info(text)
+        try:
+            info = transport.decode_info(text)
+            if info.protocol != PROTOCOL:
+                raise AdapterError("adapter protocol v2 required for session-bound receipts")
+        except AdapterError as error:
+            if self._info is None:
+                raise
+            self._error = str(error)
+            return
+        if self._info is not None and self._info != info:
+            self._error = "the adapter description changed during this session"
+            return
         self._info = info
         self._joint_of = {entry.actuator: name for name, entry in info.actuation.items()}
 
     def _on_state(self, text: str) -> None:
         state = transport.decode_state(text)
+        if self._error:
+            return
         if _unreadable(state):
-            self._garbled = True
-            if self._state is not None:
-                # what could not be read does not replace what was known: a
-                # stop frame sent next must still name the adapter's generation
-                state = dataclasses.replace(
-                    state, generation=self._state.generation, stamp=self._state.stamp
-                )
+            self._error = "a state it sent is not readable"
+        elif self._info is not None and state.target_id != self.target_id:
+            self._error = "the state names a different target"
+        elif self._reset_to is not None:
+            if state.generation < self._reset_to:
+                return  # queued before the reset took effect
+            if (state.generation != self._reset_to or state.session is not None
+                    or state.status != IDLE or state.sequence != 0):
+                self._error = "the adapter did not enter the requested idle generation"
+        elif self._state is not None:
+            before = self._state
+            # In lockstep, the new state may precede its receipt.
+            session = self._in_flight.session if self._in_flight else self._session
+            if state.generation != before.generation:
+                self._error = "unexpected generation change without a reset"
+            elif session is None and before.session is None and state.session is not None:
+                self._error = "unexpected session before the first command"
+            elif session and state.session != session and not (
+                state.session is None and state.status == IDLE and self._session is None
+            ):
+                self._error = "state belongs to another session"
+            elif _same_moment(before, state):
+                # Heartbeats may repeat a sample. Never replace its measurements
+                # or refresh its age with another copy of that period.
+                if any(not item.valid for item in state.inputs):
+                    self._error = "invalid input on a repeated state"
+                elif state.status == FAULT:
+                    self._error = state.reason or "adapter reported a fault"
+                return
+            elif state.sequence <= before.sequence or state.stamp <= before.stamp:
+                self._error = "state sequence or timestamp did not advance"
+        if self._error:
+            if self._state is None:
+                raise AdapterError(self._error)
+            return
+        if self._state is None or not _same_moment(self._state, state):
+            self._received_at = self._bus.now
         self._state = state
         self._arrivals += 1
 
     def _on_receipt(self, text: str) -> None:
+        if self._in_flight is None or self._receipt is not None:
+            return
         receipt = transport.decode_receipt(text)
-        receipt = receipt or Receipt(
-            False, None, "the receipt from the adapter is not understood", self.time
-        )
-        if (
-            self._in_flight is not None
-            and receipt.sequence is not None
-            and receipt.sequence != self._in_flight
-        ):
+        if receipt is None:
+            return
+        if not receipt.answers(self._in_flight) or receipt.stamp < self._last.stamp:
             self._stray = receipt
             return
         self._receipt = receipt

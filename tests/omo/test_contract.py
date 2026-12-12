@@ -121,7 +121,7 @@ def test_a_joint_without_a_declared_limit_takes_any_finite_value():
     (frame(generation=-1), "frame.generation: must be a non-negative integer"),
     (frame(expires_at=float("nan")), "frame.expires_at: must be a number of seconds"),
     (frame(expires_at="soon"), "frame.expires_at: must be a number of seconds"),
-    (frame(expires_at=float("inf")), None),
+    (frame(expires_at=float("inf")), "frame.expires_at: must be a number of seconds"),
     (CommandFrame("sim", 1, "s1", "omo", "run", 1, 1.0, "brake"),
      "frame.kind: 'brake' is not one of control, stop"),
     (CommandFrame("sim", 1, "s1", "omo", "run", 1, 1.0, STOP, POSITION_PD, ()),

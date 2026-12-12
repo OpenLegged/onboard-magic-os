@@ -2,12 +2,14 @@
 
 The HIL v1 deployment manifest declares the project's resources — models and
 data assets alike — as content-addressed blobs. Blob bytes live exactly once in
-a shared objects/ store; releases are manifest-only directories. Simulation and
-the Python controller continue to execute on the host.
+a shared objects/ store; releases are manifest-only directories. Model-service
+releases run inference on the target. Controller releases carry an OMO project
+archive, which the inference Agent must never load as a model.
 """
 from __future__ import annotations
 
 import base64
+import errno
 import hashlib
 import json
 import math
@@ -16,8 +18,11 @@ import re
 import shutil
 import sys
 import tempfile
+import threading
 import time
 import uuid
+from contextlib import ExitStack, contextmanager
+from functools import wraps
 from pathlib import Path
 
 from ._onnx import require_embedded_tensors
@@ -31,6 +36,9 @@ STAGING_ID = re.compile(r"^[0-9a-f]{32}$")
 MAX_MODELS_PER_DEPLOYMENT = 32
 MAX_RESOURCES_PER_DEPLOYMENT = 1024
 MAX_CONFIG_BYTES = 16384
+MAX_CONTROLLER_BYTES = 512 * 1024 * 1024
+MAX_CONTROLLER_FILES = 4096
+UPLOAD_OPS = ("projects.stage", "blob.put", "projects.commit", "projects.cancel")
 MANIFEST_KEYS = {
     "schema", "project", "execution_kind", "backend", "resources", "build_id",
     "project_digest", "control_hz", "physics_hz",
@@ -262,12 +270,19 @@ def validate_manifest(value):
         raise HilError("Invalid deployment manifest")
     if value["schema"] != 1 or type(value["schema"]) is not int:
         raise HilError("Unsupported deployment schema")
-    if value["execution_kind"] != "model-service" or value["backend"] != "onnxruntime":
-        raise HilError("This deployment format supports model-service / onnxruntime only")
+    controller = value["execution_kind"] == "controller"
+    if controller:
+        if legacy or value["backend"] != "omo":
+            raise HilError("Controller deployments require the omo backend and an archive resource")
+    elif value["execution_kind"] != "model-service" or value["backend"] != "onnxruntime":
+        raise HilError("Expected model-service / onnxruntime or controller / omo")
     _digest(value["project_digest"])
     for field in ("control_hz", "physics_hz"):
         number = value[field]
-        if type(number) not in (int, float) or not math.isfinite(number) or number <= 0:
+        if controller and type(number) is not int:
+            raise HilError("Controller frequencies must be positive integers")
+        if type(number) not in (int, float) or number <= 0 or (
+                type(number) is float and not math.isfinite(number)):
             raise HilError("Deployment frequencies must be finite positive numbers")
     project = value["project"]
     if not isinstance(project, dict) or set(project) != {"id", "name"}:
@@ -276,6 +291,8 @@ def validate_manifest(value):
     if not isinstance(project["name"], str) or not 0 < len(project["name"]) <= 256:
         raise HilError("Project name must contain 1–256 characters")
     entries = value["models"] if legacy else value["resources"]
+    if controller and (not isinstance(entries, list) or len(entries) != 1):
+        raise HilError("Controller deployments require exactly one project archive")
     if not isinstance(entries, list) or not 1 <= len(entries) <= (
             MAX_MODELS_PER_DEPLOYMENT if legacy else MAX_RESOURCES_PER_DEPLOYMENT):
         raise HilError("A deployment requires 1–"
@@ -291,6 +308,14 @@ def validate_manifest(value):
         if not legacy and (not isinstance(entry["kind"], str)
                            or not RESOURCE_KIND.fullmatch(entry["kind"])):
             raise HilError("Deployment resource kind must be a lowercase identifier")
+        if controller:
+            config = entry["config"]
+            if entry["kind"] != "archive" or entry["id"] != "project":
+                raise HilError("Controller resource must be the project archive")
+            if (not isinstance(config, dict) or set(config) != {"files"}
+                    or type(config["files"]) is not int
+                    or not 1 <= config["files"] <= MAX_CONTROLLER_FILES):
+                raise HilError(f"Controller archive must declare 1–{MAX_CONTROLLER_FILES} files")
         if not isinstance(entry["config"], dict) or len(_canonical(entry["config"])) > MAX_CONFIG_BYTES:
             raise HilError("Invalid or oversized resource interface configuration")
         identity = entry["id"]
@@ -311,6 +336,8 @@ def validate_manifest(value):
         bounded = type(size) is int and 0 < size and (size <= MAX_MODEL_BYTES or not legacy)
         if not bounded:
             raise HilError("Invalid deployment resource size")
+        if controller and size > MAX_CONTROLLER_BYTES:
+            raise HilError("Controller archive exceeds the 512 MiB limit")
         if entry["path"] in paths and paths[entry["path"]] != size:
             raise HilError("Conflicting deployment resource sizes")
         paths[entry["path"]] = size
@@ -346,24 +373,138 @@ def validate_artifact(artifact):
     return manifest, decoded
 
 
+def dispatch_upload(store: ProjectStore, owner, request: dict) -> dict:
+    """Dispatch a staged HIL upload. The caller authorizes the manifest backend."""
+    if not isinstance(request, dict):
+        raise HilError("Invalid deployment request")
+    op = request.get("op")
+    if op == "projects.stage":
+        return store.stage(request.get("manifest"), owner)
+    staging = request.get("staging")
+    if op == "blob.put":
+        encoded = request.get("data")
+        if not isinstance(encoded, str) or len(encoded) > ((MAX_CHUNK_BYTES + 2) // 3) * 4:
+            raise HilError("Blob chunk must be base64 within the chunk limit")
+        try:
+            content = base64.b64decode(encoded, validate=True)
+        except ValueError as exc:
+            raise HilError("Invalid blob chunk base64") from exc
+        if not 0 < len(content) <= MAX_CHUNK_BYTES:
+            raise HilError("Blob chunk must be nonempty and within the chunk limit")
+        return store.put_blob(staging, request.get("sha256"), content, owner)
+    if op == "projects.commit":
+        return store.commit(staging, owner)
+    if op == "projects.cancel":
+        return store.cancel(staging, owner)
+    raise HilError("Unknown deployment upload operation")
+
+
+@contextmanager
+def _exclusive(path: Path, *, wait: bool):
+    """A kernel-held lease, released even if the owner process crashes."""
+    with _regular(path).open("a+b") as stream:
+        if os.name == "nt":
+            import msvcrt
+
+            # Lock one byte from offset zero. Windows permits locking past EOF.
+            stream.seek(0)
+            while True:
+                try:
+                    msvcrt.locking(stream.fileno(), msvcrt.LK_NBLCK, 1)
+                    break
+                except OSError as exc:
+                    if exc.errno not in (errno.EACCES, errno.EAGAIN, errno.EDEADLK):
+                        raise
+                    if not wait:
+                        yield False
+                        return
+                    time.sleep(0.02)
+        else:
+            import fcntl
+
+            try:
+                fcntl.flock(stream, fcntl.LOCK_EX | (0 if wait else fcntl.LOCK_NB))
+            except BlockingIOError:
+                yield False
+                return
+        # Closing the file releases either type of lock.
+        yield True
+
+
+_transactions = threading.local()
+
+
+def _transactional(method):
+    @wraps(method)
+    def synchronized(self, *args, **kwargs):
+        with self.transaction():
+            return method(self, *args, **kwargs)
+
+    return synchronized
+
+
 class ProjectStore:
-    """Files owned by this agent: shared content-addressed blobs, immutable
+    """Shared by the Agent and OMO: content-addressed blobs, immutable
     manifest-only releases, and explicit selection. Blob bytes are stored once
     under objects/<sha256>.bin no matter how many releases reference them."""
 
     def __init__(self, root: Path):
-        self.root = _regular(Path(root).expanduser().absolute())
+        self.root = _regular(Path(root).expanduser().absolute()).resolve()
         self.projects = _regular(self.root / "projects")
         self.objects = _regular(self.root / "objects")
         self.staging = _regular(self.root / "staging")
-        for folder in (self.projects, self.objects, self.staging):
+        self._leases = _regular(self.root / ".staging-locks")
+        for folder in (self.projects, self.objects, self.staging, self._leases):
             folder.mkdir(parents=True, exist_ok=True)
-        # A booting agent cannot have uploads in flight; abandoned staging from
-        # a crashed process is garbage by definition.
-        for leftover in self.staging.iterdir():
-            shutil.rmtree(leftover, ignore_errors=True)
         self.stagings = {}
-        self._migrate_legacy_releases()
+        with self.transaction():
+            self._migrate_legacy_releases()
+            if self._reap_stagings():
+                self._collect_objects()
+
+    @contextmanager
+    def transaction(self):
+        """Serialize access across processes. Nested calls on this thread share a lock.
+
+        Hold this context while copying a release's blobs. Paths alone do not
+        pin objects after the context exits. Never hold it across a network wait.
+        """
+        held = vars(_transactions).setdefault("held", set())
+        key = (os.getpid(), self.root)
+        if key in held:
+            yield self
+            return
+        with _exclusive(self.root / ".projects.lock", wait=True):
+            held.add(key)
+            try:
+                yield self
+            finally:
+                held.remove(key)
+
+    def _reap_stagings(self):
+        # A live uploader keeps a per-staging lease between chunks while the
+        # store lock is free. Never remove another process's pending uploads.
+        reaped = False
+        for folder in self.staging.iterdir():
+            if not folder.is_dir() or folder.is_symlink():
+                continue
+            if re.fullmatch(r"deploy-[a-z0-9_]{8}", folder.name):
+                # Single-frame deploy holds the transaction until publication.
+                shutil.rmtree(folder)
+                reaped = True
+            elif STAGING_ID.fullmatch(folder.name):
+                with _exclusive(self._leases / folder.name, wait=False) as acquired:
+                    if acquired:
+                        shutil.rmtree(folder)
+                        reaped = True
+        for lease in self._leases.iterdir():
+            if STAGING_ID.fullmatch(lease.name) and not (self.staging / lease.name).exists():
+                lease.unlink()
+        return reaped
+
+    def _end_staging(self, staging_id):
+        self.stagings.pop(staging_id)["lease"].close()
+        (self._leases / staging_id).unlink(missing_ok=True)
 
     def _migrate_legacy_releases(self):
         """Move pre-objects release-local model files into the shared store.
@@ -406,12 +547,14 @@ class ProjectStore:
             return shared
         return _regular(release / entry["path"])
 
+    @_transactional
     def current(self, project_id):
         path = _regular(self.project_path(project_id) / "current")
         if not path.exists():
             raise HilError("Project has no deployed release")
         return _digest(json.loads(path.read_text()))
 
+    @_transactional
     def manifest(self, project_id, build_id=None, *, verify_files=False):
         build_id = build_id or self.current(project_id)
         release = self.release_path(project_id, build_id)
@@ -426,13 +569,16 @@ class ProjectStore:
                 item = self.blob_path(entry, release)
                 if not item.is_file() or item.stat().st_size != entry["size"]:
                     raise HilError("Deployed resource is missing or has changed; redeploy the project")
-                content = item.read_bytes()
-                if hashlib.sha256(content).hexdigest() != entry["sha256"]:
-                    raise HilError("Deployed resource SHA-256 verification failed")
                 if entry["kind"] in MODEL_KINDS:
+                    content = item.read_bytes()
+                    if hashlib.sha256(content).hexdigest() != entry["sha256"]:
+                        raise HilError("Deployed resource SHA-256 verification failed")
                     require_embedded_tensors(content)
+                elif _hash_file(item) != entry["sha256"]:
+                    raise HilError("Deployed resource SHA-256 verification failed")
         return manifest
 
+    @_transactional
     def select(self, project_id, build_id):
         self.manifest(project_id, build_id, verify_files=True)
         _atomic_json(self.project_path(project_id) / "current", build_id)
@@ -474,6 +620,7 @@ class ProjectStore:
         _atomic_json(self.project_path(project_id) / "project.json", manifest["project"])
         _atomic_json(self.project_path(project_id) / "current", build_id)
 
+    @_transactional
     def stage(self, manifest, owner):
         """Open a staged deployment: validate the manifest, list missing blobs."""
         manifest = validate_manifest(manifest)
@@ -493,10 +640,14 @@ class ProjectStore:
         staging_id = uuid.uuid4().hex
         staging = _regular(self.staging / staging_id)
         staging.mkdir()
-        _atomic_json(staging / "manifest.json", manifest)
-        self.stagings[staging_id] = {"owner": owner, "manifest": manifest, "received": {}}
+        with ExitStack() as lease:
+            lease.enter_context(_exclusive(self._leases / staging_id, wait=True))
+            _atomic_json(staging / "manifest.json", manifest)
+            self.stagings[staging_id] = {"owner": owner, "manifest": manifest,
+                                         "received": {}, "lease": lease.pop_all()}
         return {"staging": staging_id, "missing": missing}
 
+    @_transactional
     def put_blob(self, staging_id, sha256, content: bytes, owner):
         """Append one chunk to a staged blob; completes it into objects/ on the
         final chunk. Blobs are verified before they ever enter the store."""
@@ -524,7 +675,7 @@ class ProjectStore:
         received[digest] = done
         if done < entry["size"]:
             return {"received": done, "complete": False}
-        if hashlib.sha256(part.read_bytes()).hexdigest() != digest:
+        if _hash_file(part) != digest:
             # A corrupt final chunk must not wedge the staging: drop the part
             # and its progress so the client can upload the blob from scratch.
             part.unlink()
@@ -533,11 +684,11 @@ class ProjectStore:
         os.replace(part, shared)
         return {"received": done, "complete": True}
 
+    @_transactional
     def commit(self, staging_id, owner):
         """Turn a complete staging into an immutable release and select it."""
-        self._staging_record(staging_id, owner)
+        manifest = self.staged_manifest(staging_id, owner)
         staging = _regular(self.staging / staging_id)
-        manifest = validate_manifest(json.loads((staging / "manifest.json").read_text()))
         for entry in resources_of(manifest):
             shared = self.object_path(entry["sha256"])
             if not shared.is_file() or shared.stat().st_size != entry["size"]:
@@ -553,22 +704,34 @@ class ProjectStore:
             shutil.rmtree(staging)
         else:
             self._finish_release(staging, manifest)
-        self.stagings.pop(staging_id, None)
+        self._end_staging(staging_id)
         return {"project": self.summary(manifest["project"]["id"]), "already_deployed": already}
 
+    @_transactional
     def cancel(self, staging_id, owner):
         self._staging_record(staging_id, owner)
         shutil.rmtree(_regular(self.staging / staging_id))
-        self.stagings.pop(staging_id, None)
+        self._end_staging(staging_id)
         self._collect_objects()
         return {"cancelled": True}
 
+    @_transactional
     def cancel_stagings(self, owner):
         for staging_id, record in list(self.stagings.items()):
             if record["owner"] is owner:
                 shutil.rmtree(_regular(self.staging / staging_id), ignore_errors=True)
-                self.stagings.pop(staging_id, None)
+                self._end_staging(staging_id)
                 self._collect_objects()
+
+    @_transactional
+    def staged_manifest(self, staging_id, owner):
+        """Return a fresh, validated manifest for this connection's pending upload."""
+        record = self._staging_record(staging_id, owner)
+        path = _regular(self.staging / staging_id / "manifest.json")
+        manifest = validate_manifest(json.loads(path.read_text(encoding="utf-8")))
+        if manifest["build_id"] != record["manifest"]["build_id"]:
+            raise HilError("Deployment staging manifest changed during upload")
+        return manifest
 
     def _staging_record(self, staging_id, owner):
         if not isinstance(staging_id, str) or not STAGING_ID.fullmatch(staging_id):
@@ -580,6 +743,7 @@ class ProjectStore:
             raise HilError("Deployment staging is owned by another connection")
         return record
 
+    @_transactional
     def read_blob(self, sha256, offset=0, length=None):
         """Serve blob bytes for a release-referenced sha to a connected host."""
         digest = _digest(sha256)
@@ -601,6 +765,7 @@ class ProjectStore:
             stream.seek(offset)
             return {"total": total, "data": stream.read(length)}
 
+    @_transactional
     def deploy(self, artifact):
         """Single-frame deployment: validate, store blobs, publish the release."""
         manifest, files = validate_artifact(artifact)
@@ -620,6 +785,7 @@ class ProjectStore:
                 shutil.rmtree(staging)
         return {"project": self.summary(manifest["project"]["id"]), "already_deployed": already}
 
+    @_transactional
     def summary(self, project_id):
         folder = self.project_path(project_id)
         releases = []
@@ -628,31 +794,52 @@ class ProjectStore:
                 continue
             manifest = self.manifest(project_id, release.name)
             deployed = _regular(release / ".deployment.json")
-            releases.append({"build_id": release.name, "resources": resources_of(manifest),
-                             "created_at": json.loads(deployed.read_text())["created_at"]})
+            item = {"build_id": release.name, "resources": resources_of(manifest),
+                    "created_at": json.loads(deployed.read_text())["created_at"]}
+            if manifest["execution_kind"] == "controller":
+                item.update(execution_kind="controller", project_digest=manifest["project_digest"],
+                            name=manifest["project"]["name"])
+            releases.append(item)
         releases.sort(key=lambda item: item["created_at"], reverse=True)
         current = self.current(project_id)
         manifest = self.manifest(project_id, current)
         return {"id": project_id, "name": manifest["project"]["name"],
                 "current_build_id": current, "releases": releases, "state": "deployed"}
 
+    @_transactional
     def list(self):
         return [self.summary(folder.name) for folder in sorted(self.projects.iterdir())
-                if PROJECT_ID.fullmatch(folder.name) and folder.is_dir()]
+                if PROJECT_ID.fullmatch(folder.name) and (folder / "releases").is_dir()
+                and any(SHA256.fullmatch(path.name) for path in (folder / "releases").iterdir())]
 
+    def _remove_releases(self, folder: Path):
+        # Older OMO prototypes store <sha>.json, <sha>/ and selected next to
+        # releases/. They are outside this store's ownership, as are user logs.
+        releases = _regular(folder / "releases")
+        for child in releases.iterdir():
+            if SHA256.fullmatch(child.name):
+                shutil.rmtree(_regular(child))
+        if not any(releases.iterdir()):
+            releases.rmdir()
+        for name in ("current", "project.json"):
+            _regular(folder / name).unlink(missing_ok=True)
+        if not any(folder.iterdir()):
+            folder.rmdir()
+
+    @_transactional
     def remove(self, project_id, build_id=None):
         folder = self.project_path(project_id)
-        if not folder.is_dir():
+        if not _regular(folder / "releases").is_dir():
             raise HilError("Project is not deployed")
         if build_id is None:
-            shutil.rmtree(folder)
+            self._remove_releases(folder)
         else:
             self.manifest(project_id, build_id)
             current = self.current(project_id)
             releases = [item for item in self.summary(project_id)["releases"]
                         if item["build_id"] != build_id]
             if not releases:
-                shutil.rmtree(folder)
+                self._remove_releases(folder)
             else:
                 if current == build_id:
                     _atomic_json(folder / "current", releases[0]["build_id"])
@@ -677,12 +864,17 @@ class ProjectStore:
     def _collect_objects(self):
         """Delete shared blobs neither a release nor an active staging references."""
         referenced = self._referenced_shas()
-        for record in self.stagings.values():
-            referenced.update(item["sha256"] for item in resources_of(record["manifest"]))
+        for staging in self.staging.iterdir():
+            if STAGING_ID.fullmatch(staging.name):
+                manifest = _read_manifest(staging)
+                if manifest is not None:
+                    referenced.update(item["sha256"] for item in resources_of(manifest))
         for blob in _safe_iterdir(self.objects):
-            if blob.is_file() and blob.suffix == ".bin" and blob.stem not in referenced:
+            if (blob.is_file() and blob.suffix == ".bin" and SHA256.fullmatch(blob.stem)
+                    and blob.stem not in referenced):
                 blob.unlink()
 
+    @_transactional
     def log(self, project_id, session, event, **fields):
         path = _regular(self.project_path(project_id) / "runs" / f"{_identity(session)}.jsonl")
         path.parent.mkdir(exist_ok=True)

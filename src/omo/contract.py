@@ -21,6 +21,7 @@ STOP = "stop"
 EFFORT = "effort"
 POSITION_PD = "position_pd"
 MODES = (EFFORT, POSITION_PD)
+PROTOCOL = 2
 
 # What the adapter is doing with the session's command. Every state carries
 # it, so a host on the other side of a transport learns when the adapter
@@ -70,6 +71,11 @@ class AdapterInfo:
     target_id: str
     joints: tuple[str, ...]
     actuation: Mapping[str, Actuation]
+    protocol: int = 1  # v1 is readable for old recordings, never for active control
+    control_period: float | None = None
+    timestep: float | None = None
+    modes: tuple[str, ...] = ()
+    limits: Mapping[str, JointLimits] | None = None
 
 
 @dataclass(frozen=True)
@@ -119,6 +125,11 @@ class RobotState:
     inputs: tuple[InputStatus, ...]
     imu: ImuSample | None = None
     reason: str | None = None
+    # An optional complete generalized state, including free and passive joints.
+    # Hardware sources may instead report measured joints and IMU only.
+    qpos: tuple[float, ...] | None = None
+    qvel: tuple[float, ...] | None = None
+    session: str | None = None
 
 
 @dataclass(frozen=True)
@@ -192,6 +203,16 @@ class Receipt:
     sequence: int | None
     reason: str | None
     stamp: float
+    target_id: str | None = None
+    generation: int | None = None
+    session: str | None = None
+    kind: str | None = None
+
+    def answers(self, frame: CommandFrame) -> bool:
+        """STOP can share the last control sequence. It cannot share its receipt."""
+        return (self.target_id, self.generation, self.session, self.kind, self.sequence) == (
+            frame.target_id, frame.generation, frame.session, frame.kind, frame.sequence,
+        )
 
 
 @dataclass(frozen=True)
@@ -334,7 +355,7 @@ def _malformed(frame: CommandFrame) -> str | None:
         if not _count(getattr(frame, name)):
             return f"frame.{name}: must be a non-negative integer"
     if not (_number(frame.expires_at) or (
-        isinstance(frame.expires_at, float) and frame.expires_at == math.inf
+        frame.kind == STOP and isinstance(frame.expires_at, float) and frame.expires_at == math.inf
     )):
         return "frame.expires_at: must be a number of seconds"
     if frame.kind not in (CONTROL, STOP):

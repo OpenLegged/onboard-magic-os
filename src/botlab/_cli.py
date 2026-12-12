@@ -262,7 +262,7 @@ def _cmd_docs(args: argparse.Namespace) -> int:
     if docs_dir is None:
         raise BotLabError(
             "this install does not bundle the docs (botlab/docs/ is missing); "
-            "read them at https://github.com/OpenLegged/botlab-python/tree/main/docs"
+            "read them at https://github.com/OpenLegged/onboard-magic-os/tree/main/docs"
         )
     print(docs_dir)
     for path in sorted(docs_dir.glob("*.md")):

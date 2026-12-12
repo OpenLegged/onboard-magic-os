@@ -2,9 +2,8 @@
 #
 # Copy this directory, name it after the adapter, and fill in what has been
 # verified. A value that is not verified yet stays null: the field is then
-# "pending", `python -m omo adapter check <dir>` lists it, and the runtime
-# refuses to start output until the list is empty. Nothing is defaulted, and
-# a field may not be removed to skip the check.
+# "pending" and `omo adapter check <dir>` lists it. A complete profile never
+# authorizes output. See ../example for an offline, fictional arm profile.
 #
 # Commit vendor command names only where that is cleared for the model (it is
 # for the Q1 stop/start commands). Never commit vendor message definitions,
@@ -36,10 +35,10 @@ joints:
   transmission_plugin: null # what converts between the two; "identity" when they are the same
 
 limits:
-  position: null # per joint or group: [min, max]
+  position: null # canonical joint name -> [min, max] for offline proposals
   velocity: null
   effort: null
-  gains: null # allowed kp/kd ranges
+  gains: null # kp and kd, each mapping canonical joint name -> [min, max]
   slew: null # maximum change of the command per second
 
 behaviors:
@@ -49,13 +48,16 @@ behaviors:
   stand: null
 
 io:
-  joint_state: null # entry, message type and field layout of the joint state
+  # Topic entries: {node: /ns/name, topic: /name, type: pkg/msg/Type}.
+  # Inputs also declare fields and units. Add fields.items for nested joint arrays.
+  # Optional services: {status: {node: /ns/name, service: /status, type: pkg/srv/Type}}
+  joint_state: null
   imu: null
   joint_command: null
-  rates: null # state and command rates, measured
-  qos: null
-  clocks: null # how device timestamps map to the host clock
-  freshness: null # maximum age of each required input
+  rates: null # control_hz for project replay
+  qos: null # by topic role: {reliability: best_effort, durability: volatile, depth: 1}
+  clocks: null # {joint_state: ros, imu: ros} only with a shared, verified clock
+  freshness: null # max_age_s and max_skew_s
 
 ownership:
   command_timeout_s: null # timeout of every command below
@@ -66,7 +68,8 @@ ownership:
   release:
     timeout_s: null # how long release waits for each started writer to report running
   # Every other writer of the command entry, with the commands that own it.
-  # active_if exits 0 while the writer is running. Commands are argument
+  # active_if exits 0 if running, 3 if inactive. All other exits are unknown.
+  # Commands are argument
   # lists and run without a shell. One entry, once verified:
   #   - id: vendor_controller
   #     active_if: [systemctl, is-active, --quiet, vendor-controller.service]
@@ -82,10 +85,10 @@ protection:
   # frame — a host that is interrupted cannot send one (ROS 2 Humble, a real
   # board, 2026-12-11).
   sender_watchdog: null # what the sender does when commands stop arriving
-  # Measure it for this model; do not assume one. Where the device has none,
-  # the sender's own expiry is all that is left when the host goes silent.
+  # This and both other protection entries must include verified: true,
+  # backed by explicit independent local evidence before any authorization.
   hal_or_hardware_watchdog: null # the device's own protection, once verified
   stop_receipt: null # how a stop is confirmed
 
 selfcheck: null # read-only checks run before any output
-calibration_schema: null # schema of the per-device calibration the adapter needs
+calibration_schema: null # read-only mapping supports omo.calibration.v1

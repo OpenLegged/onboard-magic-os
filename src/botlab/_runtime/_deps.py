@@ -11,10 +11,7 @@ import importlib
 
 RUNTIME_REQUIREMENTS = ("numpy", "mujoco", "onnxruntime", "websockets")
 
-_INSTALL_COMMAND = (
-    'pip install '
-    '"botlab-python[runtime] @ git+https://github.com/OpenLegged/botlab-python.git@main"'
-)
+_INSTALL_COMMAND = 'pip install ".[runtime]"'
 
 
 class RuntimeDependenciesError(RuntimeError):
@@ -27,7 +24,7 @@ def describe_missing(missing):
     names = ", ".join(missing)
     return (
         f"local simulation needs {names}, which are not installed; "
-        f"install the runtime extras with: {_INSTALL_COMMAND}"
+        f"from the OMO checkout run {_INSTALL_COMMAND}"
     )
 
 

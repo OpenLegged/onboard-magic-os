@@ -1,0 +1,33 @@
+{
+  "device_id": "demo",
+  "model": "ExampleArm",
+  "adapter": {"id": "bench", "version": "1.0.0", "interface_version": 1},
+  "samples": [
+    {
+      "received_s": 100.004,
+      "joint_state": {
+        "header": {"stamp": {"sec": 100, "nanosec": 0}},
+        "name": ["B", "A"], "position": [-0.3, 0.2], "velocity": [0, 0.1], "effort": [0, 0]
+      },
+      "imu": {
+        "header": {"stamp": {"sec": 100, "nanosec": 1000000}},
+        "orientation": {"w": 1, "x": 0, "y": 0, "z": 0},
+        "angular_velocity": {"x": 0, "y": 0, "z": 0},
+        "linear_acceleration": {"x": 0, "y": 0, "z": 9.81}
+      }
+    },
+    {
+      "received_s": 100.024,
+      "joint_state": {
+        "header": {"stamp": {"sec": 100, "nanosec": 20000000}},
+        "name": ["A", "B"], "position": [0.202, -0.3], "velocity": [0.1, 0], "effort": [0, 0]
+      },
+      "imu": {
+        "header": {"stamp": {"sec": 100, "nanosec": 21000000}},
+        "orientation": {"w": 1, "x": 0, "y": 0, "z": 0},
+        "angular_velocity": {"x": 0, "y": 0, "z": 0},
+        "linear_acceleration": {"x": 0, "y": 0, "z": 9.81}
+      }
+    }
+  ]
+}

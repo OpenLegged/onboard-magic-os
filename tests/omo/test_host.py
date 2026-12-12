@@ -8,7 +8,7 @@ import pytest
 
 import omo.host as host_module
 from omo._errors import HostError
-from omo.contract import CONTROL, POSITION_PD, STOP, InputStatus, PositionPd
+from omo.contract import CONTROL, POSITION_PD, STOP, InputStatus, JointLimits, PositionPd, Range
 from omo.host import DISCONNECTED, FAULT, NOT_READY, RUNNING, STANDBY, ControlHost
 from omo.sim import ACTIVE, STOPPED, SimAdapter
 from tests.omo.conftest import CUSTOM_CONTROLLER, FAR, NO_PLAN_MAIN, native, write_arm_project
@@ -128,11 +128,21 @@ def test_a_joint_is_found_through_its_actuator_not_through_the_plan_slot(recordi
         }
 
 
-def test_a_refused_command_faults_the_host_and_stops(recording, tmp_path):
-    # The plan's torque range is wider than the actuator's: the gate refuses.
+def test_a_static_pd_limit_conflict_refuses_start_before_reset_or_output(recording, tmp_path):
     project = write_arm_project(tmp_path / "arm", ctrlrange=' ctrlrange="-3 3"')
     with ControlHost(project) as host:
+        assert host.state == NOT_READY
+        with pytest.raises(HostError, match="torque range"):
+            host.start()
+        assert host.adapter.generation == 1
+        assert not host.adapter.frames
+
+
+def test_a_refused_command_faults_the_host_and_stops(recording, tmp_path):
+    with ControlHost(write_arm_project(tmp_path / "arm")) as host:
         host.start()
+        # A stricter actuator limit took effect after the static check.
+        host.adapter.limits["joint0"] = JointLimits(effort=Range(-3, 3))
         report = host.tick()
         refusal = "joint 'joint0': the torque range [-5, 5] is wider than the effort range [-3, 3]"
         assert (host.state, host.rejected, host.accepted) == (FAULT, 1, 0)
@@ -166,7 +176,7 @@ def test_a_controller_exception_stops_the_robot_and_is_raised(monkeypatch, recor
         host.start()
         host.tick()
 
-        def explode():
+        def explode(*_args, **_kwargs):
             raise ValueError("policy exploded")
 
         monkeypatch.setattr(host.project, "compute", explode)

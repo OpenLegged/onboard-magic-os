@@ -138,7 +138,7 @@ def _validate_manifest(raw: bytes) -> dict[str, dict]:
     if manifest.get("version") != __version__:
         raise BotLabError(
             f"Browser runtime version {manifest.get('version')!r} does not match "
-            f"botlab-python {__version__}; fetch v{__version__}."
+            f"BotLab SDK {__version__}; fetch v{__version__}."
         )
     files = manifest.get("files")
     if not isinstance(files, dict) or not files or len(files) > MAX_FILES:

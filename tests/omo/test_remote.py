@@ -8,11 +8,21 @@ import numpy as np
 import pytest
 
 from omo import transport
-from omo._errors import AdapterError
+from omo._errors import AdapterError, HostError
 from omo.botlab_project import CompiledProject
 from omo.bus import COMMAND, INFO, RECEIPT, RESET, STATE, MemoryBus
-from omo.contract import ACTIVE, CONTROL, IDLE, STOPPED, PeriodReport
-from omo.host import FAULT, RUNNING, STANDBY, ControlHost
+from omo.contract import (
+    ACTIVE,
+    CONTROL,
+    IDLE,
+    STOP,
+    STOPPED,
+    JointLimits,
+    PeriodReport,
+    Range,
+    Receipt,
+)
+from omo.host import FAULT, NOT_READY, RUNNING, STANDBY, ControlHost
 from omo.remote import RemoteAdapter
 from omo.sim import SimAdapter
 from omo.sim.node import SimNode
@@ -70,10 +80,11 @@ class LosesAJoint(SimNode):
     """A sim node whose states after the first carry one joint fewer than it
     declared."""
 
-    def _on_period(self) -> None:
-        super()._on_period()
-        state = self.adapter.state()
-        self._bus.publish(STATE, transport.encode_state(dataclasses.replace(state, joints=state.joints[:1])))
+    def _publish_state(self) -> None:
+        state = self.adapter.snapshot()
+        if state.status == ACTIVE:
+            state = dataclasses.replace(state, joints=state.joints[:1])
+        self._bus.publish(STATE, transport.encode_state(state))
 
 
 class GarblesAfterCommand(SimNode):
@@ -115,20 +126,11 @@ class SaysIdleAfterItTookTheFrame(SimNode):
     """A sim node that takes a command, runs its period, and then reports
     itself idle: that state is newer than the receipt, so it is a verdict."""
 
-    def __init__(self, bus, project, **options):
-        super().__init__(bus, project, **options)
-        self._taken = False
-
-    def _on_command(self, text: str) -> None:
-        super()._on_command(text)
-        self._taken = True
-
-    def _on_period(self) -> None:
-        super()._on_period()
-        if self._taken:
-            self._taken = False
-            idle = dataclasses.replace(self.adapter.state(), status=IDLE, reason=None)
-            self._bus.publish(STATE, transport.encode_state(idle))
+    def _publish_state(self) -> None:
+        state = self.adapter.snapshot()
+        if state.status == ACTIVE:
+            state = dataclasses.replace(state, status=IDLE, reason=None)
+        self._bus.publish(STATE, transport.encode_state(state))
 
 
 class SaysItsStateAgain(SimNode):
@@ -139,7 +141,7 @@ class SaysItsStateAgain(SimNode):
 
     def _on_command(self, text: str) -> None:
         super()._on_command(text)
-        self._bus.publish(STATE, transport.encode_state(self._adapter.state()))
+        self._publish_state()
 
 
 class DeliversEachCommandTwice(SimNode):
@@ -193,8 +195,9 @@ def hosted(sim: Loopback, project, **options) -> ControlHost:
 
 
 @pytest.mark.parametrize(("order", "mapping"), [((0, 1), None), ((1, 0), [1, 0])])
-def test_over_a_bus_the_chain_reproduces_the_native_torque_sequence(tmp_path, order, mapping):
-    options = dict(order=order, mapping=mapping, target=FAR)
+@pytest.mark.parametrize("floating", [False, True])
+def test_over_a_bus_the_chain_reproduces_the_native_torque_sequence(tmp_path, order, mapping, floating):
+    options = dict(order=order, mapping=mapping, target=FAR, floating=floating)
     reference = native(write_arm_project(tmp_path / "native", **options))
     with (
         Loopback(tmp_path / "sim", **options) as sim,
@@ -330,10 +333,20 @@ def test_a_reset_request_for_an_older_generation_is_ignored(tmp_path):
         assert sim.adapter.generation == current + 1
 
 
+def test_remote_torque_conflict_is_refused_before_the_first_reset(tmp_path):
+    with (
+        Loopback(tmp_path / "sim", ctrlrange=' ctrlrange="-3 3"') as sim,
+        hosted(sim, tmp_path / "host") as host,
+    ):
+        assert host.state == NOT_READY
+        assert "wider than the effort range" in host.reason
+        assert sim.adapter.generation == 1
+
+
 def test_a_refusal_on_the_adapter_faults_the_host(tmp_path):
-    options = dict(ctrlrange=' ctrlrange="-3 3"')
-    with Loopback(tmp_path / "sim", **options) as sim, hosted(sim, tmp_path / "host", **options) as host:
+    with Loopback(tmp_path / "sim") as sim, hosted(sim, tmp_path / "host") as host:
         host.start()
+        sim.adapter.limits["joint0"] = JointLimits(effort=Range(-3, 3))
         report = host.tick()
         refusal = "joint 'joint0': the torque range [-5, 5] is wider than the effort range [-3, 3]"
         assert (host.state, host.reason) == (FAULT, f"command 1 was refused: {refusal}")
@@ -499,18 +512,20 @@ def test_no_state_after_an_accepted_command_is_a_silent_adapter(tmp_path):
         assert (report.sequence, report.receipt.accepted, report.period) == (1, True, None)
 
 
-def test_a_model_with_a_joint_the_state_does_not_carry_is_refused(tmp_path):
-    options = dict(floating=True)
-    with Loopback(tmp_path / "sim", **options) as sim, hosted(sim, tmp_path / "host", **options) as host:
-        host.start()
-        report = host.tick()
-        assert host.state == FAULT
-        assert host.reason == (
-            "the model has joints the state does not carry (joint 0, which has no name); "
-            "over a transport OMO mirrors commanded joints only"
-        )
-        assert (report.sequence, report.receipt, host.accepted) == (None, None, 0)
-        assert sim.adapter.status == STOPPED  # nothing ran, and the stop frame still went through
+def test_missing_floating_base_is_refused_before_reset(tmp_path):
+    class DropsCoordinates(SimNode):
+        def _publish_state(self):
+            self._bus.publish(STATE, transport.encode_state(self.adapter.state()))
+
+    with (
+        Loopback(tmp_path / "sim", floating=True, node=DropsCoordinates) as sim,
+        hosted(sim, tmp_path / "host", floating=True) as host,
+    ):
+        assert host.state == NOT_READY
+        with pytest.raises(HostError, match="floating base"):
+            host.start()
+        assert sim.adapter.generation == 1
+        assert sim.adapter.status == IDLE
 
 
 def test_an_adapter_that_never_answers_cannot_be_hosted():
@@ -523,3 +538,133 @@ def test_an_adapter_whose_description_is_not_understood_cannot_be_hosted():
     bus.publish(INFO, "{}", keep=True)
     with pytest.raises(AdapterError, match="the adapter's description is not understood: target_id"):
         RemoteAdapter(bus)
+
+
+@pytest.mark.parametrize("changes", [
+    {"session": "other"},
+    {"generation": 1},
+    {"generation": 3},
+    {"target_id": "other"},
+    {"sequence": 0},
+    {"stamp": 0.0, "sequence": 2},
+])
+def test_a_wrong_or_stale_state_is_not_used_for_another_command(tmp_path, changes):
+    with Loopback(tmp_path / "sim") as sim, hosted(sim, tmp_path / "host") as host:
+        host.start()
+        assert host.tick().receipt.accepted
+        state = dataclasses.replace(sim.adapter.snapshot(), **changes)
+        sim.bus.publish(STATE, transport.encode_state(state))
+        sim.bus.spin(0.001)
+        assert host.adapter.state().status == FAULT
+        report = host.tick()
+        assert host.state == FAULT
+        assert report.receipt is None
+        assert host.accepted == 1
+        assert host.stop_confirmed
+        assert sim.adapter.status == STOPPED
+
+
+@pytest.mark.parametrize("changes", [
+    None,
+    {"kind": CONTROL},
+    {"generation": 1},
+    {"session": "other"},
+    {"target_id": "other"},
+    {"sequence": 0},
+    {"stamp": 0.0},
+])
+def test_stop_requires_its_own_matching_receipt_and_blocks_restart(tmp_path, changes):
+    class NoStopAnswer(SimNode):
+        def _on_command(self, text):
+            frame = transport.decode_frame(text)
+            if frame.kind != STOP:
+                return super()._on_command(text)
+            if changes is not None:
+                answer = Receipt(
+                    True, frame.sequence, None, self.adapter.time,
+                    frame.target_id, frame.generation, frame.session, frame.kind,
+                )
+                self._bus.publish(RECEIPT, transport.encode_receipt(dataclasses.replace(answer, **changes)))
+
+    with (
+        Loopback(tmp_path / "sim", node=NoStopAnswer) as sim,
+        hosted(sim, tmp_path / "host") as host,
+    ):
+        summary = host.run(0.02)
+        assert summary.state == FAULT
+        assert "stop unconfirmed" in summary.reason
+        assert summary.stop_confirmed is False and not summary.released
+        assert host.adapter.session == host.session
+        with pytest.raises(HostError, match="unconfirmed"):
+            host.recover()
+        with pytest.raises(HostError, match="fault"):
+            host.reset()
+        with pytest.raises(HostError, match="fault"):
+            host.start()
+
+
+def test_stop_receipt_does_not_claim_remote_session_released(tmp_path):
+    with Loopback(tmp_path / "sim") as sim, hosted(sim, tmp_path / "host") as host:
+        summary = host.run(0.02)
+        assert summary.stop_confirmed is True and not summary.released
+        assert sim.adapter.session == host.session
+        with pytest.raises(HostError, match="reset before starting"):
+            host.start()
+        host.reset()
+        assert sim.adapter.session is None
+        assert host.run(0.02).stop_confirmed
+
+
+def test_duplicate_heartbeat_cannot_extend_the_life_of_a_state(tmp_path):
+    with Loopback(tmp_path / "sim") as sim, hosted(sim, tmp_path / "host") as host:
+        sim.bus.spin(1.1)
+        host.start()
+        assert host.tick().receipt is None
+        assert (host.state, host.accepted, sim.adapter.time) == (FAULT, 0, 0.0)
+        assert host.stop_confirmed
+
+
+@pytest.mark.parametrize(("changes", "problem"), [
+    ({"modes": ("effort",)}, "position_pd"),
+    ({"control_period": 0.04}, "control period"),
+    ({"timestep": 0.001}, "physics timestep"),
+])
+def test_capability_mismatch_before_first_reset(tmp_path, changes, problem):
+    with Loopback(tmp_path / "sim") as sim:
+        description = RemoteAdapter(sim.bus).info
+        changed = dataclasses.replace(description, **changes)
+        sim.bus.publish(INFO, transport.encode_info(changed), keep=True)
+        with hosted(sim, tmp_path / "host") as host:
+            assert (host.state, sim.adapter.generation) == (NOT_READY, 1)
+            assert problem in host.reason
+
+
+def test_v1_cannot_start_an_active_session(tmp_path):
+    with Loopback(tmp_path / "sim") as sim:
+        info = dataclasses.replace(RemoteAdapter(sim.bus).info, protocol=1)
+        sim.bus.publish(INFO, transport.encode_info(info), keep=True)
+        with pytest.raises(AdapterError, match="protocol v2"):
+            RemoteAdapter(sim.bus)
+
+
+def test_interrupt_during_bus_callback_finishes_dispatch_and_confirms_stop(tmp_path, capsys):
+    import signal
+
+    from omo._cli import _run_remote
+
+    observed = []
+
+    def interrupted(text):
+        frame = transport.decode_frame(text)
+        # Simulate SIGINT racing with a control callback and with STOP itself.
+        signal.raise_signal(signal.SIGINT)
+        observed.append(frame.kind)
+
+    previous = signal.getsignal(signal.SIGINT)
+    with Loopback(tmp_path / "sim") as sim, hosted(sim, tmp_path / "host") as host:
+        sim.bus.subscribe(COMMAND, interrupted)
+        assert _run_remote(host, 1.0) == 130
+        assert observed == [CONTROL, STOP]
+        assert host.stop_confirmed and sim.adapter.status == STOPPED
+    assert signal.getsignal(signal.SIGINT) is previous
+    assert '"stop_confirmed": true' in capsys.readouterr().out

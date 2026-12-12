@@ -20,6 +20,7 @@ from omo.contract import (
     InputStatus,
     JointLimits,
     JointSample,
+    Range,
     Receipt,
     RobotState,
     check_frame,
@@ -79,6 +80,31 @@ def test_every_message_comes_back_as_it_went():
     assert transport.decode_frame(transport.encode_frame(frame)) == frame
     assert transport.decode_frame(transport.encode_frame(control(mode=EFFORT))) == control(mode=EFFORT)
     assert transport.decode_reset(transport.encode_reset(5)) == 5
+
+
+def test_v2_preserves_capabilities_full_state_and_stop_binding():
+    info = dataclasses.replace(
+        INFO, protocol=2, control_period=0.02, timestep=0.005, modes=MODES,
+        limits={"joint0": JointLimits(effort=Range(-2, 3)), "joint1": JointLimits()},
+    )
+    assert transport.decode_info(transport.encode_info(info)) == info
+    sample = state(session="s1", qpos=(0.1, -0.3), qvel=(-0.25, 0.0))
+    assert transport.decode_state(transport.encode_state(sample)) == sample
+    answer = Receipt(True, 1, None, 0.02, "sim", 1, "s1", "stop")
+    receipt = transport.decode_receipt(transport.encode_receipt(answer))
+    assert receipt == answer
+    assert receipt.answers(stop(1))
+    assert not receipt.answers(control(1))
+    malformed = json.loads(transport.encode_info(info))
+    malformed["limits"]["joint0"]["effort"]["high"] = -3
+    with pytest.raises(AdapterError, match="effort limits"):
+        transport.decode_info(json.dumps(malformed))
+
+
+def test_refusing_a_malformed_frame_cannot_crash_the_receipt_encoder():
+    refusal = Receipt(False, math.inf, "bad frame", 0.0, "sim", math.inf, "s1", "control")
+    text = transport.encode_receipt(refusal)
+    assert transport.decode_receipt(text) == Receipt(False, None, "bad frame", 0.0)
 
 
 def test_the_wire_is_standard_json():
@@ -185,6 +211,9 @@ UNREADABLE_STATES = [
     document(stamp=HUGE),
     document(status=None),
     document(sequence=1.5),
+    document(session=""),
+    document(qpos=[0, 0]),
+    document(qpos=[0, None], qvel=[0, 0]),
     document(joints=[{"name": "joint0", "position": None, "velocity": 0.0, "effort": 0.0}]),
     document(joints="joint0"),
     document(joints=None),

@@ -20,19 +20,22 @@ from pathlib import Path
 
 import pytest
 
+from botlab._project import python_release_project_digest
+from botlab.hil.artifacts import ProjectStore, build_digest
 from omo import manage
 from omo._errors import OmoError
 from omo.bus import COMMAND, STATE
 from omo.manage import CHUNK, EVENT, REPLY, REQUEST, Keeper, Refused, pack_archive, unpack_archive
 from omo.wire import WireBus
 
-PROJECT = {"project": "omo-arm", "name": "OMO arm", "files": 3}
+PROJECT = {"id": "omo-arm", "name": "OMO arm"}
 ARM = [
     ("main.py", b"from botlab import Simulation\n"),
     ("controller.py", b"robot = Robot('assets/robot.xml')\n"),
     ("assets/robot.xml", b"<mujoco/>\n"),
 ]
 SHA = hashlib.sha256(pack_archive(ARM)).hexdigest()
+SECOND = [*ARM, ("extra.py", b"revision = 2\n")]
 
 
 # -- the archive ---------------------------------------------------------------
@@ -156,7 +159,7 @@ def test_what_is_not_a_plain_file_in_the_tree_is_refused_whole(tmp_path):
             unpack_archive(data, where)
         # Nothing of it is outside the folder it was given — and what was
         # written before the refusal is that folder's own to throw away,
-        # which is why the store unpacks into a staging folder.
+        # which is why the keeper unpacks into a temporary folder.
         assert sorted(path.name for path in tmp_path.iterdir()) == ["try"]
         assert all(path.is_file() for path in where.rglob("*"))
         shutil.rmtree(where)
@@ -206,23 +209,55 @@ def soon(done, seconds: float = 10.0) -> None:
         time.sleep(0.01)
 
 
-def deploy_as_the_page(ask, arm=ARM, project: dict | None = None, chunk: int = CHUNK) -> dict:
-    """A deployment as the page makes it, over ``ask``: announced by its
-    digest, sent in chunks, closed — and what the device says it has."""
-    said = project or PROJECT
-    data = pack_archive(arm)
+def controller_manifest(arm=ARM, *, data=None) -> dict:
+    data = pack_archive(arm) if data is None else data
     digest = hashlib.sha256(data).hexdigest()
-    begun = ask(
-        "deploy.begin", project=said["project"], name=said["name"], sha256=digest,
-        bytes=len(data), files=said["files"],
-    )
-    assert begun["ok"] and not begun["have"], begun
-    for offset in range(0, len(data), chunk):
-        answered = ask("deploy.chunk", data=base64.b64encode(data[offset : offset + chunk]).decode())
-        assert answered["received"] == min(offset + chunk, len(data))
-    ended = ask("deploy.end")
-    assert ended["ok"], ended
-    return ended["project"]
+    sources = {path: content.decode() for path, content in arm if path.endswith(".py")}
+    manifest = {
+        "schema": 1, "project": dict(PROJECT), "execution_kind": "controller", "backend": "omo",
+        "project_digest": python_release_project_digest(PROJECT, sources),
+        "control_hz": 50, "physics_hz": 200,
+        "resources": [{
+            "kind": "archive", "id": "project", "path": f"blobs/{digest}",
+            "sha256": digest, "size": len(data), "config": {"files": len(arm)},
+        }],
+    }
+    manifest["build_id"] = build_digest(manifest)
+    return manifest
+
+
+def reference(manifest):
+    return {"project_id": manifest["project"]["id"], "build_id": manifest["build_id"]}
+
+
+MANIFEST = controller_manifest()
+START = reference(MANIFEST)
+
+
+def put(ask, staging, data, digest=SHA):
+    return ask("blob.put", staging=staging, sha256=digest, data=base64.b64encode(data).decode())
+
+
+def deploy_as_the_page(ask, arm=ARM, chunk: int = CHUNK) -> dict:
+    """Upload just the missing blobs, then select the requested build even on a cache hit."""
+    manifest = controller_manifest(arm)
+    begun = ask("projects.stage", manifest=manifest)
+    assert begun["ok"], begun
+    if not begun.get("already_deployed"):
+        data = pack_archive(arm)
+        digest = manifest["resources"][0]["sha256"]
+        if begun["missing"]:
+            assert begun["missing"] == [{"sha256": digest, "size": len(data)}]
+            for offset in range(0, len(data), chunk):
+                reply = put(ask, begun["staging"], data[offset : offset + chunk], digest)
+                assert reply["ok"] and reply["received"] == min(offset + chunk, len(data))
+                assert reply["complete"] is (offset + chunk >= len(data))
+        committed = ask("projects.commit", staging=begun["staging"])
+        assert committed["ok"] and committed["project"]["id"] == PROJECT["id"], committed
+    loaded = ask("projects.load", **reference(manifest))
+    assert loaded["ok"] and loaded["loaded"] == reference(manifest), loaded
+    assert loaded["project"]["current_build_id"] == manifest["build_id"]
+    return loaded["project"]
 
 
 class Managed:
@@ -279,8 +314,8 @@ class Managed:
         self.notices.remove(found[0])
         return found[0]
 
-    def deploy(self, arm=ARM, project: dict | None = None, chunk: int = CHUNK) -> dict:
-        return deploy_as_the_page(self.ask, arm, project, chunk)
+    def deploy(self, arm=ARM, chunk: int = CHUNK) -> dict:
+        return deploy_as_the_page(self.ask, arm, chunk)
 
     def close(self) -> None:
         if self.page is not None:
@@ -305,111 +340,125 @@ def test_status_says_what_the_device_is_and_that_nothing_is_deployed(managed):
     reply = managed.ask("status")
     assert reply["ok"]
     assert reply["service"] == "omo" and reply["ros"] == "humble"
-    assert reply["version"] == "0.4.1" and reply["python"] == ".".join(map(str, sys.version_info[:3]))
+    assert reply["version"] == manage.__version__ and reply["python"] == ".".join(map(str, sys.version_info[:3]))
     assert (reply["projects"], reply["run"], reply["chunk"]) == ([], None, CHUNK)
     assert reply["root"].endswith("serve")
+    assert reply["runtime"]["python"] == reply["python"]
+    assert reply["runtime"]["sdk"]
 
 
 def test_a_project_is_deployed_in_chunks_known_by_its_digest_and_only_once(managed):
     record = managed.deploy(chunk=700)
-    assert record == {
-        "project": "omo-arm", "name": "OMO arm", "sha256": SHA, "bytes": 10240,
-        "files": 3, "deployed_at": record["deployed_at"],
+    release, = record["releases"]
+    assert release == {
+        "build_id": START["build_id"], "resources": MANIFEST["resources"], "created_at": release["created_at"],
+        "execution_kind": "controller", "project_digest": MANIFEST["project_digest"], "name": PROJECT["name"],
     }
-    folder = Path(managed.ask("status")["root"]) / "projects" / "omo-arm" / SHA
-    assert sorted(str(path.relative_to(folder)) for path in folder.rglob("*") if path.is_file()) == [
-        "assets/robot.xml", "controller.py", "main.py",
-    ]
-    assert [record["sha256"][:12] for record in managed.ask("status")["projects"]] == [SHA[:12]]
-
-    # The same archive again: the device has it, and takes nothing.
-    again = managed.ask(
-        "deploy.begin", project="omo-arm", name="OMO arm", sha256=SHA, bytes=10240, files=3
-    )
-    assert again == {"id": again["id"], "ok": True, "have": True, "project": record}
+    assert record == {**PROJECT, "current_build_id": START["build_id"], "state": "deployed", "releases": [release]}
+    status = managed.ask("status")
+    assert managed.ask("projects.list")["projects"] == status["projects"] == [record]
+    root = Path(status["root"])
+    assert (root / "objects" / f"{SHA}.bin").read_bytes() == pack_archive(ARM)
+    assert not list(root.rglob("main.py"))  # no writable copy at deploy time
+    again = managed.ask("projects.stage", manifest=MANIFEST)
+    assert again == {"id": again["id"], "ok": True, "already_deployed": True, "project": record}
+    assert not list((root / "staging").iterdir())
 
 
-def test_a_deployment_that_is_not_whole_as_announced_is_refused_and_leaves_nothing(managed, tmp_path):
-    def begun(**changes) -> dict:
-        said = {
-            "project": "omo-arm", "name": "OMO arm", "sha256": SHA, "bytes": 10240, "files": 3, **changes,
-        }
-        reply = managed.ask("deploy.begin", **said)
-        assert reply["ok"] and not reply["have"], reply
-        return reply
+def test_a_deployment_that_is_not_whole_as_announced_is_refused_and_leaves_nothing(managed):
+    ask = managed.ask
+    root = Path(ask("status")["root"])
+    staging = ask("projects.stage", manifest=MANIFEST)["staging"]
+    data = pack_archive(ARM)
+    assert not ask("blob.put", staging=staging, sha256=SHA, data="!?")["ok"]
+    assert not put(ask, staging, data, "0" * 64)["ok"]
+    assert "overflows" in put(ask, staging, data + b"x")["error"]
+    assert "SHA-256" in put(ask, staging, b"x" * len(data))["error"]
+    assert put(ask, staging, data[:10])["received"] == 10
+    assert "not fully uploaded" in ask("projects.commit", staging=staging)["error"]
+    assert not ask("projects.list")["projects"]
 
-    # More than was announced: refused, and what had arrived is dropped.
-    begun()
-    refused = managed.ask("deploy.chunk", data=base64.b64encode(b"x" * 10241).decode())
-    assert refused["ok"] is False and "more bytes than were announced" in refused["error"]
+    # Each upload has its own identity. Cancelling one cannot finish or erase the other.
+    other = ask("projects.stage", manifest=MANIFEST)["staging"]
+    assert other != staging and put(ask, other, data[:4])["received"] == 4
+    assert ask("projects.cancel", staging=staging)["cancelled"]
+    assert not put(ask, staging, data)["ok"]
+    assert not ask("projects.commit", staging=staging)["ok"]
+    assert put(ask, other, data[4:])["complete"]
+    assert ask("projects.cancel", staging=other)["cancelled"]
+    assert not put(ask, None, data)["ok"]
+    assert ask("status")["projects"] == []
+    assert all(not list((root / name).iterdir()) for name in ("staging", "projects", "objects"))
 
-    incoming = Path(managed.ask("status")["root"]) / "incoming"
-    assert list(incoming.iterdir()) == []
 
-    # Not what was announced, byte for byte.
-    other = managed.ask(
-        "deploy.begin", project="omo-arm", name="OMO arm",
-        sha256="0" * 64, bytes=4, files=1,
-    )
-    assert other["ok"]
-    data = pack_archive(ARM)[:4]
-    managed.ask("deploy.chunk", data=base64.b64encode(data).decode())
-    refused = managed.ask("deploy.end")
-    assert refused["ok"] is False and "does not hash" in refused["error"]
-    assert list(incoming.iterdir()) == []
-    # Nothing half a deployment is left where one is kept.
-    projects = incoming.parent / "projects"
-    assert projects.is_dir() and list(projects.iterdir()) == []
+def test_reconnecting_cannot_continue_or_commit_the_previous_pages_upload(managed):
+    ask = managed.ask
+    staging = ask("projects.stage", manifest=MANIFEST)["staging"]
+    assert put(ask, staging, pack_archive(ARM))["complete"]
+    managed.disconnect()
+    managed.connect()
+    assert not ask("projects.commit", staging=staging)["ok"]
+    assert not put(ask, staging, b"x")["ok"]
+    assert not ask("projects.cancel", staging=staging)["ok"]
+    assert not ask("projects.list")["projects"]
+    assert managed.deploy()["current_build_id"] == START["build_id"]
 
-    # Short of what was announced.
-    begun()
-    managed.ask("deploy.chunk", data=base64.b64encode(b"x" * 10).decode())
-    refused = managed.ask("deploy.end")
-    assert refused["ok"] is False and "bytes short" in refused["error"]
 
-    # No deployment announced at all.
-    refused = managed.ask("deploy.chunk", data="eHg=")
-    assert refused == {"id": refused["id"], "ok": False, "error": "no deployment was announced"}
-    assert managed.ask("status")["projects"] == []
-
-    # Announced anew while one was on its way: that one is let go, not mixed in.
-    begun()
-    managed.ask("deploy.chunk", data=base64.b64encode(b"x" * 10).decode())
-    other = managed.ask(
-        "deploy.begin", project="omo-arm", name="OMO arm", sha256="1" * 64, bytes=10, files=1
-    )
-    assert other["ok"] and other["chunk"] == CHUNK
-    assert [path.name for path in incoming.iterdir()] == ["1" * 64 + ".part"]
-    managed.ask("deploy.chunk", data=base64.b64encode(b"y" * 10).decode())
-    refused = managed.ask("deploy.end")
-    assert refused["ok"] is False and "does not hash" in refused["error"]
-
-    # What does not name a project.
-    for said, why in [
-        ({"project": "../out"}, "project must be"),
-        ({"project": "omo-arm", "sha256": "zz"}, "sha256 must be"),
-        ({"project": "omo-arm", "sha256": SHA, "bytes": 0}, "bytes must be"),
-        ({"project": "omo-arm", "sha256": SHA, "name": ""}, "name must be"),
+def test_controller_manifest_is_checked_before_accepting_any_upload(managed):
+    entry, = MANIFEST["resources"]
+    for changed in [
+        {"project": {**PROJECT, "id": "../out"}}, {"project": {**PROJECT, "name": ""}},
+        {"schema": True}, {"backend": "onnxruntime"}, {"project_digest": "zz"},
+        {"control_hz": 50.5}, {"physics_hz": False}, {"resources": []}, {"resources": [entry, entry]},
+        *({"resources": [{**entry, **invalid}]} for invalid in [
+            {"sha256": "zz"}, {"path": "../out"}, {"kind": "model"}, {"id": "not-project"},
+            {"size": 0}, {"size": 512 * 1024 * 1024 + 1}, {"config": {"files": True}},
+            {"config": {"files": 0}}, {"config": {"files": 4097}},
+        ]),
     ]:
-        full = {"project": "omo-arm", "name": "OMO arm", "sha256": SHA, "bytes": 10240, "files": 3, **said}
-        refused = managed.ask("deploy.begin", **full)
-        assert refused["ok"] is False and why in refused["error"], said
+        manifest = {**MANIFEST, **changed}
+        manifest["build_id"] = build_digest(manifest)
+        refused = managed.ask("projects.stage", manifest=manifest)
+        assert refused["ok"] is False and not refused["error"].startswith("the service failed"), changed
+    assert not managed.ask("projects.stage", manifest={**MANIFEST, "build_id": SHA})["ok"]
+    assert not managed.ask("projects.list")["projects"]
+
+
+def test_invalid_archives_cannot_be_committed_even_with_a_matching_digest(managed):
+    for data, reason in [
+        (pack_archive(ARM[:2]), "file count"),
+        (pack_archive([*ARM[1:], ("other.txt", b"x")]), "main.py"),
+        (pack_archive([ARM[0], ARM[2], ("other.txt", b"x")]), "controller.py"),
+        (an_archive(a_file("main.py"), a_file("controller.py"), a_file("../out")), "../out"),
+        (an_archive(a_file("main.py"), a_file("controller.py"), a_file("main.py/a")), "conflict"),
+        (an_archive(a_file("main.py/a"), a_file("controller.py"), a_file("main.py")), "conflict"),
+        (b"not an archive", "not an archive"),
+    ]:
+        manifest = controller_manifest(data=data)
+        staging = managed.ask("projects.stage", manifest=manifest)["staging"]
+        assert put(managed.ask, staging, data, manifest["resources"][0]["sha256"])["complete"]
+        refused = managed.ask("projects.commit", staging=staging)
+        assert refused["ok"] is False and reason in refused["error"], refused
+        assert managed.ask("projects.cancel", staging=staging)["cancelled"]
+    assert not managed.ask("status")["projects"]
 
 
 def test_a_run_is_started_on_what_is_deployed_and_its_end_is_told(managed):
     managed.deploy()
-    refused = managed.ask("start", project="nothing-here", seconds=1)
-    assert refused["ok"] is False and "nothing is deployed as nothing-here" in refused["error"]
+    refused = managed.ask("start", project_id="nothing-here", build_id=START["build_id"], seconds=1)
+    assert refused["ok"] is False and "not deployed" in refused["error"]
 
-    reply = managed.ask("start", project="omo-arm", seconds=0.3, timeout=2.0)
+    reply = managed.ask("start", **START, seconds=0.3, timeout=2.0)
     run = reply["run"]
     assert reply["ok"] and run["state"] == "running" and run["id"] == 1
-    assert (run["project"], run["sha256"], run["seconds"], run["name"]) == ("omo-arm", SHA, 0.3, "OMO arm")
+    assert (run["project"], run["seconds"], run["name"]) == ("omo-arm", 0.3, "OMO arm")
+    assert (run["build_id"], run["project_digest"]) == (START["build_id"], MANIFEST["project_digest"])
+    assert "sha256" not in run
     assert run["started_at"] <= time.time() and run["pid"] > 0
     assert managed.ask("status")["run"]["state"] == "running"
 
     # Only one at a time.
-    refused = managed.ask("start", project="omo-arm", seconds=1)
+    refused = managed.ask("start", **START, seconds=1)
     assert refused["ok"] is False and "a run is going (run 1)" in refused["error"]
 
     # What it printed is read from a line on.
@@ -422,6 +471,7 @@ def test_a_run_is_started_on_what_is_deployed_and_its_end_is_told(managed):
     ended = told["run"]
     assert ended["state"] == "ended" and ended["ended"] == "finished" and ended["by"] is None
     assert ended["exit_code"] == 0 and ended["signal"] is None
+    assert ended["runtime"] == managed.ask("status")["runtime"]
     assert ended["reason"] == "standby" and 0.3 <= ended["wall"] < 3
     assert [line[1].split(":")[0] for line in ended["lines"]] == [
         "OMO arm", "adapter", "ran 0.3 s", "host", "joints",
@@ -444,7 +494,7 @@ def test_a_run_that_faults_or_cannot_open_is_failed_with_its_own_words(tmp_path,
         held = Managed(tmp_path / str(case), command=a_host(script), grace=5.0)
         held.connect()
         held.deploy()
-        held.ask("start", project="omo-arm", seconds=0.1)
+        held.ask("start", **START, seconds=0.1)
         ended = held.hear("run.ended")["run"]
         assert (ended["ended"], ended["exit_code"], ended["reason"]) == (
             "crashed" if code == 3 else "failed", code, reason,
@@ -463,7 +513,7 @@ def test_the_page_stops_a_run_with_an_interrupt_and_a_stubborn_one_is_made_to(tm
         held = Managed(tmp_path / how / str(case), command=a_host(script))
         held.connect()
         held.deploy()
-        run = held.ask("start", project="omo-arm", seconds=30)["run"]
+        run = held.ask("start", **START, seconds=30)["run"]
         assert run["state"] == "running"
         time.sleep(0.3)
         answered = held.ask("stop", wait=20)
@@ -495,7 +545,7 @@ def test_the_host_takes_the_interrupt_the_service_was_started_without(tmp_path):
     held.deploy()
     was = signal.signal(signal.SIGINT, signal.SIG_IGN)
     try:
-        run = held.ask("start", project="omo-arm", seconds=30)["run"]
+        run = held.ask("start", **START, seconds=30)["run"]
     finally:
         signal.signal(signal.SIGINT, was)
     assert run["state"] == "running"
@@ -519,7 +569,7 @@ def test_a_run_past_its_time_and_the_grace_is_made_to_end(tmp_path):
     held = Managed(tmp_path / "late", command=a_host("import time; time.sleep(60)"), grace=0.5)
     held.connect()
     held.deploy()
-    held.ask("start", project="omo-arm", seconds=0.2)
+    held.ask("start", **START, seconds=0.2)
     ended = held.hear("run.ended")["run"]
     assert (ended["ended"], ended["by"], ended["wall"] < 4) == ("killed", "watchdog", True)
     assert ended["reason"] == "ended by signal 15"
@@ -530,7 +580,7 @@ def test_a_run_outlives_the_link_and_the_page_that_comes_back_reads_how_it_ended
     held = Managed(tmp_path / "back", command=a_host(SAYS_IT_ALL), grace=5.0)
     held.connect()
     held.deploy()
-    run = held.ask("start", project="omo-arm", seconds=0.4)["run"]
+    run = held.ask("start", **START, seconds=0.4)["run"]
     held.disconnect()  # the link dropped under the run
     soon(lambda: held.sent)  # the run ended, and its end was said — to nobody
 
@@ -545,15 +595,15 @@ def test_a_run_outlives_the_link_and_the_page_that_comes_back_reads_how_it_ended
     assert held.ask("log", after=4, max=1)["lines"][-1][0] == 4
     # A stop for a run that is long over says so, and starts nothing.
     assert held.ask("stop")["run"]["ended"] == "finished"
-    assert held.ask("deploy.begin", project="omo-arm", name="OMO arm", sha256=SHA, bytes=10240, files=3)["have"]
+    assert held.ask("projects.stage", manifest=MANIFEST)["already_deployed"]
     held.close()
 
     # The service restarted: what it had is still there, and the last run is on record.
     again = Managed(tmp_path / "back", command=a_host(SAYS_IT_ALL))
     again.connect()
-    assert [record["sha256"] for record in again.ask("status")["projects"]] == [SHA]
+    assert again.ask("status")["projects"] == status["projects"]
     assert again.ask("status")["run"]["ended"] == "finished"
-    assert again.ask("start", project="omo-arm", seconds=0.2)["run"]["id"] == 2
+    assert again.ask("start", **START, seconds=0.2)["run"]["id"] == 2
     again.hear("run.ended")
     again.close()
 
@@ -567,8 +617,8 @@ def test_a_run_a_former_service_left_going_is_lost_not_running(tmp_path):
     run = held.ask("status")["run"]
     assert (run["state"], run["ended"]) == ("ended", "lost")
     assert "restarted" in run["reason"]
-    assert held.ask("deploy.begin", project="omo-arm", name="OMO arm", sha256=SHA, bytes=10240, files=3)["have"] is False
-    assert held.ask("start", project="omo-arm", seconds=1)["ok"] is False  # nothing deployed
+    assert held.ask("projects.stage", manifest=MANIFEST)["missing"]
+    assert held.ask("start", **START, seconds=1)["ok"] is False  # nothing deployed
     held.close()
 
 
@@ -583,21 +633,28 @@ def test_what_is_not_a_request_is_dropped_and_what_has_no_answer_is_refused(mana
 
     refused = managed.ask("fly")
     assert refused == {"id": refused["id"], "ok": False, "error": "no such request: fly"}
+    for op in ("deploy.begin", "deploy.chunk", "deploy.end"):
+        assert "no such request" in managed.ask(op)["error"]
+    managed.deploy()
     for said, why in [
-        ({"project": "omo-arm", "seconds": 0}, "seconds must be"),
-        ({"project": "omo-arm", "seconds": 1, "timeout": 0}, "timeout must be"),
-        ({"project": "omo-arm", "seconds": 1, "sha256": "abc"}, "sha256 must be"),
-        ({"seconds": 1}, "project must be"),
-        ({"project": "omo-arm", "seconds": 1, "sha256": "0" * 64}, "nothing is deployed as omo-arm at 000000000000"),
+        ({**START, "seconds": 0}, "seconds must be"),
+        ({**START, "seconds": 1, "timeout": 0}, "timeout must be"),
+        ({"project": PROJECT["id"], "seconds": 1, "sha256": SHA}, "build_id"),
+        ({**START, "seconds": 1, "sha256": SHA}, "build_id"),
+        ({"project_id": PROJECT["id"], "seconds": 1}, "build_id must be"),
+        ({"build_id": START["build_id"], "seconds": 1}, "project_id must be"),
+        ({**START, "seconds": 1, "build_id": "abc"}, "build_id must be"),
+        ({**START, "seconds": 1, "build_id": SHA}, "not deployed"),
+        ({**START, "seconds": 1, "build_id": MANIFEST["project_digest"]}, "not deployed"),
+        ({**START, "seconds": 1, "mode": "real"}, "only starts simulations"),
     ]:
         refused = managed.ask("start", **said)
-        assert refused["ok"] is False and refused["error"].startswith(why), said
-
-    # A deployment of another digest than the one asked for is not taken for it.
-    managed.deploy()
-    refused = managed.ask("start", project="omo-arm", seconds=1, sha256="0" * 64)
-    assert refused["ok"] is False and "nothing is deployed" in refused["error"]
-    assert managed.ask("start", project="omo-arm", seconds=0.1)["run"]["sha256"] == SHA
+        assert refused["ok"] is False and why in refused["error"], refused
+    for op in ("projects.load", "projects.remove"):
+        assert not managed.ask(op, project_id=PROJECT["id"])["ok"]
+        assert not managed.ask(op, **START, sha256=SHA)["ok"]
+    assert managed.ask("status")["run"] is None
+    assert managed.ask("start", **START, seconds=0.1)["run"]["build_id"] == START["build_id"]
     managed.hear("run.ended")
 
 
@@ -619,7 +676,7 @@ def test_closing_the_service_ends_a_run_that_is_going(tmp_path):
     held = Managed(tmp_path / "closed", command=a_host("import time; time.sleep(30)"))
     held.connect()
     held.deploy()
-    held.ask("start", project="omo-arm", seconds=30)
+    held.ask("start", **START, seconds=30)
     time.sleep(0.2)
     assert held.keeper.running
     held.keeper.close()
@@ -644,7 +701,7 @@ def test_the_service_carries_the_graph_to_the_stream_and_is_managed_on_it(tmp_pa
     make = stand_in(monkeypatch)
     made: list = []
     wires: list[WireBus] = []
-    runner = {"of": a_host(SAYS_IT_ALL)}
+    runner = {"of": a_host(SAYS_IT_ALL + """print('omo-result: {"stop_confirmed":true,"released":false}')""")}
 
     class Node(make):
         def __init__(self, *args):
@@ -718,27 +775,51 @@ def test_the_service_carries_the_graph_to_the_stream_and_is_managed_on_it(tmp_pa
         side = RosBus(control, publish=("command",))
         states: list[str] = []
         side.subscribe("state", states.append)
-        # Sent again until both have crossed: the relay subscribes as the
-        # service comes up, and what came before that is nobody's.
-        for _ in range(100):
-            page.publish(STATE, '{"sequence": 7}')
-            side.publish("command", '{"frame": 1}')
-            page.spin(0.02)
+        # No command or sample can cross before the model handshake.
+        page.publish(STATE, '{"sequence": 7}')
+        side.publish("command", '{"frame": 1}')
+        side.spin(0.03)
+        page.spin(0.03)
+        assert not states and not commands
+        assert not ask("status")["simulation"]["ready"]
+        from omo.contract import (
+            Actuation,
+            AdapterInfo,
+            CommandFrame,
+            Effort,
+            InputStatus,
+            JointSample,
+            RobotState,
+        )
+        from omo.transport import encode_frame, encode_info, encode_state
+
+        info = AdapterInfo("sim", ("arm",), {"arm": Actuation(0, 0, 0)}, 2, 0.02, 0.005, ("effort",))
+        sample = RobotState("sim", 1, 0, 0, "idle", (JointSample("arm", 0, 0, 0),),
+                            (InputStatus("joint_state", True),),
+                            qpos=(0.0,), qvel=(0.0,))
+        page.publish("info", encode_info(info), keep=True)
+        page.publish(STATE, encode_state(sample))
+        for _ in range(50):
             side.spin(0.02)
-            if states and commands:
+            if states:
                 break
-        assert states[0] == '{"sequence": 7}' and commands[0] == '{"frame": 1}'
+        assert states and json.loads(states[0])["generation"] == 1
+        frame = CommandFrame("sim", 1, "example", "c", "task", 1, 0.04,
+                             mode="effort", targets=(("arm", Effort(0.0)),))
+        side.publish(COMMAND, encode_frame(frame))
+        until(lambda: commands)
+        assert commands[0] == encode_frame(frame)
 
         # Management, on the same stream.
         status = ask("status")
         assert status["ok"] and status["service"] == "omo" and status["root"] == str(root)
         assert (status["ros"], status["projects"], status["run"]) == (os.environ.get("ROS_DISTRO"), [], None)
         record = deploy_as_the_page(ask)
-        assert record["sha256"] == SHA
-        assert [found["project"] for found in ask("status")["projects"]] == ["omo-arm"]
+        assert record["current_build_id"] == START["build_id"]
+        assert ask("status")["projects"] == [record]
 
         # A run on it, its end told on the same stream.
-        run = ask("start", project="omo-arm", seconds=0.3)["run"]
+        run = ask("start", **START, seconds=0.3)["run"]
         assert run["state"] == "running"
         until(lambda: notices)
         assert notices[0]["event"] == "run.ended"
@@ -746,7 +827,7 @@ def test_the_service_carries_the_graph_to_the_stream_and_is_managed_on_it(tmp_pa
 
         # What is going when the service ends does not outlive it.
         runner["of"] = a_host("import time; time.sleep(30)")
-        run = ask("start", project="omo-arm", seconds=30)["run"]
+        run = ask("start", **START, seconds=30)["run"]
         assert run["state"] == "running"
     finally:
         if wires:
@@ -756,4 +837,152 @@ def test_the_service_carries_the_graph_to_the_stream_and_is_managed_on_it(tmp_pa
     assert ended == {"code": 0}
     assert made[0].destroyed
     record = json.loads((root / "runs" / "2.json").read_text(encoding="utf-8"))
-    assert (record["state"], record["ended"], record["by"]) == ("ended", "stopped", "service")
+    assert (record["state"], record["ended"], record["by"]) == ("ended", "failed", "service")
+    assert record["stop_confirmed"] is False
+
+
+def test_cached_version_survives_restart_and_host_inherits_namespace(managed, tmp_path):
+    first = managed.deploy()
+    second = managed.deploy(SECOND)
+    other = controller_manifest(SECOND)
+    assert first["current_build_id"] != second["current_build_id"] == other["build_id"]
+
+    # Staging cached A while B is selected must not silently change the selection.
+    found = managed.ask("projects.stage", manifest=MANIFEST)
+    assert found["already_deployed"] and found["project"] == second
+    assert managed.ask("status")["projects"] == [second]
+    selected = managed.deploy()
+    assert selected["current_build_id"] == first["current_build_id"]
+    assert selected["releases"] == second["releases"]
+    root = tmp_path / "serve"
+    assert ProjectStore(root).list() == [selected]
+
+    # An explicit B launch reads B's bytes, with A still selected.
+    run = managed.ask("start", **reference(other), seconds=0.5)["run"]
+    assert (run["build_id"], run["project_digest"]) == (other["build_id"], other["project_digest"])
+    assert json.loads((root / "runs/1.json").read_text())["state"] == "running"
+    workspace, = (root / "runs").glob("controller-*")
+    assert {str(f.relative_to(workspace)): f.read_bytes() for f in workspace.rglob("*") if f.is_file()} == dict(SECOND)
+    assert not managed.ask("projects.remove", **reference(other))["ok"]
+    assert managed.ask("status")["projects"] == [selected]
+    managed.hear("run.ended")
+    assert not workspace.exists()
+    assert managed.ask("projects.remove", **reference(other))["removed"]
+    assert managed.ask("projects.list")["projects"] == [first]
+    assert not managed.ask("start", **reference(other), seconds=1)["ok"]
+    keeper = Keeper(None, tmp_path, namespace="/lab")
+    assert keeper._command(tmp_path, 0.5, 3.0)[-2:] == ["--namespace", "/lab"]
+
+
+def test_cached_blob_is_shared_until_its_last_release_is_removed(managed):
+    managed.deploy()
+    # A different display name changes the build while preserving the archive.
+    renamed = {**MANIFEST, "project": {**PROJECT, "name": "Renamed arm"}}
+    renamed["build_id"] = build_digest(renamed)
+    begun = managed.ask("projects.stage", manifest=renamed)
+    assert begun["missing"] == []
+    assert managed.ask("projects.commit", staging=begun["staging"])["ok"]
+    assert managed.ask("projects.load", **reference(renamed))["project"]["name"] == "Renamed arm"
+    store = ProjectStore(Path(managed.ask("status")["root"]))
+    assert list(store.objects.iterdir()) == [store.object_path(SHA)]
+    assert managed.ask("projects.remove", **reference(renamed))["removed"]
+    assert store.current(PROJECT["id"]) == START["build_id"]
+    assert store.object_path(SHA).read_bytes() == pack_archive(ARM)
+    assert managed.ask("projects.remove", **START)["removed"]
+    assert not store.object_path(SHA).exists()
+    assert managed.ask("projects.list")["projects"] == []
+
+
+def test_run_completion_does_not_remove_current_upload(managed):
+    managed.deploy()
+    managed.ask("start", **START, seconds=0.25)
+    other = controller_manifest(SECOND)
+    staging = managed.ask("projects.stage", manifest=other)["staging"]
+    managed.hear("run.ended")
+    assert put(managed.ask, staging, pack_archive(SECOND), other["resources"][0]["sha256"])["complete"]
+    assert managed.ask("projects.commit", staging=staging)["ok"]
+    assert managed.ask("projects.load", **reference(other))["loaded"] == reference(other)
+
+
+def test_tampering_is_detected_on_commit_load_cache_hit_and_launch(managed):
+    ask = managed.ask
+    store = ProjectStore(Path(ask("status")["root"]))
+    staging = ask("projects.stage", manifest=MANIFEST)["staging"]
+    assert put(ask, staging, pack_archive(ARM))["complete"]
+    # Substitution with another valid manifest, even when its blob is available.
+    changed = {**MANIFEST, "control_hz": 25}
+    changed["build_id"] = build_digest(changed)
+    (store.staging / staging / "manifest.json").write_text(json.dumps(changed))
+    assert "changed" in ask("projects.commit", staging=staging)["error"]
+    assert ask("projects.cancel", staging=staging)["cancelled"]
+    managed.deploy()
+    blob = store.object_path(SHA)
+    original = blob.read_bytes()
+    blob.write_bytes(original.replace(b"Simulation", b"SimulatioN"))
+    assert "SHA-256" in ask("projects.stage", manifest=MANIFEST)["error"]
+    assert "SHA-256" in ask("projects.load", **START)["error"]
+    assert "SHA-256" in ask("start", **START, seconds=1)["error"]
+    assert ask("status")["run"] is None
+    blob.write_bytes(original)
+    release = store.release_path(**START)
+    (release / "manifest.json").write_text(json.dumps(changed))
+    assert "does not match" in ask("start", **START, seconds=1)["error"]
+    assert not list((store.root / "runs").iterdir())
+
+
+def test_model_releases_share_the_list_but_are_never_executed_or_removed_as_controllers(managed):
+    ask = managed.ask
+    store = ProjectStore(Path(ask("status")["root"]))
+    model = b"\x08\x08\x3a\x00"  # protobuf with an empty embedded graph
+    manifest = controller_manifest(data=model)
+    manifest.update(execution_kind="model-service", backend="onnxruntime")
+    resource, = manifest["resources"]
+    resource.update(kind="model", id="policy", config={})
+    manifest["build_id"] = build_digest(manifest)
+    assert not ask("projects.stage", manifest=manifest)["ok"]
+    store.deploy({"manifest": manifest, "files": {resource["path"]: base64.b64encode(model).decode()}})
+    controller = managed.deploy()
+    assert len(controller["releases"]) == 2
+    assert ask("status")["projects"] == ask("projects.list")["projects"] == store.list() == [controller]
+    for operation in ("projects.load", "projects.remove", "start"):
+        refused = ask(operation, **reference(manifest), **({"seconds": 1} if operation == "start" else {}))
+        assert refused["ok"] is False and "model-service" in refused["error"], refused
+    assert not ask("status")["run"] and store.list() == [controller]
+
+
+def test_old_omo_records_are_recalled_without_treating_an_old_folder_as_a_release(tmp_path):
+    old = tmp_path / "projects" / PROJECT["id"]
+    (old / SHA).mkdir(parents=True)
+    (old / f"{SHA}.json").write_text(json.dumps({"project": PROJECT["id"], "sha256": SHA}))
+    (old / "selected").write_text(SHA)
+    (tmp_path / "runs").mkdir()
+    record = {"id": 3, "project": PROJECT["id"], "sha256": SHA, "state": "ended", "lines": [[0, "saved"]]}
+    (tmp_path / "runs/3.json").write_text(json.dumps(record))
+    held = Managed(tmp_path, command=a_host(SAYS_IT_ALL))
+    try:
+        held.connect()
+        status = held.ask("status")
+        assert status["run"] == record and status["projects"] == []
+        assert held.ask("log")["lines"] == record["lines"]
+        assert not held.ask("start", **START, seconds=1)["ok"]
+        held.deploy()
+        assert held.ask("projects.remove", **START)["removed"]
+        assert (old / SHA).is_dir() and (old / "selected").read_text() == SHA
+        assert held.ask("status")["run"] == record
+    finally:
+        held.close()
+
+
+def test_negative_stop_result_cannot_be_reported_as_finished(tmp_path):
+    held = Managed(tmp_path, command=a_host(
+        """print('omo-result: {"stop_confirmed":false,"released":false}')"""
+    ))
+    try:
+        held.connect()
+        held.deploy()
+        held.ask("start", **START, seconds=1)
+        result = held.hear("run.ended")["run"]
+        assert result["ended"] == "failed"
+        assert result["stop_confirmed"] is False and result["released"] is False
+    finally:
+        held.close()

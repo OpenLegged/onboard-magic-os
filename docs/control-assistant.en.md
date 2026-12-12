@@ -12,7 +12,7 @@ generic middleware, then drive the robot simulation in the page via `botlab cont
 ## 0. Link and prerequisites
 
 - The user already has the browser page; the browser side **needs nothing installed**. The only
-  local install is `botlab-python` (providing the `botlab` CLI and the generic middleware).
+  local install is `onboard-magic-os` (providing the `botlab` CLI and the generic middleware).
 - The middleware is **generic**: one command, `botlab control serve`, with no project code inside.
   The project's capability declarations (capabilities), action tables, and control experience are
   **reported by the page at pairing time**, and the middleware is built from those descriptors —
@@ -28,22 +28,19 @@ generic middleware, then drive the robot simulation in the page via `botlab cont
 ## 1. Component check (read-only)
 
 - `which botlab`; if present, read the script shebang to locate the owning Python environment and
-  query the version the matching way (`python3 -m pip show botlab-python`).
+  query the version the matching way (`python3 -m pip show onboard-magic-os`).
 - The version number cannot tell whether `control` is included; treat the existence of
   `botlab control --help` as the criterion.
 
 ## 2. Install / update
 
-- Source: GitHub `main` source `git+https://github.com/OpenLegged/botlab-python.git@main` (do not
-  install from PyPI; requires Python ≥3.11 and git).
-- The wheel ships no UI (the editor is a separate browser-runtime archive that CLI control never
-  needs), so the git source and a local checkout both `pip install` / `uv build` directly.
+- Run the following commands from the matching OMO checkout in a fresh Python 3.10+ virtual environment. CLI control works without a browser runtime archive.
 - Install with the `serve` extra (the middleware needs aiohttp):
-  `python3 -m pip install "botlab-python[serve] @ git+https://github.com/OpenLegged/botlab-python.git@main"`;
+  `python3 -m pip install ".[serve]"`;
   the control client itself is stdlib-only. Without the extra, `botlab control serve` fails with
   `missing_dependency` (exit 2) — install it as the message says.
-- If the system pip is restricted, create a venv first; in Windows PowerShell use
-  `py -3 -m pip install "botlab-python[serve] @ git+https://github.com/OpenLegged/botlab-python.git@main"`.
+- If the system pip is restricted, create a venv first; in Windows PowerShell activate the venv and use
+  `python -m pip install ".[serve]"`.
 
 ## 3. Start the middleware and pair
 

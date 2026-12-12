@@ -71,6 +71,9 @@ class Authority:
 
     stopped: tuple[str, ...]
     report: ReleaseReport | None = None
+    ownership: Ownership | None = None
+    session: str | None = None
+    stop_confirmed: bool = False
 
 
 def acquire(
@@ -102,7 +105,7 @@ def acquire(
             f"{exc}; started again: {_names(report.restored)}, "
             f"not restored: {_names(report.failed)}"
         ) from None
-    return Authority(stopped=tuple(stopped))
+    return Authority(stopped=tuple(stopped), ownership=ownership)
 
 
 def release(
@@ -114,6 +117,10 @@ def release(
     sleep: Callable[[float], None] = time.sleep,
 ) -> ReleaseReport:
     """Start again what acquire stopped. A second call returns the first report."""
+    if authority.ownership is not None and authority.ownership != ownership:
+        raise AuthorityError("Cannot restore control with a different ownership profile")
+    if authority.session is not None and not authority.stop_confirmed:
+        raise AuthorityError("Cannot release a supervised session before confirmed stop")
     if authority.report is None:
         authority.report = _restore(ownership, runner, authority.stopped, clock, sleep)
     return authority.report
@@ -135,7 +142,12 @@ def foreign_writers(ownership: Ownership, runner: Runner) -> int:
 
 
 def _is_running(writer: Writer, ownership: Ownership, runner: Runner) -> bool:
-    return runner(writer.active_if, ownership.command_timeout_s).returncode == 0
+    # The profile's status probe must normalize inactive to 3 (as in the
+    # systemd is-active contract). A failed probe is never evidence of absence.
+    code = runner(writer.active_if, ownership.command_timeout_s).returncode
+    if code not in (0, 3):
+        raise AuthorityError(f"Unknown state for writer {writer.id!r} (exit {code})")
+    return code == 0
 
 
 def _poll(
@@ -174,7 +186,11 @@ def _restore(
             failed.append(writer_id)
             continue
         started = runner(writer.start, ownership.command_timeout_s).returncode == 0
-        running = started and _wait_running(writer, ownership, runner, clock, sleep)
+        try:
+            running = started and _wait_running(writer, ownership, runner, clock, sleep)
+        except AuthorityError:
+            # Unknown is a failed restoration. Continue restoring other writers.
+            running = False
         (restored if running else failed).append(writer_id)
     return ReleaseReport(restored=tuple(restored), failed=tuple(failed))
 

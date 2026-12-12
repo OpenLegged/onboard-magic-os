@@ -94,6 +94,7 @@ class WireBus:
     def __init__(self) -> None:
         self._lock = threading.Lock()  # one writer at a time, from whichever thread
         self._stream = None
+        self.connection = 0  # distinct even when a browser reconnects immediately
         self._listener: socket.socket | None = None
         self._sent: dict[str, bytes] = {}  # the last message of each ON_CONNECT topic
         self._latest: dict[str, str] = {}  # the last kept message of a topic, sent or received
@@ -178,6 +179,7 @@ class WireBus:
 
     def _connected(self, stream) -> None:
         with self._lock:
+            self.connection += 1
             self._stream = stream
             for topic in ON_CONNECT:
                 if topic in self._sent:

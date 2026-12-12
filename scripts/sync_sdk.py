@@ -68,7 +68,7 @@ def main() -> int:
     unexpected = [
         p
         for p in source.iterdir()
-        # _runtime 是旧原生 runner 的滞留副本——归 botlab-python 所有，不镜像；
+        # _runtime 是旧原生 runner 的滞留副本——归 onboard-magic-os 所有，不镜像；
         # 本仓移除它之前 sync 不应被它卡住（见 docs/local-python-runtime.md 迁移约定）。
         if not (p.name in ("__pycache__", "_runtime") and p.is_dir())
         and ((p.is_file() and p.suffix != ".py") or p.is_dir())

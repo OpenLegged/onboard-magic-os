@@ -19,7 +19,7 @@ try:
     from aiohttp import WSMsgType, WSServerHandshakeError
     from aiohttp.test_utils import TestClient, TestServer
 except ImportError as error:  # pragma: no cover - without the serve extra
-    raise unittest.SkipTest("aiohttp (botlab-python[serve]) is required for serve tests") from error
+    raise unittest.SkipTest("aiohttp (onboard-magic-os[serve]) is required for serve tests") from error
 
 from botlab.control import serve_service
 from botlab.control.descriptor import revision_of, validate_descriptor

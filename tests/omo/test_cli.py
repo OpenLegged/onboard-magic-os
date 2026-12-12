@@ -80,6 +80,7 @@ def test_sim_runs_a_project_through_the_chain(tmp_path, capsys):
     )
     assert "ran 0.1 s: 5 control steps, 5 commands accepted, 0 refused\nhost: standby\n" in out
     assert "joints: joint0=" in out
+    assert 'omo-result: {"stop_confirmed": true, "released": true}' in out
     # What the run cost on the host's clock: every step counted, the late ones by name of their yardstick.
     assert re.search(
         r"^timings: 5 steps, 20\.0 ms each by the project; step to step .+; "
@@ -91,11 +92,11 @@ def test_sim_runs_a_project_through_the_chain(tmp_path, capsys):
     assert out.rstrip("\n").split("\n")[-1].startswith("timings: ")
 
 
-def test_sim_reports_a_fault_with_a_non_zero_status(tmp_path, capsys):
+def test_sim_reports_a_static_limit_conflict_with_a_non_zero_status(tmp_path, capsys):
     project = arm_project(tmp_path / "arm", ctrlrange=' ctrlrange="-3 3"')
     assert main(["sim", project, "--seconds", "0.1"]) == 1
-    out = capsys.readouterr().out
-    assert "host: fault — command 1 was refused: joint 'joint0': the torque range [-5, 5] is wider than the effort range [-3, 3]\n" in out
+    out = capsys.readouterr().err
+    assert "cannot start while the host is not_ready: joint 'joint0': the torque range [-5, 5] is wider than the effort range [-3, 3]\n" in out
 
 
 def test_sim_reports_a_project_that_cannot_be_opened(tmp_path, capsys):
@@ -147,10 +148,13 @@ def test_wire_host_drives_wire_sim_from_another_process_in_lockstep(tmp_path, ca
     assert "ran 0.1 s: 5 control steps, 5 commands accepted, 0 refused\nhost: standby\n" in out
     assert main(["sim", project, "--seconds", "0.1"]) == 0
     together = capsys.readouterr().out
-    # the chain in one process ends at the same place, at its joints; what the run cost is each's own
-    assert out[out.index("joints:") : out.index("timings:")] == together[
-        together.index("joints:") : together.index("timings:")
+    # The endpoints agree on the final joint state. Only the local adapter
+    # has released the session at this point.
+    assert out[out.index("joints:") : out.index("omo-result:")] == together[
+        together.index("joints:") : together.index("omo-result:")
     ]
+    assert 'omo-result: {"stop_confirmed": true, "released": false}' in out
+    assert 'omo-result: {"stop_confirmed": true, "released": true}' in together
 
 
 def a_host_process(project: str, address: str, *options: str) -> subprocess.Popen:
@@ -203,8 +207,8 @@ def test_an_interrupted_wire_host_sends_its_stop_frame_and_says_how_the_run_ende
         host.send_signal(signal.SIGINT)
         try:
             host.wait(timeout=20)
-        except subprocess.TimeoutExpired:
-            raise AssertionError("the host did not take the interrupt: " + "".join(said))
+        except subprocess.TimeoutExpired as error:
+            raise AssertionError("the host did not take the interrupt: " + "".join(said)) from error
     finally:
         end(host, sim)
     out = "".join(said)
@@ -214,7 +218,7 @@ def test_an_interrupted_wire_host_sends_its_stop_frame_and_says_how_the_run_ende
     assert ran and 0 < float(ran.group(1)) < 3, out  # early, and said so
     steps, accepted = int(ran.group(2)), int(ran.group(3))
     assert accepted > 0 and steps - accepted in (0, 1), out  # the interrupt may have cut a step
-    assert f"host: standby — stopped by an interrupt\njoints: joint0=" in out
+    assert "host: standby — stopped by an interrupt\njoints: joint0=" in out
 
 
 def test_an_interrupt_while_the_host_is_still_opening_is_taken_as_such(tmp_path):
@@ -231,8 +235,8 @@ def test_an_interrupt_while_the_host_is_still_opening_is_taken_as_such(tmp_path)
             host.send_signal(signal.SIGINT)
             try:
                 host.wait(timeout=20)
-            except subprocess.TimeoutExpired:
-                raise AssertionError("the host did not take the interrupt")
+            except subprocess.TimeoutExpired as error:
+                raise AssertionError("the host did not take the interrupt") from error
         finally:
             end(host)
             if connection is not None:

@@ -14,6 +14,7 @@ joint gets zero torque.
 
 from __future__ import annotations
 
+import dataclasses
 import math
 from collections.abc import Mapping
 from dataclasses import dataclass
@@ -79,7 +80,7 @@ class SimAdapter:
         self.target_id = target_id
         self.decimation = decimation
         self.timestep = float(model.opt.timestep)
-        read = _read_joints(mujoco, model)
+        read = read_joints(mujoco, model)
         self.actuation: Mapping[str, Actuation] = {name: entry for name, (entry, _) in read.items()}
         self.limits: Mapping[str, JointLimits] = {name: limits for name, (_, limits) in read.items()}
         self._joint_of_actuator = {entry.actuator: name for name, entry in self.actuation.items()}
@@ -171,6 +172,15 @@ class SimAdapter:
             joints, tuple(inputs), sample, self._reason,
         )
 
+    def snapshot(self) -> RobotState:
+        """Full simulation state for a v2 peer, including passive coordinates."""
+        return dataclasses.replace(
+            self.state(),
+            qpos=tuple(float(x) for x in self.data.qpos),
+            qvel=tuple(float(x) for x in self.data.qvel),
+            session=self.session,
+        )
+
     # -- commands -----------------------------------------------------------
 
     def command(self, frame: CommandFrame) -> Receipt:
@@ -255,7 +265,7 @@ class SimAdapter:
         self._mujoco.mj_step(self.model, data)
 
 
-def _read_joints(mujoco, model) -> dict[str, tuple[Actuation, JointLimits]]:
+def read_joints(mujoco, model) -> dict[str, tuple[Actuation, JointLimits]]:
     """Every joint a direct-torque actuator drives: where it lives in the
     model and which limits the compiled model declares for it."""
     scalar = (int(mujoco.mjtJoint.mjJNT_HINGE), int(mujoco.mjtJoint.mjJNT_SLIDE))

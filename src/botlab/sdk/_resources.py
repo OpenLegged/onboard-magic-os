@@ -4,6 +4,7 @@ import botlab_host
 from ._declaration import (
     _ResourceValues,
     _declare_resource,
+    _host_list,
     _host_snapshot,
     _host_value,
     _non_empty_string,
@@ -81,8 +82,10 @@ class Model:
         return handle
 
     async def predict(self, values):
-        result = await botlab_host.predictModel(self.id, values)
-        return _host_value(result)
+        # The browser host returns the inference output as a Float32Array, which
+        # `.to_py()` maps to a zero-copy buffer view that ``list()`` materializes
+        # in C; the native host returns a list. Either way the result is list[float].
+        return _host_list(await botlab_host.predictModel(self.id, values))
 
     def __call__(
         self,
@@ -241,6 +244,16 @@ class Sensor:
                 f"published channels are {sorted(snapshot)}"
             )
         return snapshot[channel]
+
+    def preview_rgb(self, data):
+        """Display processed HWC RGB values in this camera's browser preview.
+
+        Pass normalized channels for the full observed frame from Controller.step.
+        A headless host has no display to update.
+        """
+        publish = getattr(botlab_host, "publishRgbPreview", None)
+        if publish is not None:
+            publish(self.id, data)
 
     def _output_mode(self):
         """The camera's channel layout, as its preset calibrated it."""

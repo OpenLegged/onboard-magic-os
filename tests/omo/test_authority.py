@@ -237,3 +237,31 @@ def test_run_command_runs_without_a_shell_and_times_out():
     assert run_command([*python, "import sys; print(sys.stdin.read())"], 5).stdout == "\n"
     assert run_command(["omo-no-such-command"], 5).returncode == 127
     assert run_command([*python, "import time; time.sleep(5)"], 0.2).returncode == 124
+
+
+@pytest.mark.parametrize("code", [1, 2, 4, 124, 127, -9])
+def test_unreadable_active_check_prevents_takeover_and_restores_prior_writers(code):
+    board = Board(running=BOTH)
+    board.fail[("running", "policy_runtime")] = code
+    with pytest.raises(AuthorityError, match="Unknown state"):
+        take(board, ownership(*BOTH), Clock())
+    assert board.running == set(BOTH)
+    assert ("count",) not in board.calls
+
+
+def test_unknown_state_during_restoration_is_recorded_and_does_not_block_other_writers():
+    board = Board(running=BOTH)
+    declared = ownership(*BOTH)
+    seat = take(board, declared, Clock())
+    board.fail[("running", "policy_runtime")] = 124
+    report = give_back(board, declared, seat, Clock())
+    assert report.restored == ("vendor_controller",)
+    assert report.failed == ("policy_runtime",)
+
+
+def test_mismatched_ownership_cannot_restore_other_commands():
+    board = Board(running=BOTH)
+    seat = take(board, ownership(*BOTH), Clock())
+    with pytest.raises(AuthorityError, match="different ownership"):
+        give_back(board, ownership(), seat, Clock())
+    assert not board.running

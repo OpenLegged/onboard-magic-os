@@ -1,4 +1,7 @@
 """The Robot resource: observations, calibration, commands and output stages."""
+import array
+import math
+
 import botlab_host
 
 from ._declaration import (
@@ -69,6 +72,15 @@ def waypoint_tracking(
     return data
 
 
+def _reusable_pd_vector(values, size):
+    """True when values is already the validated plain float list to return."""
+    return (
+        type(values) is list
+        and len(values) == size
+        and all(type(item) is float and math.isfinite(item) for item in values)
+    )
+
+
 class Robot:
     def __init__(self, source, *, preset=None, config=None, name=None):
         self.id = _declare_resource(
@@ -101,14 +113,26 @@ class Robot:
 
     def position_pd(self, target, kp, kd, effort_limit):
         dimension = self.action_dimension()
-        target_values = require_vector(target, dimension, "position_pd target")
-        kp_values = _expand_vector(kp, dimension, "position_pd kp")
-        kd_values = _expand_vector(kd, dimension, "position_pd kd")
-        effort_values = _expand_vector(
-            effort_limit,
-            dimension,
-            "position_pd effort_limit",
-        )
+        if _reusable_pd_vector(target, dimension):
+            target_values = target
+        else:
+            target_values = require_vector(target, dimension, "position_pd target")
+        if _reusable_pd_vector(kp, dimension):
+            kp_values = kp
+        else:
+            kp_values = _expand_vector(kp, dimension, "position_pd kp")
+        if _reusable_pd_vector(kd, dimension):
+            kd_values = kd
+        else:
+            kd_values = _expand_vector(kd, dimension, "position_pd kd")
+        if _reusable_pd_vector(effort_limit, dimension):
+            effort_values = effort_limit
+        else:
+            effort_values = _expand_vector(
+                effort_limit,
+                dimension,
+                "position_pd effort_limit",
+            )
         if any(value <= 0 for value in effort_values):
             raise ValueError("position_pd effort_limit values must be positive")
         return {
@@ -120,6 +144,34 @@ class Robot:
         }
 
     def apply_action(self, action):
+        # Hosts that take a packed buffer read the action in one copy instead of
+        # converting every element through Pyodide. Only a shape the buffer carries
+        # exactly takes that path; anything else falls through to applyAction, so
+        # the host's own validation and error messages stay unchanged.
+        if (
+            isinstance(action, dict)
+            and action.get("kind") == "position-pd"
+            and hasattr(botlab_host, "applyPositionPdBuffer")
+        ):
+            target = action.get("target")
+            kp = action.get("kp")
+            kd = action.get("kd")
+            effort_limit = action.get("effort_limit")
+            vectors = (target, kp, kd, effort_limit)
+            # All four list/tuple, one width. The isinstance pass runs first so a
+            # scalar gain falls through instead of hitting len().
+            same_width = (
+                all(isinstance(values, (list, tuple)) for values in vectors)
+                and len({len(values) for values in vectors}) == 1
+            )
+            if same_width:
+                try:
+                    buf = array.array("f", (*target, *kp, *kd, *effort_limit))
+                except (TypeError, ValueError, OverflowError):
+                    buf = None
+                if buf is not None:
+                    botlab_host.applyPositionPdBuffer(self.id, buf)
+                    return
         botlab_host.applyAction(self.id, action)
 
     # -- preset-backed calibration -----------------------------------------

@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import inspect
 import json
 import struct
 import threading
@@ -34,6 +35,9 @@ from websockets.sync.server import serve as ws_serve  # noqa: E402
 
 TOKEN = "gateway-test-token"
 DEVICE = "bench-board"
+# websockets 17.1+ gates the historical connect (a plain connection object)
+# behind legacy=True; 16.x, the Python 3.10 line, has only that behavior.
+LEGACY = {"legacy": True} if "legacy" in inspect.signature(ws_connect).parameters else {}
 
 
 class EchoBackend:
@@ -59,9 +63,10 @@ class AgentThread:
     """Resident board agent mirroring `botlab-agent connect`: one AgentState,
     redialing the gateway whenever a lease terminates or the link drops."""
 
-    def __init__(self, endpoint: str, device: str, models_dir: Path, token: str = TOKEN):
+    def __init__(self, endpoint: str, device: str, models_dir: Path, token: str = TOKEN,
+                 pipes=None):
         self.endpoint, self.device, self.token = endpoint, device, token
-        self.state = AgentState(models_dir, EchoBackend())
+        self.state = AgentState(models_dir, EchoBackend(), pipes=pipes)
         self.stop = threading.Event()
         self.stream = None
         self.thread = threading.Thread(target=self._run, daemon=True)
@@ -85,10 +90,14 @@ class AgentThread:
 
     def close(self):
         self.stop.set()
-        stream = self.stream
-        if stream:
-            stream.close()
-        self.thread.join(timeout=5)
+        # The agent may be between two connections: close whichever stream it
+        # holds next, until the loop sees `stop`.
+        deadline = time.monotonic() + 5
+        while self.thread.is_alive() and time.monotonic() < deadline:
+            stream = self.stream
+            if stream:
+                stream.close()
+            self.thread.join(timeout=0.05)
 
 
 def wait_registered(server_gateway: Gateway, device: str = DEVICE, timeout: float = 5) -> None:
@@ -163,7 +172,7 @@ def dial(endpoint: str, device: str = DEVICE, token: str = TOKEN) -> WebSocketSt
     return WebSocketStream(ws_connect(
         f"{endpoint}/device/{device}",
         additional_headers=[("Authorization", f"Bearer {token}")],
-        open_timeout=5, max_size=64 * 1024 * 1024, legacy=True))
+        open_timeout=5, max_size=64 * 1024 * 1024, **LEGACY))
 
 
 def test_gateway_end_to_end(board, tmp_path):
@@ -221,7 +230,7 @@ def dial_agent(endpoint: str, device: str = DEVICE):
     """Board-side channel with header auth, mirroring `botlab-agent connect`."""
     return ws_connect(f"{endpoint}/agent/{device}",
                       additional_headers=[("Authorization", f"Bearer {TOKEN}")],
-                      open_timeout=5, max_size=64 * 1024 * 1024, legacy=True)
+                      open_timeout=5, max_size=64 * 1024 * 1024, **LEGACY)
 
 
 class AgentReplies:
@@ -323,7 +332,7 @@ def test_wsstream_records_gateway_close_code():
         thread.start()
         stream = WebSocketStream(ws_connect(
             f"ws://127.0.0.1:{server.socket.getsockname()[1]}",
-            open_timeout=5, legacy=True))
+            open_timeout=5, **LEGACY))
         try:
             with pytest.raises(OSError):
                 stream.recv(1)
@@ -352,7 +361,7 @@ def dial_unauthenticated(endpoint: str, device: str = DEVICE):
     """Browser-shaped dial: no Authorization header can be set on a WebSocket
     handshake, so the credential must travel in a leading text frame."""
     return ws_connect(f"{endpoint}/device/{device}", open_timeout=5,
-                      max_size=64 * 1024 * 1024, legacy=True)
+                      max_size=64 * 1024 * 1024, **LEGACY)
 
 
 def expect_close(raw) -> tuple[int, str]:

@@ -1,4 +1,4 @@
-# 项目搭建指南（botlab-python / CLI 视角）
+# 项目搭建指南（onboard-magic-os / CLI 视角）
 
 一个 BotLab 项目 = 两个固定入口 + `config/` 声明文件 + `assets/` 资产。浏览器编辑器与
 本 CLI 消费同一份契约；本页讲本地从零搭一个可 `botlab run` 的项目。API 语义详见

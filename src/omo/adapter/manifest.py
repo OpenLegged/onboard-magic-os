@@ -8,9 +8,9 @@ such a field is *pending*. A manifest with pending fields still loads, so it
 can be inspected, but it is not ``ready`` and the core must not start output
 with it.
 
-``ownership`` is the one section the core reads in detail today; its typed
-form is :class:`Ownership`. The other sections are checked for shape only,
-until the part of the runtime that consumes them freezes their inner fields.
+The ownership code uses :class:`Ownership`. Read-only discovery and state
+mapping in ``omo.real`` validate their own endpoint and mapping requirements.
+Passing this structural check is never permission to write to a robot.
 """
 from __future__ import annotations
 
@@ -157,15 +157,19 @@ def load_manifest(path: Path | str) -> Manifest:
     path = Path(path)
     if path.is_dir():
         path = path / MANIFEST_FILENAME
+    return validate_manifest(read_yaml(path), path=path)
+
+
+def read_yaml(path: Path) -> Any:
+    """Use the same strict loader for manifests and device calibration files."""
     try:
         text = path.read_text(encoding="utf-8")
-    except OSError as exc:
-        raise ManifestError(f"Cannot read adapter manifest {path}: {exc.strerror}") from exc
+    except (OSError, UnicodeError) as exc:
+        raise ManifestError(f"Cannot read adapter manifest or data file {path}: {exc}") from exc
     try:
-        document = yaml.load(text, Loader=_UniqueKeyLoader)
-    except yaml.YAMLError as exc:
+        return yaml.load(text, Loader=_UniqueKeyLoader)
+    except (yaml.YAMLError, RecursionError) as exc:
         raise ManifestError(f"Invalid YAML in {path}: {exc}") from exc
-    return validate_manifest(document, path=path)
 
 
 def validate_manifest(document: Any, *, path: Path | None = None) -> Manifest:
@@ -177,10 +181,10 @@ def validate_manifest(document: Any, *, path: Path | None = None) -> Manifest:
 
 
 def _check(value: Any, schema: Any, path: str, pending: list[str]) -> None:
-    if value is None:
-        pending.append(path)
-    elif isinstance(schema, dict):
+    if isinstance(schema, dict):
         _check_object(value, schema, path, pending)
+    elif value is None:
+        pending.append(path)
     elif schema == "str":
         _require(_text(value), path, "must be a non-empty string")
     elif schema == "int":
@@ -196,6 +200,7 @@ def _check(value: Any, schema: Any, path: str, pending: list[str]) -> None:
                  "must be a non-empty command")
     elif schema == "map":
         _require(isinstance(value, dict), path, "must be a mapping")
+        _require(value, path, "empty mapping; use null while unverified")
         _collect_nulls(value, path, pending)
     elif schema == "strmap":
         _check_strmap(value, path, pending)
@@ -221,6 +226,9 @@ def _check(value: Any, schema: Any, path: str, pending: list[str]) -> None:
 
 def _check_object(value: Any, schema: dict[str, Any], path: str, pending: list[str]) -> None:
     _require(isinstance(value, dict), path, "must be a mapping")
+    if path == "io" and "services" in value:
+        # Optional for machines whose entire interface consists of topics.
+        schema = {**schema, "services": "map"}
     unknown = [key for key in value if key not in schema]
     if unknown:
         raise _fail(path, f"unknown field {unknown[0]!r}")
@@ -286,6 +294,10 @@ def _cross_check(document: dict[str, Any]) -> None:
         _require(order, "joints.canonical_order", "must name at least one joint")
         _require(len(set(order)) == len(order), "joints.canonical_order", "must not repeat a joint")
     vendor_map = joints["vendor_map"]
+    if vendor_map is not None:
+        names = [name for name in vendor_map.values() if name is not None]
+        _require(len(set(names)) == len(names), "joints.vendor_map",
+                 "two joints map to the same vendor name")
     if order is not None and vendor_map is not None:
         _check_names(order, vendor_map, "joints.vendor_map", "joint without a vendor name")
         _check_names(vendor_map, order, "joints.vendor_map", "vendor name of an unknown joint")

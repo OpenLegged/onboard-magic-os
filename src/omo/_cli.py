@@ -30,9 +30,12 @@ from __future__ import annotations
 
 import argparse
 import json
+import signal
 import sys
+import threading
 from pathlib import Path
 
+from . import __version__
 from ._errors import OmoError
 from .adapter.manifest import load_manifest
 
@@ -80,6 +83,10 @@ def _print_summary(summary) -> None:
     )
     print(f"host: {summary.state}" + (f" — {summary.reason}" if summary.reason else ""))
     print("joints: " + " ".join(f"{name}={value:+.6f}" for name, value in summary.joints.items()))
+    print("omo-result: " + json.dumps({
+        "stop_confirmed": getattr(summary, "stop_confirmed", None),
+        "released": getattr(summary, "released", None),
+    }))
     if summary.timings is not None:
         print(f"timings: {summary.timings}")
 
@@ -114,15 +121,37 @@ def _stopped_by_an_interrupt(host) -> int:
     from .host import RUNNING, STOPPING
 
     if host is not None and host.state in (RUNNING, STOPPING):
-        _print_summary(host.interrupt())
+        summary = host.interrupt()
+        _print_summary(summary)
+        if getattr(summary, "stop_confirmed", None) is False:
+            return 1
     else:
         print(f"host: {'opening' if host is None else host.state} — stopped by an interrupt")
     return 130
 
 
+def _run_remote(host, seconds: float) -> int:
+    """Let an outstanding ROS spin or wire write finish before sending STOP."""
+    from .host import STANDBY
+
+    main = threading.current_thread() is threading.main_thread()
+    if main:
+        previous = signal.signal(signal.SIGINT, lambda *_: host.adapter.request_interrupt())
+    try:
+        summary = host.run(seconds)
+        _print_summary(summary)
+        return 0 if summary.state == STANDBY else 1
+    except KeyboardInterrupt:
+        # Keep deferring a second interrupt until the stop receipt arrives.
+        return _stopped_by_an_interrupt(host)
+    finally:
+        if main:
+            signal.signal(signal.SIGINT, previous)
+
+
 def _cmd_ros_host(args: argparse.Namespace) -> int:
     from .bus import COMMAND, RESET, STATE
-    from .host import STANDBY, ControlHost
+    from .host import ControlHost
     from .remote import RemoteAdapter
     from .ros.bus import RosBus, require_ros
 
@@ -140,12 +169,9 @@ def _cmd_ros_host(args: argparse.Namespace) -> int:
         bus = RosBus(node, args.namespace, publish=(COMMAND, RESET))
         adapter = RemoteAdapter(bus, timeout_s=args.timeout)
         with ControlHost(args.project, adapter=adapter) as host:
-            try:
-                _describe(host)
-                print(f"adapter: state on {bus.name(STATE)}, commands on {bus.name(COMMAND)}")
-                summary = host.run(args.seconds)
-            except KeyboardInterrupt:  # answered before the host is closed, with its summary
-                return _stopped_by_an_interrupt(host)
+            _describe(host)
+            print(f"adapter: state on {bus.name(STATE)}, commands on {bus.name(COMMAND)}")
+            return _run_remote(host, args.seconds)
     except KeyboardInterrupt:
         return _stopped_by_an_interrupt(host)
     except _OPEN_FAILURES as error:
@@ -153,21 +179,15 @@ def _cmd_ros_host(args: argparse.Namespace) -> int:
     finally:
         node.destroy_node()
         rclpy.try_shutdown()
-    _print_summary(summary)
-    return 0 if summary.state == STANDBY else 1
 
 
 def _cmd_ros_serve(args: argparse.Namespace) -> int:
-    from .ros.bus import require_ros
     from .ros.serve import run
 
     try:
-        require_ros()
         return run(
-            _address(args.listen),
-            Path(args.root).expanduser(),
-            namespace=args.namespace,
-            timeout=args.timeout,
+            _address(args.listen), args.root, namespace=args.namespace, timeout=args.timeout,
+            local=args.command == "serve", inspection=args.inspection,
         )
     except _OPEN_FAILURES as error:
         return _error(error)
@@ -200,7 +220,7 @@ def _cmd_wire_sim(args: argparse.Namespace) -> int:
 
 
 def _cmd_wire_host(args: argparse.Namespace) -> int:
-    from .host import STANDBY, ControlHost
+    from .host import ControlHost
     from .remote import RemoteAdapter
     from .wire.bus import WireBus
 
@@ -212,20 +232,15 @@ def _cmd_wire_host(args: argparse.Namespace) -> int:
         try:
             adapter = RemoteAdapter(bus, timeout_s=args.timeout)
             with ControlHost(args.project, adapter=adapter) as host:
-                try:
-                    _describe(host)
-                    print(f"adapter: {adapter.target_id} at {address[0]}:{address[1]}")
-                    summary = host.run(args.seconds)
-                except KeyboardInterrupt:  # answered before the host is closed, with its summary
-                    return _stopped_by_an_interrupt(host)
+                _describe(host)
+                print(f"adapter: {adapter.target_id} at {address[0]}:{address[1]}")
+                return _run_remote(host, args.seconds)
         finally:
             bus.close()
     except KeyboardInterrupt:
         return _stopped_by_an_interrupt(host)
     except _OPEN_FAILURES as error:
         return _error(error)
-    _print_summary(summary)
-    return 0 if summary.state == STANDBY else 1
 
 
 def _address(text: str) -> tuple[str, int]:
@@ -243,6 +258,7 @@ def _error(error: BaseException) -> int:
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="omo", description="Onboard Magic OS device runtime.")
+    parser.add_argument("--version", action="version", version=f"omo {__version__}")
     commands = parser.add_subparsers(dest="command", required=True)
 
     adapter = commands.add_parser("adapter", help="inspect model adapter packages")
@@ -253,6 +269,9 @@ def build_parser() -> argparse.ArgumentParser:
     check.add_argument("path", help="adapter package directory, or the manifest file")
     check.add_argument("--json", action="store_true", help="print a JSON document")
     check.set_defaults(func=_cmd_adapter_check)
+    from .real.cli import register_cli
+
+    register_cli(adapter_commands)
 
     sim = commands.add_parser("sim", help="run a BotLab project through the chain in simulation")
     sim.add_argument("project", help="BotLab project directory")
@@ -289,25 +308,17 @@ def build_parser() -> argparse.ArgumentParser:
     where.add_argument("--to", metavar="HOST:PORT", help="the adapter's stream, host:port")
     ros_relay.add_argument("--namespace", default="/omo", help="topic namespace (default: /omo)")
     ros_relay.set_defaults(func=_cmd_ros_relay)
-    ros_serve = nodes.add_parser(
-        "serve",
-        help="the device's service for the full-controller HIL: that relay, and the control "
-        "host's runs managed over the same stream",
-    )
-    ros_serve.add_argument("--listen", metavar="HOST:PORT", required=True, help="wait for the adapter's stream here")
-    ros_serve.add_argument(
-        "--root",
-        default="~/.omo/serve",
-        help="where deployments and run records are kept (default: ~/.omo/serve)",
-    )
-    ros_serve.add_argument("--namespace", default="/omo", help="topic namespace (default: /omo)")
-    ros_serve.add_argument(
-        "--timeout",
-        type=float,
-        default=5.0,
-        help="seconds a started control host waits for one answer from the adapter (default: 5)",
-    )
-    ros_serve.set_defaults(func=_cmd_ros_serve)
+    for group, description in (
+        (commands, "serve BotLab projects and web simulation on this PC without ROS"),
+        (nodes, "serve BotLab projects and web simulation on the ROS 2 graph"),
+    ):
+        service = group.add_parser("serve", help=description)
+        service.add_argument("--listen", default="127.0.0.1:8766", help="loopback agent pipe")
+        service.add_argument("--root", type=Path, help="HIL project and run records (default: ~/botlab)")
+        service.add_argument("--namespace", default="/omo", help="internal ROS topic namespace")
+        service.add_argument("--timeout", type=float, default=5.0, help="simulation timeout in seconds")
+        service.add_argument("--inspection", type=Path, help="local read-only inspect JSON to share")
+        service.set_defaults(func=_cmd_ros_serve)
 
     from .sim.node import FRAME, PERIOD
 

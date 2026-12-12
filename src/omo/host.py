@@ -1,19 +1,12 @@
-"""Control host skeleton: BotLab project -> control graph -> typed command -> adapter.
+"""Run a compiled BotLab graph from adapter snapshots.
 
-The host never writes an actuator. One control step reads the adapter's
-state, runs the project's graph against the simulated physics state, turns
-the graph's output into one :class:`CommandFrame`, hands it to the adapter
-and lets the adapter advance physics. With the default adapter, host and
-adapter share a process and the MuJoCo state; with a remote adapter the
-same calls cross a bus and the project's physics only mirrors the state the
-adapter reports.
+A control period consumes a RobotState, computes one CommandFrame, waits
+for its receipt, then waits for the adapter's next state. Only the adapter
+steps physics. Local and remote hosts use the same observation bindings.
 
-Lifecycle: the host opens in standby, or in ``not_ready`` when the project
-cannot be a command source. ``start`` issues a session, ``tick`` runs one
-control period, ``stop`` sends a stop frame and releases the adapter. A
-refused command, an invalid input, an adapter stop or a controller exception
-sends a stop frame and turns the host to fault; ``recover`` and ``reset``
-bring it back to standby. Nothing recovers by itself.
+A fault requests a stop. An unconfirmed stop leaves the host in fault,
+with recovery and reset blocked. A confirmed remote stop ends the command
+but requires a fresh generation before another session.
 """
 
 from __future__ import annotations
@@ -22,21 +15,15 @@ import math
 import secrets
 from dataclasses import dataclass
 
-from ._errors import HostError
-from .botlab_project import CompiledProject, ComputeResult, ProjectNotSupported
+from ._errors import AdapterError, HostError
+from .botlab_project import CompiledProject, ProjectNotSupported
 from .contract import (
     ACTIVE,
-    CONTROL,
-    EFFORT,
     IDLE,
-    POSITION_PD,
     STOP,
     CommandFrame,
-    Effort,
     PeriodReport,
-    PositionPd,
     Receipt,
-    RobotState,
 )
 from .sim import SimAdapter
 from .timings import TimingReport, Timings
@@ -73,6 +60,8 @@ class RunSummary:
     joints: dict[str, float]
     #: What the run cost on the host's own clock, step by step; ``None`` when no step began.
     timings: TimingReport | None = None
+    stop_confirmed: bool | None = None
+    released: bool = False
 
 
 class ControlHost:
@@ -80,8 +69,7 @@ class ControlHost:
 
     ``adapter`` defaults to a :class:`SimAdapter` on the project's own MuJoCo
     state. An adapter in another process offers the same calls
-    (:class:`omo.remote.RemoteAdapter`) and reports ``remote``: the project's
-    physics is then a mirror of the state it sends. ``validity_s`` is how
+    (:class:`omo.remote.RemoteAdapter`) and reports ``remote``. ``validity_s`` is how
     long a command stays executable after the state it was computed from;
     two control periods by default.
     """
@@ -101,7 +89,7 @@ class ControlHost:
             if validity_s is None:
                 validity_s = 2.0 / self._project.control_hz
             self._validity = float(validity_s)
-            if not self._validity > 0:
+            if not math.isfinite(self._validity) or not self._validity > 0:
                 raise HostError(f"validity_s must be positive, not {validity_s!r}")
             self._controller = controller
             self._task = task
@@ -118,6 +106,8 @@ class ControlHost:
             self._reason = self._readiness()
             self._state = NOT_READY if self._reason else STANDBY
             self._session: str | None = None
+            self.stop_confirmed: bool | None = None
+            self.released = False
             self._sequence = 0
             self.steps = 0
             self.accepted = 0
@@ -165,18 +155,22 @@ class ControlHost:
         self._require(STANDBY, "start")
         if self._project.completed:
             raise HostError("the previous run completed; reset before starting another")
+        if self.stop_confirmed is True:
+            raise HostError("the previous session ended; reset before starting another")
         self._session = secrets.token_hex(8)
+        self.stop_confirmed = None
+        self.released = False
         self._sequence = 0
         self._began = self.adapter.time
         self._timings = Timings(1 / self._project.control_hz)
         self._state = RUNNING
         return self._session
 
-    def tick(self) -> TickReport:
+    def tick(self, *, parameters=None, commands=None) -> TickReport:
         """Run one control period: state, graph, command, adapter."""
         self._require(RUNNING, "tick")
         adapter = self.adapter
-        state = adapter.state()
+        state = adapter.state() if adapter.remote else adapter.snapshot()
         self.steps += 1
         started = (self.steps, state.stamp)
         self._timings.began()
@@ -186,11 +180,17 @@ class ControlHost:
                 *started, f"input {invalid[0]!r} is not valid; no normal command was sent"
             )
         try:
-            if adapter.remote:  # the state came from elsewhere: mirror it before the graph reads
-                self._project.reflect(state, adapter.actuation)
-            result = self._project.compute()
-            frame = self._command(result, state)
-        except ProjectNotSupported as error:
+            if (state.target_id, state.generation) != self._binding:
+                raise AdapterError("state does not belong to the bound target and generation")
+            result = self._project.compute(
+                state, simulation=True, parameters=parameters, commands=commands,
+            )
+            frame = self._project.output.frame(
+                state, result, session=self._session, sequence=self._sequence + 1,
+                validity_s=self._validity, controller=self._controller, task=self._task,
+            )
+            self._sequence += 1
+        except (ProjectNotSupported, AdapterError) as error:
             return self._fault(*started, str(error))
         except Exception as error:
             self._fault(*started, f"the controller raised {type(error).__name__}: {error}")
@@ -219,25 +219,25 @@ class ControlHost:
             )
         ended = None
         if result.completed:
-            ended = "the run completed"
-            self._state = STOPPING
-            self._send_stop()
-            self._state = STANDBY
+            self.stop()
+            ended = self._reason or "the run completed"
         return TickReport(
             self.steps, state.stamp, frame.sequence, receipt, period, ended
         )
 
     def stop(self) -> Receipt:
-        """End the run: send a stop frame, then release the adapter."""
+        """End the run, recording stop acknowledgement separately from release."""
         self._require(RUNNING, "stop")
         self._state = STOPPING
         receipt = self._send_stop()
-        self._state = STANDBY
+        self._state = STANDBY if self.stop_confirmed else FAULT
         return receipt
 
     def recover(self) -> None:
         """Leave fault. The physics state is kept; ``reset`` restores the start."""
         self._require(FAULT, "recover")
+        if self.stop_confirmed is False:
+            raise HostError("stop is unconfirmed; cannot recover or switch targets")
         self._state = STANDBY
         self._reason = None
 
@@ -249,7 +249,7 @@ class ControlHost:
     def run(self, seconds: float) -> RunSummary:
         """Start, tick for ``seconds`` of simulated time, and stop if the run
         is still going. A fault ends it early and is reported, not raised."""
-        if isinstance(seconds, bool) or not isinstance(seconds, (int, float)) or not seconds > 0:
+        if isinstance(seconds, bool) or not isinstance(seconds, (int, float)) or not math.isfinite(seconds) or not seconds > 0:
             raise HostError(f"seconds must be a positive number, not {seconds!r}")
         self.start()
         for _ in range(math.floor(seconds * self._project.control_hz + 1e-9)):
@@ -268,10 +268,10 @@ class ControlHost:
             self.stop()
         elif self._state == STOPPING:  # interrupted on its way out: the frame may not have gone
             self._send_stop()
-            self._state = STANDBY
+            self._state = STANDBY if self.stop_confirmed else FAULT
         else:
             raise HostError(f"cannot interrupt while the host is {self._state}")
-        return self._summary("stopped by an interrupt")
+        return self._summary(self._reason or "stopped by an interrupt")
 
     def _summary(self, reason: str | None) -> RunSummary:
         final = self.adapter.state()
@@ -280,6 +280,7 @@ class ControlHost:
             final.stamp - began, self.steps, self.accepted, self.rejected,
             self._state, reason, {item.name: item.position for item in final.joints},
             None if self._timings is None else self._timings.report(),
+            self.stop_confirmed, self.released,
         )
 
     def close(self) -> None:
@@ -300,98 +301,27 @@ class ControlHost:
     # -- internals ----------------------------------------------------------
 
     def _readiness(self) -> str | None:
-        if not self._project.has_plan():
-            return (
-                "the project registered no controller plan; OMO runs graph projects "
-                "(PolicyController), not Python Controller.step projects"
-            )
-        if self._project.requests_own_resets():
-            return "the plan asks for its own resets (resetOnChange); OMO resets only between runs"
+        try:
+            self._project.prepare(self.adapter.info if self.adapter.remote else None)
+            if self.adapter.remote:
+                self._project.observations.validate(self.adapter.state(), simulation=True)
+        except (ProjectNotSupported, AdapterError) as error:
+            return str(error)
         return None
 
     def _reset_all(self) -> None:
         self._project.reset()
-        self.adapter.reset()
+        generation = self.adapter.reset()
+        self._binding = (self.adapter.target_id, generation)
+        self.stop_confirmed = None
+        self.released = False
         self._sequence = 0
         self._reason = None
 
     def _require(self, state: str, action: str) -> None:
         if self._state != state:
-            raise HostError(f"cannot {action} while the host is {self._state}")
-
-    def _command(self, result: ComputeResult, state: RobotState) -> CommandFrame:
-        adapter = self.adapter
-        if result.pd is not None:
-            mode, targets = POSITION_PD, self._pd_targets(result.pd)
-        else:
-            mode, targets = EFFORT, self._effort_targets(result.control)
-        self._sequence += 1
-        return CommandFrame(
-            adapter.target_id, adapter.generation, self._session,
-            self._controller, self._task, self._sequence,
-            state.stamp + self._validity, CONTROL, mode, tuple(targets),
-        )
-
-    def _pd_targets(self, pd: dict) -> list[tuple[str, PositionPd]]:
-        """Name the plan's PD buffers. They are indexed by actuator, so a
-        joint is found through the actuator that drives it — never through
-        the plan's slot order."""
-        adapter = self.adapter
-        targets = []
-        for slot in range(len(pd["target"])):
-            actuator = int(pd["ctrl_indices"][slot])
-            name = adapter.joint_of(actuator)
-            if name is None:
-                raise ProjectNotSupported(
-                    f"the plan writes actuator {actuator}, which drives no commanded joint"
-                )
-            entry = adapter.actuation[name]
-            if int(pd["qpos_indices"][slot]) != entry.qpos or int(pd["qvel_indices"][slot]) != entry.dof:
-                raise ProjectNotSupported(
-                    f"the plan reads joint {name!r} at other model indices than the adapter"
-                )
-            targets.append(
-                (
-                    name,
-                    PositionPd(
-                        q_des=float(pd["target"][slot]),
-                        dq_des=0.0,
-                        kp=float(pd["kps"][slot]),
-                        kd=float(pd["kds"][slot]),
-                        tau_ff=0.0,
-                        tau_min=float(pd["effort_min"][slot]),
-                        tau_max=float(pd["effort_max"][slot]),
-                    ),
-                )
-            )
-        self._require_every_joint([name for name, _ in targets])
-        return targets
-
-    def _effort_targets(self, control) -> list[tuple[str, Effort]]:
-        """Name a raw actuator vector. It must map one to one onto the
-        commanded joints; anything else would be silently left unwritten."""
-        if control is None:
-            raise ProjectNotSupported("the plan produced no control output")
-        adapter = self.adapter
-        if len(control) != len(adapter.joints):
-            raise ProjectNotSupported(
-                f"the plan writes {len(control)} actuators and the adapter commands "
-                f"{len(adapter.joints)} joints; a raw control output must map one to one"
-            )
-        return [
-            (name, Effort(tau=float(control[entry.actuator])))
-            for name, entry in adapter.actuation.items()
-        ]
-
-    def _require_every_joint(self, names: list[str]) -> None:
-        if len(set(names)) != len(names):
-            raise ProjectNotSupported("the plan writes one joint twice")
-        missing = [name for name in self.adapter.joints if name not in names]
-        if missing:
-            raise ProjectNotSupported(
-                f"the plan commands {len(names)} joints; the adapter also has "
-                + ", ".join(missing)
-            )
+            detail = f": {self._reason}" if self._reason else ""
+            raise HostError(f"cannot {action} while the host is {self._state}{detail}")
 
     def _fault(
         self,
@@ -412,11 +342,22 @@ class ControlHost:
     def _send_stop(self) -> Receipt:
         adapter = self.adapter
         frame = CommandFrame(
-            adapter.target_id, adapter.generation, self._session,
+            *self._binding, self._session,
             self._controller, self._task, self._sequence, math.inf, STOP, "", (),
         )
-        receipt = adapter.command(frame)
-        adapter.release()
+        self.stop_confirmed = False
+        try:
+            receipt = adapter.command(frame)
+        except (RuntimeError, OSError) as error:
+            receipt = Receipt(False, frame.sequence, str(error), adapter.time)
+        if receipt.accepted and (not adapter.remote or receipt.answers(frame)):
+            self.stop_confirmed = True
+            adapter.release()
+            # A remote STOP acknowledges cessation only. The next explicit
+            # reset is what releases its session on the other side.
+            self.released = not adapter.remote
+        else:
+            self._reason = f"stop unconfirmed: {receipt.reason or 'receipt mismatch'}"
         return receipt
 
 

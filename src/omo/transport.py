@@ -19,19 +19,29 @@ from __future__ import annotations
 
 import json
 import math
+from dataclasses import asdict
 
 from ._errors import AdapterError
 from .contract import (
+    ACTIVE,
+    CONTROL,
+    FAULT,
+    IDLE,
+    MODES,
     POSITION_PD,
+    PROTOCOL,
     STOP,
+    STOPPED,
     Actuation,
     AdapterInfo,
     CommandFrame,
     Effort,
     ImuSample,
     InputStatus,
+    JointLimits,
     JointSample,
     PositionPd,
+    Range,
     Receipt,
     RobotState,
 )
@@ -56,6 +66,14 @@ def encode_info(info: AdapterInfo) -> str:
                 name: {"actuator": entry.actuator, "qpos": entry.qpos, "dof": entry.dof}
                 for name, entry in info.actuation.items()
             },
+            **({
+                "protocol": info.protocol,
+                "control_period": info.control_period,
+                "timestep": info.timestep,
+                "modes": list(info.modes),
+                **({"limits": {name: asdict(limit) for name, limit in info.limits.items()}}
+                   if info.limits is not None else {}),
+            } if info.protocol != 1 else {}),
         }
     )
 
@@ -80,19 +98,56 @@ def encode_state(state: RobotState) -> str:
             ],
             "inputs": [{"name": item.name, "valid": item.valid} for item in state.inputs],
             "imu": _imu(state.imu),
+            **({
+                "qpos": [_number(v) for v in state.qpos],
+                "qvel": [_number(v) for v in state.qvel],
+            } if state.qpos is not None and state.qvel is not None else {}),
+            **({"session": state.session} if state.session is not None or state.qpos is not None else {}),
         }
     )
 
 
 def encode_receipt(receipt: Receipt) -> str:
+    # A rejection can refer to a malformed frame. Never re-serialize an
+    # arbitrary JSON fragment (or e.g. a 1e400 exponent) as its identity.
+    bound = _valid_binding(receipt.target_id, receipt.generation, receipt.session, receipt.kind)
     return _dump(
         {
             "accepted": receipt.accepted,
-            "sequence": receipt.sequence,
+            "sequence": receipt.sequence if isinstance(receipt.sequence, int) else None,
             "reason": receipt.reason,
             "stamp": _number(receipt.stamp),
+            **({
+                "target_id": receipt.target_id,
+                "generation": receipt.generation,
+                "session": receipt.session,
+                "kind": receipt.kind,
+            } if bound else {}),
         }
     )
+
+
+def _valid_binding(target_id, generation, session, kind):
+    return _text(target_id) and _count(generation) and _text(session) and kind in (CONTROL, STOP)
+
+
+def _limits(value, joints) -> dict[str, JointLimits]:
+    if not isinstance(value, dict) or set(value) != set(joints):
+        raise AdapterError("adapter limits must name exactly the commanded joints")
+    limits = {}
+    for name, fields in value.items():
+        if not isinstance(fields, dict) or set(fields) != set(JointLimits.__dataclass_fields__):
+            raise AdapterError(f"invalid limits for joint {name!r}")
+        ranges = {}
+        for key, span in fields.items():
+            if span is None:
+                continue
+            if (not isinstance(span, dict) or set(span) != {"low", "high"}
+                    or any(_number(x) is None for x in span.values()) or span["low"] > span["high"]):
+                raise AdapterError(f"invalid {key} limits for joint {name!r}")
+            ranges[key] = Range(**span)
+        limits[name] = JointLimits(**ranges)
+    return limits
 
 
 def decode_info(text: str) -> AdapterInfo:
@@ -125,11 +180,27 @@ def decode_info(text: str) -> AdapterInfo:
                 problem = f"actuation[{name!r}]"
                 break
             entries[name] = Actuation(entry["actuator"], entry["qpos"], entry["dof"])
-        if problem is None and len({entry.actuator for entry in entries.values()}) != len(entries):
-            problem = "actuation: two joints share one actuator"
+        if problem is None:
+            for field in ("actuator", "qpos", "dof"):
+                if len({getattr(entry, field) for entry in entries.values()}) != len(entries):
+                    problem = f"actuation: two joints share one {field}"
+                    break
+    protocol = document.get("protocol", 1)
+    period, step = document.get("control_period"), document.get("timestep")
+    modes = document.get("modes")
+    if not _count(protocol) or protocol not in (1, PROTOCOL):
+        problem = "protocol"
+    elif protocol == PROTOCOL:
+        if _number(period) is None or _number(step) is None or not 0 < step <= period:
+            problem = "control_period/timestep"
+        elif not (isinstance(modes, list) and modes and all(mode in MODES for mode in modes)):
+            problem = "modes"
     if problem is not None:
         raise AdapterError(f"the adapter's description is not understood: {problem}")
-    return AdapterInfo(target_id, tuple(joints), entries)
+    if protocol == 1:
+        return AdapterInfo(target_id, tuple(joints), entries)
+    limits = _limits(document["limits"], joints) if "limits" in document else None
+    return AdapterInfo(target_id, tuple(joints), entries, protocol, period, step, tuple(modes), limits)
 
 
 def decode_state(text: str) -> RobotState:
@@ -151,7 +222,7 @@ def decode_state(text: str) -> RobotState:
     if stamp is None:
         stamp, bad = 0.0, True
     status = document.get("status")
-    if not _text(status):
+    if status not in (IDLE, ACTIVE, STOPPED, FAULT):
         status, bad = "", True
     reason = document.get("reason")
     if reason is not None and not isinstance(reason, str):
@@ -178,11 +249,22 @@ def decode_state(text: str) -> RobotState:
     imu = _imu_sample(document.get("imu"))
     if document.get("imu") is not None and imu is None:
         bad = True
+    session = document.get("session")
+    if session is not None and not _text(session):
+        session, bad = None, True
+    qpos = qvel = None
+    if "qpos" in document or "qvel" in document:
+        coords = (document.get("qpos"), document.get("qvel"))
+        if all(isinstance(row, list) and row and all(_number(x) is not None for x in row)
+               for row in coords):
+            qpos, qvel = (tuple(float(x) for x in row) for row in coords)
+        else:
+            bad = True
     if bad:
         inputs.append(InputStatus(UNREADABLE, False))
     return RobotState(
         target_id, counts[0], counts[1], float(stamp), status,
-        tuple(joints), tuple(inputs), imu, reason,
+        tuple(joints), tuple(inputs), imu, reason, qpos, qvel, session,
     )
 
 
@@ -191,15 +273,20 @@ def decode_receipt(text: str) -> Receipt | None:
     document = _object(text)
     sequence = document.get("sequence")
     reason = document.get("reason")
+    identity = ("target_id", "generation", "session", "kind")
+    binding = tuple(document.get(key) for key in identity)
+    if any(key in document for key in identity) and not _valid_binding(*binding):
+        return None
     if (
         not document
         or not isinstance(document.get("accepted"), bool)
         or (sequence is not None and not _count(sequence))
+        or (document.get("accepted") and (sequence is None or reason is not None))
         or (reason is not None and not isinstance(reason, str))
         or _number(document.get("stamp")) is None
     ):
         return None
-    return Receipt(document["accepted"], sequence, reason, float(document["stamp"]))
+    return Receipt(document["accepted"], sequence, reason, float(document["stamp"]), *binding)
 
 
 # -- host -> adapter ----------------------------------------------------------

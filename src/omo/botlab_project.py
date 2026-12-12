@@ -13,9 +13,12 @@ of ``LocalRuntimeSession``. Keep every private access here.
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 
-from ._errors import OmoError
+from ._errors import AdapterError, OmoError
+from .observations import Observations
+from .output import OutputLayout
 
 
 class ProjectNotSupported(OmoError):
@@ -42,7 +45,7 @@ class CompiledProject:
     """A BotLab project opened for compute-only stepping.
 
     Needs the botlab runtime extras (numpy, mujoco, onnxruntime). The
-    project's graph keeps reading the physics state the adapter produces.
+    graph consumes normalized samples supplied by the caller.
     """
 
     def __init__(self, directory):
@@ -90,9 +93,38 @@ class CompiledProject:
             (node.get("data") or {}).get("resetOnChange") is not None for node in nodes
         )
 
-    def compute(self) -> ComputeResult:
-        """Run the graph once against the current physics state and return
-        what it wants written. Nothing moves."""
+    def prepare(self, info=None):
+        """Validate static project/backend compatibility before reset or output."""
+        session = self._run.session
+        if not self.has_plan():
+            raise ProjectNotSupported(
+                "the project registered no controller plan; OMO runs graph projects "
+                "(PolicyController), not Python Controller.step projects"
+            )
+        if session._modifier is not None:
+            raise ProjectNotSupported("OMO cannot run a Python action callback")
+        if self.requests_own_resets():
+            raise ProjectNotSupported("the plan asks for its own resets (resetOnChange); OMO resets only between runs")
+        model = self.physics.model
+        if info and (
+            not math.isclose(info.control_period, 1 / self.control_hz, rel_tol=1e-6)
+            or not math.isclose(info.timestep, model.opt.timestep, rel_tol=1e-6)
+        ):
+            raise AdapterError("the backend control period or physics timestep differs from the project")
+        self.output = OutputLayout(model, session._control_payload(), info)
+        self.observations = Observations(model, self.output, session._executor.observation_bindings)
+
+    @property
+    def action(self):
+        """The policy's latest action for numerical comparisons."""
+        return None if self._last_action is None else self._last_action.copy()
+
+    def compute(self, state, *, simulation: bool, parameters=None, commands=None, dt=None) -> ComputeResult:
+        """Evaluate one state and the optional parameter and discrete input changes.
+
+        Parameters persist like BotLab's sliders. Set a mapped command to
+        None to release its override. The caller owns time and physics.
+        """
         import numpy as np
 
         from botlab.sdk._runtime_types import Frame
@@ -106,14 +138,25 @@ class CompiledProject:
             )
         if session.completed:
             raise ProjectNotSupported("the run is completed; reset before computing again")
-        dt = 1.0 / session._control_hz
+        period = 1.0 / session._control_hz
+        if dt is None:
+            dt = period
+        if not math.isfinite(dt) or not math.isclose(dt, period, rel_tol=1e-6):
+            raise ProjectNotSupported(f"the compiled graph requires a step of {period:g} s")
+        for name, value in (parameters or {}).items():
+            self._run.set_parameter(name, value)
+        for name, value in (commands or {}).items():
+            if value is None:
+                self._run.clear_command(name)
+            else:
+                self._run.set_command(name, value)
         if session._active_step_limit is None and session._run_step_limit is not None:
             session._active_step_limit = session._run_step_limit(session._fill_parameters)
         index = self._step_index - session._plan_step_offset
         frame = Frame(dt, index * dt, index)
         session._current_frame = frame
-        self._run.physics.fill_observations(
-            executor, last_action=self._last_action, parameters=session._fill_parameters
+        self.observations.fill(
+            state, self._last_action, session._fill_parameters, simulation=simulation
         )
         session._in_plan_step = True
         try:
@@ -142,49 +185,6 @@ class CompiledProject:
         self._run.session.reset_for_run()
         self._step_index = 0
         self._last_action = None
-
-    def reflect(self, state, actuation) -> None:
-        """Write a state measured by an adapter in another process into the
-        physics, so the graph computes on what that adapter measured and not
-        on a copy that never moved. ``actuation`` maps each commanded joint
-        to where the model keeps it.
-
-        Only a model whose every joint the state carries can be mirrored.
-        Any other joint — a floating base, a passive one — would be read at
-        its start value while looking current, so such a project is refused.
-        """
-        import mujoco
-
-        model, data = self.physics.model, self.physics.data
-        named = {
-            joint: mujoco.mj_id2name(model, mujoco.mjtObj.mjOBJ_JOINT, joint)
-            for joint in range(model.njnt)
-        }
-        left = sorted(
-            repr(name) if name else f"joint {joint}, which has no name"
-            for joint, name in named.items()
-            if name not in actuation
-        )
-        if left:
-            raise ProjectNotSupported(
-                "the model has joints the state does not carry ("
-                + ", ".join(left)
-                + "); over a transport OMO mirrors commanded joints only"
-            )
-        carried = sorted(sample.name for sample in state.joints)
-        if carried != sorted(actuation):
-            raise ProjectNotSupported(
-                f"the state names {carried} and the adapter declares {sorted(actuation)}"
-            )
-        for sample in state.joints:
-            entry = actuation[sample.name]
-            data.qpos[entry.qpos] = sample.position
-            data.qvel[entry.dof] = sample.velocity
-            data.ctrl[entry.actuator] = sample.effort
-        data.time = state.stamp
-        # Everything the graph reads beyond positions and velocities —
-        # sensors, site poses — follows from the state written above.
-        mujoco.mj_forward(model, data)
 
     def close(self) -> None:
         self._run.close()

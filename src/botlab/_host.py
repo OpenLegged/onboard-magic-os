@@ -1144,7 +1144,7 @@ def registerSubstepObserver(callback):  # noqa: N802
     if _runtime_session is not None:
         return _runtime_session.registerSubstepObserver(callback)
     raise BotLabError(
-        "on_substep is only supported by the local botlab-python runtime "
+        "on_substep is only supported by the local onboard-magic-os runtime "
         "(botlab run --native or --headless); the browser editor and published "
         "packages do not run Python per physics substep"
     )

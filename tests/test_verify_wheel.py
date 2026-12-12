@@ -11,9 +11,15 @@ import pytest
 VERIFY = runpy.run_path(str(Path(__file__).resolve().parents[1] / "scripts/verify_wheel.py"))
 
 
-def _wheel(tmp_path: Path, *, missing_doc: bool = False) -> Path:
+def _wheel(tmp_path: Path, *, missing_doc: bool = False, missing_omo: bool = False) -> Path:
     wheel = tmp_path / "candidate.whl"
-    names = ["botlab/_cli.py", "botlab/_runtime/run.py"]
+    names = [
+        "botlab/_cli.py", "botlab/_runtime/run.py", "botlab/sdk/__init__.py",
+        "botlab/hil/agent.py", "omo/__init__.py", "omo/_cli.py", "omo/__main__.py",
+        "omo/_version.py", "omo/host.py", "omo/manage.py", "omo/ros/serve.py", "omo/web_sim.py",
+    ]
+    if missing_omo:
+        names = [name for name in names if not name.startswith("omo/")]
     names.extend(f"botlab/docs/{name}" for name in VERIFY["DOCS"])
     if missing_doc:
         names.remove("botlab/docs/error-guide.md")
@@ -26,6 +32,11 @@ def _wheel(tmp_path: Path, *, missing_doc: bool = False) -> Path:
 def test_gate_requires_bundled_docs(tmp_path):
     with pytest.raises(ValueError, match="error-guide.md"):
         VERIFY["verify_archive"](_wheel(tmp_path, missing_doc=True))
+
+
+def test_gate_requires_omo_runtime_as_well_as_the_sdk(tmp_path):
+    with pytest.raises(ValueError, match="omo/host.py"):
+        VERIFY["verify_archive"](_wheel(tmp_path, missing_omo=True))
 
 
 def test_gate_refuses_a_ui_snapshot_in_the_wheel(tmp_path):

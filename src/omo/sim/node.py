@@ -11,11 +11,13 @@ clocks are like.
 
 from __future__ import annotations
 
+import dataclasses
+
 from .. import transport
 from .._errors import AdapterError
 from ..botlab_project import CompiledProject
 from ..bus import COMMAND, INFO, RECEIPT, RESET, STATE, Bus
-from ..contract import CONTROL, AdapterInfo
+from ..contract import CONTROL, MODES, PROTOCOL, AdapterInfo, CommandFrame
 from .mujoco_adapter import SimAdapter
 
 #: What runs the next control period. ``PERIOD``: the period timer, as a
@@ -81,13 +83,24 @@ class SimNode:
 
     def _describe(self) -> None:
         adapter = self._adapter
-        info = AdapterInfo(adapter.target_id, adapter.joints, adapter.actuation)
+        info = AdapterInfo(
+            adapter.target_id, adapter.joints, adapter.actuation,
+            PROTOCOL, self.period, adapter.timestep, MODES, adapter.limits,
+        )
         self._bus.publish(INFO, transport.encode_info(info), keep=True)
-        self._bus.publish(STATE, transport.encode_state(adapter.state()))
+        self._publish_state()
+
+    def _publish_state(self) -> None:
+        self._bus.publish(STATE, transport.encode_state(self._adapter.snapshot()))
 
     def _on_command(self, text: str) -> None:
         frame = transport.decode_frame(text)
         receipt = self._adapter.command(frame)
+        if isinstance(frame, CommandFrame):
+            receipt = dataclasses.replace(
+                receipt, target_id=frame.target_id, generation=frame.generation,
+                session=frame.session, kind=frame.kind,
+            )
         if receipt.accepted and frame.kind == CONTROL:
             self._waiting = False
             if self._paced_by_frame:
@@ -109,7 +122,7 @@ class SimNode:
 
     def _on_period(self) -> None:
         if self._waiting or self._paced_by_frame:
-            self._bus.publish(STATE, transport.encode_state(self._adapter.state()))
+            self._publish_state()
             return
         self._run_period()
 
@@ -117,4 +130,4 @@ class SimNode:
         """One control period of physics, then its state — whether or not the
         generation is still waiting."""
         self._adapter.advance()
-        self._bus.publish(STATE, transport.encode_state(self._adapter.state()))
+        self._publish_state()
