@@ -154,10 +154,12 @@ class ObservationProcessor:
     def __init__(self):
         self.output_buffers = [np.zeros(0, dtype=np.float32)]
         self._camera_node_id = None
+        self._constant = None
 
     def init(self, config, input_dims=None):
         config = config or {}
         self._camera_node_id = None
+        self._constant = None
         output_dims = config.get("outputDims")
         if isinstance(output_dims, (list, tuple, np.ndarray)):
             buffers = []
@@ -597,6 +599,15 @@ def fill_observation(binding, context):
     node_id = binding["nodeId"]
     node_type = binding["type"]
     processor = binding["processor"]
+
+    if node_type == "obs-constant" and isinstance(processor, ObservationProcessor):
+        # The binding owns the values. A replay may initialize a processor
+        # with dimensions alone and supply its own data instead.
+        if processor._constant is None:
+            processor._constant = constant_vector(binding["data"])
+        # Downstream processors can retain or alias their input.
+        processor.set_data(processor._constant.copy())
+        return
 
     if node_type == CAMERA_OBSERVATION_NODE_TYPE:
         camera_frames = context.get("camera_frames")

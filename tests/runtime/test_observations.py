@@ -23,6 +23,7 @@ boxes), with hand-computed expectations from the deterministic initial pose:
 import functools
 import math
 import unittest
+from unittest.mock import patch
 
 import numpy as np  # noqa: E402
 
@@ -276,6 +277,14 @@ class TransformsTest(unittest.TestCase):
             np.array([1.0, 3.0], dtype=np.float32), {"scale": 0.5, "defaultAngles": [1, 1]}
         )
         np.testing.assert_allclose(output, [0.0, 1.0])
+
+    def test_transform_returns_independent_buffers_for_identity_and_repeated_indices(self):
+        source = np.array([1, 2], dtype=np.float32)
+        for config, expected in (({}, [1, 2]), ({"indices": [1, 1, 0]}, [2, 2, 1])):
+            values = obs.transform_vector(source, config)
+            np.testing.assert_array_equal(values, expected)
+            values[0] = 99
+            np.testing.assert_array_equal(source, [1, 2])
 
     def test_transform_source_index_out_of_bounds(self):
         with self.assertRaises(ValueError) as ctx:
@@ -1711,6 +1720,19 @@ class FillObservationTest(ReleasesCommandNodes):
             "camera_frames": camera_frames,
         }
 
+    def test_compiled_constant_parses_once_and_survives_output_mutation_and_reset(self):
+        processor = obs.ObservationProcessor()
+        config = {"dim": 2, "values": [1, 2]}
+        target = binding("source", "obs-constant", config, processor)
+        with patch.object(obs, "constant_vector", wraps=obs.constant_vector) as parse:
+            processor.init({**config, "nodeType": "obs-constant"})
+            for _ in range(2):
+                obs.fill_observation(target, self.runtime_context())
+                np.testing.assert_array_equal(processor.output_buffers[0], [1, 2])
+                processor.output_buffers[0][0] = 99
+                processor.reset()
+            self.assertEqual(parse.call_count, 1)
+
     def test_height_scan_binding_fills_processor(self):
         processor = obs.ObservationProcessor()
         processor.init({"dim": 2}, [])
@@ -2081,6 +2103,34 @@ class CommandInputTest(ReleasesCommandNodes):
         values = self.fill(config, self.parameters())
         # 摇杆前进 + 键盘右移（缺省绑定 left 为正）：键盘增量叠加在摇杆向量上。
         np.testing.assert_allclose(values, [(0.5 - 0.06) / 0.94, -1.0, 0.0], atol=1e-5)
+
+    def test_shared_binding_parsed_once_per_sample_and_live_rebinding_takes_effect(self):
+        config = {
+            "commandMode": "keyboard-gamepad", "dim": 3, "rampRate": 0,
+            "parameterNames": ["forward", "lateral", "yaw"],
+        }
+        command_input.set_pressed_keys(("KeyW",))
+        with patch.object(command_input, "command_key_axis_bindings",
+                          wraps=command_input.command_key_axis_bindings) as resolve:
+            np.testing.assert_allclose(self.fill(config, self.parameters()), [1, 0, 0])
+            self.assertTrue(command_input.command_node_manual_active("cmd-node"))
+            self.assertEqual(resolve.call_count, 1)
+            config["keyForward"] = "KeyX"
+            np.testing.assert_allclose(self.fill(config, self.parameters()), [0, 0, 0])
+            self.assertFalse(command_input.command_node_manual_active("cmd-node"))
+            self.assertEqual(resolve.call_count, 2)
+
+    def test_gamepad_ramp_continues_until_the_binding_changes(self):
+        config = {"commandMode": "gamepad", "dim": 3, "rampRate": 1,
+                  "parameterNames": ["forward", "lateral", "yaw"]}
+        command_input.set_gamepads((self.pad(axes=(0.0, -1.0, 0.0, 0.0)),))
+        np.testing.assert_allclose(self.fill(config, self.parameters()), [0, 0, 0])
+        self.now += 0.1
+        config["rampRate"] = 2
+        np.testing.assert_allclose(self.fill(config, self.parameters()), [0.2, 0, 0])
+        self.now += 0.1
+        config["gamepadDeadzone"] = 0.2
+        np.testing.assert_allclose(self.fill(config, self.parameters()), [0, 0, 0])
 
     # -- button modes ----------------------------------------------------------
 

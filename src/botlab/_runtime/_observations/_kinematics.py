@@ -56,14 +56,10 @@ def _body_index_by_target(model, raw_target, name_prefix=""):
 
     # Scoped name first (composed scenes rename extra-robot bodies), unprefixed second.
     candidates = [f"{name_prefix}{target}", target] if name_prefix else [target]
-    found = {}
-    for index in range(nbody):
-        name = mujoco.mj_id2name(model, mujoco.mjtObj.mjOBJ_BODY, index) or ""
-        if name in candidates and name not in found:
-            found[name] = index
     for candidate in candidates:
-        if candidate in found:
-            return found[candidate]
+        index = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_BODY, candidate)
+        if index >= 0 and "\x00" not in candidate:
+            return index
     raise _error("mujocoObservations", f'body "{target}" was not found')
 
 

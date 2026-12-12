@@ -50,6 +50,8 @@ class RemoteAdapter:
         self._state: RobotState | None = None
         self._receipt: Receipt | None = None
         self._in_flight: CommandFrame | None = None
+        self._sent_at = 0.0
+        self.receipt_ms: float | None = None
         self._interrupted = False
         self._stray: Receipt | None = None  # the last receipt meanwhile that answered another command
         self._session: str | None = None
@@ -143,8 +145,16 @@ class RemoteAdapter:
         answer in time is reported as one that refused: the host stops
         either way. Only a receipt for this target, generation, session,
         operation and sequence can acknowledge the frame."""
+        refused = self.submit(frame, telemetry=telemetry)
+        return refused if refused is not None else self.confirm()
+
+    def submit(self, frame: CommandFrame, *, telemetry=None) -> Receipt | None:
+        """Send without blocking the next computation. Only STOP may preempt
+        an outstanding command. A local refusal is returned immediately."""
         if not isinstance(frame, CommandFrame):
             return Receipt(False, None, "frame: not a CommandFrame", self.time)
+        if self._in_flight is not None and frame.kind != STOP:
+            raise AdapterError("previous command still pending")
         self._seen = self._arrivals
         self._last = self._state
         self._receipt = None
@@ -156,9 +166,26 @@ class RemoteAdapter:
         self._in_flight = frame
         try:
             self._checkpoint()
+            self._sent_at = self._bus.now
             self._bus.publish(COMMAND, transport.encode_frame(frame, telemetry=telemetry))
+        except BaseException:
+            self._in_flight = None
+            raise
+        return None
+
+    @property
+    def answered(self) -> bool:
+        return self._receipt is not None
+
+    def confirm(self) -> Receipt:
+        """Match the outstanding reply within the timeout measured from submission."""
+        frame = self._in_flight
+        if frame is None:
+            raise AdapterError("no command pending")
+        try:
             answered = self._await(
-                lambda: self._receipt is not None, f"a receipt for command {frame.sequence}", required=False
+                lambda: self._receipt is not None, f"a receipt for command {frame.sequence}",
+                required=False, deadline=self._sent_at + self._timeout,
             )
         finally:
             self._in_flight = None
@@ -171,6 +198,19 @@ class RemoteAdapter:
         if self._receipt.accepted and frame.kind == CONTROL:
             self._session = frame.session
         return self._receipt
+
+    def next_tick(self, due: float | None, period: float) -> float:
+        """Service subscriptions until the local control deadline. An early
+        message never starts a tick. Skip missed slots without losing phase."""
+        now = self._bus.now
+        if due is None:
+            return now + period
+        while (remaining := due - self._bus.now) > 0:
+            self._checkpoint()
+            self._bus.spin(min(remaining, _STEP))
+        self._checkpoint()
+        now = self._bus.now
+        return due + (1 + math.floor((now - due) / period)) * period
 
     def advance(self) -> PeriodReport | None:
         """Wait for the state after the last one — after it by the adapter's
@@ -220,23 +260,26 @@ class RemoteAdapter:
         finally:
             self._reset_to = None
         self._session = None
+        self.receipt_ms = None
         self._seen = self._arrivals
         self._last = self._state
         return self._state.generation
 
     # -- internals ----------------------------------------------------------
 
-    def _await(self, done: Callable[[], bool], what: str, *, required: bool = True) -> bool:
+    def _await(self, done: Callable[[], bool], what: str, *, required: bool = True,
+               deadline: float | None = None) -> bool:
         """Spin until ``done`` holds or the timeout passes. A required wait
         raises; an optional one returns ``False``."""
-        limit = self._bus.now + self._timeout
+        limit = self._bus.now + self._timeout if deadline is None else deadline
         while not done():
             self._checkpoint()
-            if self._bus.now >= limit:
+            remaining = limit - self._bus.now
+            if remaining <= 0:
                 if required:
                     raise AdapterError(f"no {what} within {self._timeout:g} s")
                 return False
-            self._bus.spin(_STEP)
+            self._bus.spin(min(remaining, _STEP))
         return True
 
     def _on_info(self, text: str) -> None:
@@ -310,6 +353,7 @@ class RemoteAdapter:
             self._stray = receipt
             return
         self._receipt = receipt
+        self.receipt_ms = (self._bus.now - self._sent_at) * 1000
 
 
 def _same_moment(last: RobotState, now: RobotState) -> bool:

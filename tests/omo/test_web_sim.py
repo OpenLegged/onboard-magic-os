@@ -63,6 +63,30 @@ def test_web_metrics_travel_with_accepted_controls_across_generation_translation
     assert transport.decode_web_command(bad) == (frame, None)
 
 
+def test_late_project_action_reaches_browser_but_cannot_override_session_or_sequence():
+    from omo.contract import Gate, JointLimits, check_frame
+
+    bus, page = MemoryBus(), Page()
+    WebSimulation(bus, page)
+    commands, replies = [], []
+    page.subscribe(COMMAND, lambda s: commands.append(transport.decode_frame(s)))
+    bus.subscribe(RECEIPT, lambda s: replies.append(transport.decode_receipt(s)))
+    page.handshake()
+    page.publish(STATE, transport.encode_state(replace(INITIAL, stamp=3, sequence=150)))
+    page.spin(.01)
+    for frame in (FRAME, FRAME, replace(FRAME, sequence=2, session="old")):
+        bus.publish(COMMAND, transport.encode_frame(frame))
+    bus.spin(.01)
+    page.spin(.01)
+    assert commands == [FRAME]
+    assert "old sequence" in replies[0].reason
+    assert "session mismatch" in replies[1].reason
+
+    gate = Gate("sim", 1, INFO_V2.modes, {"j": JointLimits()})
+    assert "expired" in check_frame(FRAME, gate, now=3)
+    assert check_frame(FRAME, replace(gate, modes=("mujoco_ctrl",)), now=None) == "missing adapter clock"
+
+
 def test_identity_translation_and_old_frames_cannot_cross_connections():
     bus, page = MemoryBus(), Page()
     sim = WebSimulation(bus, page)

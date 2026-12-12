@@ -307,7 +307,7 @@ def torque(mode: str, target: Target, position: float, velocity: float) -> float
     return min(max(tau, target.tau_min), target.tau_max)
 
 
-def check_frame(frame: CommandFrame, gate: Gate, *, now: float) -> str | None:
+def check_frame(frame: CommandFrame, gate: Gate, *, now: float | None) -> str | None:
     """The final output gate: ``None`` when the adapter may execute the
     frame, else the one reason it may not. Nothing is repaired or clipped
     here; a frame that fails is refused as a whole."""
@@ -336,7 +336,12 @@ def check_frame(frame: CommandFrame, gate: Gate, *, now: float) -> str | None:
             f"old sequence {frame.sequence}: the last applied is {gate.last_sequence}; "
             "a resend does not extend a command"
         )
-    if now >= frame.expires_at:
+    # Only the browser simulator has no actuator deadline. A delayed
+    # update still changes the simulated trajectory. All other checks apply.
+    if now is None:
+        if gate.target_id != "sim" or set(gate.modes) != set(PROJECT_MODES):
+            return "missing adapter clock"
+    elif now >= frame.expires_at:
         return (
             f"expired at {frame.expires_at:g} s; the adapter clock reads {now:g} s"
         )

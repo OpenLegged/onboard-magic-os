@@ -156,14 +156,10 @@ def _resolve_entity_index(model, kind, count, raw_target, name_prefix=""):
     # an extra robot to `<prefix><name>`; an unprefixed name remains an
     # explicit scene-global escape.
     candidates = [f"{name_prefix}{target}", target] if name_prefix else [target]
-    found = {}
-    for index in range(count):
-        name = mujoco.mj_id2name(model, obj_type, index) or ""
-        if name in candidates and name not in found:
-            found[name] = index
     for candidate in candidates:
-        if candidate in found:
-            return found[candidate]
+        index = mujoco.mj_name2id(model, obj_type, candidate)
+        if 0 <= index < count and "\x00" not in candidate:
+            return index
     suffix = f' (robot namespace "{name_prefix}")' if name_prefix else ""
     raise _error("mujocoAccessRegistry", f'{kind} "{target}" was not found{suffix}')
 

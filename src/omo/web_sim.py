@@ -175,7 +175,7 @@ class WebSimulation:
                 return
             gate = Gate(info.target_id, state.generation, info.modes, self._limits,
                         self._session, self._last)
-            reason = validate(frame, gate, now=state.stamp)
+            reason = validate(frame, gate, now=None)
             if frame.kind != STOP:
                 reason = reason or self.status()["reason"]
                 if self._stop:

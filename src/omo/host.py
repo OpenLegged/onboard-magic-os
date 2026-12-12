@@ -1,8 +1,8 @@
 """Run a compiled BotLab graph from adapter snapshots.
 
-A control period consumes a RobotState, computes one CommandFrame, waits
-for its receipt, then waits for the adapter's next state. Only the adapter
-steps physics. Local and remote hosts use the same observation bindings.
+Only the adapter steps physics. Web HIL samples the latest observation on
+the board clock and overlaps one receipt with the next computation. Native
+adapters keep their explicit state/command/advance cycle.
 
 A fault requests a stop. An unconfirmed stop leaves the host in fault,
 with recovery and reset blocked. A confirmed remote stop ends the command
@@ -73,7 +73,8 @@ class ControlHost:
     state. An adapter in another process offers the same calls
     (:class:`omo.remote.RemoteAdapter`) and reports ``remote``. ``validity_s`` is how
     long a command stays executable after the state it was computed from;
-    two control periods by default.
+    two control periods by default. Web HIL holds the latest project target
+    until replaced or stopped, irrespective of this native deadline.
     """
 
     def __init__(
@@ -164,19 +165,32 @@ class ControlHost:
         self.released = False
         self._sequence = 0
         self._began = self.adapter.time
+        self._due = None
+        self._pending = None
         self._timings = Timings(1 / self._project.control_hz, history=record_timings and not self._web_hil)
         self._state = RUNNING
         return self._session
 
     def tick(self, *, parameters=None, commands=None) -> TickReport:
         """Run one control period: state, graph, command, adapter."""
+        return self._tick(parameters, commands, pipeline=False)
+
+    def _tick(self, parameters, commands, *, pipeline: bool) -> TickReport:
         self._require(RUNNING, "tick")
         adapter = self.adapter
+        if self._web_hil:
+            self._due = adapter.next_tick(self._due, self._timings.period_s)
+            if self._pending and adapter.answered:
+                failure = self._confirm_pending()
+                if failure:
+                    return failure
         state = (adapter.state() if adapter.remote
                  else adapter.snapshot(fields=self._project.observations.sim_fields))
         self.steps += 1
         started = (self.steps, state.stamp)
         self._timings.began()
+        if self._web_hil and state.status not in (IDLE, ACTIVE):
+            return self._fault(*started, f"the adapter {state.status}: {state.reason}")
         invalid = [item.name for item in state.inputs if not item.valid]
         if invalid:
             return self._fault(
@@ -192,7 +206,6 @@ class ControlHost:
                 state, result, session=self._session, sequence=self._sequence + 1,
                 validity_s=self._validity, controller=self._controller, task=self._task,
             )
-            self._sequence += 1
         except (ProjectNotSupported, AdapterError) as error:
             return self._fault(*started, str(error))
         except Exception as error:
@@ -200,8 +213,22 @@ class ControlHost:
             raise
         self._timings.computed()
         if self._web_hil:
+            # No backlog. An outstanding receipt can overlap this computation
+            # but must match before another control may leave the host.
+            failure = self._confirm_pending()
+            if failure:
+                return failure
+        self._sequence = frame.sequence
+        if self._web_hil:
             telemetry = self._project.telemetry() | self._timings.latest_ms()
-            receipt = adapter.command(frame, telemetry=telemetry)
+            telemetry["receipt_ms"] = adapter.receipt_ms
+            if pipeline and not result.completed:
+                receipt = adapter.submit(frame, telemetry=telemetry)
+                if receipt is None:
+                    self._pending = (*started, frame.sequence)
+                    return TickReport(*started, frame.sequence, None, None, None)
+            else:
+                receipt = adapter.command(frame, telemetry=telemetry)
         else:
             receipt = adapter.command(frame)
         self._timings.answered()
@@ -212,13 +239,13 @@ class ControlHost:
                 sequence=frame.sequence, receipt=receipt,
             )
         self.accepted += 1
-        period = adapter.advance()
-        if period is None:  # a remote adapter said nothing for a whole period
+        period = None if self._web_hil else adapter.advance()
+        if not self._web_hil and period is None:
             return self._fault(
                 *started, "the adapter is silent: no state arrived for this control period",
                 sequence=frame.sequence, receipt=receipt,
             )
-        if period.status != ACTIVE and not _before_the_frame(period, receipt):
+        if period and period.status != ACTIVE and not _before_the_frame(period, receipt):
             # the adapter ended the command itself
             return self._fault(
                 *started, f"the adapter {period.status}: {period.reason}",
@@ -230,6 +257,21 @@ class ControlHost:
             ended = self._reason or "the run completed"
         return TickReport(
             self.steps, state.stamp, frame.sequence, receipt, period, ended
+        )
+
+    def _confirm_pending(self) -> TickReport | None:
+        if not self._pending:
+            return None
+        step, stamp, sequence = self._pending
+        receipt = self.adapter.confirm()
+        self._pending = None
+        if receipt.accepted:
+            self.accepted += 1
+            return None
+        self.rejected += 1
+        return self._fault(
+            step, stamp, f"command {sequence} was refused: {receipt.reason}",
+            sequence=sequence, receipt=receipt,
         )
 
     def stop(self) -> Receipt:
@@ -266,8 +308,8 @@ class ControlHost:
         for _ in ticks:
             if self._state != RUNNING:
                 break
-            self.tick()
-        if self._state == RUNNING:
+            self._tick(None, None, pipeline=self._web_hil)
+        if self._state == RUNNING and not self._confirm_pending():
             self.stop()
         return self._summary(self._reason)
 
@@ -315,9 +357,9 @@ class ControlHost:
         try:
             info = self.adapter.info if self.adapter.remote else None
             self._project.prepare(info)
-            # A native SimNode can advertise mujoco_ctrl alone. Only the
-            # browser advertises both raw control and per-substep project PD.
-            self._web_hil = info is not None and set(info.modes) == set(PROJECT_MODES)
+            # Only the browser advertises both project output modes.
+            self._web_hil = (info is not None and info.target_id == "sim"
+                             and set(info.modes) == set(PROJECT_MODES))
             if self.adapter.remote:
                 self._project.observations.validate(
                     self.adapter.state(), simulation=True, before_subscription=self._web_hil,

@@ -20,6 +20,7 @@ from __future__ import annotations
 import json
 import math
 from dataclasses import asdict
+from functools import cache
 
 from ._errors import AdapterError
 from .contract import (
@@ -207,6 +208,13 @@ def decode_info(text: str) -> AdapterInfo:
     return AdapterInfo(target_id, tuple(joints), entries, protocol, period, step, tuple(modes), limits)
 
 
+@cache
+def _input_parser():
+    from botlab._runtime._display import parse_input_snapshot
+
+    return parse_input_snapshot
+
+
 def decode_state(text: str) -> RobotState:
     """The latest state. Whatever in it is not understood — a missing field,
     a number that is not finite — leaves the rest readable and adds one
@@ -279,9 +287,7 @@ def decode_state(text: str) -> RobotState:
             bad = True
         else:
             try:
-                from botlab._runtime._display import parse_input_snapshot
-
-                controls = parse_input_snapshot(document["controls"])
+                controls = _input_parser()(document["controls"])
             except (ImportError, ValueError, OverflowError):
                 bad = True
     if bad:
@@ -341,6 +347,9 @@ def encode_frame(frame: CommandFrame, *, telemetry=None) -> str:
 def encode_reset(generation: int, *, project=None) -> str:
     request = {"generation": generation}
     if project is not None:
+        # Both host and relay send this subscription before physics starts.
+        # Load the optional SDK here, not during the first keypress in a run.
+        _input_parser()
         request["project"] = project
     return _dump(request)
 

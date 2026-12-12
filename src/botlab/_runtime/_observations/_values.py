@@ -156,9 +156,10 @@ def constant_vector(config):
 
 def _index_map(config):
     config = config or {}
-    values = parse_number_list(
-        _first_present(config, ("indices",)), "indices"
-    )
+    raw = config.get("indices")
+    if isinstance(raw, (list, tuple)) and raw and all(type(i) is int and i >= 0 for i in raw):
+        return raw
+    values = parse_number_list(raw, "indices")
     if not values:
         return None
     indices = [int(math.trunc(value)) for value in values]
@@ -192,6 +193,8 @@ def transform_vector(values, config):
     """``transformVector``: index gather, default subtraction, scalar/vector scale."""
     config = config or {}
     values = np.asarray(values, dtype=np.float32)
+    if config.get("indices") is None and config.get("defaultAngles") is None and config.get("scale") is None:
+        return values.copy()
     defaults = parse_number_list(_default_value_source(config), "default position")
     indices = _index_map(config)
     parsed_scale = parse_number_list(_first_present(config, ("scale",)), "scale")
@@ -205,12 +208,12 @@ def transform_vector(values, config):
                     "mujocoObservations",
                     f"source index {index} exceeds observation length {len(values)}",
                 )
-        source_indices = np.asarray(indices, dtype=np.int64)
+        output = values[np.asarray(indices, dtype=np.int64)]
     else:
-        source_indices = np.arange(len(values), dtype=np.int64)
+        output = values.copy()
 
-    output = values[source_indices].astype(np.float32)
     output_length = len(output)
+    source_indices = indices if indices is not None else range(output_length)
     if defaults is not None:
         output -= np.asarray(
             [
