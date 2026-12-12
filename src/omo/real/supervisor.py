@@ -33,6 +33,9 @@ class Verification:
     project_compatible: bool = False
 
 
+_UNVERIFIED = Verification()
+
+
 @dataclass(frozen=True)
 class Health:
     """Local sender clock, independent of ROS, simulation and project time."""
@@ -70,7 +73,7 @@ class Supervisor:
         self._previous = None
 
     def arm(self, inspection, calibration, authority: Authority, health: Health,
-            verification: Verification = Verification()):
+            verification: Verification = _UNVERIFIED):
         if self.phase != "disabled" or not self.manifest.ready:
             raise AuthorityError("session not disabled or manifest still pending")
         if any(item.get("verified") is not True
