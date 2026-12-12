@@ -117,7 +117,7 @@ export OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1
 ssh -N -o ExitOnForwardFailure=yes -L 127.0.0.1:8766:127.0.0.1:8766 user@board
 ```
 
-此时 PC 端 8766 由 SSH 占用，供本机 Agent 的 `omo` 管道使用。此拓扑仅供已有[原生客户端](hil.md#native-clients-and-older-gateways)调试，不会为当前 BotLab 网页创建来源授权。纯 PC 试跑时退出该转发，在同一端口改用 `omo serve`。仿真服务不对公网监听。
+此时 PC 端 8766 由 SSH 占用，供本机 Agent 的 `omo` 管道使用。此拓扑仅供已有[原生客户端](hil.md#native-clients)调试，不会为当前 BotLab 网页创建来源授权。纯 PC 试跑时退出该转发，在同一端口改用 `omo serve`。仿真服务不对公网监听。
 
 ### 两个可直接打开的项目
 
@@ -138,13 +138,11 @@ ssh -N -o ExitOnForwardFailure=yes -L 127.0.0.1:8766:127.0.0.1:8766 user@board
 
 先在网页停止项目、核对结果并断开设备，关闭 SSH 隧道。记录设备 ID、项目和构建 ID，保留原有服务配置、设备凭据及项目目录。在电脑上用 `ssh user@board.local 'systemctl --user stop omo-hil.target'` 停止该板的服务，替换为已确认的 SSH 目标。升级时回到[两步安装指南](hil-assistant.md)，从空目录重新安装并连接。省略 `--device` 即可沿用原设备 ID。板端保留原有内部凭据，安装器拒绝覆盖不同的设备 ID。
 
-需要回退时，先确认 `~/.omo/runtime/previous` 指向要恢复的有效版本。在电脑上从[官方 main](https://github.com/OpenLegged/onboard-magic-os/blob/main/scripts/install_release.py) 获取 `install_release.py`，通过 SCP 传入板卡的独立工作目录。自动安装完成后会清理上传目录，因此不要假设板上保留了该脚本。以下操作适用于同一安装器管理的兼容版本。在板卡该目录的 Bash 终端中执行，按提示只填该板原有设备 ID。显式传入原 ID 可兼容要求 `--device` 的旧版服务脚本。
+需要回退时，先确认 `~/.omo/runtime/previous` 指向要恢复的有效版本。在电脑上从[官方 main](https://github.com/OpenLegged/onboard-magic-os/blob/main/scripts/install_release.py) 获取 `install_release.py`，通过 SCP 传入板卡的独立工作目录。自动安装完成后会清理上传目录，因此不要假设板上保留了该脚本。在板卡工作目录中执行以下命令，服务脚本会沿用该板的设备 ID。
 
 ```bash
-read -r -p '请输入该板原有设备 ID ' OMO_DEVICE_ID &&
-  test -n "$OMO_DEVICE_ID" &&
-  python3 -I install_release.py --root ~/.omo/runtime rollback &&
-  python3 -I ~/.omo/runtime/board_services.py install --device "$OMO_DEVICE_ID"
+python3 -I install_release.py --root ~/.omo/runtime rollback &&
+  python3 -I ~/.omo/runtime/board_services.py install
 ```
 
 三个 systemd 用户服务都绑定具体发行目录。`install_release.py` 校验并恢复 `current`，`board_services.py` 按恢复后的发行目录重新生成服务配置并启动。核对版本和服务状态，再执行配对指南的第 2 步。若旧版本需要不同的服务配置，先恢复该版本的匹配配置。服务启动失败时保留错误信息，先核对版本、端口与现有进程。

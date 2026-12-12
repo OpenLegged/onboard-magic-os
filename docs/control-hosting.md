@@ -127,14 +127,15 @@ reachable across machines:
 
 - **Gateway** (`botlab-hil-gateway`, `botlab.hil.gateway`): relays opaque HIL
   v1 frames between a coordinator (`/device/<id>`) and a resident agent that
-  dialed out (`/agent/<id>`). It never parses HIL frames. One shared bearer
-  token (operator channel, generated at startup or via
-  `BOTLAB_HIL_GATEWAY_TOKEN`, revealed with `--print-token`); there is no
-  tokenless mode. Native clients present it in the `Authorization` header;
-  browsers cannot set handshake headers, so they send the same credential as
-  one leading `{"type": "gateway-auth", "token": ...}` text control frame
-  before the binary relay begins. The gateway listens on loopback only;
-  cross-machine access uses SSH local port forwarding.
+  dialed out (`/agent/<id>`). Native clients, including the SSH helper, use
+  bearer authentication in the `Authorization` header. The helper grants the
+  current BotLab origin access to a single device over `/session/<id>`.
+  The browser supplies only the device ID and WS address and sends a binary
+  HIL hello. When the last matching SSH session closes, the gateway revokes
+  the grant and closes its browser connections. See
+  [Browser access over SSH](hil.md#browser-access-over-ssh).
+  The gateway listens on loopback only. Cross-machine access uses SSH local
+  port forwarding.
   Compression is off and links dial directly (no ambient system proxy).
 - **Agent** (`botlab-agent connect --gateway ws://127.0.0.1:50060 --device <id>`):
   registers, serves the same dispatch loop as TCP mode, and redials after
@@ -179,7 +180,7 @@ tenant routing, and any receipt/retry semantics on the inference path.
 - `tests/test_control_cli.py` — client identity, retry and restart refusal
   semantics (dedup, eviction, control generation, unsafe discovery).
 - `tests/test_hil_gateway.py` — H1 functional tier: relay transparency,
-  exclusive pairing, takeover, stale-session rejection and loopback endpoint rules.
+  exclusive pairing, takeover, SSH authorization and revocation, stale-session rejection and loopback endpoint rules.
 - `tests/test_hil_pipe.py` — byte pipes: bytes carried unframed both ways, a
   refused open keeps the connection, a pipe's end closes the coordinator and
   the agent redials at once, pipe configuration.

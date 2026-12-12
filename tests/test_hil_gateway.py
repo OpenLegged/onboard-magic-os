@@ -16,7 +16,6 @@ import socket
 import struct
 import threading
 import time
-from contextlib import suppress
 from pathlib import Path
 
 import pytest
@@ -360,13 +359,6 @@ def test_gateway_bad_token(gateway, tmp_path, monkeypatch):
         host.close()
 
 
-def dial_unauthenticated(endpoint: str, device: str = DEVICE):
-    """Browser-shaped dial: no Authorization header can be set on a WebSocket
-    handshake, so the credential must travel in a leading text frame."""
-    return ws_connect(f"{endpoint}/device/{device}", open_timeout=5,
-                      max_size=64 * 1024 * 1024, **LEGACY)
-
-
 def expect_close(raw) -> tuple[int, str]:
     with pytest.raises(ConnectionClosed) as exc:
         raw.recv(timeout=5)
@@ -425,8 +417,22 @@ def test_session_allows_binary_hello_again_after_browser_refresh(gateway, board)
         owner.close()
         wait_owners(server, 0)
         with browser_socket(endpoint) as raw:
-            raw.send(b"hello")
             assert expect_close(raw) == (1008, "browser session unavailable")
+
+
+def test_gateway_browser_is_bound_and_revoked_before_any_data(gateway):
+    endpoint, server = gateway
+    with dial_agent(endpoint), session_socket(endpoint) as owner:
+        wait_registered(server)
+        with browser_socket(endpoint) as browser:
+            deadline = time.monotonic() + 5
+            while server.agents[DEVICE].host is None:
+                assert time.monotonic() < deadline, "browser did not claim its device on connection"
+                time.sleep(0.01)
+            with browser_socket(endpoint) as other:
+                assert expect_close(other) == (1008, "device busy")
+            owner.close()
+            assert expect_close(browser) == (1008, "gateway session ended")
 
 
 @pytest.mark.parametrize("ending", ["close", "drop", "extra"])
@@ -462,26 +468,22 @@ def test_gateway_overlapping_origins_and_duplicate_owners(gateway):
             browser.send(b"still paired")
             assert agent.recv(timeout=5) == b"still paired"
             with browser_socket(endpoint, "http://localhost:1234") as unpaired:
-                unpaired.send(b"hello")
                 assert expect_close(unpaired) == (1008, "browser session unavailable")
             second.close()
             assert expect_close(browser) == (1008, "gateway session ended")
 
 
-@pytest.mark.parametrize("auth", ["header", "frame"])
-def test_gateway_origin_revocation_does_not_close_master_clients(gateway, auth):
+def test_gateway_origin_revocation_does_not_close_native_clients(gateway):
     endpoint, server = gateway
-    headers = [("Authorization", f"Bearer {TOKEN}")] if auth == "header" else None
+    headers = [("Authorization", f"Bearer {TOKEN}")]
     with dial_agent(endpoint) as agent, session_socket(endpoint) as owner:
         wait_registered(server)
-        with browser_socket(endpoint, headers=headers) as browser:
-            if auth == "frame":
-                browser.send(json.dumps({"type": "gateway-auth", "token": TOKEN}))
-            browser.send(b"first")
+        with browser_socket(endpoint, headers=headers) as client:
+            client.send(b"first")
             assert agent.recv(timeout=5) == b"first"
             owner.close()
             wait_owners(server, 0)
-            browser.send(b"still paired")
+            client.send(b"still paired")
             assert agent.recv(timeout=5) == b"still paired"
 
 
@@ -490,26 +492,19 @@ def test_gateway_origin_grant_requires_exact_device_origin_and_route(gateway):
     with dial_agent(endpoint) as agent:
         wait_registered(server)
         with browser_socket(endpoint) as ordinary:
-            ordinary.send(b"hello")
             assert expect_close(ordinary) == (1008, "browser session unavailable")
         with session_socket(endpoint):
             previous = server.agents[DEVICE]
             for options in ({"device": "different"}, {"origin": ORIGIN + ".other.example"},
                             {"origin": ORIGIN + ":443"}):
                 with browser_socket(endpoint, **options) as raw:
-                    raw.send(b"hello")
                     assert expect_close(raw) == (1008, "browser session unavailable")
-            for options in ({"channel": "agent"}, {"origin": None},
-                            {"headers": [("Authorization", "Bearer wrong")]}):
+            for options in ({"channel": "agent"}, {"headers": [("Authorization", "Bearer wrong")]}):
                 with browser_socket(endpoint, **options) as raw:
-                    raw.send(b"hello")
                     assert expect_close(raw) == (1008, "invalid gateway token")
-            for origin in ("null", ORIGIN + " " + ORIGIN, "http://example.org"):
+            for origin in (None, "null", ORIGIN + " " + ORIGIN, "http://example.org"):
                 with browser_socket(endpoint, origin) as raw:
                     assert expect_close(raw) == (1008, "invalid browser origin")
-            with browser_socket(endpoint) as raw:
-                raw.send(json.dumps({"type": "gateway-auth", "token": "incorrect"}))
-                assert expect_close(raw) == (1008, "invalid gateway token")
             with pytest.raises(InvalidStatus):
                 browser_socket(endpoint, headers=[("Origin", ORIGIN)])
             assert server.agents[DEVICE] is previous
@@ -524,8 +519,6 @@ def test_gateway_session_only_accepts_master_header(gateway):
         for headers in (None, [("Authorization", "Bearer wrong")],
                         [("Authorization", f"Bearer {TOKEN}")] * 2):
             with browser_socket(endpoint, channel="session", headers=headers) as raw:
-                with suppress(ConnectionClosed):
-                    raw.send(json.dumps({"type": "gateway-auth", "token": TOKEN}))
                 assert expect_close(raw) == (1008, "invalid gateway token")
         wait_owners(server, 1)
 
@@ -544,14 +537,10 @@ def test_gateway_session_rejects_missing_or_malformed_origin(gateway, monkeypatc
     wait_owners(server, 0)
 
 
-def test_gateway_text_frame_auth(board, gateway):
-    """The browser coordinator authenticates with one gateway-auth text frame,
-    then runs the full device-chain flow unchanged."""
+def test_gateway_browser_inference_over_ssh_session(board, gateway):
     endpoint, _ = gateway
-    raw = dial_unauthenticated(endpoint)
-    raw.send(json.dumps({"type": "gateway-auth", "token": TOKEN}))
-    stream = WebSocketStream(raw)
-    try:
+    with session_socket(endpoint), browser_socket(endpoint) as raw:
+        stream = WebSocketStream(raw)
         send(stream, {"op": "hello"})
         assert receive(stream)["ok"] is True
         send(stream, {"op": "start"})
@@ -564,44 +553,18 @@ def test_gateway_text_frame_auth(board, gateway):
         send(stream, {"op": "infer", "session": session, "seq": 0, "model": digest,
                       "inputs": {"x": {"dtype": "float32", "shape": [2], "data": [1.0, 2.5]}}})
         assert receive(stream)["outputs"]["x"]["data"] == [2.0, 5.0]
-    finally:
-        stream.close()
 
 
-def test_gateway_text_frame_auth_bad_token(gateway):
+@pytest.mark.parametrize("before_hello", [True, False])
+def test_gateway_browser_rejects_text_frames(board, gateway, before_hello):
     endpoint, _ = gateway
-    raw = dial_unauthenticated(endpoint)
-    raw.send(json.dumps({"type": "gateway-auth", "token": "not-the-token"}))
-    assert expect_close(raw) == (1008, "invalid gateway token")
-
-
-def test_gateway_text_frame_auth_malformed(gateway):
-    endpoint, _ = gateway
-    raw = dial_unauthenticated(endpoint)
-    raw.send("not json at all")
-    assert expect_close(raw) == (1008, "invalid gateway token")
-
-
-def test_gateway_text_frame_auth_timeout(gateway, monkeypatch):
-    monkeypatch.setattr("botlab.hil.gateway.AUTH_TIMEOUT", 0.2)
-    endpoint, _ = gateway
-    raw = dial_unauthenticated(endpoint)
-    assert expect_close(raw) == (1008, "gateway authentication timeout")
-
-
-def test_gateway_text_after_auth_still_rejected(board, gateway):
-    """The gateway-auth frame is control traffic, not an HIL frame: once
-    authenticated, text frames remain a protocol error exactly as before."""
-    endpoint, _ = gateway
-    stream = dial(endpoint)
-    try:
-        send(stream, {"op": "hello"})
-        assert receive(stream)["ok"] is True
-        stream.websocket.send("a second text frame")
-        with pytest.raises(OSError):
-            receive(stream)
-    finally:
-        stream.close()
+    with session_socket(endpoint), browser_socket(endpoint) as raw:
+        if not before_hello:
+            stream = WebSocketStream(raw)
+            send(stream, {"op": "hello"})
+            assert receive(stream)["ok"] is True
+        raw.send('{"op":"hello"}')
+        assert expect_close(raw) == (1008, "binary frames required")
 
 
 def test_gateway_missing_token_refused_before_dial(board, tmp_path, monkeypatch):

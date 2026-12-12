@@ -5,8 +5,7 @@ Run preflight before install_release.py and install afterwards, using the same
 Python. To upgrade a running installation, finish the session first, then run
 systemctl --user stop omo-hil.target and repeat the installation. For startup
 without login an administrator can enable lingering with loginctl enable-linger.
-Use connect in the SSH terminal to grant temporary browser access. Only run
-the legacy info command in a private terminal.
+Use connect in the SSH terminal to grant temporary browser access.
 """
 from __future__ import annotations
 
@@ -312,11 +311,10 @@ def connect_browser(root: Path, origin: str) -> None:
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="op", required=True)
-    for name in ("preflight", "install", "info"):
+    for name in ("preflight", "install"):
         cmd = commands.add_parser(name)
         cmd.add_argument("--root", type=Path, default=Path("~/.omo/runtime"))
-        if name != "info":
-            cmd.add_argument("--device", help="Use this ID or keep the stored ID (random on first install)")
+        cmd.add_argument("--device", help="Use this ID or keep the stored ID (random on first install)")
         if name == "preflight":
             cmd.add_argument("--sha256", required=True)
             cmd.add_argument("--wheelhouse-sha256", required=True)
@@ -328,11 +326,6 @@ def main(argv=None) -> int:
         root = args.root.expanduser().resolve()
         if args.op == "connect":
             connect_browser(root, args.origin)
-        elif args.op == "info":
-            if not sys.stdout.isatty():
-                raise ValueError("Use info only in a private terminal (ssh -t)")
-            device, token = credentials(root / "board.env")
-            print(f"Device ID: {device}\nGateway: {ENDPOINT}\nToken: {token}", flush=True)
         elif args.op == "preflight":
             print(json.dumps(manage(root, args)))
         else:

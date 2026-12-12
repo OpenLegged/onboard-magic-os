@@ -450,7 +450,7 @@ Use trusted computers and boards. Origin checks block other websites in
 the browser, but local processes can forge the header. Authorization covers
 the entire origin, including other pages on that origin.
 
-#### Native clients and older gateways
+#### Native clients
 
 The following examples assume existing native service environments with
 matching credentials. OMO's two-step setup manages the services itself.
@@ -546,7 +546,6 @@ traffic passes through SSH local port forwarding. Native clients retain
 bearer authentication through the `Authorization` header. Service credentials
 stay in owner-only files outside projects and target settings. The current
 BotLab page uses the SSH authorization above and sends a binary first frame.
-The gateway still accepts a legacy `gateway-auth` text frame for older clients.
 
 Each device can have one agent and one coordinator. A new agent registration
 closes the old pairing. A second coordinator receives `device busy`. If either

@@ -3,10 +3,10 @@ local coordinator and resident board agents that dial out.
 
 The gateway never parses HIL frames — pairing and byte relay only — so the
 inference path inherits no Control-command semantics: no receipts, no retry,
-no task table. The shared bearer token arrives in the ``Authorization`` header
-or as a leading ``{"type": "gateway-auth", "token": ...}`` text frame. An SSH
-helper can use the bearer header on ``/session/<device>`` to authorize a single
-browser origin for that device while the helper stays connected. Origin limits
+no task table. Native clients use a bearer token in the ``Authorization``
+header. An SSH helper uses that header on ``/session/<device>`` to authorize
+a single browser origin for that device while the helper stays connected.
+Browsers send binary HIL frames from the start. Origin limits
 which web pages can use the tunnel. Local native clients can set arbitrary
 headers, so both ends of the loopback-only SSH forward must be trusted.
 
@@ -23,7 +23,6 @@ from __future__ import annotations
 
 import argparse
 import ipaddress
-import json
 import os
 import re
 import secrets
@@ -84,15 +83,6 @@ class _Grant:
         self.hosts = set()
 
 
-def _auth_message(websocket):
-    try:
-        return websocket.recv(timeout=AUTH_TIMEOUT)
-    except TimeoutError:
-        websocket.close(1008, "gateway authentication timeout")
-    except Exception:
-        return None
-
-
 class Gateway:
     def __init__(self, token: str):
         self.token = token
@@ -113,47 +103,30 @@ class Gateway:
         if len(origins) > 1 or (origins and not valid_browser_origin(origins[0])):
             websocket.close(1008, "invalid browser origin")
             return
-        master = len(headers) == 1 and secrets.compare_digest(
-            headers[0].encode("utf-8", "surrogatepass"), f"Bearer {self.token}".encode())
-        if channel == "session":
-            if master:
-                self._session(websocket, device)
+        if channel == "device" and not headers:
+            if origins:
+                self._device(websocket, device, origin=origins[0])
             else:
-                websocket.close(1008, "invalid gateway token")
+                websocket.close(1008, "invalid browser origin")
             return
-        if not master:
-            first = _auth_message(websocket)
-            if first is None:
-                return
-            if channel == "device" and origins and not headers and isinstance(first, bytes):
-                # Browsers using a live SSH grant start with the normal HIL
-                # hello. Keep the original bytes intact for the agent.
-                self._device(websocket, device, origin=origins[0], first=first)
-                return
-            if not self._frame_auth(first):
-                websocket.close(1008, "invalid gateway token")
-                return
-            del first
-        if channel == "agent":
+        if len(headers) != 1 or not secrets.compare_digest(
+                headers[0].encode("utf-8", "surrogatepass"), f"Bearer {self.token}".encode()):
+            websocket.close(1008, "invalid gateway token")
+            return
+        if channel == "session":
+            self._session(websocket, device)
+        elif channel == "agent":
             self._agent(websocket, device)
         else:
             self._device(websocket, device)
 
-    def _frame_auth(self, message) -> bool:
-        if isinstance(message, str):
-            try:
-                frame = json.loads(message)
-            except (ValueError, RecursionError):
-                frame = None
-            if isinstance(frame, dict) and frame.get("type") == "gateway-auth" \
-                    and isinstance(frame.get("token"), str):
-                return secrets.compare_digest(
-                    frame["token"].encode("utf-8", "surrogatepass"), self.token.encode())
-        return False
-
     def _session(self, websocket, device: str) -> None:
-        origin = _auth_message(websocket)
-        if origin is None:
+        try:
+            origin = websocket.recv(timeout=AUTH_TIMEOUT)
+        except TimeoutError:
+            websocket.close(1008, "gateway authentication timeout")
+            return
+        except Exception:
             return
         if not valid_browser_origin(origin):
             websocket.close(1008, "invalid browser origin")
@@ -220,7 +193,7 @@ class Gateway:
             if host is not None:
                 host.close(1011, "device agent disconnected")
 
-    def _device(self, websocket, device, *, origin: str | None = None, first: bytes | None = None):
+    def _device(self, websocket, device, *, origin: str | None = None):
         # Imported as late as `serve` in main(): the module stays importable
         # without the websockets extra.
         from websockets.exceptions import ConnectionClosedOK
@@ -248,10 +221,7 @@ class Gateway:
         try:
             while not agent.closed.is_set():
                 try:
-                    if first is None:
-                        message = websocket.recv(timeout=RECV_TIMEOUT)
-                    else:
-                        message, first = first, None
+                    message = websocket.recv(timeout=RECV_TIMEOUT)
                 except TimeoutError:
                     continue
                 except ConnectionClosedOK:

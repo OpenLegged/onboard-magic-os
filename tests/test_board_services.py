@@ -136,33 +136,6 @@ def test_automatic_device_allocated_only_on_install_and_reused(rig, monkeypatch,
     assert board.credentials(rig.env) == (device, token)
 
 
-def test_previous_omo_lab_credentials_survive_implicit_upgrade(rig, capsys):
-    token = "old_credential-" + "A" * 28
-    assert len(token) == 43
-    env = f"# device=omo-lab\nBOTLAB_HIL_GATEWAY_TOKEN={token}\nBOTLAB_HIL_TOKEN={token}\n"
-    rig.env.write_text(env)
-    rig.env.chmod(0o600)
-    for argv in (AUTO_PREFLIGHT, ["install"]):
-        assert board.main(argv) == 0
-        assert json.loads(capsys.readouterr().out)["device"] == "omo-lab"
-    assert rig.env.read_text() == env
-
-
-def test_info_only_in_private_tty(rig, monkeypatch, capsys):
-    board.main(INSTALL)
-    token = board.credentials(rig.env)[1]
-    monkeypatch.setattr(sys.stdout, "isatty", lambda: False)
-    with pytest.raises(SystemExit):
-        board.main(["info"])
-    output = capsys.readouterr()
-    assert token not in output.out + output.err
-    assert "private terminal" in output.err
-    monkeypatch.setattr(sys.stdout, "isatty", lambda: True)
-    board.main(["info", "--root", str(rig.root)])
-    assert capsys.readouterr().out == (
-        f"Device ID: omo-lab\nGateway: ws://127.0.0.1:50060\nToken: {token}\n")
-
-
 def test_active_but_disabled_target_is_enabled_without_restart(rig):
     board.main(INSTALL)
     rig.services[board.TARGET]["UnitFileState"] = "disabled"
@@ -280,7 +253,7 @@ def test_missing_systemd_reports_error_without_token_or_process_fallback(rig, mo
     assert not rig.env.exists() and not rig.entry.exists() and not rig.folder.exists()
 
 
-def test_no_info_entry_on_startup_failure(rig, monkeypatch, capsys):
+def test_no_connection_helper_on_startup_failure(rig, monkeypatch, capsys):
     monkeypatch.setattr(board, "ready", lambda: False)
     times = iter([0, 21])
     monkeypatch.setattr(board.time, "monotonic", lambda: next(times))
