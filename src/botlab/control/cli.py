@@ -87,9 +87,9 @@ def run(args: argparse.Namespace) -> dict:
         except ImportError as error:
             raise ControlError(
                 "missing_dependency",
-                "botlab control serve needs the serve extra: "
+                "botlab control serve needs the serve extra. From the OMO checkout run "
                 "pip install "
-                "'botlab-python[serve] @ git+https://github.com/OpenLegged/botlab-python.git@main'",
+                "'.[serve]'",
             ) from error
         try:
             return serve_middleware(args)

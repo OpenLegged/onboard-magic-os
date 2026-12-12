@@ -35,7 +35,7 @@ except ImportError as import_error:  # pragma: no cover - tier-B guard
     raise ImportError(
         "test_observations requires the mujoco runtime extra "
         '(pip install '
-        '"botlab-python[runtime] @ git+https://github.com/OpenLegged/botlab-python.git@main")'
+        '".[runtime]")'
     ) from import_error
 
 

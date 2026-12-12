@@ -1,4 +1,29 @@
-# botlab-python (Python SDK + CLI)
+# Onboard Magic OS (OMO)
+
+OMO 是配合 BotLab 网页使用的项目部署与调试框架。目标是用同一个内核运行 BotLab 项目。PC 纯软件仿真与开发板 HIL 共用通用仿真 ROS 节点，由网页推进物理仿真。接入真机时，板端通过机型 YAML 对接原厂 ROS。
+
+- [目标架构](docs/omo-architecture.md)定义运行场景与组件职责。
+- [实施计划](docs/omo-implementation-plan.md)列出交付顺序、验收条件和[原型验证记录](docs/omo-implementation-plan.md#验证记录)。
+- [配置与运行契约](docs/s1-config-and-lifecycle.md)说明当前接口、限制与目标要求。真机资料见[机型适配包](adapters/README.md)和 [Q1 机载调查](docs/s0-q1-onboard-survey.md)。
+
+## 安装 OMO
+
+一个 `onboard-magic-os` wheel 提供 `omo`、`botlab`、`botlab-agent` 和 `botlab-hil-gateway` 四条命令。已有项目继续使用 `from botlab import ...`。请在独立的 Python 3.10 或更新环境中安装，避免与旧的 `botlab-python` 同时写入 `botlab/`。在本仓根目录运行以下命令即可用 PC 开始。
+
+```bash
+python3 -m venv .venv
+source .venv/bin/activate
+python -m pip install '.[runtime]'
+omo --version
+botlab --version
+omo serve --listen 127.0.0.1:8766
+```
+
+需要通过 ROS 2 传输时，先加载板端匹配 Python ABI 的 ROS 2 环境，改用 `omo ros serve --listen 127.0.0.1:8766`。两条命令共享通用仿真节点，选择一条运行即可。PC 入口无需安装 ROS。网页推进物理仿真，控制器在运行服务的机器上执行。只部署可信项目，项目启动时会执行其 Python 代码。
+
+服务端口供同机 Agent 使用。连接 BotLab 网页时，在同一环境另开终端运行网关，并为 Agent 配置 `--pipe omo=127.0.0.1:8766`。详情见[离线安装、连接与回退](docs/install-release.md)。下文的 **Run on Target** 仅在板端执行模型推理。完整控制器 HIL 和真机接入的验证范围见[实施计划](docs/omo-implementation-plan.md)。
+
+## BotLab Python SDK and CLI
 
 BotLab's Python SDK and command-line interface. Declare robot projects with
 `project()`, `Robot`, `Model`, `Sensor`, `Motion`, and `Scene` in
@@ -7,8 +32,9 @@ in the browser with one command — MuJoCo WASM physics and ONNX Runtime Web
 inference. Native CPython execution is available with `--native`.
 
 ```bash
-# Install from GitHub main
-pip install "git+https://github.com/OpenLegged/botlab-python.git@main"
+# Install the current SDK and CLI from this checkout.
+python -m pip install .
+# Prepare the matching browser runtime as described under Browser runtime.
 cd my-robot-project
 botlab run
 ```
@@ -285,7 +311,8 @@ presentation mode; `--headless` runs without a browser or HTTP server (CI,
 smoke tests, no runtime archive needed).
 
 ```bash
-pip install "botlab-python[runtime] @ git+https://github.com/OpenLegged/botlab-python.git@main"
+# From the root of this checkout
+python -m pip install '.[runtime]'
 BOTLAB_STEPS=500 botlab run my-robot-project --headless
 ```
 
@@ -350,18 +377,18 @@ come up (the editor shows the reason and the stderr tail).
 
 ## Documentation
 
-- [Project setup guide](https://github.com/OpenLegged/botlab-python/blob/main/docs/project-setup.md)
+- [Project setup guide](docs/project-setup.md)
   — scaffold a runnable project from scratch: skeleton, assets, presets,
   declarations, three-section controller, config split, and the validate/run
   loop.
-- [Component reference](https://github.com/OpenLegged/botlab-python/blob/main/docs/component-reference.md)
+- [Component reference](docs/component-reference.md)
   — all public SDK symbols and their contracts.
-- [Decision table](https://github.com/OpenLegged/botlab-python/blob/main/docs/decision-table.md)
+- [Decision table](docs/decision-table.md)
   — requirement-to-component mapping, code ownership rules, and common
   mistakes.
-- [Error guide](https://github.com/OpenLegged/botlab-python/blob/main/docs/error-guide.md)
+- [Error guide](docs/error-guide.md)
   — error messages, causes, and fixes.
-- [ONNX export guide](https://github.com/OpenLegged/botlab-python/blob/main/docs/onnx-export.md)
+- [ONNX export guide](docs/onnx-export.md)
   — exporting policy networks to the single-file ONNX the browser runtime loads.
 - The same documents ship inside the wheel as `botlab/docs/`, so local AI
   coding agents can read them straight after `pip install`; `botlab docs`
@@ -378,8 +405,9 @@ visible.
 
 ## Browser runtime
 
-The wheel includes the Python SDK, native runner and bundled docs — no UI of
-its own. The editor is a separate, version-matched browser runtime archive
+The wheel includes OMO, the Python SDK, the native runner and docs.
+Use the version printed by `botlab --version` to select a browser archive.
+`omo --version` identifies the OMO distribution independently. The editor is a separate, version-matched browser runtime archive
 (the BotLab frontend build with its MuJoCo / ONNX Runtime Web WASM), built and
 distributed by the BotLab frontend: the CLI never ships it and does not
 download it unless a mirror is configured. Every command that opens the editor
@@ -413,14 +441,14 @@ To build both distributions from the source checkouts:
 # In BotLab, with the Node version from .nvmrc:
 npm ci
 npm run build
-# In botlab-python:
+# In this OMO checkout:
 botlab ui export --botlab ../BotLab --out tmp/botlab-browser-runtime-<version>.zip
 uv build --wheel --out-dir tmp/core-wheel
 ```
 
 The exported runtime archive is the frontend distribution named
 `botlab-browser-runtime-<version>.zip`: the BotLab frontend publishes it and
-`botlab-python` only consumes it (`ui sync`, `ui fetch --archive`, or a
+OMO consumes it (`ui sync`, `ui fetch --archive`, or a
 configured mirror URL). Runtime archives exclude built-in demo apps, templates,
 and shared models; project assets continue to be served from `/project/`.
 `botlab build --site` trims the site with the cached runtime's
@@ -537,11 +565,6 @@ counterpart of the browser's JavaScript bridge; the native runtime installs
 its session into it via `set_runtime_session` before a project's `main.py`
 runs.
 
-When changing the ownership boundary, land the native runtime migration in
-botlab-python first. Then remove BotLab's old native sources and switch its CI
-to the cross-repository golden contract check. This order keeps installed
-Python builds supplied with a runner throughout the transition.
-
 ## Candidate wheel acceptance
 
 Before uploading a release, verify the **exact wheel to be uploaded** together
@@ -550,14 +573,14 @@ trims with (candidate acceptance requires `--browser-runtime`). From this
 checkout, with `uv` on PATH:
 
 ```bash
-python scripts/verify_wheel.py dist/release-<version>/botlab_python-<version>-py3-none-any.whl \
-  --browser-runtime tmp/botlab-browser-runtime-<version>.zip \
-  --out tmp/wheel-acceptance-<version>
+python scripts/verify_wheel.py dist/release-<omo-version>/onboard_magic_os-<omo-version>-py3-none-any.whl \
+  --browser-runtime tmp/botlab-browser-runtime-<sdk-version>.zip \
+  --out tmp/wheel-acceptance-<omo-version>
 ```
 
 Use a new output directory for each run. The command installs that wheel with
 `[runtime]` into a fresh isolated venv, checks the installed docs, the absence of
-any UI snapshot and the single `botlab` CLI entrypoint, then runs `docs`,
+any UI snapshot and all four command entry points, then runs `omo sim`, `botlab docs`,
 `ui status`, `validate`, a bounded real native `run --headless` simulation and
 `build`; candidate mode additionally imports the runtime archive, drives a real
 `run --native --no-browser --port 0` (the served page is the editor carrying the
@@ -578,12 +601,10 @@ server, open it at a nested URL without isolation headers, and verify the robot
 runs and can be dragged. The script deliberately records `browser_verified: false`.
 
 CI additionally runs this command with `--source-wheel` against a non-editable
-wheel built from the public checkout. This checks docs, CLI, compilation and
-native MuJoCo without runtime import, native run or site assembly; **it is not
-the candidate release gate**. Building from a source checkout needs no UI
-artifact: the wheel bundles `docs/` (a missing `docs/` fails the build) and
-nothing else outside `src/`. Release uploads remain wheel only; this
-verification command does not upload an sdist or any other artifact.
+wheel built from the checkout. It checks docs, CLI, compilation, OMO simulation
+and headless MuJoCo. Candidate acceptance also requires the browser archive,
+interactive editor and site checks. The wheel bundles `src/` and `docs/`.
+Verification never uploads artifacts.
 
 ## License
 

@@ -1,0 +1,254 @@
+"""Install one verified OMO wheel offline, or switch back to the previous environment.
+
+Run with the target Python on Linux or macOS. This tool manages only its own
+runtime directories and symlinks. It never starts services or accesses ROS.
+"""
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import venv
+from pathlib import Path
+
+CHECK = """
+from importlib import metadata
+import base64, hashlib, json, pathlib, sys
+d = metadata.distribution("onboard-magic-os")
+for file in d.files or ():
+    if file.hash and file.hash.mode == "sha256":
+        digest = hashlib.sha256(file.locate().read_bytes()).digest()
+        if base64.urlsafe_b64encode(digest).rstrip(b"=").decode() != file.hash.value:
+            raise RuntimeError(f"Installed file differs from RECORD: {file}")
+import botlab, omo, mujoco, numpy, onnxruntime, websockets, yaml
+if d.version != omo.__version__:
+    raise RuntimeError("OMO version mismatch")
+for module in (botlab, omo):
+    actual = pathlib.Path(module.__file__).resolve()
+    expected = pathlib.Path(d.locate_file(module.__name__ + "/__init__.py")).resolve()
+    if actual != expected or not actual.is_relative_to(pathlib.Path(sys.prefix).resolve()):
+        raise RuntimeError(f"Unexpected package path {actual}")
+try:
+    metadata.distribution("botlab-python")
+except metadata.PackageNotFoundError:
+    pass
+else:
+    raise RuntimeError("Conflicting botlab-python distribution")
+print(json.dumps({"version": d.version, "botlab": botlab.__version__,
+                  "packages": {p.name: p.version for p in metadata.distributions()}}))
+"""
+
+
+def sha256(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as source:
+        for chunk in iter(lambda: source.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def dependencies(folder: Path) -> list[Path]:
+    """Keep unrelated old BotLab and OMO releases out of the resolver's inputs."""
+    wheels = []
+    for path in sorted(folder.glob("*.whl")):
+        if path.name.partition("-")[0].lower() in {"botlab_python", "onboard_magic_os"}:
+            continue
+        if path.is_symlink() or not path.is_file():
+            raise ValueError(f"Expected a regular wheel: {path}")
+        wheels.append(path)
+    if not wheels:
+        raise ValueError(f"No dependency wheels found under {folder}")
+    return wheels
+
+
+def manifest(wheels: list[Path]) -> str:
+    return "".join(f"{sha256(path)}  {path.name}\n" for path in wheels)
+
+
+def check_digest(actual: str, expected: str) -> None:
+    if not re.fullmatch("[0-9a-fA-F]{64}", expected) or actual != expected.lower():
+        raise ValueError(f"SHA-256 mismatch, got {actual}")
+
+
+def clean_env() -> dict[str, str]:
+    return {
+        k: v for k, v in os.environ.items()
+        if not k.startswith(("PIP_", "UV_", "PYTHON", "BOTLAB_", "OMO_"))
+        and k not in {"VIRTUAL_ENV", "CONDA_PREFIX"}
+    } | {"PIP_CONFIG_FILE": os.devnull, "PYTHONNOUSERSITE": "1"}
+
+
+def verify(release: Path) -> dict:
+    def output(command):
+        return subprocess.check_output(command, env=clean_env(), cwd=release, text=True)
+
+    binaries = release / "bin"
+    result = json.loads(output([binaries / "python", "-I", "-c", CHECK]))
+    if output([binaries / "omo", "--version"]).strip() != "omo " + result["version"]:
+        raise ValueError("OMO CLI version mismatch")
+    if "--pipe" not in output([binaries / "botlab-agent", "--help"]):
+        raise ValueError("The installed Agent lacks OMO pipe support")
+    for name in ("botlab", "botlab-hil-gateway"):
+        output([binaries / name, "--help"])
+    return result
+
+
+def populate(release: Path, wheel: Path, links: Path, args: argparse.Namespace) -> None:
+    python = release / "bin" / "python"
+    env = clean_env()
+    if args.uv:
+        uv = [str(args.uv.resolve()), "--offline", "--no-config", "--no-cache"]
+        subprocess.run([*uv, "venv", "--python", sys.executable, release], env=env, check=True)
+        install = [*uv, "pip", "install", "--python", python]
+    else:
+        venv.EnvBuilder(with_pip=not args.pip).create(release)
+        if args.pip:
+            # A trusted local pip wheel also works on minimal Linux without ensurepip.
+            boot = "import runpy,sys;sys.path.insert(0,sys.argv.pop(1));runpy.run_module('pip',run_name='__main__')"
+            install = [python, "-I", "-c", boot, str(args.pip.resolve(strict=True))]
+        else:
+            install = [python, "-I", "-m", "pip"]
+        install += ["--disable-pip-version-check", "--no-cache-dir", "install"]
+    subprocess.run(
+        [*install, "--no-index", "--only-binary=:all:", "--find-links", links, f"{wheel}[runtime]"],
+        env=env, cwd=release, check=True, stdout=sys.stderr,
+    )
+
+
+def target(root: Path, name: str) -> Path | None:
+    link = root / name
+    if not link.is_symlink():
+        if link.exists():
+            raise ValueError(f"Refusing to replace {link} (not a managed symlink)")
+        return None
+    path = link.resolve(strict=True)
+    if path.parent != root / "releases" or not (path / "release.json").is_file():
+        raise ValueError(f"Invalid release symlink {link}")
+    return path
+
+
+def activate(root: Path, release: Path, *, verified: dict | None = None) -> dict:
+    record = json.loads((release / "release.json").read_text(encoding="utf-8"))
+    if record["id"] != release.name or record["runtime"] != (verified if verified is not None else verify(release)):
+        raise ValueError("Installed environment differs from its recorded release")
+    current = target(root, "current")
+    if current != release:
+        previous = target(root, "previous")
+        with tempfile.TemporaryDirectory(dir=root) as scratch:
+            staging = Path(scratch)
+            (staging / "current").symlink_to(release.relative_to(root))
+            if current is not None:
+                # Prepare every link before touching the live pair, even on a full disk.
+                if previous is not None:
+                    (staging / "restore").symlink_to(previous.relative_to(root))
+                (staging / "previous").symlink_to(current.relative_to(root))
+                os.replace(staging / "previous", root / "previous")
+            try:
+                os.replace(staging / "current", root / "current")
+            except OSError:
+                if current is not None:
+                    if previous is not None:
+                        os.replace(staging / "restore", root / "previous")
+                    else:
+                        (root / "previous").unlink()
+                raise
+    return {"current": str(release), "sha256": record["sha256"],
+            "version": record["runtime"]["version"], "changed": current != release}
+
+
+def install(root: Path, args: argparse.Namespace) -> dict:
+    wheel = args.wheel.resolve(strict=True)
+    if not re.fullmatch(r"onboard_magic_os-[\w.+!-]+\.whl", wheel.name):
+        raise ValueError("Expected an onboard_magic_os wheel")
+    digest = sha256(wheel)
+    check_digest(digest, args.sha256)
+    wheels = dependencies(args.wheelhouse.resolve(strict=True))
+    checks = manifest(wheels)
+    bundle = hashlib.sha256(checks.encode()).hexdigest()
+    if args.wheelhouse_sha256:
+        check_digest(bundle, args.wheelhouse_sha256)
+    abi = sys.implementation.cache_tag
+    name = hashlib.sha256(f"{abi}/{digest}/{bundle}".encode()).hexdigest()
+    release = root / "releases" / name
+    if release.is_symlink():
+        raise ValueError("Refusing a symlink in place of a release directory")
+    if release.exists():
+        record = json.loads((release / "release.json").read_text(encoding="utf-8"))
+        if record["sha256"] != digest or record["wheelhouse_sha256"] != bundle:
+            raise ValueError("Conflicting release metadata")
+        return activate(root, release)
+    # Venv scripts contain absolute paths, so build in the final directory.
+    # Only a complete and tested directory will become current.
+    release.mkdir(mode=0o700)
+    try:
+        with tempfile.TemporaryDirectory(dir=root) as scratch:
+            links = Path(scratch)
+            for path in wheels:
+                (links / path.name).symlink_to(path)
+            copy = links / wheel.name
+            shutil.copyfile(wheel, copy)
+            check_digest(sha256(copy), digest)
+            populate(release, copy, links, args)
+            if manifest(wheels) != checks:
+                raise ValueError("The wheelhouse changed during installation")
+        record = {"id": name, "sha256": digest, "wheelhouse_sha256": bundle,
+                  "python": sys.version, "runtime": verify(release)}
+        (release / "dependencies.sha256").write_text(checks, encoding="utf-8")
+        (release / "release.json").write_text(json.dumps(record, indent=2), encoding="utf-8")
+    except BaseException:
+        shutil.rmtree(release)
+        raise
+    return activate(root, release, verified=record["runtime"])
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--root", type=Path, default=Path("~/.omo/runtime"))
+    commands = parser.add_subparsers(dest="op", required=True)
+    add = commands.add_parser("install")
+    add.add_argument("wheel", type=Path)
+    add.add_argument("--sha256", required=True)
+    add.add_argument("--wheelhouse", required=True, type=Path)
+    add.add_argument("--wheelhouse-sha256")
+    installer = add.add_mutually_exclusive_group()
+    installer.add_argument("--pip", type=Path, help="trusted local pip wheel, for Python without ensurepip")
+    installer.add_argument("--uv", type=Path, help="path to a local uv binary")
+    commands.add_parser("rollback")
+    commands.add_parser("digest").add_argument("wheelhouse", type=Path)
+    args = parser.parse_args()
+    try:
+        if args.op == "digest":
+            print(hashlib.sha256(manifest(dependencies(args.wheelhouse)).encode()).hexdigest())
+            return 0
+        if os.name != "posix":
+            parser.error("the symlink-based installer requires Linux or macOS")
+        import fcntl
+
+        root = args.root.expanduser().resolve()
+        root.mkdir(mode=0o700, parents=True, exist_ok=True)
+        with (root / ".install.lock").open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            if (root / "releases").is_symlink():
+                raise ValueError("Unexpected symlink at releases")
+            (root / "releases").mkdir(exist_ok=True)
+            if args.op == "rollback":
+                previous = target(root, "previous")
+                if previous is None:
+                    raise ValueError("No previous release to restore")
+                result = activate(root, previous)
+            else:
+                result = install(root, args)
+            print(json.dumps(result))
+        return 0
+    except (ValueError, OSError, KeyError, subprocess.CalledProcessError) as error:
+        parser.error(str(error))
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

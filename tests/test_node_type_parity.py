@@ -8,7 +8,7 @@ tests parse the TypeScript registry directly and compare it against
 ``botlab._host.SUPPORTED_NODE_TYPES`` so the drift cannot silently recur.
 
 The BotLab repository is looked up next to this repository (the monorepo
-layout ``<workspace>/botlab-python`` + ``<workspace>/BotLab``) or through
+layout ``<workspace>/onboard-magic-os`` + ``<workspace>/BotLab``) or through
 ``BOTLAB_ENGINE_REPO``; without it the parity test skips locally — the parser
 itself stays covered by the inline-snippet unit tests below. With
 ``BOTLAB_REQUIRE_ENGINE_REPO=1`` a missing repository is a hard failure.

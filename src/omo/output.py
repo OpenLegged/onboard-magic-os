@@ -1,0 +1,89 @@
+"""Resolve plan slots into semantic joint targets once, before a run."""
+
+from __future__ import annotations
+
+import math
+from dataclasses import replace
+
+from ._errors import AdapterError
+from .contract import (
+    CONTROL,
+    EFFORT,
+    MODES,
+    POSITION_PD,
+    CommandFrame,
+    Effort,
+    Gate,
+    PositionPd,
+    RobotState,
+    check_frame,
+)
+from .sim.mujoco_adapter import read_joints
+
+
+class OutputLayout:
+    """Actuator indices belong to the project, never to a remote authority."""
+
+    def __init__(self, model, payload, info=None):
+        import mujoco
+
+        entries = read_joints(mujoco, model)
+        self.actuation = {name: pair[0] for name, pair in entries.items()}
+        self.limits = {name: pair[1] for name, pair in entries.items()}
+        if len(entries) != model.nu:
+            raise AdapterError("the project needs one direct actuator per commanded joint")
+        if info and (info.actuation != self.actuation or info.joints != tuple(entries)):
+            raise AdapterError("the backend joint order or actuator indices differ from the project")
+        control, pd = payload
+        self.mode = POSITION_PD if pd is not None else EFFORT
+        if info and self.mode not in info.modes:
+            raise AdapterError(f"backend does not support {self.mode}")
+        targets = self.targets(control, pd)  # check addressing before computing any commands
+        if pd is not None:
+            # The target buffer is not initialized until the graph has run.
+            # Validate only the static constraints, including PD torque bounds.
+            probe = CommandFrame("check", 0, "check", "omo", "check", 0, 1.0, CONTROL,
+                                 self.mode, targets)
+            for source in (self.limits, info.limits if info else None):
+                if source is None:
+                    continue
+                limits = {name: replace(limit, position=None) for name, limit in source.items()}
+                problem = check_frame(probe, Gate("check", 0, MODES, limits), now=0.0)
+                if problem:
+                    raise AdapterError(problem)
+
+    def targets(self, control, pd):
+        if self.mode == EFFORT:
+            if control is None or len(control) != len(self.actuation) or pd is not None:
+                raise AdapterError("raw control must provide one effort per actuator")
+            return tuple(
+                (name, Effort(float(control[entry.actuator])))
+                for name, entry in self.actuation.items()
+            )
+        if pd is None or control is not None or len(pd["target"]) != len(self.actuation):
+            raise AdapterError("position PD must provide one target per actuator")
+        by_index = {entry.actuator: name for name, entry in self.actuation.items()}
+        targets = []
+        for slot in range(len(pd["target"])):
+            actuator = int(pd["ctrl_indices"][slot])
+            name = by_index.pop(actuator, None)
+            if name is None:
+                raise AdapterError(f"unknown or duplicate PD actuator {actuator}")
+            entry = self.actuation[name]
+            if (int(pd["qpos_indices"][slot]), int(pd["qvel_indices"][slot])) != (entry.qpos, entry.dof):
+                raise AdapterError(f"the plan reads joint {name!r} at the wrong model indices")
+            targets.append((name, PositionPd(
+                q_des=float(pd["target"][slot]), dq_des=0.0,
+                kp=float(pd["kps"][slot]), kd=float(pd["kds"][slot]), tau_ff=0.0,
+                tau_min=float(pd["effort_min"][slot]), tau_max=float(pd["effort_max"][slot]),
+            )))
+        return tuple(targets)
+
+    def frame(self, state: RobotState, result, *, session, sequence, validity_s,
+              controller="omo", task="run") -> CommandFrame:
+        if not math.isfinite(validity_s) or validity_s <= 0:
+            raise AdapterError("command validity must be positive and finite")
+        return CommandFrame(
+            state.target_id, state.generation, session, controller, task, sequence,
+            state.stamp + validity_s, CONTROL, self.mode, self.targets(result.control, result.pd),
+        )

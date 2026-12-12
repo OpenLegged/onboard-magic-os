@@ -122,6 +122,17 @@ def test_agent_install_rejects_invalid_options(fake, monkeypatch):
     assert not (fake.home / "botlab").exists()
 
 
+def test_agent_install_carries_pipes_into_the_unit(fake, monkeypatch):
+    monkeypatch.setenv("BOTLAB_HIL_TOKEN", "token-1")
+    assert _agent_install(fake, "--pipe", "relay=127.0.0.1:7401") == 0
+    assert '"--pipe" "relay=127.0.0.1:7401"' in _agent_unit(fake).read_text()
+    # A pipe anywhere but this device is refused before anything is written.
+    assert agent_main(["install", "--gateway", GATEWAY, "--device", "desk-x5",
+                       "--root", str(fake.home / "elsewhere"),
+                       "--pipe", "relay=10.0.0.5:7401"]) == 1
+    assert not (fake.home / "elsewhere").exists()
+
+
 @pytest.mark.parametrize("symlink_parent", [False, True], ids=["root", "parent"])
 def test_agent_install_rejects_symlink_paths_before_writing(fake, monkeypatch, capsys,
                                                           symlink_parent):

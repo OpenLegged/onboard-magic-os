@@ -1,0 +1,367 @@
+"""A :class:`omo.bus.Bus` over one byte stream: host and adapter in two
+processes with no ROS 2 in between. That is the shape of the
+full-controller HIL — the simulated robot on the user's computer, the
+control host on the board — and of a gateway that relays bytes without
+reading them, as the BotLab device gateway does.
+
+A message travels as its length — four bytes, big-endian — then UTF-8 JSON
+naming its topic and carrying its text unchanged. The envelope is the
+wire's; the text is :mod:`omo.transport`'s, so no sample is written by two
+rules.
+
+Who reaches whom: :meth:`WireBus.listen` waits for the peer,
+:meth:`WireBus.dial` goes to it and :meth:`WireBus.attach` takes a stream
+somebody else already made — a socket pair, a WebSocket. A bus that listens
+gets the next peer after one is gone; a bus that reached its peer itself
+has no next one. A peer that connects is told what this side last published
+about itself (:data:`ON_CONNECT`) before anything else.
+"""
+
+from __future__ import annotations
+
+import json
+import socket
+import struct
+import threading
+import time
+from collections import deque
+from collections.abc import Callable
+
+from .._errors import OmoError
+from ..bus import INFO, STATE
+
+#: The longest message this bus carries, envelope included. A state is about
+#: a kilobyte: what announces more is not an OMO message.
+MAX_FRAME = 1 << 20
+
+#: What a peer is told first, when this side published on these topics: what
+#: the adapter is, and where it is now. So a host that joins late — or one
+#: that connects after the adapter was built — does not wait a period for
+#: either. No command is repeated: a frame is for the adapter meant to take
+#: it, not for the next one.
+ON_CONNECT = (INFO, STATE)
+
+_LENGTH = struct.Struct("!I")
+_CHUNK = 65536
+#: How long :meth:`WireBus.spin_forever` spins at a time.
+_SLICE = 0.1
+_CLOSED = "this bus is closed"
+#: A read, or an accept, that ran out of time.
+_IDLE = (TimeoutError, BlockingIOError)
+
+
+def encode(topic: str, text: str, *, keep: bool = False) -> bytes:
+    """One message as it travels."""
+    body = json.dumps({"topic": topic, "text": text, "keep": bool(keep)}).encode()
+    return _LENGTH.pack(len(body)) + body
+
+
+def decode(buffer: bytearray) -> tuple[str, str, bool] | None:
+    """Take the first whole message off ``buffer`` — its topic, its text and
+    whether it was kept — or ``None`` when no whole one is there yet.
+    :class:`OmoError` when what is there is not one."""
+    if len(buffer) < _LENGTH.size:
+        return None
+    (length,) = _LENGTH.unpack_from(buffer)
+    if length > MAX_FRAME:
+        raise OmoError(
+            f"a message of {length} bytes was announced; this bus carries at most {MAX_FRAME}"
+        )
+    if len(buffer) < _LENGTH.size + length:
+        return None
+    body = bytes(buffer[_LENGTH.size : _LENGTH.size + length])
+    del buffer[: _LENGTH.size + length]
+    try:
+        envelope = json.loads(body)
+        topic, text, keep = envelope["topic"], envelope["text"], envelope["keep"]
+        if not (
+            isinstance(topic, str) and topic and isinstance(text, str) and isinstance(keep, bool)
+        ):
+            raise TypeError
+    except (UnicodeDecodeError, ValueError, TypeError, KeyError) as error:
+        raise OmoError("what came from the peer is not a message") from error
+    return topic, text, keep
+
+
+class WireBus:
+    """``listen`` waits for the peer, ``dial`` goes to it, ``attach`` takes a
+    stream somebody else made. With the peer gone nothing arrives, nothing
+    goes out and no timer runs; a spin still takes the time asked of it, so
+    a wait measured on this bus ends in its own time — as a wait on ROS 2
+    does when the adapter's process is gone. ``publish`` may be called from
+    any thread; ``spin`` from one."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()  # one writer at a time, from whichever thread
+        self._stream = None
+        self.connection = 0  # distinct even when a browser reconnects immediately
+        self._listener: socket.socket | None = None
+        self._sent: dict[str, bytes] = {}  # the last message of each ON_CONNECT topic
+        self._latest: dict[str, str] = {}  # the last kept message of a topic, sent or received
+        self._subscribers: dict[str, list[Callable[[str], None]]] = {}
+        # (topic, text, kept, published here), not yet handed over
+        self._frames: deque[tuple[str, str, bool, bool]] = deque()
+        self._buffer = bytearray()  # read, not yet a whole message
+        self._timers: list[list] = []  # [period, callback, due]
+        self._closed = False
+        self._gone: str | None = None  # why there is no peer and will be none
+
+    @property
+    def now(self) -> float:
+        return time.monotonic()
+
+    @property
+    def port(self) -> int:
+        """The port a listening bus waits on."""
+        return self._listener.getsockname()[1]
+
+    @property
+    def connected(self) -> bool:
+        return self._stream is not None
+
+    @property
+    def gone(self) -> str | None:
+        """Why this bus has no peer and will have none; ``None`` while that
+        is not so."""
+        return self._gone
+
+    # -- reaching the peer ---------------------------------------------------
+
+    def listen(self, host: str, port: int) -> None:
+        """Wait for a peer on ``host:port`` — inside ``spin``, so a wait on
+        this bus is what accepts it. ``port`` 0 leaves the choice to the
+        system; :attr:`port` then tells which."""
+        self._require_free()
+        listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        try:
+            listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            listener.bind((host, port))
+            listener.listen(1)
+        except OSError as error:
+            listener.close()
+            raise OmoError(f"cannot listen on {host}:{port}: {error}") from error
+        self._listener = listener
+
+    def dial(self, host: str, port: int, *, timeout: float = 5.0) -> None:
+        """Go to the peer on ``host:port``."""
+        self._require_free()
+        try:
+            stream = socket.create_connection((host, port), timeout=timeout)
+        except OSError as error:
+            raise OmoError(f"cannot reach {host}:{port}: {error}") from error
+        _unlag(stream)
+        self._connected(stream)
+
+    def attach(self, stream) -> None:
+        """Take a stream somebody else already made: a socket pair, a
+        WebSocket. It is used as a socket is — ``recv``, ``sendall``,
+        ``settimeout``, ``close``."""
+        self._require_free()
+        self._connected(stream)
+
+    def close(self) -> None:
+        """End this bus, from whichever thread. A spin in progress ends
+        quietly; a later one is an error."""
+        with self._lock:
+            self._closed = True
+            stream, self._stream = self._stream, None
+            listener, self._listener = self._listener, None
+            self._frames.clear()
+        for end in (listener, stream):
+            if end is not None:
+                _shut(end)
+
+    def _require_free(self) -> None:
+        if self._closed:
+            raise OmoError(_CLOSED)
+        if self._listener is not None or self._stream is not None or self._gone is not None:
+            raise OmoError("this bus already listens, or has, or had, a peer")
+
+    def _connected(self, stream) -> None:
+        with self._lock:
+            self.connection += 1
+            self._stream = stream
+            for topic in ON_CONNECT:
+                if topic in self._sent:
+                    self._write(self._sent[topic])
+
+    # -- the bus -------------------------------------------------------------
+
+    def publish(self, topic: str, text: str, *, keep: bool = False) -> None:
+        frame = encode(topic, text, keep=keep)
+        with self._lock:
+            if topic in ON_CONNECT or keep:
+                self._sent[topic] = frame
+            if keep:
+                self._latest[topic] = text
+            if self._subscribers.get(topic):
+                self._frames.append((topic, text, keep, True))  # told here too, in a spin
+            if self._stream is not None:
+                self._write(frame)
+
+    def subscribe(
+        self, topic: str, callback: Callable[[str], None], *, keep: bool = False
+    ) -> None:
+        self._subscribers.setdefault(topic, []).append(callback)
+        if keep and topic in self._latest:
+            callback(self._latest[topic])
+
+    def every(self, period: float, callback: Callable[[], None]) -> None:
+        if not period > 0:
+            raise ValueError(f"the period must be positive, not {period!r}")
+        self._timers.append([period, callback, self.now + period])
+
+    def spin(self, seconds: float) -> None:
+        """Hand over one message that arrived, or run one timer that is due,
+        within ``seconds`` — whichever comes first."""
+        if not seconds > 0:
+            raise ValueError(f"seconds must be positive, not {seconds!r}")
+        if self._closed:
+            raise OmoError(_CLOSED)
+        limit = self.now + seconds
+        while True:
+            if self._hand_over():
+                return
+            if self._closed:
+                return  # closed from another thread under this spin
+            if self._gone is not None:
+                break
+            wait = limit - self.now
+            due = min((timer[2] for timer in self._timers), default=None)
+            if due is not None:
+                if due <= self.now:
+                    self._fire()
+                    return
+                wait = min(wait, due - self.now)
+            if wait <= 0:
+                return
+            stream = self._stream
+            if stream is None:
+                if self._accept(wait):
+                    continue
+            elif self._read(stream, wait):
+                continue
+        time.sleep(max(0.0, limit - self.now))  # nobody is there: the wait is still waited
+
+    def spin_forever(self) -> None:
+        """Until the bus is closed or — reached, not listening — until the
+        peer is gone."""
+        while not self._closed and self._gone is None:
+            try:
+                self.spin(_SLICE)
+            except OmoError:
+                if not self._closed:
+                    raise
+                return
+
+    # -- internals ----------------------------------------------------------
+
+    def _accept(self, wait: float) -> bool:
+        listener = self._listener
+        if listener is None or self._closed:
+            return False
+        listener.settimeout(wait)
+        try:
+            stream, _ = listener.accept()
+        except _IDLE:
+            return False
+        except OSError as error:
+            if self._closed or self._listener is not listener:
+                return False
+            raise OmoError(f"cannot accept a peer: {error}") from error
+        if self._closed or self._listener is not listener:
+            _shut(stream)
+            return False
+        _unlag(stream)
+        self._connected(stream)
+        return True
+
+    def _read(self, stream, wait: float) -> bool:
+        """Read what the peer sent into messages waiting to be handed over."""
+        stream.settimeout(wait)
+        try:
+            chunk = stream.recv(_CHUNK)
+        except _IDLE:
+            return False
+        except OSError as error:
+            self._lost(f"the link failed: {error}")
+            return False
+        if not chunk:
+            self._lost("the peer closed the connection")
+            return False
+        self._buffer += chunk
+        try:
+            while (frame := decode(self._buffer)) is not None:
+                self._frames.append((*frame, False))
+        except OmoError as error:
+            self._lost(str(error))
+        return True
+
+    def _lost(self, why: str) -> None:
+        with self._lock:
+            self._drop(why)
+
+    def _drop(self, why: str) -> None:
+        """The peer is gone (the lock is held). What it sent and was not yet
+        handed over went with it — nothing half a link carried is trusted —
+        while what this side published stays to be told here. A bus that
+        listens is free to take its next peer; any other has no next one,
+        and :attr:`gone` says why."""
+        stream, self._stream = self._stream, None
+        self._frames = deque(frame for frame in self._frames if frame[3])
+        self._buffer.clear()
+        if stream is None:
+            return
+        if self._listener is None:
+            self._gone = f"the peer is gone: {why}"
+        _shut(stream)
+
+    def _write(self, frame: bytes) -> None:
+        try:
+            self._stream.sendall(frame)
+        except OSError as error:
+            self._drop(f"the link failed: {error}")
+
+    def _hand_over(self) -> bool:
+        """Call the subscribers of the first message read and not yet handed
+        over — one message per spin, as on ROS 2."""
+        while self._frames:
+            topic, text, keep, _ = self._frames.popleft()
+            if keep:
+                self._latest[topic] = text
+            callbacks = self._subscribers.get(topic)
+            if callbacks:
+                for callback in callbacks:
+                    callback(text)
+                return True
+        return False
+
+    def _fire(self) -> None:
+        timer = min(self._timers, key=lambda item: item[2])
+        # One that fired late keeps its phase when it still can; one that lost
+        # more than a period does not catch up.
+        following = timer[2] + timer[0]
+        timer[2] = following if following > self.now else self.now + timer[0]
+        timer[1]()
+
+
+def _unlag(stream) -> None:
+    """Send each message as soon as it is written. Nagle's algorithm holds
+    the second of two small writes until the first is acknowledged — and a
+    peer that only reads, waiting for that second one, has nothing to
+    acknowledge it with. A receipt must not trail the state before it."""
+    try:
+        stream.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+    except OSError:
+        pass  # not TCP: nothing is held back there
+
+
+def _shut(stream) -> None:
+    """End a stream from whichever thread. ``shutdown`` comes first: it wakes
+    a read that waits on the stream in the thread that spins."""
+    shutdown = getattr(stream, "shutdown", None)
+    for end in (lambda: shutdown(socket.SHUT_RDWR), stream.close):
+        try:
+            end()
+        except OSError:
+            pass

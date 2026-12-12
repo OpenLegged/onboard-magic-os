@@ -99,6 +99,7 @@ def test_download_uses_cross_platform_binary_only_and_cache(tmp_path, monkeypatc
     assert first == again
     command, = [call for call in calls if "download" in call]
     assert "--only-binary=:all:" in command
+    assert "rfc8785>=0.1.4,<0.2" in command
     assert command[command.index("--python-version") + 1] == "3.10"
     assert "manylinux_2_35_aarch64" in command
     assert not any("rdk" in arg or "microduck" in arg for arg in command)

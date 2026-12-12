@@ -7,10 +7,14 @@ import os
 import shutil
 import subprocess
 import sys
-import tomllib
 from pathlib import Path
 
 import pytest
+
+if sys.version_info >= (3, 11):
+    import tomllib
+else:
+    import tomli as tomllib
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
@@ -98,9 +102,13 @@ def _run_native(project: Path, *extra_env: str) -> subprocess.CompletedProcess:
 
 def test_pyproject_exposes_botlab_and_target_agent_entry_points():
     data = tomllib.loads((REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
-    assert data["project"]["scripts"] == {"botlab": "botlab._cli:main",
-                                          "botlab-agent": "botlab.hil.agent:main",
-                                          "botlab-hil-gateway": "botlab.hil.gateway:main"}
+    assert data["project"]["name"] == "onboard-magic-os"
+    assert data["project"]["scripts"] == {
+        "omo": "omo._cli:main",
+        "botlab": "botlab._cli:main",
+        "botlab-agent": "botlab.hil.agent:main",
+        "botlab-hil-gateway": "botlab.hil.gateway:main",
+    }
     extras = data["project"]["optional-dependencies"]["runtime"]
     assert {"numpy", "mujoco", "onnxruntime", "websockets"} <= {
         requirement.split(">=")[0].split("[")[0] for requirement in extras

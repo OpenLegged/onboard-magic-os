@@ -1,0 +1,13 @@
+<mujoco>
+  <option gravity="0 0 -9.81"/>
+  <worldbody><body name="root" pos="0 0 1"><freejoint/>
+    <geom type="sphere" size="0.05" mass="1"/>
+    <body pos="0 0 -0.2"><joint name="pitch" axis="0 1 0"/>
+      <geom type="capsule" fromto="0 0 0 0 0 -0.2" size="0.02" mass="1"/>
+      <body pos="0 0 -0.2"><joint name="roll" axis="1 0 0"/>
+        <geom type="capsule" fromto="0 0 0 0 0 -0.2" size="0.02" mass="1"/>
+      </body>
+    </body>
+  </body></worldbody>
+  <actuator><motor joint="pitch"/><motor joint="roll"/></actuator>
+</mujoco>

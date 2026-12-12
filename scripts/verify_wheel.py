@@ -4,9 +4,9 @@ Requires uv on PATH. The wheel ships no UI: `botlab run --native` serves the
 editor from the separately distributed browser runtime, which candidate
 acceptance installs from --browser-runtime before driving the native flow and
 assembling a real site for separate browser acceptance. --source-wheel is the
-CI contract check for a source checkout: docs, CLI, compilation and native
-MuJoCo only, no runtime import, native run or site. The gate neither builds
-the input wheel nor uploads anything.
+CI check for docs, CLI, compilation, OMO simulation and headless MuJoCo.
+It skips the browser runtime, interactive editor and site assembly. Nothing
+is uploaded, and the caller supplies the wheel.
 """
 
 from __future__ import annotations
@@ -74,6 +74,7 @@ import json
 import sys
 from pathlib import Path
 import botlab
+import omo
 import mujoco
 import numpy
 import onnxruntime
@@ -81,13 +82,24 @@ import websockets
 
 root = Path(botlab.__file__).resolve().parent
 assert root.is_relative_to(Path(sys.prefix).resolve()), root
-dist = importlib.metadata.distribution("botlab-python")
+dist = importlib.metadata.distribution("onboard-magic-os")
+assert dist.version == omo.__version__, (dist.version, omo.__version__)
+for package in (botlab, omo):
+    assert Path(package.__file__).resolve() == Path(dist.locate_file(package.__name__ + "/__init__.py")).resolve()
+assert not any("botlab-python" in requirement.lower() for requirement in dist.requires or ())
+try:
+    importlib.metadata.distribution("botlab-python")
+except importlib.metadata.PackageNotFoundError:
+    pass
+else:
+    raise AssertionError("botlab-python would overlap with the OMO wheel")
 direct = json.loads(dist.read_text("direct_url.json"))
 assert not direct.get("dir_info", {}).get("editable"), direct
 assert direct["url"] == Path(sys.argv[1]).as_uri(), direct
 assert "archive_info" in direct, direct
 scripts = {item.name: item.value for item in dist.entry_points if item.group == "console_scripts"}
 assert scripts == {
+    "omo": "omo._cli:main",
     "botlab": "botlab._cli:main",
     "botlab-agent": "botlab.hil.agent:main",
     "botlab-hil-gateway": "botlab.hil.gateway:main",
@@ -96,7 +108,7 @@ for name in ("component-reference.md", "decision-table.md", "error-guide.md"):
     assert (root / "docs" / name).is_file(), name
 assert not any(root.rglob("*.wasm*")), "core wheel contains a WASM runtime"
 assert not (root / "ui").exists(), "the package ships no UI; the browser runtime is a separate cache"
-print(json.dumps({"package": str(root), "version": dist.version,
+print(json.dumps({"package": str(root), "version": dist.version, "botlab": botlab.__version__,
                   "mujoco": mujoco.__version__, "direct_url": direct}, indent=2))
 '''
 
@@ -105,7 +117,11 @@ def verify_archive(wheel: Path) -> None:
     with zipfile.ZipFile(wheel) as archive:
         names = set(archive.namelist())
         required = {f"botlab/docs/{name}" for name in DOCS}
-        required.update({"botlab/_cli.py", "botlab/_runtime/run.py"})
+        required.update({
+            "botlab/_cli.py", "botlab/_runtime/run.py", "botlab/sdk/__init__.py",
+            "botlab/hil/agent.py", "omo/__init__.py", "omo/_cli.py", "omo/__main__.py",
+            "omo/_version.py", "omo/host.py", "omo/manage.py", "omo/ros/serve.py", "omo/web_sim.py",
+        })
         if any(".wasm" in name for name in names):
             raise ValueError("core wheel must not contain WASM runtimes (including compressed copies)")
         if any(name.startswith("botlab/ui/") for name in names):
@@ -193,7 +209,7 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("wheel", type=Path)
     parser.add_argument("--out", required=True, type=Path, help="new directory for evidence and venv")
-    parser.add_argument("--source-wheel", action="store_true", help="CI contract only: no runtime import, native run or site")
+    parser.add_argument("--source-wheel", action="store_true", help="check the CLI, OMO and headless MuJoCo without a browser runtime")
     parser.add_argument("--browser-runtime", type=Path,
                         help="separate version-matched runtime archive; required without --source-wheel")
     args = parser.parse_args(argv)
@@ -245,9 +261,19 @@ def main(argv: list[str] | None = None) -> int:
         run("venv", [uv, "venv", "--python", sys.executable, str(venv)])
         bin_dir = venv / ("Scripts" if os.name == "nt" else "bin")
         python = bin_dir / ("python.exe" if os.name == "nt" else "python")
-        cli = bin_dir / ("botlab.exe" if os.name == "nt" else "botlab")
+        suffix = ".exe" if os.name == "nt" else ""
+        cli = bin_dir / f"botlab{suffix}"
+        omo = bin_dir / f"omo{suffix}"
         run("install", [uv, "pip", "install", "--python", str(python), f"{wheel}[runtime]"])
         run("installed", [str(python), "-I", "-c", CHECK_INSTALL, str(wheel)])
+        run("omo-version", [str(omo), "--version"])
+        run("omo-help", [str(python), "-I", "-m", "omo", "--help"])
+        run("omo-service", [str(omo), "serve", "--help"])
+        run("omo-ros-service", [str(omo), "ros", "serve", "--help"])
+        agent_help = run("agent", [str(bin_dir / f"botlab-agent{suffix}"), "--help"])
+        if "--pipe" not in agent_help:
+            raise RuntimeError("the installed Agent is missing OMO pipe support")
+        run("gateway", [str(bin_dir / f"botlab-hil-gateway{suffix}"), "--help"])
         run("version", [str(cli), "--version"])
         docs_output = run("docs", [str(cli), "docs"])
         if not all(name in docs_output for name in DOCS):
@@ -263,6 +289,7 @@ def main(argv: list[str] | None = None) -> int:
                               ("assets/robot.xml", MJCF)):
             (project / name).write_text(content, encoding="utf-8")
         run("validate", [str(cli), "validate", str(project)])
+        run("omo-sim", [str(omo), "sim", str(project), "--seconds", "0.1"])
         steps_env = {"BOTLAB_STEPS": "30"}
         native_output = run("native", [str(cli), "run", str(project), "--headless"],
                             extra_env=steps_env)
@@ -287,7 +314,7 @@ def main(argv: list[str] | None = None) -> int:
         if runtime is not None and hashlib.sha256(runtime.read_bytes()).hexdigest() != runtime_digest:
             raise RuntimeError("input browser runtime changed during acceptance")
         report["exit_code"] = 0
-        print("PASS: " + ("source wheel contract (no runtime import, native run or site; not a release gate)"
+        print("PASS: " + ("source wheel contract (OMO and headless MuJoCo, no browser acceptance)"
                           if args.source_wheel else "candidate wheel; browser acceptance still required"))
         return 0
     except (RuntimeError, OSError, subprocess.TimeoutExpired) as error:
