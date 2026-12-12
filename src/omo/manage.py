@@ -15,7 +15,7 @@ says unasked is a notice: an event, such as a run that ended.
     projects.list/load      HIL project inventory and explicit build selection
     projects.stage/commit/cancel, blob.put   the shared HIL artifact protocol
     projects.remove         remove one inactive controller build
-    start                   one run of the control host on a deployed project
+    start                   run a deployed simulation, optionally for a fixed duration
     stop                    end the run: interrupt, then terminate, then kill
     log                     what the run printed, from a line on
 
@@ -348,13 +348,18 @@ def _runtime_record() -> dict:
     return result
 
 
-def host_command(folder: Path, seconds: float, timeout: float, namespace: str = "/omo") -> list[str]:
+def host_duration(seconds: float | None) -> list[str]:
+    """Only an explicitly timed simulation has a wall-clock deadline."""
+    return ["--until-stopped"] if seconds is None else ["--seconds", repr(seconds)]
+
+
+def host_command(folder: Path, seconds: float | None, timeout: float, namespace: str = "/omo") -> list[str]:
     """``omo ros host`` on a deployed project, from this service's own
     interpreter and environment — so it speaks to the relay that started it,
     on the same graph, and nowhere else. Started through the guard, that it
     takes an interrupt whatever this service does with one."""
     host = [sys.executable, "-u", "-m", "omo", "ros", "host", str(folder)]
-    host += ["--seconds", repr(seconds), "--timeout", repr(timeout), "--namespace", namespace]
+    host += [*host_duration(seconds), "--timeout", repr(timeout), "--namespace", namespace]
     return [sys.executable, "-u", "-c", _ORPHAN_GUARD, *host]
 
 
@@ -424,7 +429,7 @@ class Keeper:
         bus,
         root: Path,
         *,
-        command: Callable[[Path, float, float], list[str]] | None = None,
+        command: Callable[[Path, float | None, float], list[str]] | None = None,
         simulation=None,
         inspection: Callable[[], dict] | None = None,
         ros: str | None = None,
@@ -609,7 +614,7 @@ class Keeper:
 
     def _start(self, request: dict) -> dict:
         project, build = _build(request)
-        seconds = _number(request, "seconds", 1e-3, MAX_SECONDS)
+        seconds = _number(request, "seconds", 1e-3, MAX_SECONDS) if "seconds" in request else None
         timeout = _number(request, "timeout", 0.1, 60.0) if "timeout" in request else self._timeout
         if request.get("mode", "simulation") != "simulation":
             raise Refused("the web service only starts simulations")
@@ -637,7 +642,7 @@ class Keeper:
         return {"run": dict(run.record)}
 
     def _launch(
-        self, deployed: dict, workspace: tempfile.TemporaryDirectory, seconds: float, timeout: float, number: int
+        self, deployed: dict, workspace: tempfile.TemporaryDirectory, seconds: float | None, timeout: float, number: int
     ) -> _Run:
         folder = Path(workspace.name)
         log = open(self._runs / f"{number}.log", "w", encoding="utf-8")
@@ -734,21 +739,22 @@ class Keeper:
     # -- the run, watched ------------------------------------------------------
 
     def _watch(self, run: _Run) -> None:
-        """Read what the run prints until it ends, then write down how. Past
-        its time and the grace it is made to end whether or not it is still
-        printing: the watch is a timer of its own, not a wait after the last
-        line — a run hung before its first line is ended all the same."""
-        left = run.record["started_at"] + self._grace + run.record["seconds"] - time.time()
-        overdue = threading.Timer(max(0.0, left), self._overdue, args=(run,))
-        overdue.daemon = True
-        overdue.start()
+        """Record output and completion for every run. For a timed run the
+        watchdog expires independently of the host's output or startup."""
+        overdue = None
+        if run.record["seconds"] is not None:
+            left = run.record["started_at"] + self._grace + run.record["seconds"] - time.time()
+            overdue = threading.Timer(max(0.0, left), self._overdue, args=(run,))
+            overdue.daemon = True
+            overdue.start()
         assert run.process.stdout is not None
         for line in run.process.stdout:
             run.feed(line.rstrip("\n"))
         try:
             code = run.process.wait()
         finally:
-            overdue.cancel()
+            if overdue is not None:
+                overdue.cancel()
         run.log.close()
         run.workspace.cleanup()
         ended = _how_it_ended(run, code)

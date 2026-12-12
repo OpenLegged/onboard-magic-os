@@ -416,10 +416,11 @@ def report_command_readback(node_id, node_data, values):
     }
 
 
-def command_readback():
+def command_readback(node_ids=None):
+    """Return the last command values for all or just the specified nodes."""
     merged = {}
-    for values in _readback.values():
-        merged.update(values)
+    for node_id in _readback if node_ids is None else node_ids:
+        merged.update(_readback.get(node_id, ()))
     return merged
 
 

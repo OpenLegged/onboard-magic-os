@@ -18,6 +18,32 @@ class ProjectNotSupported(OmoError):
     """The project's controller cannot be run as an OMO command source."""
 
 
+class _ProjectMetrics:
+    """Latest published scalars and successful inference calls for one run."""
+
+    def __init__(self):
+        self.reset()
+
+    def reset(self):
+        self.metrics = {}
+        self.calls = 0
+        self.inference_ms = 0.0
+
+    def record_metrics(self, time_s, values):
+        # compute_plan already made the snapshot for its recorder.
+        self.metrics = values
+
+    def record_inference(self, elapsed_ns):
+        self.calls += 1
+        self.inference_ms = elapsed_ns / 1_000_000
+
+
+def _finite_values(values):
+    return {key: float(value) for key, value in values.items()
+            if isinstance(key, str) and key and len(key) <= 256
+            and type(value) in (int, float) and math.isfinite(value)}
+
+
 @dataclass(frozen=True)
 class ComputeResult:
     """One control step's output, before any physics advanced.
@@ -45,6 +71,9 @@ class CompiledProject:
         from botlab import open_headless
 
         self._run = open_headless(directory)
+        self._metrics = _ProjectMetrics()
+        self._command_nodes = ()
+        self._machines = {}
         self._step_index = 0
         self._last_action = None
 
@@ -111,6 +140,41 @@ class CompiledProject:
             raise AdapterError("the backend control period or physics timestep differs from the project")
         self.output = OutputLayout(model, session._control_payload(), info)
         self.observations = Observations(model, self.output, session._executor.observation_bindings)
+        self._command_nodes = tuple(binding["nodeId"] for binding in self.observations.bindings
+                                    if binding["type"] == "obs-commands")
+        session.set_recorder(self._metrics)
+        self._machines.clear()
+        for node in session._plan_nodes:
+            processor = session._executor.get_processor(node["id"])
+            if processor is None:
+                continue
+            if node["type"] == "model-onnx":
+                processor.on_inference = self._metrics.record_inference
+            elif node["type"] == "proc-state-machine":
+                self._machines[node["id"]] = processor
+
+    def telemetry(self) -> dict:
+        """A JSON-safe sample for the current run, independent of control frequency."""
+        from botlab._runtime._command_input import command_readback
+
+        stats = self._metrics
+        result = {
+            "metrics": _finite_values(stats.metrics),
+            "readback": _finite_values(command_readback(self._command_nodes)) if self._step_index else {},
+            "calls": stats.calls,
+            "inference_ms": stats.inference_ms,
+        }
+        # Same scalar slots as BotLab's reportScalarState. The page selects
+        # the declared control profile, including projects without metrics.
+        if self._machines and self._step_index:
+            decisions = []
+            for name, machine in self._machines.items():
+                code, steps = (float(slot[0]) for slot in machine.output_buffers[:2])
+                if code.is_integer() and steps.is_integer():
+                    decisions.append({"nodeId": name, "stateCode": int(code), "elapsedSteps": int(steps),
+                                      "simTime": self._sample_time})
+            result["decisions"] = decisions
+        return result
 
     def web_subscription(self):
         """Tell the page which user inputs and simulation samples this project reads."""
@@ -154,6 +218,7 @@ class CompiledProject:
         frame, self._last_action, control, pd = session.compute_plan(
             self._step_index, self._last_action, fill_observations=fill,
         )
+        self._sample_time = state.stamp
         self._step_index += 1
         session.complete_plan_step()
         return ComputeResult(frame.index, frame.time, control, pd, session.completed)
@@ -163,6 +228,7 @@ class CompiledProject:
         if hasattr(self, "observations"):
             self.observations.release_controls()
         self._run.session.reset_for_run(reset_physics=reset_physics)
+        self._metrics.reset()
         self._step_index = 0
         self._last_action = None
 

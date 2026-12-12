@@ -24,6 +24,7 @@ documented here:
 import math
 import os
 import re
+import time
 
 import numpy as np
 
@@ -130,6 +131,7 @@ class ModelProcessor:
 
     def __init__(self, session_pool=None):
         self.output_buffers = [np.zeros(0, dtype=_FLOAT32_DTYPE)]
+        self.on_inference = None
         self._pool = session_pool if session_pool is not None else shared_session_pool()
         self._node_id = ""
         self._resource_id = ""
@@ -826,7 +828,15 @@ class ModelProcessor:
         fetch_names = _ordered_unique(
             [runtime.output_name] + [state.output_name for state in recurrent_states]
         )
-        results = dict(zip(fetch_names, runtime.session.run(fetch_names, feeds)))
+        # Shared by standalone models and every active policy stage. Time
+        # only successful ONNX calls, after gating and control decimation.
+        observe = self.on_inference
+        if observe is not None:
+            started = time.perf_counter_ns()
+        outputs = runtime.session.run(fetch_names, feeds)
+        if observe is not None:
+            observe(time.perf_counter_ns() - started)
+        results = dict(zip(fetch_names, outputs))
         return self._copy_outputs(
             runtime, results, recurrent_states, output_buffer
         )

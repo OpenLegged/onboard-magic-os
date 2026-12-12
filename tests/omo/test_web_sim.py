@@ -40,6 +40,29 @@ class Page(MemoryBus):
         self.spin(0.01)
 
 
+def test_web_metrics_travel_with_accepted_controls_across_generation_translation():
+    bus, page = MemoryBus(), Page()
+    web = WebSimulation(bus, page)
+    received = []
+    page.subscribe(COMMAND, lambda text: received.append(transport.decode_web_command(text)))
+    page.handshake()
+    page.connection += 1
+    page.handshake()
+    telemetry = {"metrics": {"policy_mode": 2}, "readback": {"speed": 0.3},
+                 "calls": 4, "inference_ms": 0.5, "compute_ms": 3, "receipt_ms": None}
+    frame = replace(FRAME, generation=web.status()["generation"])
+    bus.publish(COMMAND, transport.encode_frame(FRAME, telemetry=telemetry))
+    bus.publish(COMMAND, transport.encode_frame(frame, telemetry=telemetry))
+    bus.spin(0.01)
+    page.spin(0.01)
+    assert received == [(FRAME, telemetry)]
+    assert transport.decode_frame(transport.encode_frame(frame, telemetry=telemetry)) == frame
+    stop = replace(frame, kind="stop", targets=(), mode="")
+    assert "telemetry" not in json.loads(transport.encode_frame(stop, telemetry=telemetry))
+    bad = transport.encode_frame(frame, telemetry=telemetry).replace('"policy_mode":2', '"policy_mode":1e400')
+    assert transport.decode_web_command(bad) == (frame, None)
+
+
 def test_identity_translation_and_old_frames_cannot_cross_connections():
     bus, page = MemoryBus(), Page()
     sim = WebSimulation(bus, page)

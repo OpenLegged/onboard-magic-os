@@ -13,7 +13,7 @@ from dataclasses import dataclass
 from types import MappingProxyType, SimpleNamespace
 
 from ._errors import AdapterError
-from .contract import ACTIVE, IDLE, PROJECT_MODES, SIM_DATA_CORE, SIM_DATA_SHAPES, RobotState
+from .contract import ACTIVE, IDLE, PROJECT_MODES, SIM_DATA_SHAPES, RobotState
 
 _IMU = {"obs-base-ang-vel", "obs-projected-gravity", "obs-imu"}
 _MEASURED = _IMU | {"obs-actions", "obs-dof-pos", "obs-dof-vel", "obs-constant", "obs-commands"}
@@ -104,6 +104,9 @@ class Observations:
                 self._quaternions.append(model.jnt_qposadr[joint])
             if name not in layout.actuation:
                 self._missing.append(name or f"joint {joint}")
+        # Match the SDK readers: a floating base supplies its own position,
+        # orientation and velocity in qpos/qvel. A fixed base needs body data.
+        free = model.njnt > 0 and model.jnt_type[0] == mujoco.mjtJoint.mjJNT_FREE
         for binding in bindings:
             kind, config = binding["type"], binding["data"]
             query = config.get("query")
@@ -115,6 +118,17 @@ class Observations:
             body = config.get("targetKind") == "body" or config.get("gravityTargetKind") == "body"
             if kind == "obs-projected-gravity" and body:
                 self.sim_fields.add("xquat")
+            if pose:
+                self.sim_fields.update(("xpos", "xquat"))
+            if config.get("imuSensors") is True and model.nsensor and (kind in _IMU or kind == "obs-base-lin-vel"):
+                self.sim_fields.add("sensordata")
+            if not free:
+                if kind in ("obs-projected-gravity", "obs-imu"):
+                    self.sim_fields.add("xquat")
+                if kind in ("obs-base-lin-vel", "obs-base-ang-vel", "obs-imu"):
+                    self.sim_fields.add("cvel")
+                if kind == "obs-base-height":
+                    self.sim_fields.add("xpos")
             if kind not in _MEASURED or body or pose:
                 self._unmeasured.append(query or kind)
 
@@ -165,8 +179,8 @@ class Observations:
             fields = {} if state.sim_data is None else state.sim_data
             if not isinstance(fields, Mapping):
                 raise AdapterError("sim_data must be a mapping")
-            # Before the first web reset, the page only knows the common sample.
-            required = self.sim_fields.intersection(SIM_DATA_CORE) if before_subscription else self.sim_fields
+            # Before reset even the core arrays may belong to a different project.
+            required = set() if before_subscription else self.sim_fields
             if missing := required.difference(fields):
                 raise AdapterError("missing simulation fields: " + ", ".join(f"sim_data.{k}" for k in sorted(missing)))
             for name, values in fields.items():

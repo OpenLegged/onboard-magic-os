@@ -316,7 +316,7 @@ def decode_receipt(text: str) -> Receipt | None:
 # -- host -> adapter ----------------------------------------------------------
 
 
-def encode_frame(frame: CommandFrame) -> str:
+def encode_frame(frame: CommandFrame, *, telemetry=None) -> str:
     targets = []
     for name, target in frame.targets:
         body = {field: _number(getattr(target, field)) for field in target.__dataclass_fields__}
@@ -333,6 +333,7 @@ def encode_frame(frame: CommandFrame) -> str:
             "kind": frame.kind,
             "mode": frame.mode,
             "targets": targets,
+            **({"telemetry": telemetry} if telemetry is not None and frame.kind == CONTROL else {}),
         }
     )
 
@@ -347,7 +348,37 @@ def encode_reset(generation: int, *, project=None) -> str:
 def decode_frame(text: str):
     """One command frame, built as far as the text allows. What is missing or
     wrong stays missing or wrong in the object, and the gate names it."""
+    return _command(_object(text), text)
+
+
+def decode_web_command(text: str):
+    """Keep optional display data out of the command contract and the gate."""
     document = _object(text)
+    frame = _command(document, text)
+    telemetry = document.get("telemetry")
+    if not isinstance(telemetry, dict) or document.get("kind") != CONTROL:
+        return frame, None
+    # An invalid display sample must never prevent the next command or stop.
+    if (not _count(telemetry.get("calls"))
+            or any(_number(telemetry.get(k)) is None for k in ("inference_ms", "compute_ms"))
+            or (telemetry.get("receipt_ms") is not None and _number(telemetry["receipt_ms"]) is None)
+            or any(not isinstance(telemetry.get(k), dict)
+                   or any(_number(v) is None for v in telemetry[k].values()) for k in ("metrics", "readback"))):
+        return frame, None
+    display = {k: telemetry.get(k) for k in (
+        "calls", "inference_ms", "compute_ms", "receipt_ms", "metrics", "readback",
+    )}
+    decisions = telemetry.get("decisions")
+    if isinstance(decisions, list) and all(
+        isinstance(item, dict) and set(item) == {"nodeId", "stateCode", "elapsedSteps", "simTime"}
+        and _text(item["nodeId"]) and type(item["stateCode"]) is int and _count(item["elapsedSteps"])
+        and _number(item["simTime"]) is not None for item in decisions
+    ):
+        display["decisions"] = decisions
+    return frame, display
+
+
+def _command(document, text):
     if not document:
         return text
     kind = document.get("kind")

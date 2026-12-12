@@ -11,6 +11,7 @@ but requires a fresh generation before another session.
 
 from __future__ import annotations
 
+import itertools
 import math
 import secrets
 from dataclasses import dataclass
@@ -151,7 +152,7 @@ class ControlHost:
 
     # -- lifecycle ----------------------------------------------------------
 
-    def start(self) -> str:
+    def start(self, *, record_timings: bool = True) -> str:
         """Leave standby: open the session the following commands speak for."""
         self._require(STANDBY, "start")
         if self._project.completed:
@@ -163,7 +164,7 @@ class ControlHost:
         self.released = False
         self._sequence = 0
         self._began = self.adapter.time
-        self._timings = Timings(1 / self._project.control_hz)
+        self._timings = Timings(1 / self._project.control_hz, history=record_timings and not self._web_hil)
         self._state = RUNNING
         return self._session
 
@@ -198,7 +199,11 @@ class ControlHost:
             self._fault(*started, f"the controller raised {type(error).__name__}: {error}")
             raise
         self._timings.computed()
-        receipt = adapter.command(frame)
+        if self._web_hil:
+            telemetry = self._project.telemetry() | self._timings.latest_ms()
+            receipt = adapter.command(frame, telemetry=telemetry)
+        else:
+            receipt = adapter.command(frame)
         self._timings.answered()
         if not receipt.accepted:
             self.rejected += 1
@@ -248,13 +253,17 @@ class ControlHost:
         self._require(STANDBY, "reset")
         self._reset_all()
 
-    def run(self, seconds: float) -> RunSummary:
-        """Start, tick for ``seconds`` of simulated time, and stop if the run
-        is still going. A fault ends it early and is reported, not raised."""
-        if isinstance(seconds, bool) or not isinstance(seconds, (int, float)) or not math.isfinite(seconds) or not seconds > 0:
+    def run(self, seconds: float | None) -> RunSummary:
+        """Run for the requested control steps, or until stopped when no
+        duration was requested. Project completion and faults still end a run."""
+        if seconds is None:
+            ticks = itertools.count()
+        elif isinstance(seconds, bool) or not isinstance(seconds, (int, float)) or not math.isfinite(seconds) or seconds <= 0:
             raise HostError(f"seconds must be a positive number, not {seconds!r}")
-        self.start()
-        for _ in range(math.floor(seconds * self._project.control_hz + 1e-9)):
+        else:
+            ticks = range(math.floor(seconds * self._project.control_hz + 1e-9))
+        self.start(record_timings=seconds is not None)
+        for _ in ticks:
             if self._state != RUNNING:
                 break
             self.tick()

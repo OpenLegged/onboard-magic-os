@@ -91,12 +91,15 @@ class Timings:
     """Read at every control step of a run, on one clock (``clock``, for a
     test's sake)."""
 
-    def __init__(self, period_s: float, clock: Callable[[], float] = time.monotonic):
+    def __init__(self, period_s: float, clock: Callable[[], float] = time.monotonic, *, history: bool = True):
         self.period_s = float(period_s)
         self._clock = clock
         self._began: float | None = None
         self._ready: float | None = None
         self._steps = 0
+        # The page owns live statistics. Only a timed CLI run needs a distribution.
+        self._history = history
+        self._last_answer = None
         self._periods: list[float] = []
         self._computes: list[float] = []
         self._answers: list[float] = []
@@ -104,7 +107,7 @@ class Timings:
     def began(self) -> None:
         """The host has the state and goes to work."""
         now = self._clock()
-        if self._began is not None:
+        if self._history and self._began is not None:
             self._periods.append(now - self._began)
         self._steps += 1
         self._began = now
@@ -113,15 +116,28 @@ class Timings:
     def computed(self) -> None:
         """The command is ready, from the state the step began with."""
         self._ready = self._clock()
-        self._computes.append(self._ready - (self._began or 0.0))
+        if self._history:
+            self._computes.append(self._ready - (self._began or 0.0))
 
     def answered(self) -> None:
         """The adapter's receipt of that command is in."""
         if self._ready is None:
             return
-        self._answers.append(self._clock() - self._ready)
+        self._last_answer = self._clock() - self._ready
+        if self._history:
+            self._answers.append(self._last_answer)
 
-    def report(self) -> TimingReport:
+    def latest_ms(self) -> dict:
+        """At send time the current computation and the preceding round trip are known."""
+        assert self._ready is not None and self._began is not None
+        return {
+            "compute_ms": (self._ready - self._began) * 1000,
+            "receipt_ms": self._last_answer * 1000 if self._last_answer is not None else None,
+        }
+
+    def report(self) -> TimingReport | None:
+        if not self._history:
+            return None
         limit = LATE * self.period_s
         late = [period > limit for period in self._periods]
         return TimingReport(

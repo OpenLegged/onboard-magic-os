@@ -161,14 +161,16 @@ class WebSimulation:
                 state = replace(state, inputs=(*state.inputs, InputStatus(transport.UNREADABLE, False)))
             generation = state.generation + self._offset
             self._epoch = generation
-            self.state = replace(state, generation=generation)
+            self.state = replace(state, generation=generation) if self._offset else state
             self._seen = time.monotonic()
-            self.bus.publish(STATE, transport.encode_state(self.state))
+            # The validated snapshot already has the wire format. Only a
+            # remapped generation or an invalid sample needs another encoding.
+            self.bus.publish(STATE, transport.encode_state(self.state) if self._offset or self._reason else text)
 
     def _command(self, text):
         with self._lock:
             state, info = self.state, self.info
-            frame = transport.decode_frame(text)
+            frame, telemetry = transport.decode_web_command(text)
             if not isinstance(frame, CommandFrame) or state is None or not self._connected():
                 return
             gate = Gate(info.target_id, state.generation, info.modes, self._limits,
@@ -195,7 +197,7 @@ class WebSimulation:
             else:
                 self._last = frame.sequence
             outgoing = replace(frame, generation=frame.generation - self._offset)
-            self.page.publish(COMMAND, transport.encode_frame(outgoing))
+            self.page.publish(COMMAND, transport.encode_frame(outgoing, telemetry=telemetry))
 
     def _receipt(self, text):
         with self._lock:

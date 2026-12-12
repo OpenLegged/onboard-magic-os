@@ -13,7 +13,7 @@ import pytest
 import yaml
 
 from omo import manage
-from omo._cli import main
+from omo._cli import build_parser, main
 from tests.omo.conftest import Q1, ROOT, TEMPLATE, complete_document, remove_field
 
 
@@ -51,6 +51,15 @@ def test_check_fails_naming_the_offending_field(tmp_path, capsys):
     assert captured.err == (
         "omo: error: ownership.acquire.probe: missing; give a value, or null while it is unverified\n"
     )
+
+
+@pytest.mark.parametrize("command", [["wire", "host", "example", "--to", "localhost:1"], ["ros", "host", "example"]])
+def test_remote_host_duration(command):
+    parser = build_parser()
+    assert parser.parse_args(command).seconds == 2.0
+    assert parser.parse_args([*command, "--until-stopped"]).seconds is None
+    with pytest.raises(SystemExit):
+        parser.parse_args([*command, "--seconds", "2", "--until-stopped"])
 
 
 def test_module_entry_point_runs_the_cli():
@@ -176,7 +185,8 @@ def end(*processes) -> None:
             process.kill()
 
 
-def test_an_interrupted_wire_host_sends_its_stop_frame_and_says_how_the_run_ended(tmp_path):
+@pytest.mark.parametrize("duration", [("--seconds", "3"), ("--until-stopped",)])
+def test_an_interrupted_wire_host_sends_its_stop_frame_and_says_how_the_run_ended(tmp_path, duration):
     project = arm_project(tmp_path / "arm")
     address = f"127.0.0.1:{free_port()}"
     # -u: its lines reach a pipe as they are printed
@@ -197,14 +207,14 @@ def test_an_interrupted_wire_host_sends_its_stop_frame_and_says_how_the_run_ende
                 assert sim.poll() is None
                 assert time.monotonic() < deadline, "the simulated robot did not come up"
                 time.sleep(0.02)
-        host = a_host_process(project, address, "--seconds", "3")
+        host = a_host_process(project, address, *duration)
         threading.Thread(target=lambda: said.extend(host.stdout), daemon=True).start()
         deadline = time.monotonic() + 20
         while "adapter: sim at" not in "".join(said):
             assert host.poll() is None, "".join(said)
             assert time.monotonic() < deadline, "the host did not start"
             time.sleep(0.02)
-        time.sleep(0.5)  # into the run, well before its three seconds
+        time.sleep(0.5)  # interrupt while the host is actively controlling the simulation
         host.send_signal(signal.SIGINT)
         try:
             host.wait(timeout=20)

@@ -25,6 +25,31 @@ def step(timings: Timings, clock: Clock, begins: float, compute: float, answer: 
     timings.answered()
 
 
+def test_live_timings_use_current_compute_and_previous_receipt():
+    clock = Clock()
+    timings = Timings(0.02, clock)
+    timings.began()
+    clock.now = 0.004
+    timings.computed()
+    assert timings.latest_ms() == {"compute_ms": 4, "receipt_ms": None}
+    clock.now = 0.011
+    timings.answered()
+    timings.began()
+    clock.now = 0.013
+    timings.computed()
+    assert timings.latest_ms() == pytest.approx({"compute_ms": 2, "receipt_ms": 7})
+
+
+def test_live_hil_keeps_no_per_step_history_or_summary():
+    clock = Clock()
+    timings = Timings(0.02, clock, history=False)
+    for index in range(10000):
+        step(timings, clock, index * 0.02, 0.009, 0.002)
+    assert timings.report() is None
+    assert not (timings._periods or timings._computes or timings._answers)
+    assert timings.latest_ms() == pytest.approx({"compute_ms": 9, "receipt_ms": 2})
+
+
 def test_a_run_is_read_on_the_hosts_clock_and_told_as_it_was():
     clock = Clock()
     timings = Timings(0.02, clock)

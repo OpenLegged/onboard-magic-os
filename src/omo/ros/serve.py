@@ -12,7 +12,7 @@ from pathlib import Path
 
 from .._errors import OmoError
 from ..bus import INFO, RECEIPT, STATE
-from ..manage import _ORPHAN_GUARD, Keeper
+from ..manage import _ORPHAN_GUARD, Keeper, host_duration
 from ..web_sim import WebSimulation
 from ..wire.bus import WireBus
 from .bus import RosBus, require_ros
@@ -103,7 +103,7 @@ def run(
                 return [
                     sys.executable, "-u", "-c", _ORPHAN_GUARD,
                     sys.executable, "-u", "-m", "omo", "wire", "host", str(folder),
-                    "--to", f"127.0.0.1:{bus.port}", "--seconds", repr(seconds),
+                    "--to", f"127.0.0.1:{bus.port}", *host_duration(seconds),
                     "--timeout", repr(wait),
                 ]
 

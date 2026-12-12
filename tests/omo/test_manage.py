@@ -177,7 +177,7 @@ def test_more_files_than_a_project_may_hold_are_refused(tmp_path, monkeypatch):
 def a_host(script: str):
     """What the keeper is to run, in place of ``omo ros host``: a Python
     process that says what the host says."""
-    def command(folder: Path, seconds: float, timeout: float) -> list[str]:
+    def command(folder: Path, seconds: float | None, timeout: float) -> list[str]:
         return [sys.executable, "-u", "-c", script, str(seconds), str(timeout)]
     return command
 
@@ -565,6 +565,53 @@ def test_the_hosts_command_is_omo_ros_host_through_the_guard(tmp_path):
     ]
 
 
+@pytest.mark.parametrize(("duration", "flags"), [(None, ["--until-stopped"]), (0.5, ["--seconds", "0.5"])])
+def test_ros_and_wire_hosts_receive_the_same_duration_and_transport_timeout(tmp_path, monkeypatch, duration, flags):
+    from omo.ros import serve
+
+    command = manage.host_command(tmp_path, duration, 2.5)
+    assert command[command.index(str(tmp_path)) + 1:] == [*flags, "--timeout", "2.5", "--namespace", "/omo"]
+
+    def inspect(bus, wire, root, **options):
+        command = options["command"](tmp_path, duration, 2.5)
+        assert command[command.index("--to"):] == ["--to", f"127.0.0.1:{bus.port}", *flags, "--timeout", "2.5"]
+        return 0
+
+    monkeypatch.setattr(serve, "_run_service", inspect)
+    assert serve.run(("127.0.0.1", 0), tmp_path, local=True) == 0
+
+
+def test_omitting_duration_starts_no_deadline_timer_and_allows_stop_after_reconnect(tmp_path, monkeypatch):
+    script = "import sys, time; print(sys.argv[1:]); time.sleep(60)"
+    held = Managed(tmp_path, command=a_host(script), grace=0.0)
+    timers = []
+    timer = threading.Timer
+
+    def observe(delay, callback, *args, **kwargs):
+        if callback == held.keeper._overdue:
+            timers.append(delay)
+        return timer(delay, callback, *args, **kwargs)
+
+    monkeypatch.setattr(threading, "Timer", observe)
+    try:
+        held.connect()
+        held.deploy()
+        run = held.ask("start", **START, timeout=2.5)["run"]
+        assert run["state"] == "running" and run["seconds"] is None
+        soon(lambda: held.ask("log")["printed"] > 0)
+        assert held.ask("log")["lines"][0][1] == "['None', '2.5']"
+        assert not timers
+        held.disconnect()
+        held.connect()
+        assert held.ask("status")["run"] == run
+        ended = held.ask("stop")["run"]
+        assert (ended["id"], ended["ended"], ended["by"]) == (run["id"], "stopped", "page")
+        assert ended["seconds"] is None and not held.keeper.running
+        assert held.hear("run.ended")["run"] == ended
+    finally:
+        held.close()
+
+
 def test_a_run_past_its_time_and_the_grace_is_made_to_end(tmp_path):
     held = Managed(tmp_path / "late", command=a_host("import time; time.sleep(60)"), grace=0.5)
     held.connect()
@@ -637,7 +684,11 @@ def test_what_is_not_a_request_is_dropped_and_what_has_no_answer_is_refused(mana
         assert "no such request" in managed.ask(op)["error"]
     managed.deploy()
     for said, why in [
+        ({**START, "seconds": None}, "seconds must be"),
         ({**START, "seconds": 0}, "seconds must be"),
+        ({**START, "seconds": manage.MAX_SECONDS + 1}, "seconds must be"),
+        ({**START, "timeout": 0}, "timeout must be"),
+        ({**START, "mode": "real"}, "only starts simulations"),
         ({**START, "seconds": 1, "timeout": 0}, "timeout must be"),
         ({"project": PROJECT["id"], "seconds": 1, "sha256": SHA}, "build_id"),
         ({**START, "seconds": 1, "sha256": SHA}, "build_id"),
@@ -672,11 +723,12 @@ def test_a_frame_on_the_request_topic_reaches_the_keeper_and_the_bus_carries_the
     held.close()
 
 
-def test_closing_the_service_ends_a_run_that_is_going(tmp_path):
+@pytest.mark.parametrize("duration", [{}, {"seconds": 30}])
+def test_closing_the_service_ends_a_run_that_is_going(tmp_path, duration):
     held = Managed(tmp_path / "closed", command=a_host("import time; time.sleep(30)"))
     held.connect()
     held.deploy()
-    held.ask("start", **START, seconds=30)
+    held.ask("start", **START, **duration)
     time.sleep(0.2)
     assert held.keeper.running
     held.keeper.close()
@@ -973,14 +1025,15 @@ def test_old_omo_records_are_recalled_without_treating_an_old_folder_as_a_releas
         held.close()
 
 
-def test_negative_stop_result_cannot_be_reported_as_finished(tmp_path):
+@pytest.mark.parametrize("duration", [{}, {"seconds": 1}])
+def test_negative_stop_result_cannot_be_reported_as_finished(tmp_path, duration):
     held = Managed(tmp_path, command=a_host(
         """print('omo-result: {"stop_confirmed":false,"released":false}')"""
     ))
     try:
         held.connect()
         held.deploy()
-        held.ask("start", **START, seconds=1)
+        held.ask("start", **START, **duration)
         result = held.hear("run.ended")["run"]
         assert result["ended"] == "failed"
         assert result["stop_confirmed"] is False and result["released"] is False

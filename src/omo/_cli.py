@@ -256,6 +256,13 @@ def _error(error: BaseException) -> int:
     return 1
 
 
+def _host_duration(parser):
+    duration = parser.add_mutually_exclusive_group()
+    duration.add_argument("--seconds", type=float, default=2.0, help="time to run (default: 2)")
+    duration.add_argument("--until-stopped", dest="seconds", action="store_const", const=None,
+                          help="run the simulator until stopped, completed or disconnected")
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="omo", description="Onboard Magic OS device runtime.")
     parser.add_argument("--version", action="version", version=f"omo {__version__}")
@@ -291,7 +298,7 @@ def build_parser() -> argparse.ArgumentParser:
     ros_sim.set_defaults(func=_cmd_ros_sim)
     ros_host = nodes.add_parser("host", help="the control host as a node: it drives the adapter")
     ros_host.add_argument("project", help="BotLab project directory, the same one")
-    ros_host.add_argument("--seconds", type=float, default=2.0, help="time to run (default: 2)")
+    _host_duration(ros_host)
     ros_host.add_argument("--namespace", default="/omo", help="topic namespace (default: /omo)")
     ros_host.add_argument(
         "--timeout",
@@ -351,7 +358,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     wire_host.add_argument("project", help="BotLab project directory, the same one")
     wire_host.add_argument("--to", required=True, help="the adapter's address, host:port")
-    wire_host.add_argument("--seconds", type=float, default=2.0, help="time to run (default: 2)")
+    _host_duration(wire_host)
     wire_host.add_argument(
         "--timeout",
         type=float,

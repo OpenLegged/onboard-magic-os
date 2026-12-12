@@ -138,7 +138,7 @@ class RemoteAdapter:
             self._interrupted = False
             raise KeyboardInterrupt
 
-    def command(self, frame: CommandFrame) -> Receipt:
+    def command(self, frame: CommandFrame, *, telemetry=None) -> Receipt:
         """Send one frame and wait for its receipt. An adapter that does not
         answer in time is reported as one that refused: the host stops
         either way. Only a receipt for this target, generation, session,
@@ -156,7 +156,7 @@ class RemoteAdapter:
         self._in_flight = frame
         try:
             self._checkpoint()
-            self._bus.publish(COMMAND, transport.encode_frame(frame))
+            self._bus.publish(COMMAND, transport.encode_frame(frame, telemetry=telemetry))
             answered = self._await(
                 lambda: self._receipt is not None, f"a receipt for command {frame.sequence}", required=False
             )
