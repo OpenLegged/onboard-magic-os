@@ -81,6 +81,13 @@ def _reusable_pd_vector(values, size):
     )
 
 
+_RESERVED_OBSERVATIONS = frozenset({
+    "qpos", "qvel", "joint_position", "joint_velocity", "joint_torque",
+    "base_position", "base_quaternion", "base_velocity",
+    "__proto__", "constructor", "prototype",
+})
+
+
 class Robot:
     def __init__(self, source, *, preset=None, config=None, name=None):
         self.id = _declare_resource(
@@ -98,6 +105,26 @@ class Robot:
         return handle
 
     # -- raw state, for controllers that run their own Python step ----------
+
+    def bind_observations(self, **named_signals):
+        """Declare additional fields for this robot's custom Controller.step.
+
+        In create_controller, bind direct MuJoCo signals, for example
+        robot.bind_observations(pelvis_xquat=robot.body_quaternion("pelvis")).
+        Every step receives observation["pelvis_xquat"] as a list sampled
+        alongside the built-in fields, also available from robot.observe().
+        """
+        if not named_signals:
+            raise ValueError("bind_observations requires at least one named signal")
+        bindings = {}
+        for name, signal in named_signals.items():
+            if not name or name.strip() != name or name in _RESERVED_OBSERVATIONS:
+                raise ValueError(f"bind_observations invalid or reserved field {name!r}")
+            if (not isinstance(signal, Signal) or signal._type != "obs-mujoco-query"
+                    or signal._inputs or signal._modify is not None or signal._output_slot != 0):
+                raise TypeError(f"bind_observations field {name!r} requires a direct MuJoCo query Signal")
+            bindings[name] = {"type": signal._type, "data": dict(signal._data)}
+        botlab_host.registerObservations(self.id, bindings)
 
     def observe(self):
         return _host_snapshot(botlab_host.observe(self.id))
@@ -435,23 +462,6 @@ class Robot:
             "height-scan",
             _observation_data(data, scale=scale),
         )
-
-    def read(self, query, *, target=None, start=None, length=None):
-        """Read a MuJoCo model/data query inside `Controller.step`.
-
-        Same query names as the `mujoco()` observation signal -- "sensordata",
-        "site.xpos", "joint.qfrc_actuator", "actuator.force" and the rest -- but
-        returned as plain numbers for Python control code instead of a Signal.
-        Named entities take `target`; `start` and `length` slice the result.
-        """
-        values = botlab_host.readMujoco(
-            self.id,
-            _non_empty_string(query, "read query"),
-            None if target is None else _non_empty_string(str(target), "read target"),
-            None if start is None else _non_negative_integer(start, "read start"),
-            None if length is None else _positive_integer(length, "read length"),
-        )
-        return _host_list(values)
 
     def last_action(self):
         """The previous frame's Signal.action() value."""

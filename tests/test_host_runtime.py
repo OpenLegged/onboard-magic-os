@@ -68,8 +68,7 @@ def test_runtime_calls_raise_without_session(clean_state):
         _host.applyExternalForce("Robot", "pelvis", [1.0, 0.0, 0.0])
     with pytest.raises(BotLabError, match="live simulation runtime"):
         _host.loadMotion("walk")
-    with pytest.raises(BotLabError, match="live simulation runtime"):
-        _host.readMujoco("Robot", "qpos")
+    assert not hasattr(_host, "readMujoco")
     with pytest.raises(BotLabError, match="live simulation runtime"):
         _host.requestReset("why")
 
@@ -83,6 +82,33 @@ def test_offline_registration_records_a_custom_controller(clean_state):
     _host.registerStep(lambda: None, ["Robot"])
     assert _host.ACTIVE.has_custom_controller is True
     assert _host.ACTIVE.policy_controller_plan is None
+
+
+def test_robot_bindings_are_direct_queries_declared_once_before_run(clean_state):
+    from botlab import Robot
+
+    _host.begin_project_declaration({})
+    robot = Robot("arm.xml", config=ROBOT_CONFIG)
+    assert not hasattr(robot, "read")
+    quat = robot.body_quaternion("pelvis")
+    with pytest.raises(BotLabError, match="create_controller"):
+        robot.bind_observations(orientation=quat)
+    _host.finish_declaration()
+    robot.bind_observations(orientation=quat)
+    robot.bind_observations(camera=robot.mujoco("body.xmat", 9, target="cam"))
+    with pytest.raises(BotLabError, match="duplicate"):
+        robot.bind_observations(orientation=quat)
+    with pytest.raises(ValueError, match="at least one"):
+        robot.bind_observations()
+    for key in ("", " ", "qpos", "joint_velocity", "__proto__"):
+        with pytest.raises(ValueError, match="reserved"):
+            robot.bind_observations(**{key: quat})
+    for invalid in (0, robot.base_height(), quat * 2, robot.body_position(["one", "two"])):
+        with pytest.raises(TypeError, match="direct MuJoCo query"):
+            robot.bind_observations(orientation2=invalid)
+    _host.registerStep(lambda: None, [robot.id])
+    with pytest.raises(BotLabError, match="before Simulation.run"):
+        robot.bind_observations(late=quat)
 
 
 def test_interactive_input_reads_neutral_without_devices(clean_state):

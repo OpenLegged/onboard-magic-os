@@ -575,6 +575,7 @@ class HostSession:
         self._policy_controller_plan: dict | None = None
         self._plan_has_modifier = False
         self._has_custom_controller = False
+        self._bound_observations: dict[str, set[str]] = {}
         self._declaration_closed = False
 
     def finish_declaration(self) -> None:
@@ -1134,6 +1135,21 @@ def registerReset(proxy):  # noqa: N802
     _active().register_custom_controller()
 
 
+def registerObservations(robot_id, bindings):  # noqa: N802
+    if _runtime_session is not None:
+        return _runtime_session.registerObservations(robot_id, bindings)
+    # Offline projects retain the Python source. Validate the declaration
+    # without asking for a MuJoCo model or sampling any physics.
+    session = _active()
+    if not session._declaration_closed or session.has_custom_controller or session.policy_controller_plan is not None:
+        raise BotLabError("bind_observations must be called in create_controller before Simulation.run")
+    session.require_resource(robot_id, "robot")
+    names = session._bound_observations.setdefault(robot_id, set())
+    if overlap := names.intersection(bindings):
+        raise BotLabError(f"duplicate observation for {robot_id}: {sorted(overlap)}")
+    names.update(bindings)
+
+
 def registerStep(proxy, robot_ids=None):  # noqa: N802
     if _runtime_session is not None:
         return _runtime_session.registerStep(proxy, robot_ids)
@@ -1193,10 +1209,6 @@ applyAction = _runtime_only(
 predictModel = _runtime_only(
     "predictModel",
     "Model.predict() requires the live ONNX runtime; the offline packager never infers.",
-)
-readMujoco = _runtime_only(
-    "readMujoco",
-    "Robot mujoco queries require the live simulation runtime; the offline packager never steps.",
 )
 loadMotion = _runtime_only(
     "loadMotion",

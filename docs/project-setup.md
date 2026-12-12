@@ -11,6 +11,7 @@ BotLab 仓库的 `docs/api/`；组件速查见
 my-robot-project/
 ├── main.py                    # 固定四行入口，不改动
 ├── controller.py              # 声明段 + create_controller（observation/policy/output 三段）
+├── scene.py                   # 可选，浏览器场景回调，由 Scene 的 effects 指定
 ├── config/                    # 声明数据（受限 YAML 子集），read_config("config/<name>.yaml") 引用
 │   ├── runtime.yaml           # name、control_hz、physics_hz
 │   ├── parameters.yaml        # 可调参数：label / default / range / step / unit
@@ -18,7 +19,7 @@ my-robot-project/
 │   ├── watch.yaml             # Watch 面板曲线
 │   ├── metrics.yaml           # Metrics 面板读数
 │   ├── control.yaml           # 外部控制面 control_profile（接 botlab control 才需要）
-│   ├── observation.yaml       # 场景刚体观测名单 observation_profile（bodies: [...]）
+│   ├── observation.yaml       # 可选，仅配置特权外部观察者的 world_bodies
 │   └── <设备名>.preset.yaml   # 按资源标定：robot、depth-camera、scene……
 ├── assets/
 │   ├── robot/<机器人名>/*.xml + meshes/   # MJCF 与网格
@@ -152,6 +153,39 @@ my-robot-project/
    发布给特权观察者（非特权恒为 `null`），`botlab control` 配对原样透传这一段；名字必须
    是组合场景里的 body，找不到就硬失败——浏览器在注册期报，`botlab run --native` 在启动
    时报（原生 runner 只组合机器人、不合并 `Scene` MJCF，场景里的刚体只在浏览器运行时有）。
+
+## 控制器观测
+
+普通控制图直接使用 `robot.body_position("ball")` 等信号，控制器读取场景状态无需
+`observation.yaml`。自定义 Python 控制器可在构造时[绑定具名观测](./component-reference.md#自定义-python-控制器的具名观测)，
+随后在 `step(observation, frame)` 中读取本拍的值。
+
+## 浏览器场景回调
+
+单人足球示例把行走策略留在控制图中，计分和射门辅助交给浏览器。
+在 `controller.py` 里通过 `Scene` 指定一个场景模块。
+
+```python
+scene = Scene("assets/scenes/soccer_field.xml", config={"effects": "scene.py"})
+```
+
+在 `scene.py` 中绑定所需观测，并返回机器人和同步函数。
+
+```python
+from controller import robot
+
+def create_scene(sim):
+    robot.bind_observations(ball_pos=robot.body_position("soccer_ball"))
+
+    def step(observation, frame):
+        if frame.index % 10 == 0:
+            sim.metrics.update({"ball_x": observation["ball_pos"][0]})
+
+    return robot, step
+```
+
+网页仿真和网页 HIL 都在浏览器推进本拍物理前调用 `step(observation, frame)`。
+该函数无需返回动作。HIL 时控制图与策略推理仍在板端执行。
 
 ## 接线总览
 

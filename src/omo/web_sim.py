@@ -112,10 +112,13 @@ class WebSimulation:
             info = self.info
             if info is None or not self._connected():
                 return
-            state = transport.decode_state(text)
+            previous = self.state
+            base = previous
+            if previous and self._offset:
+                base = replace(previous, generation=previous.generation - self._offset)
+            state = transport.decode_state(text, previous=base)
             if state.target_id != info.target_id:
                 return
-            previous = self.state
             if previous is None:
                 if state.session is not None or state.status != IDLE or state.sequence != 0:
                     self._reason = "expected an idle initial simulation state"
@@ -152,8 +155,9 @@ class WebSimulation:
                 self._reason = "joint sample disagrees with model coordinates"
             elif previous is not None and state.sequence == previous.sequence:
                 # A heartbeat can report a stop, but cannot rewrite physics.
-                if (state.qpos, state.qvel, state.joints, state.imu, state.sim_data) != (
-                        previous.qpos, previous.qvel, previous.joints, previous.imu, previous.sim_data):
+                if (state.qpos, state.qvel, state.joints, state.imu, state.sim_data, state.sensors) != (
+                        previous.qpos, previous.qvel, previous.joints, previous.imu, previous.sim_data,
+                        previous.sensors):
                     self._reason = "simulation sample changed without a step"
                 elif any(not item.valid for item in previous.inputs):
                     self._reason = "a fresh simulation sample is required"
@@ -163,9 +167,9 @@ class WebSimulation:
             self._epoch = generation
             self.state = replace(state, generation=generation) if self._offset else state
             self._seen = time.monotonic()
-            # The validated snapshot already has the wire format. Only a
-            # remapped generation or an invalid sample needs another encoding.
-            self.bus.publish(STATE, transport.encode_state(self.state) if self._offset or self._reason else text)
+            # Resolve references here, ahead of any lossy ROS publication.
+            rewrite = self._offset or self._reason or state.sensors or state.parameters
+            self.bus.publish(STATE, transport.encode_state(self.state) if rewrite else text)
 
     def _command(self, text):
         with self._lock:

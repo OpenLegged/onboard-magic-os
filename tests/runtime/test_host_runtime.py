@@ -46,7 +46,7 @@ class SpyPhysics:
         self.calls = []
         self.resets = []
         self.applied = []
-        self.observations = {"robot-1": [1.0, 2.0, 3.0]}
+        self.observations = {"robot-1": {"joint_position": [1.0, 2.0, 3.0]}}
         self.stop_after = stop_after
         self.control_steps = 0
 
@@ -82,7 +82,7 @@ class SpyPhysics:
     def place_body(self, body_id, offset):
         self.calls.append(("place", body_id, list(offset)))
 
-    def robot_observation(self, robot_id):
+    def robot_observation(self, robot_id, bindings=None):
         self.calls.append(("observe", robot_id))
         return self.observations[robot_id]
 
@@ -92,10 +92,6 @@ class SpyPhysics:
 
     def request_reset(self, reason, spec=None):
         self.calls.append(("request_reset", reason))
-
-    def read_mujoco(self, robot_id, query, target=None, start=None, length=None):
-        self.calls.append(("read_mujoco", robot_id, query, target, start, length))
-        return [4.0]
 
     def sensor_observation(self, sensor_id, channel=None):
         raise AssertionError("not exercised here")
@@ -208,12 +204,11 @@ class HostThreeStateTest(unittest.TestCase):
         session = _host_runtime.LocalRuntimeSession(SpyPhysics())
         self.addCleanup(session.close)
         botlab_host.set_runtime_session(session)
-        self.assertEqual(botlab_host.observe("robot-1"), [1.0, 2.0, 3.0])
+        with self.assertRaisesRegex(RuntimeError, "active Controller.step"):
+            botlab_host.observe("robot-1")
         botlab_host.applyAction("robot-1", [9.0])
         self.assertEqual(session._physics.applied, [[9.0]])
-        self.assertEqual(
-            botlab_host.readMujoco("robot-1", "qpos", None, 0, 1), [4.0]
-        )
+        self.assertFalse(hasattr(botlab_host, "readMujoco"))
 
     def test_offline_registration_behavior_is_unchanged(self):
         plan = simple_plan()
@@ -410,6 +405,35 @@ class SessionCustomLoopTest(unittest.TestCase):
     def tearDown(self):
         botlab_host.set_runtime_session(None)
 
+    def test_custom_step_samples_every_robot_before_the_first_callback(self):
+        physics = SpyPhysics(stop_after=2)
+        physics.observations["robot-2"] = {"joint_position": [4.0]}
+        session = _host_runtime.LocalRuntimeSession(physics)
+        self.addCleanup(session.close)
+        botlab_host.set_runtime_session(session)
+        fields = {"extra": {"type": "obs-mujoco-query", "data": {"query": "qpos", "dim": 1, "length": 1}}}
+        botlab_host.registerObservations("robot-2", fields)
+        with self.assertRaisesRegex(ValueError, "duplicate"):
+            botlab_host.registerObservations("robot-2", fields)
+
+        async def step_callback(dt, time, index):
+            physics.observations["robot-2"] = {"joint_position": [5.0]}
+            session.applyAction("robot-1", [0.0])
+            await asyncio.sleep(0)
+            sample = botlab_host.observe("robot-2")
+            self.assertEqual(sample["joint_position"], [4.0 + index])
+            sample["joint_position"][0] = 99
+            self.assertEqual(botlab_host.observe("robot-2")["joint_position"], [4.0 + index])
+            session.applyAction("robot-2", [0.0])
+
+        session.registerStep(step_callback, ["robot-1", "robot-2"])
+        with self.assertRaisesRegex(RuntimeError, "before Simulation.run"):
+            botlab_host.registerObservations("robot-1", fields)
+        self.assertEqual(session.run(), 2)
+        self.assertEqual(physics.calls.count(("observe", "robot-2")), 2)
+        with self.assertRaisesRegex(RuntimeError, "active Controller.step"):
+            botlab_host.observe("robot-2")
+
     def test_custom_controller_observe_apply_substeps_each_step(self):
         physics = SpyPhysics(stop_after=2)
         session = _host_runtime.LocalRuntimeSession(physics, registry=FAKE_REGISTRY)
@@ -424,7 +448,7 @@ class SessionCustomLoopTest(unittest.TestCase):
         session.registerStep(step_callback, ["robot-1"])
         steps = session.run()
         self.assertEqual(steps, 2)
-        self.assertEqual(seen[0], ([1.0, 2.0, 3.0], 0.02, 0.0, 0))
+        self.assertEqual(seen[0], ({"joint_position": [1.0, 2.0, 3.0]}, 0.02, 0.0, 0))
         self.assertEqual(physics.applied, [[0.0], [1.0]])
         self.assertEqual(
             physics.calls[:5],
@@ -937,7 +961,7 @@ class PooledModelRuntimePathTest(unittest.TestCase):
         async def step_callback(dt, time, index):
             await asyncio.sleep(0)
             observation = await session_loop_probe(session)
-            session.applyAction("robot-1", [float(observation[0]) + index])
+            session.applyAction("robot-1", [float(observation["joint_position"][0]) + index])
 
         async def session_loop_probe(current_session):
             return current_session.observe("robot-1")

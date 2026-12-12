@@ -1,7 +1,7 @@
 # 组件速查表（AI 编码词汇表）
 
-`controller.py` 能用的**全部**公开符号都在 `botlab` 包里，一个不多一个不少。
-写代码前先查这张表：不在此表的 API 不存在，编造即报错。
+下表列出编写 `controller.py` 常用的 `botlab` 接口。完整签名见 BotLab 仓库
+`docs/api/` 和 OMO 的 `src/botlab/sdk/`。
 
 ## 资源构造器（模块顶层调用，声明进 manifest）
 
@@ -30,7 +30,10 @@ manifest（`observation`）；浏览器运行时把 `world_bodies` 发布给特�
 `null`），`botlab control` 配对原样透传。body 名找不到就硬失败：浏览器在注册期报，
 `botlab run --native` 在启动时报（原生只组合机器人，不合并 `Scene` MJCF）。
 
-## 观测信号（从 robot/sensor 取，维度自动）
+## 观测信号
+
+普通控制图直接把所需信号接入表达式，运行时从图中确定要采样的字段。
+`observation_profile` 仅配置外部观察者可见的场景信息，控制器无需另列观测清单。
 
 | 调用 | 维度 | 备注 |
 |------|------|------|
@@ -42,11 +45,27 @@ manifest（`observation`）；浏览器运行时把 `world_bodies` 发布给特�
 | `robot.joint_velocity(order=, default=, scale=)` | actionDim | |
 | `robot.last_action()` | actionDim | 上一帧 `Signal.action()` 的值 |
 | `robot.imu(order=, scale=)` | — | |
+| `robot.body_position("ball")` / `robot.body_quaternion("pelvis")` | 3 / 4 | 默认世界系，四元数顺序 wxyz |
+| `robot.body_linear_velocity("ball")` / `robot.body_angular_velocity("pelvis", frame="local")` | 3 | `frame` 可选 `"world"` 或 `"local"` |
+| `robot.sensor_data("gyro", size=3)` | size | 读取 MJCF 中的命名传感器 |
+| `robot.contact("foot").force` / `robot.contact("foot").touching` | 3 / 1 | 净接触力 / 触地标志 |
 | `robot.qpos(indices, default=, scale=)` / `qvel(...)` | len(indices) | 直接按 MuJoCo 索引读 |
 | `robot.mujoco(query, size, target=, start=, scale=)` | size | 逃生口：`sensor.data` 等原生查询，`size` 必填 |
 | `robot.commands(*names, ...)` | len(names) | 轴上下界来自参数 `range` |
 | `sensor.depth(max_age=)` | 相机宽×高 | 超龄报错，无兜底 |
 | `sensor.depth_frame(max_age=)` | data + age_steps | 共享一次采样 |
+
+### 自定义 Python 控制器的具名观测
+
+在 `create_controller(sim)` 或控制器构造函数中调用
+`robot.bind_observations(ball_pos=robot.body_position("ball"))`。随后在
+`Controller.step(observation, frame)` 中读取 `observation["ball_pos"]`。
+`robot.observe()` 返回该机器人同一帧的基础字段和已绑定字段。
+
+每个名称绑定一个直接 MuJoCo 查询信号，例如单个刚体的位置、命名传感器或
+`robot.mujoco("site.xpos", 3, target="tool")`。名称须唯一，不能覆盖 `qpos` 等
+内置字段。拼接、相对坐标变换、历史堆叠等运算放在控制图中，或在 `step` 中用采样值计算。
+自定义 Python 控制器适用于编辑器或本地仿真。网页 HIL 部署使用可编译控制图。
 
 ## 处理/组合节点（Signal → Signal）
 

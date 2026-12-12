@@ -634,6 +634,14 @@ class MujocoQueryTest(unittest.TestCase):
             self.query({"query": "actuator.force.all"}), self.data.actuator_force, atol=1e-6
         )
 
+    def test_flex_vertex_query_preserves_the_web_flat_layout(self):
+        from types import SimpleNamespace
+
+        sample = SimpleNamespace(flexvert_xpos=np.array([[1., 2., 3.], [4., 5., 6.]]))
+        config = {"query": "flexvert.xpos.all", "start": 2, "length": 3}
+        values = obs.get_mujoco_observation("obs-mujoco-query", context(self.model, sample, config))
+        np.testing.assert_array_equal(values, [3., 4., 5.])
+
     def test_row_queries_by_name_index_and_prefix(self):
         np.testing.assert_allclose(
             self.query({"query": "body.xpos", "target": "block"}), [0.5, 0, 0.1], atol=1e-6

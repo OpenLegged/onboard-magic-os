@@ -7,10 +7,13 @@ Only the adapter advances physics.
 from __future__ import annotations
 
 import math
+from collections.abc import Mapping
 from dataclasses import dataclass
 
 from ._errors import AdapterError, OmoError
-from .observations import Observations, simulation_fields
+from .contract import PROJECT_MODES
+from .hil_subscription import simulation_fields
+from .observations import Observations
 from .output import OutputLayout
 
 
@@ -139,7 +142,8 @@ class CompiledProject:
         ):
             raise AdapterError("the backend control period or physics timestep differs from the project")
         self.output = OutputLayout(model, session._control_payload(), info)
-        self.observations = Observations(model, self.output, session._executor.observation_bindings)
+        web = info is not None and info.target_id == "sim" and set(info.modes) == set(PROJECT_MODES)
+        self.observations = Observations(model, self.output, session._executor.observation_bindings, web=web)
         self._command_nodes = tuple(binding["nodeId"] for binding in self.observations.bindings
                                     if binding["type"] == "obs-commands")
         session.set_recorder(self._metrics)
@@ -178,7 +182,9 @@ class CompiledProject:
 
     def web_subscription(self):
         """Tell the page which user inputs and simulation samples this project reads."""
-        return {"plans": self._run.session.command_plans(), "fields": sorted(self.observations.sim_fields)}
+        return self.observations.subscription.describe(
+            self._run.session.command_plans(), self._run.manifest["parameters"],
+        )
 
     @property
     def action(self):
@@ -215,9 +221,28 @@ class CompiledProject:
         def fill(last_action, read_parameter):
             self.observations.fill(state, last_action, read_parameter, simulation=simulation)
 
-        frame, self._last_action, control, pd = session.compute_plan(
-            self._step_index, self._last_action, fill_observations=fill,
-        )
+        # Apply the browser snapshot before compute_plan reads even its first
+        # step's end condition. Keep native overrides independent of web input.
+        previous = {}
+        if (self.observations.subscription.robot and self._run.manifest["parameters"]
+                and state.parameters is None):
+            raise AdapterError("missing declared browser parameters")
+        if state.parameters is not None:
+            if not simulation:
+                raise AdapterError("browser parameters require a simulation state")
+            if (not isinstance(state.parameters, Mapping)
+                    or state.parameters.keys() != self._run.manifest["parameters"].keys()):
+                raise AdapterError("browser parameters must match the project's declarations")
+        try:
+            for name, value in (state.parameters or {}).items():
+                previous[name] = session._fill_parameters(name)
+                self._run.set_parameter(name, value)
+            frame, self._last_action, control, pd = session.compute_plan(
+                self._step_index, self._last_action, fill_observations=fill,
+            )
+        finally:
+            for name, value in previous.items():
+                self._run.set_parameter(name, value)
         self._sample_time = state.stamp
         self._step_index += 1
         session.complete_plan_step()

@@ -60,6 +60,7 @@ _RAW_QUERIES = {
     "geom.xmat.all": "geom_xmat",
     "site.xpos.all": "site_xpos",
     "site.xmat.all": "site_xmat",
+    "flexvert.xpos.all": "flexvert_xpos",
     "actuator.force.all": "actuator_force",
     "actuator.length.all": "actuator_length",
     "actuator.velocity.all": "actuator_velocity",

@@ -25,7 +25,10 @@
 | 减去默认关节位姿 | `robot.joint_position(default=robot.default_angles)`（**不会自动减**） |
 | 观测缩放（训练时乘了系数） | `scale=` 参数原样写 |
 | 深度图入观测 | `sensor.depth_frame()` + `delay(..., age=frame.age_steps)` + `resize` |
-| 读平台没有命名的状态 | `robot.mujoco("sensor.data", size, target=, start=)` |
+| 控制图读取场景刚体位置 | 直接使用 `robot.body_position("ball")`，无需附加清单 |
+| 自定义 Python 控制器需要额外字段 | 构造时 `robot.bind_observations(ball_pos=robot.body_position("ball"))`，每拍读 `observation["ball_pos"]` |
+| 读平台没有命名的状态 | `robot.mujoco("site.xpos", 3, target="tool")` |
+| 外部观察者需要场景真值 | `declare_observation(observation_profile(bodies=["ball"]))` 供特权控制会话读取 |
 | 指令向量宽度不齐 | `concat` 补 `constant(0, size=k)`（microduck：3 速度 + 10 零） |
 
 ## 策略与输出
@@ -40,6 +43,7 @@
 | 平台 PD（preset kp/kd） | `PolicyController(robot, target=目标)` |
 | 速度/力矩控制 | `robot.velocity_pd` / `robot.effort_control` + `control=` |
 | 静止/调试工程 | `PositionController` |
+| 网页仿真与 HIL 共用场景计分、射门辅助 | [浏览器场景回调](./project-setup.md#浏览器场景回调)，控制图独立运行 |
 
 ## 判断法：这行代码该落在哪一层
 

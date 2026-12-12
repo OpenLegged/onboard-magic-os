@@ -432,34 +432,33 @@ class MujocoPhysics:
         for binding in executor.observation_bindings:
             fill_observation(binding, context)
 
-    def robot_observation(self, robot_id):
+    def robot_observation(self, robot_id, bindings=None):
         _resource, dimension, qpos_offset, qvel_offset, scope = self._robot_layout(robot_id)
         actuator_start = scope["actuator_start"]
-        base = scope["qpos_start"]
-        base_vel = scope["qvel_start"]
+        qpos = self.data.qpos[scope["qpos_start"] : qpos_offset + dimension].tolist()
+        qvel = self.data.qvel[scope["qvel_start"] : qvel_offset + dimension].tolist()
         actuator_force = np.asarray(self.data.actuator_force, dtype=np.float64)
-        return {
-            "qpos": np.asarray(self.data.qpos, dtype=np.float64).tolist(),
-            "qvel": np.asarray(self.data.qvel, dtype=np.float64).tolist(),
-            "joint_position": np.asarray(
-                self.data.qpos[qpos_offset : qpos_offset + dimension],
-                dtype=np.float64,
-            ).tolist(),
-            "joint_velocity": np.asarray(
-                self.data.qvel[qvel_offset : qvel_offset + dimension],
-                dtype=np.float64,
-            ).tolist(),
+        result = {
+            "qpos": qpos,
+            "qvel": qvel,
+            "joint_position": qpos[-dimension:],
+            "joint_velocity": qvel[-dimension:],
             "joint_torque": actuator_force[actuator_start : actuator_start + dimension].tolist(),
-            "base_position": np.asarray(
-                self.data.qpos[base : base + 3], dtype=np.float64
-            ).tolist(),
-            "base_quaternion": np.asarray(
-                self.data.qpos[base + 3 : base + 7], dtype=np.float64
-            ).tolist(),
-            "base_velocity": np.asarray(
-                self.data.qvel[base_vel : base_vel + 6], dtype=np.float64
-            ).tolist(),
+            "base_position": qpos[:3],
+            "base_quaternion": qpos[3:7],
+            "base_velocity": qvel[:6],
         }
+        if bindings:
+            from ._observations import get_mujoco_observation
+
+            context = {"model": self.model, "data": self.data, "namePrefix": scope["name_prefix"]}
+            for name, signal in bindings.items():
+                context["nodeData"] = signal["data"]
+                values = get_mujoco_observation(signal["type"], context)
+                if len(values) != signal["data"]["dim"] or not np.isfinite(values).all():
+                    raise ValueError(f"[botlab] invalid observation {name!r} for {robot_id}")
+                result[name] = values.tolist()
+        return result
 
     def robot_scope(self, robot_id):
         """The robot's composed-model scope (qpos/qvel/ctrl start + prefix)."""
@@ -714,24 +713,6 @@ class MujocoPhysics:
             [*position.tolist(), *quaternion.tolist(), *joint_qpos],
             [*linear.tolist(), *angular_body.tolist(), *joint_qvel],
         )
-
-    def read_mujoco(self, robot_id, query, target=None, start=None, length=None):
-        from ._observations import read_mujoco_access_query
-
-        self._robot_resource(robot_id)
-        scope = self._scopes.get(str(robot_id)) or {}
-        context = {"model": self.model, "data": self.data}
-        if scope.get("name_prefix"):
-            context["namePrefix"] = scope["name_prefix"]
-        config = {"query": query}
-        if target is not None:
-            config["target"] = target
-        if start is not None:
-            config["start"] = start
-        if length is not None:
-            config["length"] = length
-        values = read_mujoco_access_query(context, config)
-        return np.asarray(values, dtype=np.float64).tolist()
 
     def load_motion(self, motion_id):
         from ._motion import MOTION_REQUIRED_FILES, load_motion_folder, load_motion_npz

@@ -60,6 +60,15 @@ class Hold(Controller):
         self._sim = sim
 
     def step(self, observation, frame):
+        assert len(observation["qpos"]) == 8 and len(observation["qvel"]) == 7
+        assert len(observation["base_xmat"]) == 9
+        assert self.robot.observe() == observation
+        if frame.index == 0:
+            expected = [0.0, 0.0, 2.0] if self.robot is first else [1.0, 0.0, 2.0]
+            assert observation["base_xyz"] == expected
+            assert observation["base_xquat"] == [1.0, 0.0, 0.0, 0.0]
+            observation["base_xyz"][0] = 99
+            assert self.robot.observe()["base_xyz"] == expected
         if frame.index == 10:
             self._sim.request_reset("probe reset")
         return self.robot.position_pd(
@@ -68,6 +77,12 @@ class Hold(Controller):
 
 
 def create_controller(sim):
+    for robot in (first, second):
+        robot.bind_observations(
+            base_xyz=robot.body_position("base"),
+            base_xquat=robot.body_quaternion("base"),
+        )
+        robot.bind_observations(base_xmat=robot.mujoco("body.xmat", 9, target="base"))
     return [Hold(first, sim), Hold(second, sim)]
 '''
 

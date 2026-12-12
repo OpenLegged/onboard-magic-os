@@ -1,0 +1,117 @@
+"""Derive a web HIL subscription from BotLab's live observation bindings.
+
+The page resolves scene objects and emits the same values as its observation
+nodes. The controller consumes those slots without a second scene model.
+"""
+from __future__ import annotations
+
+from ._errors import AdapterError
+from .contract import SIM_DATA_SHAPES
+
+SCENE_NODES = (
+    "obs-camera", "obs-height-scan", "obs-mujoco-query", "obs-projected-gravity",
+    "obs-base-height", "obs-base-lin-vel", "obs-base-ang-vel", "obs-imu",
+)
+
+
+def _query_fields(query):
+    from botlab._runtime._observations import _queries as sdk
+
+    if query in sdk._ROW_QUERIES:
+        field = sdk._ROW_QUERIES[query][1]
+        if field in sdk.SNAPSHOT_FIELDS:
+            raise AdapterError(f"{query} requires unavailable contact snapshot {field}")
+    elif query in sdk._SENSOR_QUERIES:
+        field = "sensordata"
+    else:
+        field = (sdk._RAW_QUERIES.get(query) or sdk._JOINT_QUERIES.get(query)
+                 or sdk._SCALAR_ENTITY_QUERIES.get(query))
+    if field in ("qpos", "qvel"):
+        return set()
+    if field not in SIM_DATA_SHAPES:
+        raise AdapterError(f"unsupported simulation query {query!r}")
+    return {field}
+
+
+def simulation_fields(bindings):
+    fields = set()
+    for binding in bindings:
+        if binding["type"] == "obs-mujoco-query":
+            fields.update(_query_fields(binding["data"].get("query")))
+    return fields
+
+
+def _sensor(binding):
+    data = dict(binding["data"])
+    if binding.get("namePrefix"):
+        data["namePrefix"] = binding["namePrefix"]
+    if binding["type"] == "obs-camera":
+        from botlab._runtime._observations._camera_config import (
+            camera_frame_size,
+            camera_output_mode,
+        )
+
+        width, height = camera_frame_size(data)
+        data.update(width=width, height=height, outputMode=camera_output_mode(data))
+    return {"type": binding["type"], "id": binding["nodeId"], "data": data,
+            "dims": [len(slot) for slot in binding["processor"].output_buffers]}
+
+
+class HilSubscription:
+    def __init__(self, model, bindings, *, web, free):
+        self.robot = {"nq": model.nq, "nv": model.nv} if web else None
+        self.fields = set() if web else simulation_fields(bindings)
+        self.sensors = {}
+        for binding in bindings:
+            kind, data = binding["type"], binding["data"]
+            if kind not in SCENE_NODES:
+                continue
+            if not web:
+                if kind in ("obs-camera", "obs-height-scan"):
+                    raise AdapterError(f"{kind} needs an external sensor stream not supplied by this backend")
+                continue
+            # Free-base readers already have the robot coordinates. Resolve
+            # named entities, contact data and sensor channels in the scene.
+            if kind not in ("obs-camera", "obs-height-scan", "obs-mujoco-query") and free:
+                if (data.get("targetKind") != "body" and data.get("gravityTargetKind") != "body"
+                        and not data.get("imuSensors")):
+                    continue
+            self.sensors[binding["nodeId"]] = _sensor(binding)
+
+    def describe(self, plans, parameters):
+        project = {"plans": plans, "fields": sorted(self.fields)}
+        if self.robot:
+            project["robot"] = self.robot
+        if self.sensors:
+            project["sensors"] = list(self.sensors.values())
+        if parameters:
+            project["parameters"] = sorted(parameters)
+        return project
+
+    def read(self, samples):
+        """Check the entire sensor snapshot before passing any slot to the SDK."""
+        if not self.sensors and samples is None:
+            return {}
+        import numpy as np
+
+        if samples is None or samples.keys() != self.sensors.keys():
+            raise AdapterError(f"expected sensor samples for {sorted(self.sensors)}")
+        values = {}
+        for node, spec in self.sensors.items():
+            slots = samples[node]
+            if len(slots) != len(spec["dims"]):
+                raise AdapterError(f"wrong number of sensor outputs for {node}")
+            outputs = []
+            for index, (raw, size) in enumerate(zip(slots, spec["dims"], strict=True)):
+                if not isinstance(raw, bytes) or len(raw) != size * 4:
+                    raise AdapterError(f"sensor {node} output {index} requires {size} floats")
+                vector = np.frombuffer(raw, dtype="<f4")
+                if not np.isfinite(vector).all():
+                    raise AdapterError(f"non-finite sensor output for {node}")
+                outputs.append(vector)
+            if spec["type"] == "obs-camera" and spec["data"].get("includeAgeSteps"):
+                age = float(outputs[-1][0])
+                if not age.is_integer() or not 0 <= age <= spec["data"]["maxAgeSteps"]:
+                    raise AdapterError(f"invalid frame age for {node}")
+            values[node] = outputs
+        return values

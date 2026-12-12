@@ -17,6 +17,7 @@ raises.
 
 from __future__ import annotations
 
+import base64
 import json
 import math
 from dataclasses import asdict
@@ -46,6 +47,7 @@ from .contract import (
     Receipt,
     RobotState,
 )
+from .hil_subscription import SCENE_NODES
 
 #: The input a host finds invalid in a state that could not be read.
 UNREADABLE = "state"
@@ -105,6 +107,10 @@ def encode_state(state: RobotState) -> str:
                 "sim_data": {name: [_number(v) for v in values] for name, values in state.sim_data.items()},
             } if state.sim_data is not None else {}),
             **({"controls": state.controls} if state.controls is not None else {}),
+            **({"parameters": {name: _number(v) for name, v in state.parameters.items()}}
+               if state.parameters is not None else {}),
+            **({"sensors": {name: [base64.b64encode(raw).decode("ascii") for raw in slots]
+                            for name, slots in state.sensors.items()}} if state.sensors is not None else {}),
             **({"session": state.session} if state.session is not None or state.qpos is not None else {}),
         }
     )
@@ -215,7 +221,30 @@ def _input_parser():
     return parse_input_snapshot
 
 
-def decode_state(text: str) -> RobotState:
+def _sensor_buffers(document, previous):
+    if not isinstance(document, dict) or not document:
+        raise ValueError("expected sensor samples")
+    buffers = {}
+    for name, slots in document.items():
+        if not _text(name) or not isinstance(slots, list) or not slots:
+            raise ValueError("invalid sensor node")
+        old = previous.sensors.get(name, ()) if previous and previous.sensors else ()
+        decoded = []
+        for i, slot in enumerate(slots):
+            if slot is None and i < len(old):
+                decoded.append(old[i])
+            elif _text(slot):
+                raw = base64.b64decode(slot, validate=True)
+                if not raw or len(raw) % 4:
+                    raise ValueError("invalid float32 slot")
+                decoded.append(raw)
+            else:
+                raise ValueError("missing sensor slot")
+        buffers[name] = tuple(decoded)
+    return buffers
+
+
+def decode_state(text: str, *, previous: RobotState | None = None) -> RobotState:
     """The latest state. Whatever in it is not understood — a missing field,
     a number that is not finite — leaves the rest readable and adds one
     invalid input, so the host stops instead of computing on a guess."""
@@ -290,11 +319,35 @@ def decode_state(text: str) -> RobotState:
                 controls = _input_parser()(document["controls"])
             except (ImportError, ValueError, OverflowError):
                 bad = True
+    # Only the ordered page connection may reuse a slot. Internal subscribers
+    # can skip states, so the bridge always forwards self-contained samples.
+    if previous and (previous.target_id != target_id or previous.generation != counts[0]
+                     or counts[1] < previous.sequence or not all(i.valid for i in previous.inputs)):
+        previous = None
+    parameters = None
+    if "parameters" in document:
+        values = document["parameters"]
+        if values is None and previous:
+            values = previous.parameters
+        if (qpos is None or not isinstance(values, dict)
+                or any(not _text(k) or _number(v) is None for k, v in values.items())):
+            bad = True
+        else:
+            parameters = values
+    sensors = None
+    if "sensors" in document:
+        try:
+            sensors = _sensor_buffers(document["sensors"], previous)
+        except ValueError:
+            bad = True
+        if qpos is None:
+            bad = True
     if bad:
         inputs.append(InputStatus(UNREADABLE, False))
     return RobotState(
         target_id, counts[0], counts[1], float(stamp), status,
         tuple(joints), tuple(inputs), imu, reason, qpos, qvel, session, sim_data, controls,
+        parameters=parameters, sensors=sensors,
     )
 
 
@@ -426,12 +479,36 @@ def decode_web_reset(text: str) -> tuple[int, dict | None] | None:
     if len(document) == 1:
         return generation, None
     project = document.get("project")
-    if (len(document) != 2 or not isinstance(project, dict) or set(project) != {"plans", "fields"}):
+    if (len(document) != 2 or not isinstance(project, dict) or not {"plans", "fields"} <= project.keys()
+            or project.keys() - {"plans", "fields", "robot", "sensors", "parameters"}):
         return None
+    if "parameters" in project:
+        names = project["parameters"]
+        if (not isinstance(names, list) or not names or not all(map(_text, names))
+                or len(set(names)) != len(names)):
+            return None
+    if "sensors" in project:
+        nodes = project["sensors"]
+        if not isinstance(nodes, list) or not nodes:
+            return None
+        seen = set()
+        for node in nodes:
+            if (not isinstance(node, dict) or node.keys() != {"id", "type", "dims", "data"}
+                    or not _text(node["id"]) or node["id"] in seen or not isinstance(node["data"], dict)
+                    or node["type"] not in SCENE_NODES
+                    or not isinstance(node["dims"], list) or not node["dims"]
+                    or any(not _count(n) or not n for n in node["dims"])):
+                return None
+            seen.add(node["id"])
     fields, plans = project["fields"], project["plans"]
     if (not isinstance(fields, list) or any(not _text(name) or name not in SIM_DATA_SHAPES for name in fields)
             or len(set(fields)) != len(fields) or not isinstance(plans, list) or len(plans) != 1):
         return None
+    if "robot" in project:
+        robot = project["robot"]
+        if (not isinstance(robot, dict) or robot.keys() != {"nq", "nv"}
+                or any(not _count(value) or not value for value in robot.values())):
+            return None
     plan = plans[0]
     if (not isinstance(plan, dict) or set(plan) != {"owner", "nodes"}
             or plan["owner"] is not None or not isinstance(plan["nodes"], list)):

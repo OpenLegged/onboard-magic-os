@@ -14,6 +14,7 @@ from types import MappingProxyType, SimpleNamespace
 
 from ._errors import AdapterError
 from .contract import ACTIVE, IDLE, PROJECT_MODES, SIM_DATA_SHAPES, RobotState
+from .hil_subscription import HilSubscription
 
 _IMU = {"obs-base-ang-vel", "obs-projected-gravity", "obs-imu"}
 _MEASURED = _IMU | {"obs-actions", "obs-dof-pos", "obs-dof-vel", "obs-constant", "obs-commands"}
@@ -52,43 +53,14 @@ class _SimulationData:
         raise AdapterError(f"missing simulation field sim_data.{name}")
 
 
-def _query_fields(query):
-    from botlab._runtime._observations import _queries as sdk
-
-    if query in sdk._ROW_QUERIES:
-        field = sdk._ROW_QUERIES[query][1]
-        if field in sdk.SNAPSHOT_FIELDS:
-            raise AdapterError(f"{query} requires unavailable contact snapshot {field}")
-    elif query in sdk._SENSOR_QUERIES:
-        field = "sensordata"
-    else:
-        field = (sdk._RAW_QUERIES.get(query) or sdk._JOINT_QUERIES.get(query)
-                 or sdk._SCALAR_ENTITY_QUERIES.get(query))
-    if field in ("qpos", "qvel"):
-        return set()
-    if field not in SIM_DATA_SHAPES:
-        raise AdapterError(f"unsupported simulation query {query!r}")
-    return {field}
-
-
-def simulation_fields(bindings):
-    """Dynamic arrays the simulator needs to include beyond its core sample."""
-    fields = set()
-    for binding in bindings:
-        if binding["type"] == "obs-mujoco-query":
-            fields.update(_query_fields(binding["data"].get("query")))
-    return fields
-
-
 class Observations:
-    def __init__(self, model, layout, bindings):
+    def __init__(self, model, layout, bindings, *, web=False):
         import mujoco
 
         self.model = model
         self.layout = layout
         self.bindings = bindings
         self._browser_input = False
-        self.sim_fields = simulation_fields(bindings)
         self._unmeasured = []
         self._needs_imu = False
         self._quaternions = []
@@ -107,23 +79,26 @@ class Observations:
         # Match the SDK readers: a floating base supplies its own position,
         # orientation and velocity in qpos/qvel. A fixed base needs body data.
         free = model.njnt > 0 and model.jnt_type[0] == mujoco.mjtJoint.mjJNT_FREE
+        self.subscription = HilSubscription(model, bindings, web=web, free=free)
+        self.sim_fields = self.subscription.fields
         for binding in bindings:
             kind, config = binding["type"], binding["data"]
             query = config.get("query")
-            if kind in ("obs-camera", "obs-height-scan"):
-                raise AdapterError(f"{kind} needs an external sensor stream not supplied by this backend")
             if kind in _IMU:
                 self._needs_imu = True
             pose = kind == "obs-commands" and config.get("poseVelocityCommand") in (True, "true", 1, "1")
             body = config.get("targetKind") == "body" or config.get("gravityTargetKind") == "body"
+            if binding["nodeId"] in self.subscription.sensors:
+                self._unmeasured.append(query or kind)
+                continue
             if kind == "obs-projected-gravity" and body:
                 self.sim_fields.add("xquat")
-            if pose:
+            if pose and not free:
                 self.sim_fields.update(("xpos", "xquat"))
             if config.get("imuSensors") is True and model.nsensor and (kind in _IMU or kind == "obs-base-lin-vel"):
                 self.sim_fields.add("sensordata")
             if not free:
-                if kind in ("obs-projected-gravity", "obs-imu"):
+                if kind == "obs-imu" or (kind == "obs-projected-gravity" and not body):
                     self.sim_fields.add("xquat")
                 if kind in ("obs-base-lin-vel", "obs-base-ang-vel", "obs-imu"):
                     self.sim_fields.add("cvel")
@@ -132,8 +107,11 @@ class Observations:
             if kind not in _MEASURED or body or pose:
                 self._unmeasured.append(query or kind)
 
-    def validate(self, state: RobotState, *, simulation: bool, before_subscription: bool = False) -> None:
+    def validate(self, state: RobotState, *, simulation: bool, before_subscription: bool = False) -> dict:
         layout = self.layout.actuation
+        if not simulation and (state.sensors is not None or state.parameters is not None):
+            raise AdapterError("browser observations require a simulation state")
+        samples = {} if before_subscription else self.subscription.read(state.sensors)
         if state.controls is not None:
             if not simulation:
                 raise AdapterError("browser controls require a simulation state")
@@ -167,9 +145,12 @@ class Observations:
         elif "imu" in valid:
             raise AdapterError("IMU declared valid but no IMU sample was provided")
         if simulation:
-            if state.qpos is None or state.qvel is None or (
-                len(state.qpos), len(state.qvel)
-            ) != (self.model.nq, self.model.nv):
+            # Until the reset request identifies the robot, the page may
+            # also include trailing scene joints (e.g. a ball's free joint).
+            if (state.qpos is None or state.qvel is None
+                    or len(state.qpos) < self.model.nq or len(state.qvel) < self.model.nv
+                    or (not before_subscription and (len(state.qpos), len(state.qvel)) !=
+                        (self.model.nq, self.model.nv))):
                 raise AdapterError(
                     f"simulation requires full qpos[{self.model.nq}] and qvel[{self.model.nv}]"
                     " including floating base and passive joints"
@@ -188,7 +169,7 @@ class Observations:
                     raise AdapterError(f"unknown simulation field sim_data.{name}")
                 dimension, width = SIM_DATA_SHAPES[name]
                 size = getattr(self.model, dimension) * width
-                if (not isinstance(values, tuple) or len(values) != size
+                if (not isinstance(values, tuple) or (not before_subscription and len(values) != size)
                         or not all(map(math.isfinite, values))):
                     raise AdapterError(f"simulation requires finite sim_data.{name}[{size}]")
             if any(not _unit_quaternion(state.qpos[i:i + 4]) for i in self._quaternions):
@@ -211,6 +192,8 @@ class Observations:
             ):
                 raise AdapterError(f"joint {joint.name!r} disagrees with the supplied coordinates")
 
+        return samples
+
     def values(self) -> dict[str, list[float]]:
         """Copy the current graph inputs for numerical comparison."""
         return {b["nodeId"]: b["processor"].output_buffers[0].tolist() for b in self.bindings}
@@ -218,7 +201,7 @@ class Observations:
     def fill(self, state, last_action, parameters, *, simulation):
         import numpy as np
 
-        self.validate(state, simulation=simulation)
+        samples = self.validate(state, simulation=simulation)
         if state.status not in (IDLE, ACTIVE):
             raise AdapterError(f"cannot compute from a {state.status} state")
         model = self.model
@@ -232,6 +215,8 @@ class Observations:
                 entry = self.layout.actuation[joint.name]
                 data.qpos[entry.qpos], data.qvel[entry.dof] = joint.position, joint.velocity
         context = {"model": model, "data": data, "last_action": last_action, "parameters": parameters}
+        if samples:
+            context["samples"] = samples
         if state.controls is not None:
             # Input sources are shared by the native runtime. Scope raw
             # samples to this observation pass, retaining normal node ramps.
@@ -260,7 +245,12 @@ class Observations:
         from botlab._runtime._observations._kinematics import projected_gravity_from_quaternion
         from botlab._runtime._observations._values import transform_vector
 
+        samples = context.get("samples", {})
         for binding in self.bindings:
+            if binding["nodeId"] in samples:
+                # The page has already run the reader, including user transforms.
+                binding["processor"].set_data_all(samples[binding["nodeId"]])
+                continue
             kind = binding["type"]
             if (state.imu is not None and kind in _IMU and binding["data"].get("targetKind") != "body"
                     and binding["data"].get("gravityTargetKind") != "body"):

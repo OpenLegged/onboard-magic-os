@@ -15,6 +15,7 @@ import os
 import select
 import time
 from collections.abc import Mapping
+from copy import deepcopy
 
 from ..sdk._runtime_types import Frame
 
@@ -170,6 +171,8 @@ class LocalRuntimeSession:
         self._reset_callback = None
         self._step_callback = None
         self._step_robot_ids = None
+        self._observation_bindings = {}
+        self._step_observations = {}
         self._current_frame = None
         self._in_plan_step = False
         self._pending_plan_reset = None
@@ -632,6 +635,23 @@ class LocalRuntimeSession:
     def registerReset(self, callback):
         self._reset_callback = callback
 
+    def registerObservations(self, robot_id, bindings):
+        from ..sdk._robot import _RESERVED_OBSERVATIONS
+
+        if self._closed or self._step_callback is not None or self._executor is not None or self._groups:
+            raise RuntimeError("bind_observations must be called in create_controller before Simulation.run")
+        fields = self._observation_bindings.setdefault(robot_id, {})
+        if not isinstance(bindings, dict) or not bindings:
+            raise ValueError("bind_observations requires named signals")
+        for name, signal in bindings.items():
+            if (not isinstance(name, str) or not name or name.strip() != name
+                    or name in _RESERVED_OBSERVATIONS or name in fields):
+                raise ValueError(f"invalid or duplicate observation {name!r} for {robot_id}")
+            if (not isinstance(signal, dict) or signal.get("type") != "obs-mujoco-query"
+                    or not isinstance(signal.get("data"), dict)):
+                raise ValueError(f"observation {name!r} requires a direct MuJoCo query Signal")
+        fields.update(deepcopy(bindings))
+
     def registerStep(self, callback, robot_ids=None):
         import botlab_host
 
@@ -663,13 +683,17 @@ class LocalRuntimeSession:
                 "[botlab] Custom controllers must cover every declared robot exactly "
                 f"once ({'; '.join(details)})"
             )
+        if unbound := self._observation_bindings.keys() - set(ids):
+            raise RuntimeError(f"observations for unknown robots: {sorted(unbound)}")
         self._step_callback = callback
         self._step_robot_ids = ids
 
     # -- runtime host surface (custom controllers) ------------------------------
 
     def observe(self, robot_id):
-        return self._physics.robot_observation(robot_id)
+        if not self._custom_step_active or robot_id not in self._step_observations:
+            raise RuntimeError(f"Robot.observe() requires an active Controller.step for {robot_id}")
+        return {name: values.copy() for name, values in self._step_observations[robot_id].items()}
 
     def observeSensor(self, sensor_id, channel=None):
         return self._physics.sensor_observation(sensor_id, channel)
@@ -695,9 +719,6 @@ class LocalRuntimeSession:
                 "the local session was started without one"
             )
         return await self._models.predict(resource_id, inputs)
-
-    def readMujoco(self, robot_id, query, target=None, start=None, length=None):
-        return self._physics.read_mujoco(robot_id, query, target, start, length)
 
     def loadMotion(self, motion_id):
         return self._physics.load_motion(motion_id)
@@ -1292,11 +1313,17 @@ class LocalRuntimeSession:
         frame = Frame(dt, step_index * dt, step_index)
         self._current_frame = frame
         self._custom_step_actions.clear()
+        # Freeze all robots before the first callback, including async groups.
+        self._step_observations = {
+            robot_id: self._physics.robot_observation(robot_id, self._observation_bindings.get(robot_id))
+            for robot_id in self._step_robot_ids or ()
+        }
         self._custom_step_active = True
         try:
             self._call_maybe_async(self._step_callback(dt, frame.time, frame.index))
         finally:
             self._custom_step_active = False
+            self._step_observations.clear()
         missing = [
             robot_id for robot_id in (self._step_robot_ids or [])
             if robot_id not in self._custom_step_actions

@@ -235,7 +235,7 @@ class MujocoPhysicsTest(unittest.TestCase):
         )
         self.assertTrue(np.all(np.isfinite(physics.data.qpos)))
 
-    def test_custom_controller_observation_action_and_read_use_real_model(self):
+    def test_custom_controller_observation_bindings_and_action_use_real_model(self):
         physics = _physics.MujocoPhysics.from_xml_string(
             HINGE_XML,
             mujoco,
@@ -243,10 +243,22 @@ class MujocoPhysicsTest(unittest.TestCase):
             initial_qpos=[0.25],
             initial_qvel=[0.0],
         )
-        observation = physics.robot_observation("robot")
+        observation = physics.robot_observation("robot", {
+            "scaled_angle": {"type": "obs-mujoco-query",
+                             "data": {"query": "qpos", "start": 0, "length": 1, "dim": 1, "scale": 2}},
+            "arm_xmat": {"type": "obs-mujoco-query",
+                         "data": {"query": "body.xmat", "target": "arm", "length": 9, "dim": 9}},
+        })
         self.assertEqual(observation["joint_position"], [0.25])
         self.assertEqual(observation["joint_velocity"], [0.0])
-        self.assertEqual(physics.read_mujoco("robot", "qpos", start=0, length=1), [0.25])
+        self.assertEqual(observation["qpos"], [0.25])
+        self.assertEqual(observation["qvel"], [0.0])
+        self.assertEqual(observation["scaled_angle"], [0.5])
+        np.testing.assert_allclose(observation["arm_xmat"], physics.data.body("arm").xmat)
+        with self.assertRaisesRegex(ValueError, "invalid observation 'wrong_size'"):
+            physics.robot_observation("robot", {
+                "wrong_size": {"type": "obs-mujoco-query", "data": {"query": "qpos", "dim": 2}},
+            })
 
         physics.apply_action("robot", [2.0])
         physics.step_substeps(1)

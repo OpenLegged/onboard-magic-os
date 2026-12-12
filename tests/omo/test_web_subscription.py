@@ -1,6 +1,7 @@
 """Web HIL registers the running project's command bindings and observation fields on reset."""
 
 import json
+import struct
 from contextlib import closing
 from dataclasses import replace
 
@@ -48,6 +49,8 @@ def test_web_reset_forwards_only_current_subscription_with_page_generation():
     {"generation": 1, "project": {**PROJECT, "more": 1}},
     {"generation": 1, "project": {**PROJECT, "fields": ["other"]}},
     {"generation": 1, "project": {**PROJECT, "fields": ["ctrl", "ctrl"]}},
+    {"generation": 1, "project": {**PROJECT, "robot": {"nq": 6, "nv": False}}},
+    {"generation": 1, "project": {**PROJECT, "robot": {"nq": 6}}},
     {"generation": 1, "project": {**PROJECT, "plans": [{"owner": "other", "nodes": []}]}},
     {"generation": 1, "project": {**PROJECT, "plans": [{**PLAN, "nodes": [{**NODE, "type": "reset"}]}]}},
 ])
@@ -80,16 +83,23 @@ def test_remote_host_subscribes_before_requiring_extra_fields_on_the_first_sampl
         sim = SimAdapter(model.physics.model, model.physics.data)
         info = AdapterInfo("sim", sim.joints, sim.actuation, 2, 0.02, 0.005, PROJECT_MODES, sim.limits)
 
-        def describe(fields=()):
+        def describe(project=None):
             page.publish(INFO, transport.encode_info(info))
-            page.publish(STATE, transport.encode_state(sim.snapshot(fields=fields)))
+            sample = sim.snapshot()
+            if project is None:
+                # Before subscription the page also has a scene free joint.
+                sample = replace(sample, qpos=sample.qpos + (0.,) * 7, qvel=sample.qvel + (0.,) * 6)
+            elif subscribed:
+                node, = project["sensors"]
+                sample = replace(sample, sensors={node["id"]: (struct.pack("<3f", 0.75, 0, 0),)})
+            page.publish(STATE, transport.encode_state(sample))
 
         def reset(text):
             request = json.loads(text)
             resets.append(request)
             assert request["generation"] == sim.generation
             sim.reset()
-            describe(request["project"]["fields"] if subscribed else ())
+            describe(request["project"])
 
         page.subscribe(RESET, reset)
         bus.every(0.005, lambda: page.spin(0.005))
@@ -97,7 +107,7 @@ def test_remote_host_subscribes_before_requiring_extra_fields_on_the_first_sampl
         adapter = RemoteAdapter(bus)
         web.check_ready()
         if not subscribed:
-            with pytest.raises(AdapterError, match="sim_data.site_xpos"):
+            with pytest.raises(AdapterError, match="expected sensor samples"):
                 ControlHost(folder, adapter=adapter)
             assert len(resets) == 1 and not commands
             return
@@ -111,7 +121,11 @@ def test_remote_host_subscribes_before_requiring_extra_fields_on_the_first_sampl
             assert [r["generation"] for r in resets] == [1, 2]
             subscription = resets[0]["project"]
             assert subscription == resets[1]["project"]
-            assert subscription["fields"] == ["site_xpos"]
+            assert subscription["fields"] == []
+            assert subscription["robot"] == {"nq": 2, "nv": 2}
+            sensor, = subscription["sensors"]
+            assert sensor["type"] == "obs-mujoco-query" and sensor["dims"] == [3]
+            assert sensor["data"]["query"] == "site.xpos.all"
             plan, = subscription["plans"]
             assert plan["owner"] is None
             node, = plan["nodes"]

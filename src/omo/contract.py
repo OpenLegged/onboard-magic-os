@@ -134,6 +134,7 @@ SIM_DATA_SHAPES = {
     "geom_xmat": ("ngeom", 9),
     "site_xpos": ("nsite", 3),
     "site_xmat": ("nsite", 9),
+    "flexvert_xpos": ("nflexvert", 3),
     "actuator_length": ("nu", 1),
     "actuator_velocity": ("nu", 1),
     "qfrc_applied": ("nv", 1),
@@ -170,6 +171,9 @@ class RobotState:
     sim_data: Mapping[str, tuple[float, ...]] | None = None
     # Optional browser input snapshot for this simulation step only.
     controls: tuple[dict, ...] | None = None
+    parameters: Mapping[str, float] | None = None
+    # Browser observation slots, by compiled node id, as little-endian float32.
+    sensors: Mapping[str, tuple[bytes, ...]] | None = None
 
 
 @dataclass(frozen=True)
