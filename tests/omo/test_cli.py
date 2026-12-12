@@ -116,10 +116,11 @@ def test_wire_host_drives_wire_sim_from_another_process_in_lockstep(tmp_path, ca
     project = arm_project(tmp_path / "arm")
     address = f"127.0.0.1:{free_port()}"
     env = {**os.environ, "PYTHONPATH": str(ROOT / "src")}
-    # -u: its lines reach a pipe as they are printed
+    # Assert the CLI's stdout verbatim. Leave native runtime diagnostics on
+    # stderr so pytest can report them separately on headless CI machines.
     sim = subprocess.Popen(
         [sys.executable, "-u", "-m", "omo", "wire", "sim", project, "--listen", address, "--pace", "frame"],
-        env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+        env=env, stdout=subprocess.PIPE, text=True,
     )
     try:
         deadline = time.monotonic() + 15
