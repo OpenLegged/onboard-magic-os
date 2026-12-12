@@ -527,3 +527,50 @@ def test_through_a_relay_onto_ros_2_the_chain_is_still_the_native_one(tmp_path, 
     assert sim.under == list(range(1, 21))
     assert (summary.state, summary.steps, summary.accepted, summary.rejected) == (STANDBY, 20, 20, 0)
     assert np.array_equal(sim.physics, reference[:20])
+
+
+def test_an_interrupt_closes_both_sides_and_joins_their_threads(monkeypatch):
+    """When ``Relay.spin_forever`` is interrupted (Ctrl-C while waiting), both
+    buses are closed and their spin threads have left before the interrupt
+    reaches the caller's teardown — otherwise destroying an rclpy node races
+    with its executor thread and aborts the process (a real board, 2026-12-12)."""
+
+    class Side:
+        def __init__(self):
+            self.closed = threading.Event()
+            self.spinning = threading.Event()
+            self.left = False
+
+        def subscribe(self, topic, callback, *, keep=False):
+            pass
+
+        def publish(self, topic, text, *, keep=False):
+            pass
+
+        def close(self):
+            self.closed.set()
+
+        def spin_forever(self):
+            self.spinning.set()
+            self.closed.wait(5)
+            time.sleep(0.05)  # still unwinding after close() — must be joined before return
+            self.left = True
+
+    local, remote = Side(), Side()
+
+    class InterruptedEvent(threading.Event):
+        def wait(self, timeout=None):
+            local.spinning.wait(5)
+            remote.spinning.wait(5)
+            raise KeyboardInterrupt
+
+    # Replace the relay module's reference to ``threading`` only, leaving the
+    # stdlib ``threading.Event`` that ``Thread.start()`` uses untouched.
+    fake_threading = type("T", (), {"Thread": threading.Thread, "Event": InterruptedEvent})
+    monkeypatch.setattr("omo.wire.relay.threading", fake_threading)
+
+    with pytest.raises(KeyboardInterrupt):
+        Relay(local, remote).spin_forever()
+
+    assert local.closed.is_set() and remote.closed.is_set()
+    assert local.left and remote.left

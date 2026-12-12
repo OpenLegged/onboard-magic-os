@@ -37,13 +37,19 @@ class Relay:
         ]
         for thread in threads:
             thread.start()
-        ended.wait()
-        for bus in self._sides:
-            close = getattr(bus, "close", None)
-            if close is not None:
-                close()
-        for thread in threads:
-            thread.join(_ENDING)
+        try:
+            ended.wait()
+        finally:
+            # An interrupt while waiting must still stop both buses and wait
+            # for their threads to leave before the caller tears a node down:
+            # destroying an rclpy node while its executor is still spinning in
+            # the other thread aborts the process on Humble (2026-12-12).
+            for bus in self._sides:
+                close = getattr(bus, "close", None)
+                if close is not None:
+                    close()
+            for thread in threads:
+                thread.join(_ENDING)
         if self._failure is not None:
             raise self._failure
 
