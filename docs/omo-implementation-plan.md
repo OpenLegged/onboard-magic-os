@@ -6,7 +6,10 @@
 
 ## 1. 用一个 OMO 发行包承接现有项目
 
-[官方 GitHub 仓库](https://github.com/OpenLegged/onboard-magic-os)直接从 `main` 发布。BotLab 安装引导和 [CLI 控制](control-assistant.md)都从该分支获取 OMO。板卡安装在电脑上分两步完成。先下载并运行 [install_board.py](../scripts/install_board.py)，由电脑按目标环境准备依赖，经 SSH 传到板卡离线安装并启动服务。随后在电脑终端运行第 2 条命令，建立 SSH 隧道并授权当前 BotLab 网页来源。添加设备只填写设备 ID 和 WS 地址，保存后点「连接」。关闭 SSH 会话会撤销该授权。进阶安装、迁移与回退见[发行手册](install-release.md)。
+[官方 GitHub 仓库](https://github.com/OpenLegged/onboard-magic-os)直接从 `main` 发布。BotLab 安装引导和 [CLI 控制](control-assistant.md)都从该分支获取 OMO。以下两步在电脑上执行。
+
+1. 运行 [install_board.py](../scripts/install_board.py)，按目标环境准备依赖，经 SSH 传到板卡离线安装或升级，配置设备和 systemd 用户单元。首次安装不启动服务，也不启用登录自启。升级保留原自启设置，不停止已有服务。旧版需按[升级流程](install-release.md#由板卡安装器管理的服务)重做一次本步，更新连接脚本。
+2. 运行 SSH 命令建立转发。`board_services.py connect --origin` 检查网关、Agent 和控制器服务，只启动未运行的服务，等三者就绪后授权当前网页，不启动项目。添加设备只填写设备 ID 和 WS 地址，保存后点「连接」。Ctrl+C 结束转发并撤销授权，不主动停服。服务停止后重做第 2 步即可。
 
 [发行配置](../pyproject.toml)现以 `onboard-magic-os 0.1.0a1` 构建，支持 Python 3.10 及以上，内含兼容 SDK 0.4.1 与 OMO。以下为各阶段的长期验收条件，完成范围见文末。
 

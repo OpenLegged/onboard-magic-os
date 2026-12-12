@@ -3,9 +3,9 @@
 
 Run preflight before install_release.py and install afterwards, using the same
 Python. To upgrade a running installation, finish the session first, then run
-systemctl --user stop omo-hil.target and repeat the installation. For startup
-without login an administrator can enable lingering with loginctl enable-linger.
-Use connect in the SSH terminal to grant temporary browser access.
+systemctl --user stop omo-hil.target and repeat the installation. Installation
+leaves login startup settings alone. Use connect in the SSH terminal to start
+missing services and grant temporary browser access.
 """
 from __future__ import annotations
 
@@ -109,14 +109,14 @@ def status(name: str) -> dict:
     return dict(line.split("=", 1) for line in text.splitlines() if "=" in line)
 
 
-def linger() -> bool | None:
-    try:
-        value = subprocess.check_output(["loginctl", "show-user", str(os.getuid()),
-                                         "-p", "Linger", "--value"], text=True, timeout=5,
-                                        stderr=subprocess.DEVNULL).strip()
-        return value == "yes"
-    except (OSError, subprocess.SubprocessError):
-        return None
+def installed_release(root: Path) -> Path:
+    release = (root / "current").resolve(strict=True)
+    if (not (root / "current").is_symlink() or release.parent != root / "releases"
+            or not (release / "release.json").is_file()
+            or not all(os.access(release / "bin" / cmd, os.X_OK)
+                       for cmd in ("omo", "botlab-hil-gateway", "botlab-agent"))):
+        raise ValueError("Install a verified OMO release first")
+    return release
 
 
 def check_free(port: int) -> None:
@@ -162,9 +162,9 @@ def check_existing(storage: Path, device: str | None) -> None:
             raise ValueError("Another BotLab Agent uses this device or storage. Stop it before migrating.")
 
 
-def check_units(folder: Path, files: dict[str, str], env: Path) -> tuple[bool, bool]:
+def inspect_units(folder: Path, files: dict[str, str], env: Path) -> tuple[bool, dict[str, str]]:
     changed = False
-    active = set()
+    states = {}
     for name, expected in files.items():
         path = folder / name
         current = status(name)
@@ -177,22 +177,13 @@ def check_units(folder: Path, files: dict[str, str], env: Path) -> tuple[bool, b
             marker, _, body = actual.partition("\n")
             if marker != f"# OMO {digest(str(env.parent))} {digest(body)}" or not env.exists():
                 raise ValueError(f"Unmanaged unit or missing credentials for {name}")
-            changed |= actual != expected
+            changed |= actual != expected or current["LoadState"] != "loaded"
         elif current["LoadState"] != "not-found":
             raise ValueError(f"Conflicting systemd unit {name}")
         else:
             changed = True
-        if current["ActiveState"] not in ("inactive", "active", "failed"):
-            raise ValueError(f"{name} is transitioning. Retry when stable.")
-        if current["ActiveState"] == "active":
-            active.add(name)
-    if active and (changed or active != files.keys()):
-        raise ValueError(f"OMO is active. Finish the session, run systemctl --user stop {TARGET} "
-                         "and retry the installation.")
-    if not active:
-        check_free(8766)
-        check_free(50060)
-    return changed, bool(active)
+        states[name] = current["ActiveState"]
+    return changed, states
 
 
 def ready() -> bool:
@@ -237,17 +228,22 @@ def manage(root: Path, args: argparse.Namespace) -> dict:
         release = root / "releases" / digest(
             f"{sys.implementation.cache_tag}/{args.sha256}/{args.wheelhouse_sha256}")
     else:
-        release = (root / "current").resolve(strict=True)
-        if (not (root / "current").is_symlink() or release.parent != root / "releases"
-                or not (release / "release.json").is_file()
-                or not all(os.access(release / "bin" / cmd, os.X_OK)
-                           for cmd in ("omo", "botlab-hil-gateway", "botlab-agent"))):
-            raise ValueError("Install a verified OMO release first")
+        release = installed_release(root)
     check_existing(storage, device)
     # On a new board only install assigns an automatic ID. Preflight checks
     # for conflicts without publishing a temporary ID or writing any units.
     files = unit_files(root, release, device or "")
-    changed, running = check_units(folder, files, env)
+    changed, states = inspect_units(folder, files, env)
+    for name, state in states.items():
+        if state not in ("inactive", "active", "failed"):
+            raise ValueError(f"{name} is transitioning. Retry when stable.")
+    if "active" in states.values():
+        if changed or set(states.values()) != {"active"}:
+            raise ValueError(f"OMO is active. Finish the session, run systemctl --user stop {TARGET} "
+                             "and retry the installation.")
+    else:
+        check_free(8766)
+        check_free(50060)
     report = {"device": device, "gateway": ENDPOINT, "target": TARGET,
               "release": release.name, "changed": changed}
     if args.op == "preflight":
@@ -260,51 +256,77 @@ def manage(root: Path, args: argparse.Namespace) -> dict:
         folder.mkdir(parents=True, exist_ok=True)
         for name, body in files.items():
             atomic_write(folder / name, body)
-    if not running:
         systemctl("daemon-reload")
-        systemctl("enable", "--now", TARGET)
-    elif status(TARGET).get("UnitFileState") != "enabled":
-        systemctl("enable", TARGET)
+    source = Path(__file__).read_text(encoding="utf-8")
+    if not entry.exists() or entry.read_text(encoding="utf-8") != source:
+        atomic_write(entry, source)
         report["changed"] = True
+    return report | {"token_file": str(env)}
+
+
+def ensure_services(root: Path, device: str) -> None:
+    files = unit_files(root, installed_release(root), device)
     deadline = time.monotonic() + 20
+    # Stopping the target can return before its members finish stopping.
+    while True:
+        changed, states = inspect_units(Path.home() / ".config/systemd/user", files, root / "board.env")
+        if changed:
+            raise ValueError("OMO services do not match the installed release. Run step 1 again.")
+        if set(states.values()) <= {"inactive", "failed", "active"}:
+            break
+        if time.monotonic() >= deadline:
+            raise ValueError("OMO services are still changing state. Check the services and retry step 2.")
+        time.sleep(0.5)
+    missing = [name for name, state in states.items() if state != "active"]
+    if missing:
+        check_existing(Path.home() / "botlab", device)
+        if CONTROLLER in missing:
+            check_free(8766)
+        if GATEWAY in missing:
+            check_free(50060)
+        # An active target can have a stopped member. Start it explicitly.
+        systemctl("start", *missing)
     while not ready():
         if time.monotonic() >= deadline:
             raise ValueError(f"OMO services are not ready. Check systemctl --user status {TARGET} "
                              f"{CONTROLLER} {GATEWAY} {AGENT}. No running services were stopped.")
         time.sleep(0.5)
-    source = Path(__file__).read_text(encoding="utf-8")
-    if not entry.exists() or entry.read_text(encoding="utf-8") != source:
-        atomic_write(entry, source)
-    return report | {"token_file": str(env), "linger": linger(),
-                     "note": "Boot without login requires loginctl enable-linger for this user."}
 
 
 def connect_browser(root: Path, origin: str) -> None:
     """Keep this SSH terminal and one device-specific browser grant alive together."""
+    import fcntl
+
     from botlab.hil.gateway import valid_browser_origin
     from botlab.hil.wsstream import connect_gateway
 
     if not valid_browser_origin(origin):
         raise ValueError("Expected an exact HTTPS origin or loopback HTTP origin without a path")
-    device, token = credentials(root / "board.env")
+    # Serialize startup with installs and other connects, never the SSH session.
+    with (root / ".install.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        device, token = credentials(root / "board.env")
+        ensure_services(root, device)
     # The SSH command runs in OMO's installed venv. No secret crosses the
     # tunnel, and the browser cannot enroll an agent or grant another origin.
+    authorized = False
     try:
         stream = connect_gateway(ENDPOINT, "session", device, token)
         try:
             stream.websocket.send(origin)
             if stream.websocket.recv(timeout=5) != "ready":
                 raise ValueError("Unexpected gateway reply")
+            authorized = True
             print(f"Device ID: {device}\nGateway: {ENDPOINT}\nBotLab: {origin}\n"
                   "Keep this SSH terminal open. Press Ctrl+C to disconnect.", flush=True)
             stream.websocket.recv()
         finally:
             stream.close()
-    except KeyboardInterrupt:
-        return
     except Exception:
         # Do not echo server-supplied messages or authentication details.
-        raise ValueError("BotLab session ended. Check OMO and run step 2 again.") from None
+        if authorized:
+            raise ValueError("BotLab session ended. Run step 2 to reconnect.") from None
+        raise ValueError("Could not authorize BotLab. Check the gateway and retry step 2.") from None
     raise ValueError("Unexpected gateway message. Run step 2 again.")
 
 
@@ -318,14 +340,17 @@ def main(argv=None) -> int:
         if name == "preflight":
             cmd.add_argument("--sha256", required=True)
             cmd.add_argument("--wheelhouse-sha256", required=True)
-    connect = commands.add_parser("connect", help="Authorize this BotLab origin for the SSH session")
+    connect = commands.add_parser("connect", help="Start OMO as needed and authorize BotLab for this SSH session")
     connect.add_argument("--root", type=Path, default=Path("~/.omo/runtime"))
     connect.add_argument("--origin", required=True)
     args = parser.parse_args(argv)
     try:
         root = args.root.expanduser().resolve()
         if args.op == "connect":
-            connect_browser(root, args.origin)
+            try:
+                connect_browser(root, args.origin)
+            except KeyboardInterrupt:
+                return 0
         elif args.op == "preflight":
             print(json.dumps(manage(root, args)))
         else:
@@ -336,6 +361,8 @@ def main(argv=None) -> int:
                 print(json.dumps(manage(root, args)))
         return 0
     except (ValueError, OSError, KeyError, subprocess.SubprocessError) as exc:
+        if args.op == "connect":
+            parser.exit(1, f"OMO: {exc}\n")
         parser.error(str(exc))
 
 

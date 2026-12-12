@@ -424,14 +424,22 @@ behavior rather than gaining persistence automatically.
 
 #### Browser access over SSH
 
-The board installer starts the simulation service, gateway and Agent. In
-**Add device → Setup guide**, enter the SSH address and run the second
+Step 1 installs or upgrades OMO and configures the device and systemd user
+units. A fresh install leaves services stopped and login autostart disabled.
+Upgrades keep the existing autostart setting and never stop running services.
+On older installations, follow the [upgrade procedure](hil-assistant.en.md#troubleshooting)
+to repeat step 1 once and update the connection helper.
+
+In **Add device → Setup guide**, enter the SSH address and run the second
 command on the computer. BotLab fills in the origin for the current site.
 The terminal reports the device ID and gateway URL, normally
 `ws://127.0.0.1:50060`. These are the only fields needed to add a device.
 
 - The SSH command forwards local port 50060 and runs
-  `board_services.py connect --origin` on the board. The helper authenticates
+  `board_services.py connect --origin` on the board. The helper checks the
+  gateway, Agent and controller service, starts only those that are down and
+  waits for all three to be ready. It never restarts a running service or
+  launches a project. The helper authenticates
   to `/session/<device>` with the board's internal credential, sends one
   exact origin and holds the WebSocket open. The gateway accepts HTTPS
   origins and loopback HTTP origins. The origin includes the scheme, host
@@ -444,7 +452,9 @@ The terminal reports the device ID and gateway URL, normally
 - While the SSH command remains active, a page reload on the same origin
   can reconnect. When the last authorizing session for that device and
   origin ends, the gateway revokes access and closes connections using it.
-  A port forward alone does not grant browser access.
+  Ctrl+C ends the tunnel and its authorization without stopping the services.
+  If services stop, repeat step 2 to reconnect. A port forward alone does
+  not grant browser access.
 
 Use trusted computers and boards. Origin checks block other websites in
 the browser, but local processes can forge the header. Authorization covers

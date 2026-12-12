@@ -24,9 +24,9 @@ Invoke-WebRequest -UseBasicParsing -Uri 'https://raw.githubusercontent.com/OpenL
 py -3 install_board.py user@board.local
 ```
 
-安装器通过 SSH 检查板卡，在电脑上下载 [OMO 官方仓库](https://github.com/OpenLegged/onboard-magic-os) 的 `main` 分支 ZIP 和依赖，传到板卡离线安装，并启动 OMO 仿真服务、网关和 Agent。看到 `OMO installed` 后继续。
+安装器通过 SSH 预检板卡，在电脑上下载 [OMO 官方仓库](https://github.com/OpenLegged/onboard-magic-os) 的 `main` 分支 ZIP 和依赖，传到板卡离线安装，并配置设备和 systemd 用户单元。首次安装不启动服务，也不启用登录自启。升级保留原自启设置，不会停止运行中的服务。看到 `OMO installed` 后继续。
 
-## 2. 授权 BotLab 网页并连接
+## 2. 启动所需服务并连接 BotLab
 
 打开「硬件 → 添加设备 → 安装引导」，在手动安装区填写板卡 SSH 地址。**复制第 2 条命令**，在电脑终端运行并保持窗口打开。引导会根据当前网页自动填入 `--origin`。以下为 `https://botlab.enkeebot.com` 的示例。
 
@@ -34,7 +34,9 @@ py -3 install_board.py user@board.local
 ssh -t -o ExitOnForwardFailure=yes -o ServerAliveInterval=15 -L 127.0.0.1:50060:127.0.0.1:50060 user@board.local '~/.omo/runtime/current/bin/python -I ~/.omo/runtime/board_services.py connect --origin https://botlab.enkeebot.com'
 ```
 
-回到「添加设备」，填写终端显示的 `Device ID` 和 `Gateway`（默认 `ws://127.0.0.1:50060`）。保存后点「连接」。只要这个 SSH 会话仍在运行，刷新同一网站后也能重新连接。关闭 SSH 会话会撤销授权。
+这条命令建立 SSH 转发。板端脚本检查网关、Agent 和控制器服务，只启动未运行的服务，等三者就绪后授权当前网页。它不会重启已有服务或运行项目。
+
+回到「添加设备」，填写终端显示的 `Device ID` 和 `Gateway`（默认 `ws://127.0.0.1:50060`）。保存后点「连接」。只要这个 SSH 会话仍在运行，刷新同一网站后也能重新连接。
 
 板卡运行完整控制器，网页负责物理仿真。应用可信项目，在「已部署项目」中部署或选择版本，等仿真就绪后点「运行 HIL」。板卡会执行项目 Python 代码。停止并确认后，再次运行会开启新会话。「真机」选项置灰，已配置的检查记录仅供查看。
 
@@ -49,6 +51,6 @@ ssh -t -o ExitOnForwardFailure=yes -o ServerAliveInterval=15 -L 127.0.0.1:50060:
 | 下载或安装失败 | 检查电脑能否访问 GitHub 和 Python 包索引。若找不到匹配的依赖包，核对板卡的 Python 版本、架构和 glibc。若 SSH 或 SCP 失败，先核对目标和登录权限。若提示缺少 venv 或 systemd 用户服务，请在板卡上补齐环境后再试。 |
 | 电脑的 50060 端口已占用 | 核对已有隧道。若板卡和网页来源相同，直接点「连接」。若切换板卡或网页来源，先关闭自己原有的隧道，再从新网页复制第 2 条命令。保留未知进程。 |
 | 板卡端口或服务冲突 | 在板卡上用 `ss -ltnp` 核对 50060 和 8766，用 `systemctl --user list-units --all 'botlab-*' 'omo-hil*'` 核对旧网关和 Agent。确认原服务用途和迁移安排后再处理，保留原配置和凭据。 |
-| 升级或提示 OMO 正在运行 | 先在网页停止项目并确认结束，断开连接，在隧道终端按 Ctrl+C。在电脑运行 `ssh user@board.local 'systemctl --user stop omo-hil.target'`，再从空目录重做两步。 |
-| 断开或重连 | 主动断开时先停止项目，确认停止后在隧道终端按 Ctrl+C。意外断开后重做第 2 步，重连后先核对上次运行状态。 |
-| 未启用 linger | 用户服务通常要等该账户登录后才启动，退出最后一个登录会话后可能停止。需要开机免登录启动时，请板卡管理员为该账户启用 `loginctl enable-linger`。 |
+| 升级或提示 OMO 正在运行 | 旧版需按此流程重做一次第 1 步以更新连接脚本。先在网页停止项目并确认结束，断开连接，在隧道终端按 Ctrl+C。在电脑运行 `ssh user@board.local 'systemctl --user stop omo-hil.target'`，再从空目录重做第 1 步，按第 2 步连接。 |
+| 断开或重连 | 先在网页停止项目并确认结束，再在终端按 Ctrl+C。此操作结束转发并撤销授权，不主动停止服务。若服务已停止或 SSH 意外断开，只需重做第 2 步，重连后先核对上次运行状态。 |
+| 未启用 linger | 退出最后一个登录会话后，系统可能停止用户服务。第 2 步会按需启动。需要免登录自启时，还需启用 `omo-hil.target` 的自启，并请板卡管理员为该账户启用 `loginctl enable-linger`。 |

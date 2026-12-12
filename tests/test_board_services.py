@@ -16,6 +16,7 @@ INSTALL = ["install", "--device", "omo-lab"]
 PREFLIGHT = ["preflight", "--device", "omo-lab", "--sha256", "a" * 64,
              "--wheelhouse-sha256", "b" * 64]
 AUTO_PREFLIGHT = ["preflight", *PREFLIGHT[3:]]
+CONNECT = ["connect", "--origin", "http://127.0.0.1:5177"]
 
 
 @pytest.fixture()
@@ -42,11 +43,16 @@ def rig(tmp_path, monkeypatch):
             unit = services.get(args[0], {"LoadState": "not-found", "ActiveState": "inactive"})
             return "".join(f"{key}={value}\n" for key, value in unit.items())
         commands.append((op, *args))
-        if op == "enable":
+        if op == "daemon-reload":
             for file in folder.iterdir():
-                services[file.name] = {"LoadState": "loaded", "ActiveState": "active",
-                                       "UnitFileState": "enabled",
-                                       "FragmentPath": str(file), "MainPID": len(services) + 100}
+                services.setdefault(file.name, {"LoadState": "loaded", "ActiveState": "inactive",
+                                                "UnitFileState": "disabled",
+                                                "FragmentPath": str(file), "MainPID": 0})
+        elif op == "start":
+            for name in args:
+                services[name].update(ActiveState="active", MainPID=list(services).index(name) + 100)
+        else:
+            pytest.fail(f"unexpected systemctl {op}")
         return ""
 
     def proc_sockets():
@@ -67,7 +73,6 @@ def rig(tmp_path, monkeypatch):
     monkeypatch.setattr(board, "systemctl", systemctl)
     monkeypatch.setattr(board, "check_free", ports.append)
     monkeypatch.setattr(board, "ready", lambda: True)
-    monkeypatch.setattr(board, "linger", lambda: False)
     return SimpleNamespace(root=root, folder=folder, release=release, services=services,
                            commands=commands, ports=ports, env=root / "board.env",
                            entry=root / "board_services.py", ready=original_ready,
@@ -82,14 +87,15 @@ def test_preflight_then_repeat_install_does_not_restart_or_rotate(rig, capsys):
     assert board.main(INSTALL) == 0
     output = capsys.readouterr()
     report = json.loads(output.out)
-    assert report["changed"] and report["device"] == "omo-lab" and not report["linger"]
+    assert report["changed"] and report["device"] == "omo-lab"
     assert report["gateway"] == "ws://127.0.0.1:50060"
     assert report["token_file"] == str(rig.env)
     assert rig.entry.read_bytes() == Path(board.__file__).read_bytes()
     assert stat.S_IMODE(rig.env.stat().st_mode) == 0o600
     _, token = board.credentials(rig.env)
     assert token not in output.out + output.err + str(rig.commands)
-    assert rig.commands == [("daemon-reload",), ("enable", "--now", board.TARGET)]
+    assert rig.commands == [("daemon-reload",)]
+    assert all(unit["ActiveState"] == "inactive" for unit in rig.services.values())
     units = {file.name: file.read_text() for file in rig.folder.iterdir()}
     assert set(units) == {board.TARGET, board.CONTROLLER, board.GATEWAY, board.AGENT}
     assert all(token not in unit and "--print-token" not in unit for unit in units.values())
@@ -109,7 +115,7 @@ def test_preflight_then_repeat_install_does_not_restart_or_rotate(rig, capsys):
         assert board.main(argv) == 0
         assert not json.loads(capsys.readouterr().out)["changed"]
     assert token == board.credentials(rig.env)[1]
-    assert not rig.commands and not rig.ports
+    assert not rig.commands and rig.ports == [8766, 50060] * 2
 
 
 def test_automatic_device_allocated_only_on_install_and_reused(rig, monkeypatch, capsys):
@@ -136,16 +142,23 @@ def test_automatic_device_allocated_only_on_install_and_reused(rig, monkeypatch,
     assert board.credentials(rig.env) == (device, token)
 
 
-def test_active_but_disabled_target_is_enabled_without_restart(rig):
+@pytest.mark.parametrize("setting", ["disabled", "enabled"])
+def test_active_install_and_reconnect_preserve_autostart_without_restart(rig, setting):
     board.main(INSTALL)
-    rig.services[board.TARGET]["UnitFileState"] = "disabled"
+    rig.services[board.TARGET]["UnitFileState"] = setting
+    board.ensure_services(rig.root, "omo-lab")
     rig.commands.clear()
+    rig.ports.clear()
     board.main(INSTALL)
-    assert rig.commands == [("enable", board.TARGET)]
+    board.ensure_services(rig.root, "omo-lab")
+    assert not rig.commands and not rig.ports
+    assert rig.services[board.TARGET]["UnitFileState"] == setting
 
 
 def test_upgrade_requires_stopped_target_and_keeps_token(rig, capsys):
     board.main(INSTALL)
+    board.ensure_services(rig.root, "omo-lab")
+    rig.services[board.TARGET]["UnitFileState"] = "enabled"
     rig.commands.clear()
     token = board.credentials(rig.env)[1]
     candidate = [*PREFLIGHT[:-1], "c" * 64]
@@ -166,7 +179,9 @@ def test_upgrade_requires_stopped_target_and_keeps_token(rig, capsys):
     board.main(INSTALL)
     assert str(release) in (rig.folder / board.AGENT).read_text()
     assert token == board.credentials(rig.env)[1]
-    assert rig.commands == [("daemon-reload",), ("enable", "--now", board.TARGET)]
+    assert rig.commands == [("daemon-reload",)]
+    assert rig.services[board.TARGET]["UnitFileState"] == "enabled"
+    assert all(unit["ActiveState"] == "inactive" for unit in rig.services.values())
 
 
 @pytest.mark.parametrize("conflict", ["unit", "drop-in", "legacy", "port", "script", "token"])
@@ -236,6 +251,7 @@ def test_conflicting_manual_agent_can_be_retrying_with_free_ports(rig, capsys):
 
 def test_readiness_checks_service_socket_owners_without_requesting_a_lease(rig):
     board.main(INSTALL)
+    board.ensure_services(rig.root, "omo-lab")
     rig.proc_sockets()
     assert rig.ready()
     rig.services[board.AGENT]["MainPID"] = rig.services[board.CONTROLLER]["MainPID"]
@@ -253,57 +269,142 @@ def test_missing_systemd_reports_error_without_token_or_process_fallback(rig, mo
     assert not rig.env.exists() and not rig.entry.exists() and not rig.folder.exists()
 
 
-def test_no_connection_helper_on_startup_failure(rig, monkeypatch, capsys):
+def test_startup_timeout_blocks_authorization_and_keeps_installed_helper(rig, monkeypatch, capsys):
+    from botlab.hil import wsstream
+
+    monkeypatch.setattr(wsstream, "connect_gateway", lambda *args: pytest.fail("early grant"))
     monkeypatch.setattr(board, "ready", lambda: False)
     times = iter([0, 21])
     monkeypatch.setattr(board.time, "monotonic", lambda: next(times))
+    assert board.main(INSTALL) == 0
     with pytest.raises(SystemExit):
-        board.main(INSTALL)
-    assert not rig.entry.exists()
+        board.main(CONNECT)
+    assert rig.entry.exists()
     output = capsys.readouterr()
     assert "not ready" in output.err
     assert board.credentials(rig.env)[1] not in output.out + output.err
 
 
-@pytest.mark.parametrize("reply", ["ready", "unexpected"])
+@pytest.mark.parametrize(("name", "ports"), [
+    (board.CONTROLLER, [8766]), (board.GATEWAY, [50060]), (board.AGENT, []),
+])
+def test_only_start_missing_member_of_active_target(rig, name, ports):
+    board.main(INSTALL)
+    board.ensure_services(rig.root, "omo-lab")
+    rig.services[name]["ActiveState"] = "failed"
+    rig.commands.clear()
+    rig.ports.clear()
+    with pytest.raises(SystemExit):
+        board.main(INSTALL)  # still unsafe to upgrade a partly active service set
+    board.ensure_services(rig.root, "omo-lab")
+    assert rig.commands == [("start", name)]
+    assert rig.ports == ports
+
+
+def test_connect_waits_for_stopping_members_then_rechecks_all_units(rig, monkeypatch):
+    board.main(INSTALL)
+    rig.services[board.AGENT]["ActiveState"] = "deactivating"
+    rig.services[board.GATEWAY]["ActiveState"] = "active"
+    rig.commands.clear()
+
+    def finish_stopping(_):
+        assert not rig.commands
+        rig.services[board.GATEWAY]["ActiveState"] = "inactive"
+        rig.services[board.AGENT]["ActiveState"] = "inactive"
+
+    monkeypatch.setattr(board.time, "sleep", finish_stopping)
+    board.ensure_services(rig.root, "omo-lab")
+    assert rig.commands == [("start", board.TARGET, board.CONTROLLER, board.GATEWAY, board.AGENT)]
+
+
+@pytest.mark.parametrize("conflict", ["unit", "port", "credentials", "missing", "transition"])
+def test_connect_checks_install_before_starting_or_authorizing(rig, monkeypatch, conflict):
+    from botlab.hil import wsstream
+
+    monkeypatch.setattr(wsstream, "connect_gateway", lambda *args: pytest.fail("unexpected grant"))
+    board.main(INSTALL)
+    rig.commands.clear()
+    if conflict == "unit":
+        rig.services[board.GATEWAY]["DropInPaths"] = "/user/override.conf"
+    elif conflict == "port":
+        def busy(port):
+            raise ValueError(f"{port} unavailable")
+
+        monkeypatch.setattr(board, "check_free", busy)
+    elif conflict == "credentials":
+        rig.env.chmod(0o644)
+    elif conflict == "missing":
+        (rig.folder / board.AGENT).unlink()
+        del rig.services[board.AGENT]
+    else:
+        rig.services[board.TARGET]["ActiveState"] = "deactivating"
+        times = iter([0, 21])
+        monkeypatch.setattr(board.time, "monotonic", lambda: next(times))
+    with pytest.raises(SystemExit):
+        board.main(CONNECT)
+    assert not rig.commands
+
+
+@pytest.mark.parametrize("reply", ["ready", "unexpected", "disconnected"])
 def test_ssh_connect_keeps_access_in_the_terminal_without_printing_token(rig, capsys, monkeypatch, reply):
     from botlab.hil import wsstream
 
     board.main(INSTALL)
     capsys.readouterr()
     device, token = board.credentials(rig.env)
-    origin = "http://127.0.0.1:5177"
+    origin = CONNECT[-1]
     sent = []
     closed = []
+    events = []
+
+    def ready():
+        events.append("check")
+        assert all(unit["ActiveState"] == "active" for unit in rig.services.values())
+        return len(events) > 1
+
+    monkeypatch.setattr(board, "ready", ready)
+    monkeypatch.setattr(board.time, "sleep", lambda _: events.append("wait"))
 
     def recv(timeout=None):
         if timeout is not None:
             assert timeout == 5
-            return reply
+            return "unexpected" if reply == "unexpected" else "ready"
+        if reply == "disconnected":
+            raise OSError(token)
         raise KeyboardInterrupt
 
     def connect(endpoint, channel, identifier, secret):
+        events.append("grant")
         assert (endpoint, channel, identifier, secret) == (board.ENDPOINT, "session", device, token)
         return SimpleNamespace(websocket=SimpleNamespace(send=sent.append, recv=recv),
                                close=lambda: closed.append(True))
 
     monkeypatch.setattr(wsstream, "connect_gateway", connect)
-    args = ["connect", "--origin", origin]
     if reply == "ready":
-        assert board.main(args) == 0
+        assert board.main(CONNECT) == 0
     else:
         with pytest.raises(SystemExit):
-            board.main(args)
+            board.main(CONNECT)
     output = capsys.readouterr()
+    assert events == ["check", "wait", "check", "grant"]
+    assert rig.commands == [("daemon-reload",), ("start", board.TARGET, board.CONTROLLER,
+                                                 board.GATEWAY, board.AGENT)]
     assert sent == [origin] and closed == [True]
     assert token not in output.out + output.err
-    if reply == "ready":
+    assert "usage:" not in output.err
+    if reply != "unexpected":
         assert f"Device ID: {device}\nGateway: {board.ENDPOINT}\nBotLab: {origin}" in output.out
+        if reply == "disconnected":
+            assert "Run step 2 to reconnect" in output.err
     else:
         assert not output.out
+        assert "Could not authorize" in output.err
 
 
 def test_ssh_connect_rejects_untrusted_origin_before_dialing(rig, capsys):
+    board.main(INSTALL)
+    rig.commands.clear()
     with pytest.raises(SystemExit):
         board.main(["connect", "--origin", "http://example.com"])
     assert "exact HTTPS origin" in capsys.readouterr().err
+    assert not rig.commands

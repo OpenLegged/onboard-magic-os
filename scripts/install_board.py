@@ -126,7 +126,7 @@ def install(host: str, device: str | None = None) -> None:
         print("Transferring the offline installation bundle…", flush=True)
         subprocess.run(["scp", "-r", folder.name, f"{host}:."], cwd=tmp, check=True)
         subprocess.run([*ssh, command], check=True)
-    print("OMO installed. Run step 2 to connect BotLab over SSH.")
+    print("OMO installed. Run step 2 to start OMO as needed and authorize BotLab over SSH.")
 
 
 def main() -> int:

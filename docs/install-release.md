@@ -2,11 +2,15 @@
 
 ## 首次连接板卡
 
-请先按[板卡安装与配对指南](hil-assistant.md)操作。两步都在打开网页的电脑上执行。电脑下载 [OMO 官方仓库](https://github.com/OpenLegged/onboard-magic-os) `main` 的 [install_board.py](../scripts/install_board.py) 并运行。安装器识别板卡环境，下载同一分支的源码和依赖，传到板卡离线安装，启用 `omo-hil.target` 下的仿真服务、网关与 Agent。板卡无需访问外网。
+请先按[板卡安装与配对指南](hil-assistant.md)操作。两步都在打开网页的电脑上执行，板卡无需访问外网。
+
+**第 1 步安装或升级。** 电脑下载 [OMO 官方仓库](https://github.com/OpenLegged/onboard-magic-os) `main` 的 [install_board.py](../scripts/install_board.py) 并运行。安装器预检板卡环境，下载同一分支的源码和依赖，传到板卡离线安装，并配置设备和 `omo-hil.target` 下的 systemd 用户单元。首次安装不启动服务，也不启用登录自启。升级保留原自启设置，不会停止运行中的服务。旧版需按[升级流程](#由板卡安装器管理的服务)重做一次本步以更新连接脚本。
 
 首次安装默认生成设备 ID（`omo-` 后接 16 个随机十六进制字符）。可在安装命令末尾追加 `--device ID`，设备 ID 限 1–64 个 ASCII 字母、数字、下划线或连字符，不能以 `-` 开头。内部凭据由板卡自动生成和保留，不写入 BotLab 项目。
 
-在「硬件 → 添加设备 → 安装引导」的手动安装区填入 SSH 地址，复制第 2 条命令到电脑终端运行。引导会把当前网页来源填入 `board_services.py connect --origin`。回到「添加设备」，只填终端显示的设备 ID 和网关地址（默认 `ws://127.0.0.1:50060`），保存后点「连接」。保持 SSH 会话即可在刷新同一网站后重连，关闭该会话即撤销授权。
+**第 2 步按需启动服务并连接。** 在「硬件 → 添加设备 → 安装引导」的手动安装区填入 SSH 地址。引导将当前网页来源填入 `board_services.py connect --origin`。复制第 2 条命令到电脑终端运行。SSH 建立端口转发，脚本检查网关、Agent 和控制器服务，只启动未运行的服务，等三者就绪后授权网页。它不会重启已有服务或启动项目。
+
+回到「添加设备」，只填终端显示的设备 ID 和网关地址（默认 `ws://127.0.0.1:50060`），保存后点「连接」。保持 SSH 会话即可在刷新同一网站后重连。按 Ctrl+C 结束转发并撤销授权，不主动停止服务。若服务已停止，下次连接只需重做第 2 步。
 
 来源由协议、主机和端口确定。更换来源后，先关闭旧隧道，再用新网站生成的第 2 条命令授权。来源校验可以阻止其他网站的浏览器请求，但电脑或板卡上的本地进程可以伪造 `Origin`。只在可信电脑和板卡上使用。
 
@@ -88,7 +92,7 @@ botlab-agent connect --help
 python3 -I board_services.py install
 ```
 
-服务脚本使用 `~/.omo/runtime/current` 对应的发行版本，启动 `omo serve`、网关和 Agent，并配置 `--pipe omo=127.0.0.1:8766`。然后回到电脑执行[连接指南](hil-assistant.md)第 2 步。仅转发端口不会授权网页访问设备。网页仿真断连不会自动切到真机。
+服务脚本使用 `~/.omo/runtime/current` 对应的发行版本，为 `omo serve`、网关和 Agent 写入用户单元，并配置 `--pipe omo=127.0.0.1:8766`。回到电脑执行[连接指南](hil-assistant.md)第 2 步，按需启动服务并授权网页。仅转发端口不会授权网页访问设备。网页仿真断连不会自动切到真机。
 
 ## 部署与切换版本
 
@@ -136,6 +140,8 @@ ssh -N -o ExitOnForwardFailure=yes -L 127.0.0.1:8766:127.0.0.1:8766 user@board
 
 ### 由板卡安装器管理的服务
 
+安装器在切换发行版本前预检服务配置和运行状态。若需替换运行中服务的配置，预检会提示 `OMO is active` 并中止安装。
+
 先在网页停止项目、核对结果并断开设备，关闭 SSH 隧道。记录设备 ID、项目和构建 ID，保留原有服务配置、设备凭据及项目目录。在电脑上用 `ssh user@board.local 'systemctl --user stop omo-hil.target'` 停止该板的服务，替换为已确认的 SSH 目标。升级时回到[两步安装指南](hil-assistant.md)，从空目录重新安装并连接。省略 `--device` 即可沿用原设备 ID。板端保留原有内部凭据，安装器拒绝覆盖不同的设备 ID。
 
 需要回退时，先确认 `~/.omo/runtime/previous` 指向要恢复的有效版本。在电脑上从[官方 main](https://github.com/OpenLegged/onboard-magic-os/blob/main/scripts/install_release.py) 获取 `install_release.py`，通过 SCP 传入板卡的独立工作目录。自动安装完成后会清理上传目录，因此不要假设板上保留了该脚本。在板卡工作目录中执行以下命令，服务脚本会沿用该板的设备 ID。
@@ -145,7 +151,7 @@ python3 -I install_release.py --root ~/.omo/runtime rollback &&
   python3 -I ~/.omo/runtime/board_services.py install
 ```
 
-三个 systemd 用户服务都绑定具体发行目录。`install_release.py` 校验并恢复 `current`，`board_services.py` 按恢复后的发行目录重新生成服务配置并启动。核对版本和服务状态，再执行配对指南的第 2 步。若旧版本需要不同的服务配置，先恢复该版本的匹配配置。服务启动失败时保留错误信息，先核对版本、端口与现有进程。
+三个 systemd 用户服务都绑定具体发行目录。`install_release.py` 校验并恢复 `current`，`board_services.py install` 按恢复后的发行目录重新生成服务配置。核对版本和配置后，执行配对指南的第 2 步启动服务并连接。若旧版本需要不同的服务配置，先恢复该版本的匹配配置。服务启动失败时保留错误信息，先核对版本、端口与现有进程。
 
 ### 手动安装的发行包
 

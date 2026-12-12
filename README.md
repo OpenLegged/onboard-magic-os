@@ -8,19 +8,25 @@ OMO 在开发板上部署、运行和调试 BotLab 项目。当前默认运行�
 
 **1. 在电脑的空目录中安装到板卡。** 以下适用于 macOS 和 Linux。Windows PowerShell 命令、系统要求与故障排查见[板卡安装指南](docs/hil-assistant.md)，另有 [English guide](docs/hil-assistant.en.md)。
 
+第 1 步只安装或升级 OMO，配置设备和 systemd 用户单元。首次安装不启动服务，也不启用登录自启。升级保留原自启设置，不会停止运行中的服务。旧版用户请按[升级流程](docs/install-release.md#由板卡安装器管理的服务)重做一次第 1 步，更新连接脚本。
+
 首次安装默认生成设备 ID（`omo-` 后接 16 个随机十六进制字符）。如需自定义，在命令末尾加 `--device ID`。升级时沿用原 ID 和板端自动生成的内部凭据。
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/OpenLegged/onboard-magic-os/main/scripts/install_board.py -o install_board.py && python3 install_board.py user@board.local
 ```
 
-**2. 看到 `OMO installed` 后，授权 BotLab 网页并连接。** 在「硬件 → 添加设备 → 安装引导」的手动安装区填写 SSH 地址，复制第 2 条命令到电脑终端执行，使用期间保持终端打开。引导会自动填入当前网页的 `--origin`。以下是官网示例。
+**2. 看到 `OMO installed` 后，启动所需服务并连接 BotLab。** 在「硬件 → 添加设备 → 安装引导」的手动安装区填写 SSH 地址，复制第 2 条命令到电脑终端执行，使用期间保持终端打开。引导会自动填入当前网页的 `--origin`。以下是官网示例。
 
 ```bash
 ssh -t -o ExitOnForwardFailure=yes -o ServerAliveInterval=15 -L 127.0.0.1:50060:127.0.0.1:50060 user@board.local '~/.omo/runtime/current/bin/python -I ~/.omo/runtime/board_services.py connect --origin https://botlab.enkeebot.com'
 ```
 
-回到「添加设备」，只填终端显示的设备 ID 和网关地址（默认 `ws://127.0.0.1:50060`），保存后点「连接」。SSH 会话保持期间，刷新同一网站后也能重连。关闭 SSH 会话会撤销授权。硬件凭据不会写入项目。网页来源校验会拦截其他网站的浏览器请求，但本地进程可以伪造 `Origin`，请只在可信电脑和板卡上使用。
+这条命令建立 SSH 转发，检查网关、Agent 和控制器服务，只启动未运行的服务，等三者就绪后授权当前网页。它不会重启已有服务或运行项目。若服务已停止，下次连接只需重做第 2 步。
+
+回到「添加设备」，只填终端显示的设备 ID 和网关地址（默认 `ws://127.0.0.1:50060`），保存后点「连接」。SSH 会话保持期间，刷新同一网站后也能重连。按 Ctrl+C 结束转发并撤销授权，不主动停止服务。
+
+硬件凭据不会写入项目。网页来源校验会拦截其他网站的浏览器请求，但本地进程可以伪造 `Origin`，请只在可信电脑和板卡上使用。
 
 连接后应用可信项目，在「已部署项目」中部署或选择版本，待仿真就绪后点击顶部「运行 HIL」。启动会在板卡执行项目 Python 代码。网页按项目控制周期推进仿真，不设运行时长上限。点击「停止」后请等设备确认，再切版或重新运行。项目执行完毕、通信超时或故障也会结束运行。
 
@@ -111,15 +117,24 @@ policy-specific behavior.
 Use the [two-step board setup](docs/hil-assistant.en.md) from the computer
 running the BotLab web page. The installer downloads OMO from the official
 `main` branch and transfers the package and dependencies over SSH. The board
-installs offline. A first installation generates a device ID with the prefix
+installs offline. Step 1 configures the device and systemd user units. A
+fresh install leaves services stopped and login autostart disabled. Upgrades
+preserve existing autostart settings and never stop running services. On
+older installations, repeat step 1 once using the guide's upgrade procedure
+to update the connection helper.
+
+A first installation generates a device ID with the prefix
 `omo-` and 16 random hexadecimal characters. Use `--device ID` to choose a
 custom ID. Upgrades preserve the ID and internal credentials on the board.
 
 In **Hardware → Add device → Setup guide**, enter the SSH address and run
-the second command generated for this site's origin. Enter the device ID
+the second command generated for this site's origin. It sets up SSH forwarding,
+starts only services that are down and waits for the gateway, Agent and controller
+service before authorizing the site. It never starts a project. Enter the device ID
 and gateway URL shown in the terminal, save and click **Connect**. You can
 reconnect after refreshing the same site while the SSH session remains open.
-Closing it revokes access. Use trusted computers and boards because local
+Ctrl+C ends forwarding and authorization without stopping the services.
+If they stop later, repeat step 2. Use trusted computers and boards because local
 processes can forge the `Origin` header. Projects contain no hardware credentials.
 
 BotLab detects the `omo` pipe and defaults to **HIL**. The board runs the
