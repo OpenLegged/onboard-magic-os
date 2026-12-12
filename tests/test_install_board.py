@@ -1,0 +1,112 @@
+"""Exercise the two-machine install without a network, a real home, or systemd."""
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+import subprocess
+import sys
+import zipfile
+from pathlib import Path
+
+import pytest
+
+from scripts import install_board as board
+from scripts import install_release
+
+LINUX = dict(os="linux", machine="aarch64", implementation="cpython", python=[3, 10],
+             free_threaded=False, libc="glibc 2.35")
+
+
+@pytest.mark.parametrize("name", ["a@-host", "root@x;y", "a@x:10", "a@x/y", "a@a\n", "a@b@c",
+                                  "a@.host", "a b@pc", "-oProxyCommand=x", "host", "a@$(date)"])
+def test_bad_destination(name):
+    with pytest.raises(argparse.ArgumentTypeError):
+        board.destination(name)
+
+
+def test_probe_uses_target_tags():
+    assert board.destination("user-2@board.local") == "user-2@board.local"
+    assert board.destination("user@192.0.2.1") == "user@192.0.2.1"
+    tags = board.wheel_tags(LINUX)
+    assert "cp310" in tags and "manylinux_2_35_aarch64" in tags
+    assert "manylinux_2_36_aarch64" not in tags
+    assert "manylinux_2_28_aarch64" in tags and "manylinux2014_aarch64" in tags
+    x86 = board.wheel_tags(LINUX | dict(machine="x86_64", python=[3, 12]))
+    assert "cp312" in x86 and "manylinux_2_17_x86_64" in x86
+    for wrong in (dict(os="darwin"), dict(libc=None), dict(libc="glibc 2.12"),
+                  dict(machine="armv7"), dict(python=[3, 9]), dict(free_threaded=True)):
+        with pytest.raises(ValueError):
+            board.wheel_tags(LINUX | wrong)
+
+
+def test_download_and_stage_from_main(monkeypatch, tmp_path):
+    source = tmp_path / "source.zip"
+    with zipfile.ZipFile(source, "w") as archive:
+        for name in ("install_release.py", "board_services.py"):
+            archive.writestr(f"onboard-magic-os-main/scripts/{name}", name)
+    calls = []
+
+    def main_snapshot(url, timeout):
+        assert url == "https://github.com/OpenLegged/onboard-magic-os/archive/refs/heads/main.zip"
+        return source.open("rb")
+
+    def run(args, **kw):
+        calls.append(args)
+        assert kw["check"]
+        if "wheel" in args:
+            folder = args[args.index("--wheel-dir") + 1]
+            (folder / "onboard_magic_os-0.1-py3-none-any.whl").write_bytes(b"omo")
+        elif "download" in args:
+            folder = args[args.index("--dest") + 1]
+            assert "cp310" in args and "--only-binary=:all:" in args
+            assert any(str(value).endswith(".whl[runtime]") for value in args)
+            (folder / "pip-25-py3-none-any.whl").write_bytes(b"pip")
+        elif args[0] == "scp":
+            folder = Path(kw["cwd"]) / args[-2]
+            assert args[-1] == "run@board.local:."
+            assert (folder / "board_services.py").read_text() == "board_services.py"
+            assert (folder / "install_release.py").read_text() == "install_release.py"
+            assert hashlib.sha256(install_release.manifest(
+                install_release.dependencies(folder / "wheels")).encode()).hexdigest() in board.apply_command(folder)
+        else:
+            assert args[:3] == ["ssh", "-T", "run@board.local"]
+            command = args[-1]
+            assert "https:" not in command and "pip install" not in command and " info" not in command
+            assert command.index("preflight") < command.index("install_release.py") < command.index("board_services.py install")
+
+    monkeypatch.setattr(board, "urlopen", main_snapshot)
+    monkeypatch.setattr(subprocess, "check_output", lambda *a, **k: json.dumps(LINUX))
+    monkeypatch.setattr(subprocess, "run", run)
+    board.install("run@board.local")
+    assert [c[0] for c in calls] == [sys.executable, sys.executable, "scp", "ssh"]
+
+
+@pytest.mark.skipif(os.name == "nt", reason="Linux board shell")
+@pytest.mark.parametrize("conflict", [False, True])
+def test_remote_transaction_order_and_cleanup(tmp_path, conflict):
+    folder = tmp_path / ".omo-upload-example"
+    folder.mkdir()
+    (folder / "wheels").mkdir()
+    (folder / "wheels/pip-25-py3-none-any.whl").write_bytes(b"pip")
+    (folder / "onboard_magic_os-0.1-py3-none-any.whl").write_bytes(b"omo")
+    audit = tmp_path / "calls"
+    for name in ("install_release.py", "board_services.py"):
+        (folder / name).write_text(
+            "import sys\n"
+            f"with open({str(audit)!r},'a') as f: print(sys.argv[0],sys.argv[1],file=f)\n"
+            f"if {conflict} and sys.argv[1]=='preflight': sys.exit(32)\n"
+        )
+    result = subprocess.run(["sh", "-c", board.apply_command(folder)], cwd=tmp_path)
+    assert not folder.exists()
+    assert result.returncode == (32 if conflict else 0)
+    assert audit.read_text().splitlines() == ["board_services.py preflight"] + (
+        [] if conflict else ["install_release.py install", "board_services.py install"])
+
+
+def test_refuse_invalid_probe_before_download(monkeypatch):
+    monkeypatch.setattr(subprocess, "check_output", lambda *a, **k: json.dumps(LINUX | {"os": "other"}))
+    monkeypatch.setattr(board, "prepare", lambda *a: pytest.fail("unexpected download"))
+    with pytest.raises(ValueError, match="Linux"):
+        board.install("user@host")

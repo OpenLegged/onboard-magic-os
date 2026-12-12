@@ -511,3 +511,4 @@ def test_cli_dispatch_and_base_install_without_optional_packages(tmp_path):
     serve_process = blocked_cli(["control", "serve", "--origin", "http://127.0.0.1:5199"])
     assert serve_process.returncode == 2, serve_process.stderr
     assert json.loads(serve_process.stdout)["error"]["code"] == "missing_dependency"
+    assert "onboard-magic-os[serve] @ https://github.com/OpenLegged/onboard-magic-os/archive/refs/heads/main.zip" in serve_process.stdout

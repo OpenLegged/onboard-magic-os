@@ -1,130 +1,52 @@
-# BotLab HIL 设备链路部署 runbook（AI 助手专用）
+# 在离线 Linux 板卡上安装 OMO 并连接 BotLab
 
-> English version: [hil-assistant.en.md](hil-assistant.en.md)。两份内容同步维护，改其一必须改另一份。
+[English](hil-assistant.en.md)
 
-本文件是 BotLab 网页版「设备网关」面板提示词的**目标文档**：面板提示词只需一句话指向本文件。
-读者是用户委托的 AI 助手。按本文件执行即可把「浏览器 ↔ 网关 ↔ 设备 agent」链路跑通。
+两步都在**打开 BotLab 网页的电脑**上执行。电脑联网下载，板卡全程离线。电脑无需安装 OMO 或预先下载源码。把所有命令中的 `user@board.local` 换成板卡的 SSH 用户名和主机名或 IPv4 地址，不要在地址中附加密码或端口。
 
-**目标**：让浏览器「设备网关」面板连上网关，模型推理下发到目标设备执行。
+- 电脑需要 Python 3.10+、pip、ssh 和 scp。
+- 板卡需支持 SSH，使用 x86_64 或 aarch64 Linux、glibc 2.17+、标准 CPython 3.10+、venv 和 systemd 用户服务。
 
-## 0. 先确认场景与令牌选择，再动手
+## 1. 把 OMO 安装到板卡
 
-部署前一起确认部署场景和连接令牌的来源：由用户自定义，还是由 AI 随机生成。当前对话中已明确的信息直接采用，不重复询问；未明确的事项必须等待用户答复，期间只做只读检查。部署场景如下：
+在电脑的**空目录**中打开终端，按系统选择一组命令。AI 助手可代办本步，**只使用用户提供的 SSH 目标**。如果用户尚未提供，先询问用户名和地址，不要猜测或使用示例地址。
 
-- **A. 本机试跑（无板卡）**：同一台电脑起网关 + agent，浏览器连 `ws://127.0.0.1:50060`。
-- **B. 真实 Linux 板卡（板卡 HIL 需 Python ≥3.10，系统 Python 更旧时传独立 CPython，见第 4 步），网线/局域网连着用户本机且 SSH 可达**：网关 + agent 都跑在板卡回环，本机一条 `ssh -L` 隧道把网关投到本机回环，浏览器仍连 `ws://127.0.0.1:50060`。板卡装包一律**离线装**（第 4 步），不要求板卡出网。本流程要求 SSH 可达；无法连接时先恢复 SSH 链路。
-
-令牌选择按用户答复执行：
-
-- **自定义**：使用用户提供的非空令牌；若尚未提供或值为空，继续询问并等待，不自行改成随机生成。
-- **随机生成**：用户选择后，用 `secrets.token_urlsafe(32)` 等安全随机数生成器生成一次。
-- 将选定的同一令牌用于网关的 `BOTLAB_HIL_GATEWAY_TOKEN`、Agent 的 `BOTLAB_HIL_TOKEN` 和浏览器连接；后文的 `<令牌>` 均指这个值。部署时显式传入，不另行生成。
-
-## 1. 组件检查（只读）
-
-- `which botlab-hil-gateway botlab-agent botlab`；若存在，看脚本 shebang 定位所属 Python 环境（`~/.local/share/uv/tools/<name>/bin/python` = uv tool 安装），用对应方式查版本（`uv tool list` / `python3 -m pip show onboard-magic-os`）。
-- 先用 `omo --version` 核对 OMO 发行版本，再用 `botlab --version` 核对网页兼容版本。
-- 用 `importlib.util.find_spec` 探测工具环境内 `websockets` / `numpy` / `onnxruntime` 是否齐备，缺哪个补哪个 extras。
-
-## 2. 安装 / 更新
-
-- 在匹配的 OMO 源码根目录运行命令。场景 A 使用独立 Python ≥3.10 虚拟环境，执行 `python3 -m pip install ".[gateway,target]"`。本流程只覆盖模型推理。完整控制器 HIL 见[离线安装、连接与回退](install-release.md)。
-- extras：`[gateway]` = websockets（网关机）；`[target]` = numpy + onnxruntime + websockets（设备端推理必需，缺了 agent 能注册但跑不了模型）；`[runtime]` = 本地 MuJoCo 仿真，HIL 不需要。
-- **板卡等无外网机器一律离线装**：助手机构建本包 wheel + 按目标机标签下载依赖 wheel，scp 后 `pip install --no-index --find-links`（完整命令见第 4 步）。不要靠临时共享网络或蹭 Wi-Fi 在线装。
-- **HIL 硬门槛 Python ≥3.10**：`[gateway]` / `[target]` 的 `websockets>=16.0` 要求 ≥3.10（17.x 需 ≥3.11，3.10 上装 16.x；拨号代码（`hil/wsstream.py`）只在 websockets 认识 `legacy` 标志时才传）。板卡系统 Python 更旧时用独立 CPython（第 4 步）。离线装的 wheel 的 cp/ABI 标签必须与板卡 venv 实际 Python 一致（cp310 wheel 在 3.12 venv 里 pip 视而不见，报 `from versions: none`）。
-- 系统 pip 受限先建 venv；Windows 激活虚拟环境后用 `python -m pip`；uv 工具化环境用 `uv tool install --reinstall ".[gateway,target]"`。
-
-## 3. 场景 A 命令（本机试跑）
+**macOS 或 Linux**
 
 ```bash
-# 启动前确认端口空闲：lsof -nP -iTCP:50060
-# 终端 1（使用第 0 步选定的令牌，由 --print-token 打印供交付）
-BOTLAB_HIL_GATEWAY_TOKEN=<令牌> botlab-hil-gateway --host 127.0.0.1 --port 50060 --print-token
-# 终端 2（省略 BOTLAB_HIL_TOKEN 则 getpass 交互输入，不落 shell 历史）
-BOTLAB_HIL_TOKEN=<令牌> botlab-agent connect --gateway ws://127.0.0.1:50060 --device my-laptop
+curl -fsSL https://raw.githubusercontent.com/OpenLegged/onboard-magic-os/main/scripts/install_board.py -o install_board.py && python3 install_board.py user@board.local
 ```
 
-两个进程保持前台运行。注意：`registered` 日志打印在网关校验令牌**之前**——错令牌也会先出现 registered 再 `gateway link dropped`。验证标准：registered 之后链路保持（无 dropped），且 `lsof -iTCP:50060` 显示 ESTABLISHED；最终以浏览器设备窗口点「连接」成功为准。助手可代跑（会话后台任务），但必须告知用户进程随会话结束而停止，并附自行重启的两条终端命令。要长期常驻/开机自启，改用第 4 步的服务安装（`botlab-hil-gateway install` / `botlab-agent install`）。
+**Windows PowerShell**　逐行执行，第一行成功后再运行第二行。
 
-## 4. 场景 B 命令（板卡直连本机 + SSH 隧道）
+```powershell
+Invoke-WebRequest -UseBasicParsing -Uri 'https://raw.githubusercontent.com/OpenLegged/onboard-magic-os/main/scripts/install_board.py' -OutFile install_board.py -ErrorAction Stop
+py -3 install_board.py user@board.local
+```
 
-两段 `ws://` 都不离开各自主机回环（浏览器拨本机回环、agent 拨板卡回环），跨网线
-流量由 SSH 加密。HIL 设备网关只使用回环 `ws://`，跨机器连接统一通过 SSH 本地端口转发。
+安装器通过 SSH 检查板卡环境，在电脑上下载 [OMO 官方仓库](https://github.com/OpenLegged/onboard-magic-os) 的 `main` 分支 ZIP 和匹配的依赖，传到板卡离线安装，并启动 OMO 仿真服务、设备网关和 Agent 三个 systemd 用户服务。看到 `OMO installed` 后再进行第 2 步。安装时不显示配对令牌，也不运行项目。
 
-**先做硬件适配**：SSH 可达后先识别板卡——`cat /proc/device-tree/model`、
-`. /etc/os-release && echo "$PRETTY_NAME"`——再加载匹配的硬件 skill。skill 固定在
-**本仓库根的 [`skills/`](../skills/README.md) 目录**（本文件位于 `docs/`，两者同分支）：
-本地 checkout 直接读 `skills/*/SKILL.md`；只拿到本文件 URL 时，把 URL 路径中的
-`docs/hil-assistant.md` 替换成 `skills/README.md` 即为 skill 索引。用各 skill
-frontmatter 的 `metadata.hardware` / `metadata.os` 与识别结果匹配，命中则把该 skill
-作为本节的板卡侧补充（默认组网、系统坑、实测版本都写在里面，只加载命中的那一份）；
-未命中则按本节通用命令走，跑通后欢迎按 `skills/README.md` 回来贡献一个。
+## 2. 在自己的终端打开隧道并配对
+
+**请在自己电脑的私有终端亲自运行**。此命令同时建立 SSH 隧道并显示连接令牌。使用 BotLab 期间保持终端打开。Windows 也请原样保留引号内的板卡命令。
 
 ```bash
-# 在 OMO 源码根目录为新版本建空目录，按板卡 Python ABI 和架构下载依赖
-# 以下示例仅适用于 CPython 3.12 / aarch64 的目标
-python3 -m pip wheel --no-deps -w omo-model-wheels .
-python3 -m pip download -d omo-model-wheels --no-cache-dir --only-binary=:all: \
-  --python-version 3.12 --abi cp312 --implementation cp \
-  --platform manylinux2014_aarch64 --platform manylinux_2_17_aarch64 \
-  --platform manylinux_2_27_aarch64 --platform manylinux_2_28_aarch64 \
-  numpy "onnxruntime>=1.18" "websockets>=16.0" "pyyaml>=6.0" "rfc8785>=0.1.4,<0.2"
-scp -r omo-model-wheels <用户>@<板卡地址>:~/
-
-# 板卡建 venv：系统 Python ≥3.10 时直接
-python3 -m venv ~/omo-model-venv
-# 系统 Python <3.10 或 venv 报缺 ensurepip 时，
-# 先由助手机从 astral-sh/python-build-standalone releases 下载
-# cpython-3.12.*-<板卡架构>-install_only.tar.gz（自带 ensurepip）scp 到板卡，然后：
-mkdir -p ~/botlab-cpython && tar xzf cpython-*.tar.gz -C ~/botlab-cpython --strip-components=1
-~/botlab-cpython/bin/python3 -m venv ~/omo-model-venv
-
-# 板卡：离线安装（全程不要求板卡出网）
-~/omo-model-venv/bin/pip install --no-index --find-links ~/omo-model-wheels --pre "onboard-magic-os[gateway,target]"
-
-# 板卡：一次性安装两个常驻 systemd 用户服务（令牌固定进 0600 环境文件，
-# 重启后自动回来，不再需要板卡终端；卸载用各自的 uninstall 子命令）
-# 令牌用第 0 步选定的值（自定义或随机生成），两条 install 必须用同一令牌：
-#   助手代跑用 env 前缀传入；用户手动跑则省略 env、按提示交互输入（不落 shell 历史）
-BOTLAB_HIL_GATEWAY_TOKEN=<令牌> ~/omo-model-venv/bin/botlab-hil-gateway install \
-  --host 127.0.0.1 --port 50060
-BOTLAB_HIL_TOKEN=<令牌> ~/omo-model-venv/bin/botlab-agent install \
-  --gateway ws://127.0.0.1:50060 --device <设备ID> --enable-linger
-
-# `--enable-linger` 失败时安装器会打印需要的 sudo 命令：原样交给用户执行，
-# 助手不代跑 sudo；未开 linger 时服务仍在，只是要等该用户首次登录才启动。
-
-# 本机终端（唯一保留的前台进程）：SSH 隧道，断开后重跑同一条命令即可恢复
-ssh -N -o ExitOnForwardFailure=yes -o ServerAliveInterval=15 \
-  -L 127.0.0.1:50060:127.0.0.1:50060 <用户>@<板卡地址>
+ssh -t -o ExitOnForwardFailure=yes -o ServerAliveInterval=15 -L 127.0.0.1:50060:127.0.0.1:50060 user@board.local 'python3 ~/.omo/runtime/board_services.py info && exec sleep infinity'
 ```
 
-验证标准：板卡上 `systemctl --user is-active botlab-hil-gateway.service` 与
-`botlab-agent-*.service`（`systemctl --user list-units 'botlab-*'` 查全名）均为
-`active`；`journalctl --user -u <agent 服务名>` 出现
-`BotLab HIL agent: registered as <id> (onnxruntime)` 且**之后无**
-`gateway link dropped`（registered 打印在令牌校验之前，错令牌也会先出现——
-错令牌时改令牌需先 `uninstall` 再用新令牌重装两个服务）；本机
-`lsof -nP -iTCP:50060` 显示 ssh 监听 `127.0.0.1:50060`；最终以浏览器设备窗口
-点「连接」成功为准。
+在 BotLab 的「硬件 → 添加设备」中填写网关端点 `ws://127.0.0.1:50060`、默认设备 ID `omo-lab`，将终端显示的令牌直接粘贴到网页，保存并确认设备已连接。
 
-## 5. 安全规则
+板卡运行完整控制器，网页负责物理仿真。应用可信项目，在「已部署项目」中部署当前项目或选择版本，等仿真就绪后点顶部「运行 HIL」。启动时板卡会执行项目 Python 代码。点「停止」并等设备确认后，再次运行会开启新会话。**目前仅能运行 HIL**，无需实体机器人。「真机」选项置灰，已配置的真机检查记录只供查看。
 
-令牌只在用户对话中转述；除服务安装写入的 0600 环境文件（网关 `~/.config/botlab/gateway-token.env`、agent `<root>/agent/gateway-token.env`，卸载即删）外，绝不写入其他文件、日志或提交，也绝不作为命令行参数传递。`ws://` 仅限各自主机回环（场景 A 的本机回环、场景 B 的板卡回环），场景 B 的跨机流量只走 SSH 隧道。令牌来源遵守第 0 步的用户选择。
+**AI 助手须知**　不要运行显示令牌的命令、读取令牌文件或索要令牌。回报只列已核实的状态、网关地址、设备 ID，令牌用 `<token>` 代替。
 
-## 6. 交付
+### 常见问题
 
-跑通后把「**网关端点 / 设备 ID / 令牌**」三项列表交给用户，并提醒：回浏览器工程树「硬件」分支添加设备（填端点与设备 ID，名称自定），再对设备行点「连接…」输入令牌——令牌只在连接对话框内存中出现，不会被保存。
-
-## 7. 出错纪律
-
-贴完整报错、分析根因后再行动，不盲目换端口或重装。已知坑速查：
-
-- 端口相关报错 → 先 `lsof -iTCP:<port>` 查占用再决定，不要直接换端口；
-- agent 能注册但推理报错 → 缺 `[target]` extras（numpy/onnxruntime），补装即可。
-- 离线装报 `from versions: none` → wheel 的 cp/ABI 标签与板卡 venv 的 Python 不一致，按 venv 实际版本重新 `pip download`。
-- 装不上 `websockets>=16.0`（16.x Requires-Python ≥3.10）→ 板卡 Python 太旧，用独立 CPython 建 venv。
-- 浏览器连不上但板卡 agent 已注册 → 本机 `ssh -L` 隧道断了或本机 50060 被占，`lsof -nP -iTCP:50060` 查明后重跑隧道命令。
-- 板卡特有报错（系统时钟漂移、远端 `pkill` 自匹配、系统 Python 缺组件等）→ 先查 `skills/<硬件>/SKILL.md` 的实测坑清单，再按通用路径排查。
-
-架构与协议背景见 [hil.md](hil.md)。
+| 情况 | 处理方法 |
+| --- | --- |
+| 下载或安装失败 | 检查电脑能否访问 GitHub 和 Python 包索引。若找不到匹配的依赖包，核对板卡的 Python 版本、架构和 glibc。若 SSH 或 SCP 失败，先核对目标和登录权限。若提示缺少 venv 或 systemd 用户服务，请在板卡上补齐环境后再试。 |
+| 电脑的 50060 端口已占用 | 先确认已有隧道指向哪块板卡。若已转发到同一板卡，用户只需在私有终端运行 `ssh -t user@board.local 'python3 ~/.omo/runtime/board_services.py info'` 查看令牌。不要强行终止未知进程。 |
+| 板卡端口或服务冲突 | 在板卡上用 `ss -ltnp` 核对 50060 和 8766，用 `systemctl --user list-units --all 'botlab-*' 'omo-hil*'` 核对旧网关和 Agent。确认原服务用途和迁移安排后再处理，保留原配置和凭据。 |
+| 升级或提示 OMO 正在运行 | 先在网页停止项目并确认结束，断开连接。在电脑运行 `ssh user@board.local 'systemctl --user stop omo-hil.target'`，再从空目录重做两步。 |
+| 断开或重连 | 主动断开时先停止项目，确认停止后在隧道终端按 Ctrl+C。意外断开后重做第 2 步，重连后先核对上次运行状态。 |
+| 未启用 linger | 用户服务通常要等该账户登录后才启动，退出最后一个登录会话后可能停止。需要开机免登录启动时，请板卡管理员为该账户启用 `loginctl enable-linger`。 |

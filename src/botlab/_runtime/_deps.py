@@ -11,7 +11,7 @@ import importlib
 
 RUNTIME_REQUIREMENTS = ("numpy", "mujoco", "onnxruntime", "websockets")
 
-_INSTALL_COMMAND = 'pip install ".[runtime]"'
+_INSTALL_COMMAND = 'python -m pip install "onboard-magic-os[runtime] @ https://github.com/OpenLegged/onboard-magic-os/archive/refs/heads/main.zip"'
 
 
 class RuntimeDependenciesError(RuntimeError):
@@ -24,7 +24,7 @@ def describe_missing(missing):
     names = ", ".join(missing)
     return (
         f"local simulation needs {names}, which are not installed; "
-        f"from the OMO checkout run {_INSTALL_COMMAND}"
+        f"run {_INSTALL_COMMAND}"
     )
 
 

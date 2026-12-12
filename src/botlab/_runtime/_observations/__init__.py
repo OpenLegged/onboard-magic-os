@@ -66,7 +66,7 @@ try:
 except ImportError as _error:  # pragma: no cover - environment guard
     raise ImportError(
         "[_observations] the native observation layer requires the mujoco "
-        'runtime extra (from the OMO checkout run pip install ".[runtime]")'
+        'runtime extra (python -m pip install "onboard-magic-os[runtime] @ https://github.com/OpenLegged/onboard-magic-os/archive/refs/heads/main.zip")'
     ) from _error
 
 # Names this package dispatches through, pulled from the submodules. The

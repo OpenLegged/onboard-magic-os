@@ -94,7 +94,7 @@ def connect_gateway(endpoint: str, channel: str, device: str, token: str) -> Web
     try:
         from websockets.sync.client import connect
     except ImportError as exc:
-        raise HilError('Gateway mode needs websockets. Run pip install ".[target]" from the OMO checkout.') from exc
+        raise HilError('Gateway mode needs websockets. See https://github.com/OpenLegged/onboard-magic-os/blob/main/docs/hil-assistant.en.md') from exc
     url = gateway_url(endpoint, channel, device)
     # legacy=True keeps the long-lived connection object (no context
     # manager) where websockets knows the flag (17.1+); 16.x has only that

@@ -1,27 +1,32 @@
 # Onboard Magic OS (OMO)
 
-OMO 是配合 BotLab 网页使用的项目部署与调试框架。目标是用同一个内核运行 BotLab 项目。PC 纯软件仿真与开发板 HIL 共用通用仿真 ROS 节点，由网页推进物理仿真。接入真机时，板端通过机型 YAML 对接原厂 ROS。
+OMO 在开发板上部署、运行和调试 BotLab 项目。当前默认运行目标是 **HIL**。板卡执行完整控制器，BotLab 网页推进物理仿真。通用仿真节点不依赖原厂 ROS 接口、机型 YAML 或实体机器人。「真机」选项置灰，当前仅支持查看已配置的只读检查记录。
 
-- [目标架构](docs/omo-architecture.md)定义运行场景与组件职责。
-- [实施计划](docs/omo-implementation-plan.md)列出交付顺序、验收条件和[原型验证记录](docs/omo-implementation-plan.md#验证记录)。
-- [配置与运行契约](docs/s1-config-and-lifecycle.md)说明当前接口、限制与目标要求。真机资料见[机型适配包](adapters/README.md)和 [Q1 机载调查](docs/s0-q1-onboard-survey.md)。
+## 两步连接 BotLab 网页与板卡
 
-## 安装 OMO
+[OMO 官方仓库](https://github.com/OpenLegged/onboard-magic-os)直接从 `main` 分支发布。以下两步都在打开 BotLab 网页的电脑上执行。电脑负责下载，板卡无需访问外网。先把两条命令中的 `user@board.local` 换成实际的 SSH 用户名和主机名或 IPv4 地址。
 
-一个 `onboard-magic-os` wheel 提供 `omo`、`botlab`、`botlab-agent` 和 `botlab-hil-gateway` 四条命令。已有项目继续使用 `from botlab import ...`。请在独立的 Python 3.10 或更新环境中安装，避免与旧的 `botlab-python` 同时写入 `botlab/`。在本仓根目录运行以下命令即可用 PC 开始。
+**1. 在电脑的空目录中安装到板卡。** 以下适用于 macOS 和 Linux。Windows PowerShell 命令、系统要求与故障排查见[板卡安装指南](docs/hil-assistant.md)，另有 [English guide](docs/hil-assistant.en.md)。
 
 ```bash
-python3 -m venv .venv
-source .venv/bin/activate
-python -m pip install '.[runtime]'
-omo --version
-botlab --version
-omo serve --listen 127.0.0.1:8766
+curl -fsSL https://raw.githubusercontent.com/OpenLegged/onboard-magic-os/main/scripts/install_board.py -o install_board.py && python3 install_board.py user@board.local
 ```
 
-需要通过 ROS 2 传输时，先加载板端匹配 Python ABI 的 ROS 2 环境，改用 `omo ros serve --listen 127.0.0.1:8766`。两条命令共享通用仿真节点，选择一条运行即可。PC 入口无需安装 ROS。网页推进物理仿真，控制器在运行服务的机器上执行。只部署可信项目，项目启动时会执行其 Python 代码。
+**2. 看到 `OMO installed` 后，亲自在本机私有终端建立隧道并查看令牌。** 使用期间保持终端打开。令牌仅由本人填入网页，请勿发给 AI 助手或写入日志。
 
-服务端口供同机 Agent 使用。连接 BotLab 网页时，在同一环境另开终端运行网关，并为 Agent 配置 `--pipe omo=127.0.0.1:8766`。详情见[离线安装、连接与回退](docs/install-release.md)。下文的 **Run on Target** 仅在板端执行模型推理。完整控制器 HIL 和真机接入的验证范围见[实施计划](docs/omo-implementation-plan.md)。
+```bash
+ssh -t -o ExitOnForwardFailure=yes -o ServerAliveInterval=15 -L 127.0.0.1:50060:127.0.0.1:50060 user@board.local 'python3 ~/.omo/runtime/board_services.py info && exec sleep infinity'
+```
+
+在网页「硬件 → 添加设备」中填写网关 `ws://127.0.0.1:50060`、设备 ID `omo-lab` 和终端显示的令牌。连接后应用可信项目，在「已部署项目」中部署或选择版本，在「HIL 设置」中调整节拍与时长，待仿真就绪后点击顶部「运行 HIL」。启动会在板卡执行项目 Python 代码。点击「停止」后请等设备确认，再切版或重新运行。
+
+## 其他使用场景
+
+- **用 CLI 控制已打开的网页**　按[CLI 控制指南](docs/control-assistant.md)在电脑上安装 `[serve]` 依赖并单独配对。此流程无需板卡或浏览器运行时归档。
+- **在电脑上运行 OMO**　见[进阶安装、手动连接与回退](docs/install-release.md)。`omo serve` 可单机调试，`omo ros serve` 使用 ROS 2 传输。两者都由网页执行物理仿真。
+- **查看设计与验证范围**　见[目标架构](docs/omo-architecture.md)、[实施计划及验证记录](docs/omo-implementation-plan.md#验证记录)和[配置与运行契约](docs/s1-config-and-lifecycle.md)。真机只读资料见[机型适配包](adapters/README.md)和 [Q1 机载调查](docs/s0-q1-onboard-survey.md)。
+
+同一个 `onboard-magic-os` wheel 提供 `omo`、`botlab`、`botlab-agent` 和 `botlab-hil-gateway`。已有项目继续使用 `from botlab import ...`。请用独立的 Python 3.10+ 环境安装，避免与旧的 `botlab-python` 同时写入 `botlab/`。
 
 ## BotLab Python SDK and CLI
 
@@ -32,8 +37,8 @@ in the browser with one command — MuJoCo WASM physics and ONNX Runtime Web
 inference. Native CPython execution is available with `--native`.
 
 ```bash
-# Install the current SDK and CLI from this checkout.
-python -m pip install .
+# In a clean Python 3.10+ virtual environment on the computer
+python -m pip install "onboard-magic-os @ https://github.com/OpenLegged/onboard-magic-os/archive/refs/heads/main.zip"
 # Prepare the matching browser runtime as described under Browser runtime.
 cd my-robot-project
 botlab run
@@ -93,31 +98,25 @@ policy-specific behavior.
 
 ## Hardware-in-the-loop
 
-Run `botlab run`, open **Target manager**, and add a Linux target over SSH.
-BotLab can inspect a clean system, help configure a supported network interface,
-and install its Agent plus matching Linux inference dependencies. The board needs
-a booted Linux system, Python 3.10+ and reachable SSH; it does not need BotLab,
-robot-specific programs, pip or Internet access preinstalled. New SSH host keys
-require explicit verification; passwords are transient.
+Use the [two-step board setup](docs/hil-assistant.en.md) from the computer
+running the BotLab web page. The installer downloads OMO from the official
+`main` branch and transfers the package and dependencies over SSH. The board
+installs offline. Open the tunnel in your own terminal and enter the pairing
+token directly in the browser.
 
-Once prepared, choose the target and **Run on Target**. BotLab builds, deploys and
-loads the current project's ONNX models before running them on the board, while
-browser MuJoCo and the controller graph remain on the host. The separate run menu
-provides Build → Deploy → Load project → Run: deployment uses the last successful
-build, Load project directly connects that exact version after it is deployed to
-the connected target, and Run starts only that connected version with matching
-local source and models. Choose other projects or versions explicitly in Target
-manager's Deployed projects tab. Stop and Unload remain separate actions. The
-target manager keeps multiple projects and versions under `~/botlab/projects/`; one session executes
-at a time. The CLI also supports `botlab target discover/add/inspect/provision`,
-`botlab deploy --target <name>`, and `botlab run --hil <name>`.
+BotLab detects the `omo` pipe and defaults to **HIL**. The board runs the
+controller and the browser simulates the robot. Choose a version under
+**Deployed projects** and use **Run HIL** and **Stop** in the toolbar.
+Physical robot output is disabled.
 
-This unreleased implementation uses ONNX Runtime CPU on compatible Linux
-ARM64/x86_64 targets over verified SSH forwarding. It is model-service HIL, not
-full-controller deployment or hard real-time scheduling. RDK X5 is an example;
-BPU/MCU support and per-project dependency environments are not implemented.
-Install the matching SDK and browser runtime. See the [HIL guide](docs/hil.md)
-for first connection, CLI commands, deployment layout and current limits.
+### Compatibility with older model agents
+
+Existing agents without the `omo` pipe retain their previous model deployment
+workflow. They run ONNX models on the target while the controller graph and
+physics remain on the computer. They do not expose OMO run targets.
+The local editor's **Run on Target** and the commands `botlab target`,
+`botlab deploy --target <name>` and `botlab run --hil <name>` belong to this
+legacy workflow. See the [legacy model agent guide](docs/hil.md) for details.
 
 ## Project structure
 
@@ -311,8 +310,8 @@ presentation mode; `--headless` runs without a browser or HTTP server (CI,
 smoke tests, no runtime archive needed).
 
 ```bash
-# From the root of this checkout
-python -m pip install '.[runtime]'
+# In a clean Python 3.10+ virtual environment on the computer
+python -m pip install "onboard-magic-os[runtime] @ https://github.com/OpenLegged/onboard-magic-os/archive/refs/heads/main.zip"
 BOTLAB_STEPS=500 botlab run my-robot-project --headless
 ```
 

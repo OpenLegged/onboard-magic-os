@@ -19,51 +19,61 @@ generic middleware, then drive the robot simulation in the page via `botlab cont
   so **checking out the controlled project's source is never needed**.
 - The middleware is a WS server the browser dials into, so it must run on the user's own machine
   (or a machine the user can reach).
-- Confirm one thing with the user before acting: which address the BotLab page is opened from
-  (this decides `--origin` in step 3).
+- Use the `--origin` supplied by the web prompt. Ask the user only if it is missing and you
+  cannot determine it from the current page. Keep the scheme, host and port. Omit paths,
+  query parameters and fragments.
 - Project-bundled middleware (e.g. microduck's `python -m microduck_control serve`) is still
   supported: start it per that project's own instructions and the remaining steps are unchanged;
   this file defaults to the generic middleware.
 
-## 1. Component check (read-only)
+## 1. Check the local environment
 
-- `which botlab`; if present, read the script shebang to locate the owning Python environment and
-  query the version the matching way (`python3 -m pip show onboard-magic-os`).
-- The version number cannot tell whether `control` is included; treat the existence of
-  `botlab control --help` as the criterion.
+This workflow connects the computer's CLI to the browser simulation. It requires no board services
+or local project files. For the first installation, use an internet-connected computer with Python
+3.10 or later. Start in an empty folder and open every subsequent terminal in that folder.
 
-## 2. Install / update
+If this guide already created a `.venv` there, check the platform-specific `botlab control --help`
+command below. Proceed to step 3 to reuse a working installation. For an update, stop the existing
+service first and install in a fresh folder.
 
-- Run the following commands from the matching OMO checkout in a fresh Python 3.10+ virtual environment. CLI control works without a browser runtime archive.
-- Install with the `serve` extra (the middleware needs aiohttp):
-  `python3 -m pip install ".[serve]"`;
-  the control client itself is stdlib-only. Without the extra, `botlab control serve` fails with
-  `missing_dependency` (exit 2) — install it as the message says.
-- If the system pip is restricted, create a venv first; in Windows PowerShell activate the venv and use
-  `python -m pip install ".[serve]"`.
+## 2. Install the CLI and middleware
+
+Always install from the `main` branch of the [official OMO repository](https://github.com/OpenLegged/onboard-magic-os).
+The `[serve]` extra includes aiohttp for the middleware. These commands use an isolated environment
+without requiring activation, a checkout or a browser runtime archive.
+
+**macOS or Linux**
+
+```bash
+python3 -m venv .venv
+.venv/bin/python -m pip install "onboard-magic-os[serve] @ https://github.com/OpenLegged/onboard-magic-os/archive/refs/heads/main.zip"
+.venv/bin/botlab control --help
+```
+
+**Windows PowerShell**
+
+```powershell
+py -3 -m venv .venv
+.\.venv\Scripts\python.exe -m pip install "onboard-magic-os[serve] @ https://github.com/OpenLegged/onboard-magic-os/archive/refs/heads/main.zip"
+.\.venv\Scripts\botlab.exe control --help
+```
 
 ## 3. Start the middleware and pair
 
-```bash
-botlab control serve --port 8776 --origin <this page's origin>
+For the rest of this guide, replace `botlab` with `.venv/bin/botlab` on macOS and Linux or
+`.\.venv\Scripts\botlab.exe` on Windows. The working directory identifies the service instance.
+Use `--project` to point to that folder when running a command elsewhere.
 
-# Get the pairing info (websocket address + token):
-botlab control connection --show-token --json
-```
-
-- The working directory sets the middleware's project anchor (discovery's `project_key`); it is
-  unrelated to the page's project. Whichever directory you start it in is the directory you call
-  the remaining commands from (or point `--project` at it).
-- By default the middleware listens on 127.0.0.1 only and accepts only allow-listed origins.
-  **A web page's origin is not 127.0.0.1**, so you must pass
-  `--origin <scheme://host[:port] of the page>` (e.g. `--origin https://botlab.example.com`),
-  otherwise the browser's WS connection is rejected.
-- Each middleware instance accepts exactly one browser run; do not start two services against the
-  same browser.
-- Hand the websocket address and token from `connection --show-token` to the user **in the
-  conversation**, and remind them to paste them into the browser's "CLI Control" panel and click
-  "Connect and enable external control". Connecting only enables external commands; it does not
-  move the robot.
+1. In Terminal 1, replace the example origin with the one from the prompt and run
+   `botlab control serve --port 8776 --origin "https://botlab.example.com"`.
+   Leave the process running. The service listens on `127.0.0.1` by default, allows only
+   explicitly listed origins and pairs with one browser runtime at a time.
+2. In another terminal in the same folder, the assistant runs `botlab control connection --json`
+   and **reports only the `websocket` address**. Never use options that display tokens.
+3. Direct the user to Terminal 2 under **Manual install**. The user copies the command and
+   personally runs `botlab control connection --show-token --json` in a private terminal in the
+   same folder. They enter the WebSocket address and token directly in **CLI control** and click
+   **Connect and enable external control**. Pairing alone does not move the simulated robot.
 
 ## 4. Verify
 
@@ -95,23 +105,24 @@ keep the pairing; commands work again once it resumes.
 
 ## 6. Security rules
 
-Tokens are relayed in the user's conversation only — never written to files, logs, or commits; when
-passed via `BOTLAB_CONTROL_TOKEN` or the hidden input prompt, the token never enters argv or shell
-history. Keep the request-receipts directory (default `~/.local/state/botlab/control/receipts/`) at
+The assistant must never read the token or ask for the token or its output in chat. Keep the
+actual token out of command lines, logs and commits. The middleware manages its temporary
+pairing file. Do not read or copy it. Keep the request-receipts directory (default
+`~/.local/state/botlab/control/receipts/`) at
 0700/0600, do not copy receipts into project logs, and do not delete receipts to work around
 conflicts.
 
 ## 7. Error discipline
 
-Paste the full error message, analyze the root cause, then act — do not blindly switch ports or
-reinstall. Quick reference of known pitfalls:
+Redact tokens from errors before diagnosing the cause. Avoid changing ports or reinstalling
+without evidence. Quick reference of known pitfalls:
 
 - browser panel cannot connect, middleware log shows origin rejected → missing `--origin`; add the page's origin per step 3;
 - `state` shows `connected:false` → the user has not finished pairing in the panel; redo the step-3 handoff;
 - `capabilities` / `experience` / command sending returns `no_project_paired` → the page has not paired and reported descriptors, or the page is too old to support dispatching; confirm the user is on a current page and reconnect;
-- `serve` reports `missing_dependency` → missing serve extra; install aiohttp per step 2;
+- `serve` reports `missing_dependency` → check the virtual environment and `[serve]` dependencies in step 2;
 - after a middleware restart, all old commands are rejected → the instance identity (instance_id) has changed; this is expected. Re-pair; do not replay old session / episode / request IDs;
-- port-related errors → check occupancy with `lsof -nP -iTCP:8776` first; do not just switch ports.
+- port-related errors → first check `lsof -nP -iTCP:8776` or PowerShell’s `Get-NetTCPConnection -LocalPort 8776` before changing ports.
 
 Protocol and hosting background: [control-protocol.md](control-protocol.md) and
 [control-hosting.md](control-hosting.md) (in Chinese).

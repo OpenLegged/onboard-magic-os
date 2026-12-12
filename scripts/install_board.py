@@ -1,0 +1,151 @@
+"""Install OMO on a Linux board from the user's computer. No board internet needed."""
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+import re
+import secrets
+import shlex
+import shutil
+import subprocess
+import sys
+import tempfile
+import zipfile
+from pathlib import Path
+from urllib.request import urlopen
+
+ARCHIVE = "https://github.com/OpenLegged/onboard-magic-os/archive/refs/heads/main.zip"
+DEVICE = "omo-lab"
+PROBE = """
+import json, os, platform, sys, sysconfig, venv
+print(json.dumps(dict(os=sys.platform, machine=platform.machine(),
+    python=list(sys.version_info[:2]), implementation=sys.implementation.name,
+    free_threaded=bool(sysconfig.get_config_var('Py_GIL_DISABLED')),
+    libc=os.confstr('CS_GNU_LIBC_VERSION'))))
+"""
+
+
+def destination(value: str) -> str:
+    # Also used as the host of a scp remote path. Accept no options or shell syntax.
+    login, _, host = value.partition("@")
+    if (not re.fullmatch(r"[A-Za-z_][a-zA-Z0-9_-]{0,63}", login) or len(host) > 253
+            or not all(re.fullmatch(r"[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?", label)
+                       for label in host.split("."))):
+        raise argparse.ArgumentTypeError("Use user@hostname or user@IPv4 without a port or password.")
+    return value
+
+
+def wheel_tags(board: dict) -> list[str]:
+    major, minor = board["python"]
+    arch = board["machine"]
+    libc = re.fullmatch(r"glibc 2\.(\d{1,2})", board.get("libc") or "")
+    if (board["os"] != "linux" or arch not in ("x86_64", "aarch64")
+            or board["implementation"] != "cpython" or major != 3 or not 10 <= minor <= 99
+            or board["free_threaded"] or not libc or int(libc[1]) < 17):
+        raise ValueError("Expected Linux aarch64 or x86_64, glibc >= 2.17 and standard CPython 3.10+.")
+    tags = ["--implementation", "cp", "--abi", f"cp3{minor}", "--python-version", f"3.{minor}"]
+    for glibc_minor in range(int(libc[1]), 16, -1):
+        tags.extend(["--platform", f"manylinux_2_{glibc_minor}_{arch}"])
+    return [*tags, "--platform", f"manylinux2014_{arch}"]
+
+
+def sha256(file: Path) -> str:
+    digest = hashlib.sha256()
+    with file.open("rb") as source:
+        for block in iter(lambda: source.read(1024 * 1024), b""):
+            digest.update(block)
+    return digest.hexdigest()
+
+
+def single(folder: Path, pattern: str) -> Path:
+    files = list(folder.glob(pattern))
+    if len(files) != 1:
+        raise ValueError(f"Expected exactly one {pattern} in {folder}")
+    return files[0]
+
+
+def prepare(folder: Path, tags: list[str]) -> None:
+    """Build the application and take both remote helpers from the same main snapshot."""
+    archive = folder.parent / "omo-main.zip"
+    with urlopen(ARCHIVE, timeout=90) as response, archive.open("wb") as output:
+        shutil.copyfileobj(response, output)
+    with zipfile.ZipFile(archive) as source:
+        for name in ("install_release.py", "board_services.py"):
+            (folder / name).write_bytes(source.read(f"onboard-magic-os-main/scripts/{name}"))
+    pip = [sys.executable, "-m", "pip", "--disable-pip-version-check", "--no-input"]
+    subprocess.run([*pip, "wheel", "--no-deps", "--wheel-dir", folder, archive], check=True)
+    wheel = single(folder, "onboard_magic_os-*.whl")
+    wheels = folder / "wheels"
+    wheels.mkdir()
+    subprocess.run([*pip, "download", "--dest", wheels, "--only-binary=:all:", *tags,
+                    f"{wheel}[runtime]", "pip"], check=True)
+    # pip download can copy its local input alongside the dependencies.
+    (wheels / wheel.name).unlink(missing_ok=True)
+    single(wheels, "pip-*.whl")
+
+
+def apply_command(folder: Path) -> str:
+    """The target only sees local wheels. Supply digests independently over SSH."""
+    wheel = single(folder, "onboard_magic_os-*.whl")
+    wheels = folder / "wheels"
+    pip = single(wheels, "pip-*.whl")
+    manifest = "".join(f"{sha256(p)}  {p.name}\n" for p in sorted(wheels.glob("*.whl")))
+    checks = ["--sha256", sha256(wheel), "--wheelhouse-sha256",
+              hashlib.sha256(manifest.encode()).hexdigest()]
+    services = ["python3", "-I", "board_services.py"]
+    # The upload directory is a random, one-use name under the SSH user's home.
+    commands = [
+        ["cd", folder.name],
+        [*services, "preflight", "--device", DEVICE, *checks],
+        ["python3", "-I", "install_release.py", "install", wheel.name, "--wheelhouse", "wheels",
+         "--pip", f"wheels/{pip.name}", *checks],
+        [*services, "install", "--device", DEVICE],
+    ]
+    cleanup = f"import shutil; shutil.rmtree({folder.name!r}, ignore_errors=True)"
+    return ("( " + " && ".join(map(shlex.join, commands)) + " ); status=$?; "
+            + shlex.join(["python3", "-I", "-c", cleanup]) + '; exit "$status"')
+
+
+def install(host: str) -> None:
+    host = destination(host)
+    ssh = ["ssh", "-T", host]
+    print(f"Checking {host} over SSH…", flush=True)
+    info = subprocess.check_output([*ssh, shlex.join(["python3", "-I", "-c", PROBE])], text=True)
+    board = json.loads(info)
+    tags = wheel_tags(board)
+    print(f"Preparing OMO main on this computer for {board['machine']} {board['python']}…", flush=True)
+    with tempfile.TemporaryDirectory(prefix="omo-board-") as tmp:
+        folder = Path(tmp) / (".omo-upload-" + secrets.token_hex(12))
+        folder.mkdir(mode=0o700)
+        prepare(folder, tags)
+        command = apply_command(folder)
+        print("Transferring the offline installation bundle…", flush=True)
+        subprocess.run(["scp", "-r", folder.name, f"{host}:."], cwd=tmp, check=True)
+        subprocess.run([*ssh, command], check=True)
+    print(f"OMO installed. Device ID: {DEVICE}. Run step 2 in your private terminal to pair.")
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("host", type=destination, help="SSH destination, e.g. user@board.local")
+    args = parser.parse_args()
+    if sys.version_info < (3, 10):  # noqa: UP036 - bootstrap before the package is installed
+        # macOS may resolve python3 to the system 3.9 even when Homebrew Python is available.
+        for name in ("python3.12", "python3.13", "python3.11", "python3.10", "python3.14"):
+            executable = shutil.which(name)
+            if executable:
+                os.execv(executable, [executable, *sys.argv])
+        parser.error("Install Python 3.10+ with pip on this computer.")
+    try:
+        install(args.host)
+    except (ValueError, OSError, KeyError, zipfile.BadZipFile, subprocess.CalledProcessError) as exc:
+        if isinstance(exc, subprocess.CalledProcessError):
+            parser.exit(1, f"Installation stopped: {exc.cmd[0]} exited with code {exc.returncode}.\n")
+        parser.exit(1, f"Installation stopped: {exc}\n")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

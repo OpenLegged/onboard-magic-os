@@ -87,9 +87,8 @@ def run(args: argparse.Namespace) -> dict:
         except ImportError as error:
             raise ControlError(
                 "missing_dependency",
-                "botlab control serve needs the serve extra. From the OMO checkout run "
-                "pip install "
-                "'.[serve]'",
+                "botlab control serve needs aiohttp. Run "
+                'python -m pip install "onboard-magic-os[serve] @ https://github.com/OpenLegged/onboard-magic-os/archive/refs/heads/main.zip"',
             ) from error
         try:
             return serve_middleware(args)

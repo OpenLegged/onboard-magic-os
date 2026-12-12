@@ -1,188 +1,56 @@
-# BotLab HIL device-link deployment runbook (for AI assistants)
+# Install OMO on an offline Linux board and connect BotLab
 
-This file is the **target document** of the BotLab web "Device Gateway" panel prompt: the panel
-prompt only needs a one-sentence pointer here. The reader is the AI assistant the user delegates
-to. Following this file end to end brings up the "browser ↔ gateway ↔ device agent" chain.
+[中文](hil-assistant.md)
 
-**Goal**: get the browser's "Device Gateway" panel connected to the gateway, with model inference
-dispatched to the target device for execution.
+Run both steps on **the computer running the BotLab web page**. The computer downloads the packages while the board stays offline. You can start without OMO or a source checkout on the computer. Replace `user@board.local` in every command with the board's SSH username and hostname or IPv4 address. Omit passwords and port numbers.
 
-## 0. Confirm the scenario and token choice before deploying
+- The computer needs Python 3.10+, pip, ssh and scp.
+- The board needs SSH access, x86_64 or aarch64 Linux, glibc 2.17+, standard CPython 3.10+, venv and systemd user services.
 
-Before deploying, ask together about the deployment scenario and whether the user wants to
-provide a custom connection token or have the AI generate a random one. Use information already
-explicit in the conversation without asking again. Wait for answers to any unresolved choices;
-until then, run read-only checks only. The deployment scenarios are:
+## 1. Install OMO on the board
 
-- **A. Local trial (no board)**: gateway + agent on the same computer; the browser connects to
-  `ws://127.0.0.1:50060`.
-- **B. Real Linux board** (board HIL requires Python ≥3.10; if the system Python is older, ship a
-  standalone CPython — step 4) **connected to the user's computer over Ethernet/LAN and reachable
-  over SSH**: gateway + agent both run on the board's loopback; a single `ssh -L` tunnel on the
-  user's computer surfaces the gateway on the local loopback, and the browser still connects to
-  `ws://127.0.0.1:50060`. Board installs are **always offline** (step 4); the board is never
-  required to reach the internet. This workflow requires SSH access; restore that connection
-  before proceeding if it is unavailable.
+Open a terminal in an **empty directory on your computer**. Choose the commands for your operating system. An AI assistant can perform this step using **only the SSH target supplied by the user**. If it is missing, ask for the username and address. Never guess or use the example address.
 
-Follow the user's token choice:
-
-- **Custom**: use the non-empty token the user provides. If it is missing or empty, ask and
-  wait; do not switch to random generation on their behalf.
-- **Random**: after the user chooses this option, generate the token once with a cryptographically
-  secure generator such as `secrets.token_urlsafe(32)`.
-- Use the same selected token for the gateway's `BOTLAB_HIL_GATEWAY_TOKEN`, the Agent's
-  `BOTLAB_HIL_TOKEN`, and the browser connection. Every `<token>` below refers to this value.
-  Pass it explicitly at deploy time instead of generating another one.
-
-## 1. Component check (read-only)
-
-- `which botlab-hil-gateway botlab-agent botlab`; if present, read the script shebang to locate
-  the owning Python environment (`~/.local/share/uv/tools/<name>/bin/python` = a uv tool install),
-  and query the version the matching way (`uv tool list` / `python3 -m pip show onboard-magic-os`).
-- Check `omo --version` for the distribution and `botlab --version` for browser compatibility.
-- Probe the tool environment for `websockets` / `numpy` / `onnxruntime` via
-  `importlib.util.find_spec`; install whichever extras covers what is missing.
-
-## 2. Install / update
-
-- Run the commands from a matching OMO checkout. For scenario A use a clean Python 3.10+ virtual environment and `python3 -m pip install ".[gateway,target]"`. This guide covers the inference service only. See the [installation guide](install-release.md) for full-controller HIL.
-- Extras: `[gateway]` = websockets (gateway machine); `[target]` = numpy + onnxruntime +
-  websockets (required for on-device inference; without it the agent registers but cannot run
-  models); `[runtime]` = local MuJoCo simulation, not needed for HIL.
-- **Boards and other internet-isolated machines install offline, always**: the assistant's machine
-  builds this package's wheel, downloads dependency wheels tagged for the target, scps them over,
-  then runs `pip install --no-index --find-links` (full commands in step 4). No installing over an
-  improvised shared network or borrowed Wi-Fi.
-- **HIL hard floor: Python ≥3.10**: `websockets>=16.0` in the `[gateway]` and `[target]` extras
-  requires Python ≥3.10 (17.x needs ≥3.11, so 3.10 installs 16.x; the dial code in
-  `hil/wsstream.py` passes the `legacy` flag only where websockets knows it). If the board's system
-  Python is older, use a standalone CPython (step 4). Offline wheel cp/ABI tags must match the
-  board venv's actual Python (pip silently ignores a cp310 wheel inside a 3.12 venv and reports
-  `from versions: none`).
-- With a restricted system pip, create a venv first; on Windows activate it and use `python -m pip`; in a uv tool
-  environment use
-  `uv tool install --reinstall ".[gateway,target]"`.
-
-## 3. Scenario A commands (local trial)
+**macOS or Linux**
 
 ```bash
-# Before starting, confirm the port is free: lsof -nP -iTCP:50060
-# Terminal 1 (use the token selected in step 0; --print-token prints it for handoff)
-BOTLAB_HIL_GATEWAY_TOKEN=<token> botlab-hil-gateway --host 127.0.0.1 --port 50060 --print-token
-# Terminal 2 (omit BOTLAB_HIL_TOKEN to type it via getpass interactively, keeping it out of shell history)
-BOTLAB_HIL_TOKEN=<token> botlab-agent connect --gateway ws://127.0.0.1:50060 --device my-laptop
+curl -fsSL https://raw.githubusercontent.com/OpenLegged/onboard-magic-os/main/scripts/install_board.py -o install_board.py && python3 install_board.py user@board.local
 ```
 
-Keep both processes in the foreground. Note: the `registered` log line prints **before** the
-gateway validates the token — a wrong token still shows registered first, then
-`gateway link dropped`. Success criteria: the link stays up after registered (no drop) and
-`lsof -iTCP:50060` shows ESTABLISHED; the final arbiter is the browser device window's Connect
-succeeding. The assistant may run these on the user's behalf (as session background tasks), but
-must tell the user the processes stop when the session ends, and must hand over the two terminal
-commands to restart them. For a persistent, boot-surviving setup, use the service install from
-step 4 instead (`botlab-hil-gateway install` / `botlab-agent install`).
+**Windows PowerShell**
 
-## 4. Scenario B commands (board on the LAN + SSH tunnel)
+Run one line at a time. Continue only if the first line succeeds.
 
-Neither `ws://` leg ever leaves its own host's loopback (browser dials the user's loopback, agent
-dials the board loopback); traffic over the cable is encrypted by SSH. HIL device gateways use
-loopback `ws://` only; cross-machine connections use SSH local port forwarding.
+```powershell
+Invoke-WebRequest -UseBasicParsing -Uri 'https://raw.githubusercontent.com/OpenLegged/onboard-magic-os/main/scripts/install_board.py' -OutFile install_board.py -ErrorAction Stop
+py -3 install_board.py user@board.local
+```
 
-**Do the hardware match first**: once SSH works, identify the board —
-`cat /proc/device-tree/model`, `. /etc/os-release && echo "$PRETTY_NAME"` — then check the
-repository's [`skills/`](../skills/README.md) directory (read each `skills/*/SKILL.md`
-frontmatter). On a hit, use that skill as this section's board-side supplement (default
-networking, system quirks, and tested versions live there — load only the matching one); on a
-miss, follow this section's generic commands, and once things work you are welcome to contribute
-one back per `skills/README.md`.
+The installer checks the board over SSH. It downloads the `main` branch ZIP from the [official OMO repository](https://github.com/OpenLegged/onboard-magic-os) and matching dependencies on the computer, then transfers them to the board for offline installation. It starts three systemd user services for the OMO simulation, gateway and Agent. Wait for `OMO installed` before proceeding to step 2. Installation runs no project and keeps the pairing token private.
+
+## 2. Open the tunnel and pair in your own terminal
+
+**Run this command yourself in a private terminal on your computer.** It opens the SSH tunnel and displays the connection token. Keep the terminal open while using BotLab. On Windows, leave the quoted command unchanged because it runs on the board.
 
 ```bash
-# Use a fresh directory for each build from the matching OMO checkout.
-# Select the target Python ABI and architecture. This example uses CPython 3.12 / aarch64.
-python3 -m pip wheel --no-deps -w omo-model-wheels .
-python3 -m pip download -d omo-model-wheels --no-cache-dir --only-binary=:all: \
-  --python-version 3.12 --abi cp312 --implementation cp \
-  --platform manylinux2014_aarch64 --platform manylinux_2_17_aarch64 \
-  --platform manylinux_2_27_aarch64 --platform manylinux_2_28_aarch64 \
-  numpy "onnxruntime>=1.18" "websockets>=16.0" "pyyaml>=6.0" "rfc8785>=0.1.4,<0.2"
-scp -r omo-model-wheels <user>@<board>:~/
-
-# Board: create the venv — directly if system Python >= 3.10
-python3 -m venv ~/omo-model-venv
-# If system Python < 3.10, or venv complains about missing ensurepip:
-# the assistant machine downloads cpython-3.12.*-<board arch>-install_only.tar.gz from the
-# astral-sh/python-build-standalone releases (bundles ensurepip), scps it to the board, then:
-mkdir -p ~/botlab-cpython && tar xzf cpython-*.tar.gz -C ~/botlab-cpython --strip-components=1
-~/botlab-cpython/bin/python3 -m venv ~/omo-model-venv
-
-# Board: offline install (the board never needs internet access)
-~/omo-model-venv/bin/pip install --no-index --find-links ~/omo-model-wheels --pre "onboard-magic-os[gateway,target]"
-
-# Board, once: install both as resident systemd user services (the token is pinned
-# into 0600 env files; everything comes back after a reboot with no board terminals;
-# remove with each command's uninstall subcommand)
-# Use the token selected in step 0 (custom or randomly generated), identical for both installs:
-#   the assistant passes it via an env prefix; for manual runs, omit the env and
-#   type it at the prompt (keeps it out of shell history)
-BOTLAB_HIL_GATEWAY_TOKEN=<token> ~/omo-model-venv/bin/botlab-hil-gateway install \
-  --host 127.0.0.1 --port 50060
-BOTLAB_HIL_TOKEN=<token> ~/omo-model-venv/bin/botlab-agent install \
-  --gateway ws://127.0.0.1:50060 --device <device-id> --enable-linger
-
-# If --enable-linger fails, the installer prints the sudo command it needs: hand it
-# to the user verbatim — the assistant never runs sudo on its own. Without lingering
-# the services still work; they just wait for the user's first login.
-
-# Local terminal (the only foreground process left): SSH tunnel, keep it running;
-# if it drops, rerunning the same command restores it
-ssh -N -o ExitOnForwardFailure=yes -o ServerAliveInterval=15 \
-  -L 127.0.0.1:50060:127.0.0.1:50060 <user>@<board>
+ssh -t -o ExitOnForwardFailure=yes -o ServerAliveInterval=15 -L 127.0.0.1:50060:127.0.0.1:50060 user@board.local 'python3 ~/.omo/runtime/board_services.py info && exec sleep infinity'
 ```
 
-Success criteria: on the board, `systemctl --user is-active botlab-hil-gateway.service` and
-`botlab-agent-*.service` (full name via `systemctl --user list-units 'botlab-*'`) both report
-`active`; `journalctl --user -u <agent unit>` shows `BotLab HIL agent: registered as <id>
-(onnxruntime)` **with no** `gateway link dropped` after it (registered prints before token
-validation, so a wrong token shows it too — with a wrong token, uninstall both services and
-reinstall with the correct one); the user's `lsof -nP -iTCP:50060` shows ssh listening on
-`127.0.0.1:50060`; the final arbiter is the browser device window's Connect succeeding.
+In BotLab, open **Hardware → Add device**. Enter the gateway endpoint `ws://127.0.0.1:50060` and default device ID `omo-lab`. Paste the token directly from the terminal into the web page, save and confirm that the device connects.
 
-## 5. Security rules
+The board runs the full controller and the browser simulates the physics. Apply a trusted project, then deploy it or select a version in **Deployed projects**. Once the simulation is ready, click **Run HIL** in the toolbar. Starting the project executes its Python code on the board. After **Stop** is confirmed, running again opens a new session. **Only HIL is currently available.** It works without a physical robot. The real robot option is disabled. Any configured device inspection records are read-only.
 
-Tokens are relayed only inside the conversation with the user; apart from the 0600 env files a
-service install writes (gateway `~/.config/botlab/gateway-token.env`, agent
-`<root>/agent/gateway-token.env`, both removed on uninstall), they are never written to any other
-file, log, or commit, and never passed as a command-line argument. `ws://` stays on each host's
-own loopback (the user's loopback in scenario A, the board's loopback in scenario B), and
-scenario B's cross-machine traffic rides only the SSH tunnel. The token source follows the
-user's choice in step 0.
+**For AI assistants**
 
-## 6. Handoff
+Keep the token out of chat. Never run a command that displays it, read the token file or ask for the token. Report only verified status, the gateway endpoint and the device ID. Use `<token>` as a placeholder.
 
-Once the chain is up, hand the user the three-item list — **gateway endpoint / device ID /
-token** — and remind them: in the browser project tree, open the "Hardware" section and add a
-device (fill in the endpoint and device ID; the name is theirs to choose), then click "Connect…"
-on the device row and enter the token — the token only ever exists in the connect dialog's memory
-and is never stored.
+### Troubleshooting
 
-## 7. Error discipline
-
-Paste the full error, analyze the root cause, then act — never blindly switch ports or reinstall.
-Known-trap quick reference:
-
-- Port-related errors → check occupancy with `lsof -iTCP:<port>` before deciding; don't just
-  switch ports;
-- The agent registers but inference errors → missing `[target]` extras (numpy/onnxruntime);
-  install them;
-- Offline install reports `from versions: none` → the wheel's cp/ABI tags don't match the board
-  venv's Python; re-run `pip download` for the venv's actual version;
-- `websockets>=16.0` won't install (16.x Requires-Python ≥3.10) → the board Python is too old;
-  build the venv on a standalone CPython;
-- The browser can't connect although the board agent is registered → the local `ssh -L` tunnel
-  dropped or local port 50060 is occupied; find out with `lsof -nP -iTCP:50060`, then rerun the
-  tunnel command;
-- Board-specific errors (system clock drift, remote `pkill` self-matching, system Python missing
-  components, …) → check `skills/<board>/SKILL.md`'s tested-quirks list first, then fall back to
-  the generic path.
-
-Architecture and protocol background: [hil.md](hil.md) (Chinese).
+| Situation | What to do |
+| --- | --- |
+| Download or installation fails | Check that the computer can reach GitHub and the Python package index. For missing wheels, check the board's Python version, architecture and glibc. For SSH or SCP failures, check the target and login permissions. If venv or systemd user services are missing, restore them on the board before retrying. |
+| Port 50060 is busy on the computer | Check where the existing tunnel leads. If it already forwards to this board, the user can run `ssh -t user@board.local 'python3 ~/.omo/runtime/board_services.py info'` in a private terminal to view the token. Leave unfamiliar processes running. |
+| Port or service conflict on the board | On the board, use `ss -ltnp` to check ports 50060 and 8766 and `systemctl --user list-units --all 'botlab-*' 'omo-hil*'` to identify existing gateway and Agent services. Confirm their purpose and migration plan before making changes. Preserve existing configuration and credentials. |
+| Upgrade or “OMO is active” | Stop the project in BotLab, wait for confirmation and disconnect. On the computer, run `ssh user@board.local 'systemctl --user stop omo-hil.target'`, then repeat both steps from an empty directory. |
+| Disconnect or reconnect | To disconnect, stop the project, wait for confirmation and press Ctrl+C in the tunnel terminal. After an unexpected disconnect, repeat step 2 and check the last run's status before starting again. |
+| Linger is disabled | User services usually start at login and may stop after the last session ends. For startup at boot without login, ask the board administrator to enable lingering for this account with `loginctl enable-linger`. |

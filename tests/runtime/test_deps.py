@@ -13,7 +13,7 @@ class MissingDependencyMessageTest(unittest.TestCase):
     def test_reports_install_command_for_each_missing_package(self):
         report = _deps.describe_missing(["mujoco", "onnxruntime", "websockets"])
         self.assertIn(
-            'pip install ".[runtime]"',
+            'python -m pip install "onboard-magic-os[runtime] @ https://github.com/OpenLegged/onboard-magic-os/archive/refs/heads/main.zip"',
             report,
         )
         self.assertIn("mujoco", report)
@@ -70,7 +70,7 @@ class ImportProbeTest(unittest.TestCase):
                 missing=["mujoco", "onnxruntime"],
             )
         self.assertIn(
-            'pip install ".[runtime]"',
+            'python -m pip install "onboard-magic-os[runtime] @ https://github.com/OpenLegged/onboard-magic-os/archive/refs/heads/main.zip"',
             str(ctx.exception),
         )
 

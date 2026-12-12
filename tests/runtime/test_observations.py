@@ -34,8 +34,7 @@ try:
 except ImportError as import_error:  # pragma: no cover - tier-B guard
     raise ImportError(
         "test_observations requires the mujoco runtime extra "
-        '(pip install '
-        '".[runtime]")'
+        '(python -m pip install "onboard-magic-os[runtime] @ https://github.com/OpenLegged/onboard-magic-os/archive/refs/heads/main.zip")'
     ) from import_error
 
 

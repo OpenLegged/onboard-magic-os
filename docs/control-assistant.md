@@ -16,40 +16,43 @@
   项目的能力声明（capabilities）、动作表与控制经验由**页面在配对时上报**，
   中间件按描述符构建——因此**不需要检出被控制项目的源码**。
 - 中间件是 WS 服务端，浏览器作为客户端拨入，因此必须跑在用户本地（或用户可达的机器上）。
-- 动手前向用户确认一件事：从哪个地址打开的 BotLab 页面（决定第 3 步的 `--origin`）。
+- 使用网页提示词中的 `--origin`，仅在缺失且无法从当前页面确定时询问用户。保留协议、主机和端口，去掉路径、查询参数和片段。
 - 项目自带中间件（如 microduck 的 `python -m microduck_control serve`）仍受支持：
   按项目自己的说明启动即可，后续步骤不变；本文件默认走通用中间件。
 
-## 1. 组件检查（只读）
+## 1. 检查本地环境
 
-- `which botlab`；若存在，看脚本 shebang 定位所属 Python 环境，用对应方式查版本
-  （`python3 -m pip show onboard-magic-os`）。
-- 版本号不能区分是否含 `control`；以 `botlab control --help` 是否存在为准。
+此流程只连接电脑上的 CLI 和网页仿真，无需安装板卡服务或下载项目。首次使用需要联网电脑和 Python 3.10+。在一个空目录中开始，后续终端都进入同一目录。
 
-## 2. 安装 / 更新
+已有本指南创建的 `.venv` 时，可用下方对应系统的 `botlab control --help` 检查命令是否可用。复用已安装环境可直接进入第 3 步。更新时先停用原服务，在新目录重新安装。
 
-- 在匹配的 OMO 源码根目录执行以下命令。使用 Python ≥3.10 的独立虚拟环境，避免与旧 SDK 重叠。CLI 控制不需要浏览器 runtime 归档。
-- 安装带 `serve` extra（中间件需要 aiohttp）：`python3 -m pip install ".[serve]"`；控制客户端本身标准库 only。缺 extra 时 `botlab control serve` 报 `missing_dependency`（exit 2），按提示补装即可。
-- 系统 pip 受限先建 venv；Windows PowerShell 激活虚拟环境后用 `python -m pip install ".[serve]"`。
+## 2. 安装 CLI 和中间件
+
+始终从 [OMO 官方 GitHub 仓库](https://github.com/OpenLegged/onboard-magic-os) 的 `main` 分支安装。`[serve]` 包含中间件所需的 aiohttp。使用独立虚拟环境，无需激活、下载项目源码或安装浏览器运行时归档。
+
+**macOS 或 Linux**
+
+```bash
+python3 -m venv .venv
+.venv/bin/python -m pip install "onboard-magic-os[serve] @ https://github.com/OpenLegged/onboard-magic-os/archive/refs/heads/main.zip"
+.venv/bin/botlab control --help
+```
+
+**Windows PowerShell**
+
+```powershell
+py -3 -m venv .venv
+.\.venv\Scripts\python.exe -m pip install "onboard-magic-os[serve] @ https://github.com/OpenLegged/onboard-magic-os/archive/refs/heads/main.zip"
+.\.venv\Scripts\botlab.exe control --help
+```
 
 ## 3. 启动中间件并配对
 
-```bash
-botlab control serve --port 8776 --origin <本页 origin>
+以下命令中的 `botlab` 表示刚安装的可执行文件。macOS 和 Linux 用 `.venv/bin/botlab`，Windows 用 `.\.venv\Scripts\botlab.exe`。启动目录用于发现实例，其他目录可用 `--project` 指向此目录。
 
-# 取配对信息（websocket 地址 + 令牌）：
-botlab control connection --show-token --json
-```
-
-- 工作目录决定中间件的项目锚点（discovery 的 `project_key`）；与页面项目无关，
-  在哪个目录启动，之后就在哪个目录（或加 `--project` 指向它）调用其余命令。
-- 中间件默认只监听 127.0.0.1 且只接受 allowlist 的 origin。**网页版页面的 origin 不是
-  127.0.0.1**，必须加 `--origin <页面地址的 scheme://host[:port]>`（如
-  `--origin https://botlab.example.com`），否则浏览器的 WS 连接被拒。
-- 每个中间件只接受一个浏览器运行实例；不要对同一浏览器同时启动两套服务。
-- 把 `connection --show-token` 输出的 websocket 地址与令牌**在对话中**交给用户，
-  提醒其粘贴到浏览器「CLI 控制」面板并点「连接并启用外部控制」。
-  连接只启用外部指令，不会让机器人移动。
+1. 用提示词给出的页面来源替换示例地址，在终端 1 启动 `botlab control serve --port 8776 --origin "https://botlab.example.com"`，保持进程运行。服务默认只监听 `127.0.0.1`，只接受明确允许的来源。一个服务实例只配对一个浏览器运行实例。
+2. 助手在同一目录的另一个终端执行 `botlab control connection --json`，**只回报 `websocket` 地址**。不要使用显示令牌的选项。
+3. 引导用户在网页「手动安装」的「终端 2」步骤复制命令，由用户亲自在同一目录的私有终端执行 `botlab control connection --show-token --json`。用户将 WebSocket 地址与令牌直接填入「CLI 控制」面板，并点击「连接并启用外部控制」。配对本身不会驱动仿真动作。
 
 ## 4. 验证
 
@@ -77,22 +80,22 @@ botlab control state --json
 
 ## 6. 安全规则
 
-令牌只在用户对话中转述，绝不写入文件、日志或提交；令牌经 `BOTLAB_CONTROL_TOKEN`
-或隐藏输入传入时不入 argv、不落 shell 历史。请求收据目录（默认
+助手不代查令牌，不要求用户把令牌或含令牌的输出发到聊天中。真实令牌不得写入命令行、
+日志或提交。中间件自行管理临时配对文件，勿读取或复制。请求收据目录（默认
 `~/.local/state/botlab/control/receipts/`）保持 0700/0600，不复制进项目日志，也不要
 删除收据来绕过冲突。
 
 ## 7. 出错纪律
 
-贴完整报错、分析根因后再行动，不盲目换端口或重装。已知坑速查：
+先遮盖报错中的令牌，再分析根因，不盲目换端口或重装。已知坑速查：
 
 - 浏览器面板连不上、中间件日志显示 origin 拒绝 → 缺 `--origin`，按第 3 步补页面 origin；
 - `state` 显示 `connected:false` → 用户尚未在面板完成配对，重新走第 3 步交付流程；
 - `capabilities` / `experience` / 发令返回 `no_project_paired` → 页面还没配对上报描述符，
   或页面过旧不支持下发；确认用户用的是新版页面并重新连接；
-- `serve` 报 `missing_dependency` → 缺 serve extra，按第 2 步补装 aiohttp；
+- `serve` 报 `missing_dependency` → 按第 2 步检查虚拟环境和 `[serve]` 依赖；
 - 中间件重启后旧命令全部被拒 → 实例身份（instance_id）已更换，属预期；重新配对即可，
   不要重放旧 session / episode / request ID；
-- 端口相关报错 → 先 `lsof -nP -iTCP:8776` 查占用再决定，不要直接换端口。
+- 端口相关报错 → 用 `lsof -nP -iTCP:8776` 或 PowerShell 的 `Get-NetTCPConnection -LocalPort 8776` 查占用，不要直接换端口。
 
 协议与托管背景见 [control-protocol.md](control-protocol.md) 与 [control-hosting.md](control-hosting.md)。

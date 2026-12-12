@@ -275,7 +275,7 @@ def main(argv=None) -> int:
     try:
         from websockets.sync.server import serve
     except ImportError as exc:
-        raise HilError('The gateway needs websockets. Run pip install ".[gateway]" from the OMO checkout.') from exc
+        raise HilError('The gateway needs websockets. See https://github.com/OpenLegged/onboard-magic-os/blob/main/docs/hil-assistant.en.md') from exc
     token = os.environ.get("BOTLAB_HIL_GATEWAY_TOKEN") or secrets.token_urlsafe(32)
     gateway = Gateway(token)
     try:
