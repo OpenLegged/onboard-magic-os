@@ -9,7 +9,7 @@
 
 ## 1. 把 OMO 安装到板卡
 
-在电脑的**空目录**中打开终端，按系统选择一组命令。AI 助手可代办本步，**只使用用户提供的 SSH 目标**。如果用户尚未提供，先询问用户名和地址，不要猜测或使用示例地址。
+在电脑的**空目录**中打开终端，按系统选择一组命令。首次安装自动生成设备 ID（`omo-` 后接 16 个随机十六进制字符）。如需自定义，在安装命令末尾加 `--device ID`。ID 限 1–64 个 ASCII 字母、数字、下划线或连字符，不能以 `-` 开头。升级时沿用原 ID，安装器会拒绝覆盖不同的 ID。
 
 **macOS 或 Linux**
 
@@ -24,29 +24,31 @@ Invoke-WebRequest -UseBasicParsing -Uri 'https://raw.githubusercontent.com/OpenL
 py -3 install_board.py user@board.local
 ```
 
-安装器通过 SSH 检查板卡环境，在电脑上下载 [OMO 官方仓库](https://github.com/OpenLegged/onboard-magic-os) 的 `main` 分支 ZIP 和匹配的依赖，传到板卡离线安装，并启动 OMO 仿真服务、设备网关和 Agent 三个 systemd 用户服务。看到 `OMO installed` 后再进行第 2 步。安装时不显示配对令牌，也不运行项目。
+安装器通过 SSH 检查板卡，在电脑上下载 [OMO 官方仓库](https://github.com/OpenLegged/onboard-magic-os) 的 `main` 分支 ZIP 和依赖，传到板卡离线安装，并启动 OMO 仿真服务、网关和 Agent。看到 `OMO installed` 后继续。
 
-## 2. 在自己的终端打开隧道并配对
+## 2. 授权 BotLab 网页并连接
 
-**请在自己电脑的私有终端亲自运行**。此命令同时建立 SSH 隧道并显示连接令牌。使用 BotLab 期间保持终端打开。Windows 也请原样保留引号内的板卡命令。
+打开「硬件 → 添加设备 → 安装引导」，在手动安装区填写板卡 SSH 地址。**复制第 2 条命令**，在电脑终端运行并保持窗口打开。引导会根据当前网页自动填入 `--origin`。以下为 `https://botlab.enkeebot.com` 的示例。
 
 ```bash
-ssh -t -o ExitOnForwardFailure=yes -o ServerAliveInterval=15 -L 127.0.0.1:50060:127.0.0.1:50060 user@board.local 'python3 ~/.omo/runtime/board_services.py info && exec sleep infinity'
+ssh -t -o ExitOnForwardFailure=yes -o ServerAliveInterval=15 -L 127.0.0.1:50060:127.0.0.1:50060 user@board.local '~/.omo/runtime/current/bin/python -I ~/.omo/runtime/board_services.py connect --origin https://botlab.enkeebot.com'
 ```
 
-在 BotLab 的「硬件 → 添加设备」中填写网关端点 `ws://127.0.0.1:50060`、默认设备 ID `omo-lab`，将终端显示的令牌直接粘贴到网页，保存并确认设备已连接。
+回到「添加设备」，填写终端显示的 `Device ID` 和 `Gateway`（默认 `ws://127.0.0.1:50060`）。保存后点「连接」。只要这个 SSH 会话仍在运行，刷新同一网站后也能重新连接。关闭 SSH 会话会撤销授权。
 
-板卡运行完整控制器，网页负责物理仿真。应用可信项目，在「已部署项目」中部署当前项目或选择版本，等仿真就绪后点顶部「运行 HIL」。启动时板卡会执行项目 Python 代码。点「停止」并等设备确认后，再次运行会开启新会话。**目前仅能运行 HIL**，无需实体机器人。「真机」选项置灰，已配置的真机检查记录只供查看。
+板卡运行完整控制器，网页负责物理仿真。应用可信项目，在「已部署项目」中部署或选择版本，等仿真就绪后点「运行 HIL」。板卡会执行项目 Python 代码。停止并确认后，再次运行会开启新会话。「真机」选项置灰，已配置的检查记录仅供查看。
 
-**AI 助手须知**　不要运行显示令牌的命令、读取令牌文件或索要令牌。回报只列已核实的状态、网关地址、设备 ID，令牌用 `<token>` 代替。
+**使用范围**　只在可信电脑和板卡上使用。来源校验会拦截其他网站的浏览器请求，但本地进程可以伪造 `Origin`。板端自动生成并保留内部凭据，硬件凭据不会写入 BotLab 项目。
+
+**AI 助手**　只使用用户提供的 SSH 目标。安装前可一次询问缺少的用户名和地址、是否自定义设备 ID，已明确的选择无需重问。按 BotLab 提示词中当前网页的实际来源返回完整的第 2 条命令。仅接受 HTTPS 或本机回环 HTTP 来源，保留协议、主机和非默认端口。若来源缺失或无效，请用户从网页复制第 2 条命令，不要猜测来源或读取凭据文件。
 
 ### 常见问题
 
 | 情况 | 处理方法 |
 | --- | --- |
 | 下载或安装失败 | 检查电脑能否访问 GitHub 和 Python 包索引。若找不到匹配的依赖包，核对板卡的 Python 版本、架构和 glibc。若 SSH 或 SCP 失败，先核对目标和登录权限。若提示缺少 venv 或 systemd 用户服务，请在板卡上补齐环境后再试。 |
-| 电脑的 50060 端口已占用 | 先确认已有隧道指向哪块板卡。若已转发到同一板卡，用户只需在私有终端运行 `ssh -t user@board.local 'python3 ~/.omo/runtime/board_services.py info'` 查看令牌。不要强行终止未知进程。 |
+| 电脑的 50060 端口已占用 | 核对已有隧道。若板卡和网页来源相同，直接点「连接」。若切换板卡或网页来源，先关闭自己原有的隧道，再从新网页复制第 2 条命令。保留未知进程。 |
 | 板卡端口或服务冲突 | 在板卡上用 `ss -ltnp` 核对 50060 和 8766，用 `systemctl --user list-units --all 'botlab-*' 'omo-hil*'` 核对旧网关和 Agent。确认原服务用途和迁移安排后再处理，保留原配置和凭据。 |
-| 升级或提示 OMO 正在运行 | 先在网页停止项目并确认结束，断开连接。在电脑运行 `ssh user@board.local 'systemctl --user stop omo-hil.target'`，再从空目录重做两步。 |
+| 升级或提示 OMO 正在运行 | 先在网页停止项目并确认结束，断开连接，在隧道终端按 Ctrl+C。在电脑运行 `ssh user@board.local 'systemctl --user stop omo-hil.target'`，再从空目录重做两步。 |
 | 断开或重连 | 主动断开时先停止项目，确认停止后在隧道终端按 Ctrl+C。意外断开后重做第 2 步，重连后先核对上次运行状态。 |
 | 未启用 linger | 用户服务通常要等该账户登录后才启动，退出最后一个登录会话后可能停止。需要开机免登录启动时，请板卡管理员为该账户启用 `loginctl enable-linger`。 |

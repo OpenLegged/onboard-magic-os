@@ -12,16 +12,18 @@ import base64
 import hashlib
 import inspect
 import json
+import socket
 import struct
 import threading
 import time
+from contextlib import suppress
 from pathlib import Path
 
 import pytest
 
 from botlab.hil.agent import AgentState, serve_stream
 from botlab.hil.agent import main as agent_main
-from botlab.hil.gateway import Gateway
+from botlab.hil.gateway import Gateway, valid_browser_origin
 from botlab.hil.gateway import main as gateway_main
 from botlab.hil.host import HilHost
 from botlab.hil.protocol import LEASE_RELEASE_CLOSE_CODE, HilError, gateway_endpoint, receive, send
@@ -29,12 +31,13 @@ from botlab.hil.targets import save_target
 from botlab.hil.wsstream import WebSocketStream, connect_gateway
 
 pytest.importorskip("websockets")
-from websockets.exceptions import ConnectionClosed  # noqa: E402
+from websockets.exceptions import ConnectionClosed, InvalidStatus  # noqa: E402
 from websockets.sync.client import connect as ws_connect  # noqa: E402
 from websockets.sync.server import serve as ws_serve  # noqa: E402
 
 TOKEN = "gateway-test-token"
 DEVICE = "bench-board"
+ORIGIN = "https://botlab.enkeebot.com"
 # websockets 17.1+ gates the historical connect (a plain connection object)
 # behind legacy=True; 16.x, the Python 3.10 line, has only that behavior.
 LEGACY = {"legacy": True} if "legacy" in inspect.signature(ws_connect).parameters else {}
@@ -370,6 +373,175 @@ def expect_close(raw) -> tuple[int, str]:
     close = exc.value.rcvd
     assert close is not None, "peer closed without a close frame"
     return close.code, close.reason
+
+
+def browser_socket(endpoint, origin=ORIGIN, *, device=DEVICE, channel="device", headers=None):
+    return ws_connect(f"{endpoint}/{channel}/{device}", origin=origin, proxy=None,
+                      additional_headers=headers, open_timeout=5, **LEGACY)
+
+
+def session_socket(endpoint, origin=ORIGIN):
+    owner = browser_socket(endpoint, None, channel="session",
+                           headers=[("Authorization", f"Bearer {TOKEN}")])
+    owner.send(origin)
+    assert owner.recv(timeout=5) == "ready"
+    return owner
+
+
+def wait_owners(server, count):
+    deadline = time.monotonic() + 5
+    while True:
+        with server.lock:
+            if sum(grant.owners for grant in server.grants.values()) == count:
+                return
+        assert time.monotonic() < deadline, "session owner count did not settle"
+        time.sleep(0.01)
+
+
+def test_valid_browser_origin():
+    for origin in (ORIGIN, "http://127.0.0.1:5177", "http://localhost:3000",
+                   "http://[::1]", "https://192.0.2.1:8443", "https://[2001:db8::1]:8443"):
+        assert valid_browser_origin(origin)
+    for origin in ("", "null", "*", "file://", "http://example.org", "http://192.0.2.1",
+                   "http://localhost.example", "http://[::]", "http://127.1", "https://127.0.0.999",
+                   "https://*.example.org", "https://user:secret@example.org", "https://@example.org",
+                   "https://bad..example", "https://-bad.example", "https://[::1%lo0]",
+                   "https://localhost:0", "https://localhost:65536", "https://localhost:",
+                   ORIGIN + "/", ORIGIN + "/app", ORIGIN + "?", ORIGIN + "#", ORIGIN + "\n",
+                   ORIGIN + " " + ORIGIN, ORIGIN + "," + ORIGIN):
+        assert not valid_browser_origin(origin)
+
+
+def test_session_allows_binary_hello_again_after_browser_refresh(gateway, board):
+    endpoint, server = gateway
+    with session_socket(endpoint) as owner:
+        for _ in range(2):
+            previous = server.agents[DEVICE]
+            with browser_socket(endpoint) as raw:
+                stream = WebSocketStream(raw)
+                send(stream, {"op": "hello"})
+                assert receive(stream)["ok"] is True
+            wait_replaced(server, previous)
+        owner.close()
+        wait_owners(server, 0)
+        with browser_socket(endpoint) as raw:
+            raw.send(b"hello")
+            assert expect_close(raw) == (1008, "browser session unavailable")
+
+
+@pytest.mark.parametrize("ending", ["close", "drop", "extra"])
+def test_gateway_session_end_closes_only_its_coordinator(gateway, ending):
+    endpoint, server = gateway
+    with dial_agent(endpoint) as agent, session_socket(endpoint) as owner:
+        wait_registered(server)
+        with browser_socket(endpoint) as browser:
+            browser.send(b"opaque hello")
+            assert agent.recv(timeout=5) == b"opaque hello"
+            if ending == "drop":
+                owner.socket.shutdown(socket.SHUT_RDWR)
+            elif ending == "extra":
+                owner.send("https://other.example")
+                assert expect_close(owner) == (1008, "unexpected session data")
+            else:
+                owner.close()
+            assert expect_close(browser) == (1008, "gateway session ended")
+            wait_owners(server, 0)
+
+
+def test_gateway_overlapping_origins_and_duplicate_owners(gateway):
+    endpoint, server = gateway
+    with (dial_agent(endpoint) as agent, session_socket(endpoint) as first,
+          session_socket(endpoint) as second, session_socket(endpoint, "http://localhost:1234") as other):
+        wait_registered(server)
+        with browser_socket(endpoint) as browser:
+            browser.send(b"first")
+            assert agent.recv(timeout=5) == b"first"
+            first.close()
+            other.close()
+            wait_owners(server, 1)
+            browser.send(b"still paired")
+            assert agent.recv(timeout=5) == b"still paired"
+            with browser_socket(endpoint, "http://localhost:1234") as unpaired:
+                unpaired.send(b"hello")
+                assert expect_close(unpaired) == (1008, "browser session unavailable")
+            second.close()
+            assert expect_close(browser) == (1008, "gateway session ended")
+
+
+@pytest.mark.parametrize("auth", ["header", "frame"])
+def test_gateway_origin_revocation_does_not_close_master_clients(gateway, auth):
+    endpoint, server = gateway
+    headers = [("Authorization", f"Bearer {TOKEN}")] if auth == "header" else None
+    with dial_agent(endpoint) as agent, session_socket(endpoint) as owner:
+        wait_registered(server)
+        with browser_socket(endpoint, headers=headers) as browser:
+            if auth == "frame":
+                browser.send(json.dumps({"type": "gateway-auth", "token": TOKEN}))
+            browser.send(b"first")
+            assert agent.recv(timeout=5) == b"first"
+            owner.close()
+            wait_owners(server, 0)
+            browser.send(b"still paired")
+            assert agent.recv(timeout=5) == b"still paired"
+
+
+def test_gateway_origin_grant_requires_exact_device_origin_and_route(gateway):
+    endpoint, server = gateway
+    with dial_agent(endpoint) as agent:
+        wait_registered(server)
+        with browser_socket(endpoint) as ordinary:
+            ordinary.send(b"hello")
+            assert expect_close(ordinary) == (1008, "browser session unavailable")
+        with session_socket(endpoint):
+            previous = server.agents[DEVICE]
+            for options in ({"device": "different"}, {"origin": ORIGIN + ".other.example"},
+                            {"origin": ORIGIN + ":443"}):
+                with browser_socket(endpoint, **options) as raw:
+                    raw.send(b"hello")
+                    assert expect_close(raw) == (1008, "browser session unavailable")
+            for options in ({"channel": "agent"}, {"origin": None},
+                            {"headers": [("Authorization", "Bearer wrong")]}):
+                with browser_socket(endpoint, **options) as raw:
+                    raw.send(b"hello")
+                    assert expect_close(raw) == (1008, "invalid gateway token")
+            for origin in ("null", ORIGIN + " " + ORIGIN, "http://example.org"):
+                with browser_socket(endpoint, origin) as raw:
+                    assert expect_close(raw) == (1008, "invalid browser origin")
+            with browser_socket(endpoint) as raw:
+                raw.send(json.dumps({"type": "gateway-auth", "token": "incorrect"}))
+                assert expect_close(raw) == (1008, "invalid gateway token")
+            with pytest.raises(InvalidStatus):
+                browser_socket(endpoint, headers=[("Origin", ORIGIN)])
+            assert server.agents[DEVICE] is previous
+            with browser_socket(endpoint) as raw:
+                raw.send(b"permitted")
+                assert agent.recv(timeout=5) == b"permitted"
+
+
+def test_gateway_session_only_accepts_master_header(gateway):
+    endpoint, server = gateway
+    with session_socket(endpoint):
+        for headers in (None, [("Authorization", "Bearer wrong")],
+                        [("Authorization", f"Bearer {TOKEN}")] * 2):
+            with browser_socket(endpoint, channel="session", headers=headers) as raw:
+                with suppress(ConnectionClosed):
+                    raw.send(json.dumps({"type": "gateway-auth", "token": TOKEN}))
+                assert expect_close(raw) == (1008, "invalid gateway token")
+        wait_owners(server, 1)
+
+
+def test_gateway_session_rejects_missing_or_malformed_origin(gateway, monkeypatch):
+    endpoint, server = gateway
+    monkeypatch.setattr("botlab.hil.gateway.AUTH_TIMEOUT", 0.1)
+    for value in (None, "null", "*", ORIGIN + "/", ORIGIN + " " + ORIGIN, ORIGIN.encode()):
+        with browser_socket(endpoint, None, channel="session",
+                            headers=[("Authorization", f"Bearer {TOKEN}")]) as raw:
+            if value is None:
+                assert expect_close(raw) == (1008, "gateway authentication timeout")
+            else:
+                raw.send(value)
+                assert expect_close(raw) == (1008, "invalid browser origin")
+    wait_owners(server, 0)
 
 
 def test_gateway_text_frame_auth(board, gateway):

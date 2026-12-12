@@ -1,15 +1,21 @@
 # Hardware-in-the-loop (HIL)
 
+For a new OMO board, follow the [two-step setup](hil-assistant.en.md)
+([中文](hil-assistant.md)). The board runs the complete controller and the
+browser runs physics. Enter the device ID and gateway URL in **Hardware → Add
+device**, save and click **Connect**. The SSH session authorizes the web
+origin. See [browser access](#browser-access-over-ssh) for the protocol.
+
+## Compatibility with model-service targets
+
 BotLab can run a project's ONNX models on a Linux target while the browser runs
 MuJoCo, the signal graph, project Python and keyboard controls. Project `Model`
 declarations are reused; neither a robot-specific network service nor a desktop
 is required on the target.
 
-The current execution type is **model-service**. It provides target preparation,
-versioned model deployment and synchronous inference, not deployment of the
-complete controller or a hard real-time scheduler. The feature is currently an
-unreleased local development change. Install matching SDK and browser-runtime
-builds; a published older wheel or cached editor may not contain these features.
+The legacy **model-service** path provides target preparation, versioned model
+deployment and synchronous inference. The following target-manager and CLI
+instructions apply to that path. Use matching SDK and browser-runtime builds.
 
 ## Prepare a target from a clean system
 
@@ -416,21 +422,55 @@ behavior rather than gaining persistence automatically.
 
 ### Gateway targets (outbound device link)
 
+#### Browser access over SSH
+
+The board installer starts the simulation service, gateway and Agent. In
+**Add device → Setup guide**, enter the SSH address and run the second
+command on the computer. BotLab fills in the origin for the current site.
+The terminal reports the device ID and gateway URL, normally
+`ws://127.0.0.1:50060`. These are the only fields needed to add a device.
+
+- The SSH command forwards local port 50060 and runs
+  `board_services.py connect --origin` on the board. The helper authenticates
+  to `/session/<device>` with the board's internal credential, sends one
+  exact origin and holds the WebSocket open. The gateway accepts HTTPS
+  origins and loopback HTTP origins. The origin includes the scheme, host
+  and any nondefault port, with no path, query or fragment.
+- A browser on the authorized origin connects to `/device/<device>` and
+  starts with the ordinary binary HIL `hello`. The gateway checks the
+  browser's `Origin` header against a live authorization for that device.
+  This permission cannot enroll an Agent or authorize another origin.
+  No hardware credential goes into the browser or project.
+- While the SSH command remains active, a page reload on the same origin
+  can reconnect. When the last authorizing session for that device and
+  origin ends, the gateway revokes access and closes connections using it.
+  A port forward alone does not grant browser access.
+
+Use trusted computers and boards. Origin checks block other websites in
+the browser, but local processes can forge the header. Authorization covers
+the entire origin, including other pages on that origin.
+
+#### Native clients and older gateways
+
+The following examples assume existing native service environments with
+matching credentials. OMO's two-step setup manages the services itself.
+Avoid starting a second gateway or Agent on an installer-managed board.
+
 The resident board agent connects to a device gateway on the same board over
 loopback `ws://`. The user's computer reaches that gateway through SSH local
 port forwarding; only SSH needs to be reachable across machines. For a local
-trial, the gateway, agent and browser all run on the same computer. The gateway
+trial, the gateway, agent and native coordinator all run on the same computer. The gateway
 relays opaque HIL v1 frames, and the inference path carries no receipts or
 retry semantics.
 
 ```bash
-# On the board, foreground trial: bind the gateway to the board loopback.
-botlab-hil-gateway --host 127.0.0.1 --port 50060 --print-token
-# Token via BOTLAB_HIL_GATEWAY_TOKEN; there is no tokenless mode.
+# Native service environments supply BOTLAB_HIL_GATEWAY_TOKEN for the
+# gateway and BOTLAB_HIL_TOKEN for the Agent and native coordinator.
+botlab-hil-gateway --host 127.0.0.1 --port 50060
 
 # On the board, foreground trial: the resident agent registers and redials
 # after link loss:
-BOTLAB_HIL_TOKEN=<token> botlab-agent connect \
+botlab-agent connect \
   --gateway ws://127.0.0.1:50060 --device rdk-x5-desk \
   --backend onnxruntime --root ~/botlab
 
@@ -440,7 +480,7 @@ ssh -N -o ExitOnForwardFailure=yes -o ServerAliveInterval=15 \
 
 # In another local terminal, connect through the forwarded loopback endpoint:
 botlab target add desk-x5 --gateway ws://127.0.0.1:50060 --device rdk-x5-desk
-BOTLAB_HIL_TOKEN=<token> botlab run --hil desk-x5
+botlab run --hil desk-x5
 ```
 
 #### Boot autostart (systemd user service)
@@ -450,16 +490,11 @@ user lingering enabled, they start after a reboot without an open board
 terminal. The user's computer still needs the SSH tunnel above:
 
 ```bash
-# On the board: pins the token (from BOTLAB_HIL_GATEWAY_TOKEN or a
-# prompt) into ~/.config/botlab/gateway-token.env (0600) — a service must not
-# mint a fresh random token per restart, that would invalidate every agent.
-BOTLAB_HIL_GATEWAY_TOKEN=<token> botlab-hil-gateway install \
+# Existing native service environments provide credentials for both units.
+botlab-hil-gateway install \
   --host 127.0.0.1 --port 50060
 
-# On the board: same token via BOTLAB_HIL_TOKEN or a prompt; it lands in
-# <root>/agent/gateway-token.env (0600) and the unit dials out under the
-# installing interpreter.
-BOTLAB_HIL_TOKEN=<token> botlab-agent install \
+botlab-agent install \
   --gateway ws://127.0.0.1:50060 --device rdk-x5-desk --root ~/botlab \
   --enable-linger
 
@@ -488,10 +523,10 @@ reading them. Name the service where the agent is configured; its address
 must be on the board's loopback, like the gateway's:
 
 ```bash
-BOTLAB_HIL_TOKEN=<token> botlab-agent connect \
+botlab-agent connect \
   --gateway ws://127.0.0.1:50060 --device rdk-x5-desk \
   --backend onnxruntime --root ~/botlab \
-  --pipe omo=127.0.0.1:7401
+  --pipe omo=127.0.0.1:8766
 ```
 
 `install` takes the same `--pipe` and writes it into the unit. The device
@@ -506,29 +541,25 @@ coordinator's channel is closed with it (`device agent disconnected`) and the
 agent dials the gateway again at once, as after a coordinator's normal
 goodbye. A service that stops reading for five seconds ends its pipe.
 
-Rules: gateway listeners and endpoints use loopback `ws://` only. Cross-machine
-traffic passes through SSH local port forwarding. The token is never stored in
-host target settings and never passed as a CLI argument; a
-service install pins it on the machine that runs that service, in a 0600
-EnvironmentFile. Native
-clients send it in the `Authorization` header; browsers, which cannot set
-handshake headers, send the same credential as one leading text control frame
-`{"type": "gateway-auth", "token": ...}` before the binary relay begins (any
-text frame after that is still a protocol error). One
-agent per device (re-registration takes over, closing the displaced pairing —
-device restart discards stale sessions), one coordinator per device (a second
-gets `device busy`), and either side dropping releases the HIL lease exactly
-like a TCP disconnect: a coordinator that disconnects normally closes the agent
-channel with a release signal, so the resident agent redials at once and the
-next coordinator pairs immediately — only abnormal drops keep the agent's
-`--retry-interval` backoff (default 5 s).
+Gateway listeners and endpoints use loopback `ws://` only. Cross-machine
+traffic passes through SSH local port forwarding. Native clients retain
+bearer authentication through the `Authorization` header. Service credentials
+stay in owner-only files outside projects and target settings. The current
+BotLab page uses the SSH authorization above and sends a binary first frame.
+The gateway still accepts a legacy `gateway-auth` text frame for older clients.
+
+Each device can have one agent and one coordinator. A new agent registration
+closes the old pairing. A second coordinator receives `device busy`. If either
+side disconnects, the HIL lease ends. A clean coordinator disconnect signals
+the agent to redial immediately. After an abnormal drop, the agent waits for
+its `--retry-interval` (default 5 s).
 
 Latency acceptance has two tiers: functional (the model executes correctly
 through the gateway — `tests/test_hil_gateway.py`) and real-time (wall-clock
 loop rate at the project's `control_hz`). Measure the latter with:
 
 ```bash
-BOTLAB_HIL_TOKEN=<token> botlab target bench desk-x5 \
+botlab target bench desk-x5 \
   --model policy.onnx --iterations 200 --budget-ms 20
 ```
 

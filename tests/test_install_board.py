@@ -41,7 +41,8 @@ def test_probe_uses_target_tags():
             board.wheel_tags(LINUX | wrong)
 
 
-def test_download_and_stage_from_main(monkeypatch, tmp_path):
+@pytest.mark.parametrize("device", [None, "lab-3"])
+def test_download_and_stage_from_main(monkeypatch, tmp_path, device):
     source = tmp_path / "source.zip"
     with zipfile.ZipFile(source, "w") as archive:
         for name in ("install_release.py", "board_services.py"):
@@ -73,13 +74,17 @@ def test_download_and_stage_from_main(monkeypatch, tmp_path):
         else:
             assert args[:3] == ["ssh", "-T", "run@board.local"]
             command = args[-1]
+            if device:
+                assert command.count(f"--device {device}") == 2
+            else:
+                assert "--device" not in command
             assert "https:" not in command and "pip install" not in command and " info" not in command
             assert command.index("preflight") < command.index("install_release.py") < command.index("board_services.py install")
 
     monkeypatch.setattr(board, "urlopen", main_snapshot)
     monkeypatch.setattr(subprocess, "check_output", lambda *a, **k: json.dumps(LINUX))
     monkeypatch.setattr(subprocess, "run", run)
-    board.install("run@board.local")
+    board.install("run@board.local", device)
     assert [c[0] for c in calls] == [sys.executable, sys.executable, "scp", "ssh"]
 
 
@@ -110,3 +115,10 @@ def test_refuse_invalid_probe_before_download(monkeypatch):
     monkeypatch.setattr(board, "prepare", lambda *a: pytest.fail("unexpected download"))
     with pytest.raises(ValueError, match="Linux"):
         board.install("user@host")
+
+
+@pytest.mark.parametrize("device", ["", "-bad", "bad id", "A" * 65, "robot;id", "设备"])
+def test_invalid_device_before_network(monkeypatch, device):
+    monkeypatch.setattr(subprocess, "check_output", lambda *a, **k: pytest.fail("unexpected SSH"))
+    with pytest.raises(ValueError, match="1-64"):
+        board.install("user@host", device)

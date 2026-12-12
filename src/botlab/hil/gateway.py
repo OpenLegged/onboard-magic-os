@@ -3,12 +3,12 @@ local coordinator and resident board agents that dial out.
 
 The gateway never parses HIL frames — pairing and byte relay only — so the
 inference path inherits no Control-command semantics: no receipts, no retry,
-no task table. There is exactly one shared bearer token (operator channel,
-same restricted-credential stance as Control M1) and no tokenless mode; it
-arrives in the ``Authorization`` header or, for browsers that cannot set
-handshake headers, as one leading ``{"type": "gateway-auth", "token": ...}``
-text control frame. The gateway binds only to loopback; cross-machine clients
-connect through an SSH tunnel to its ``ws://`` endpoint.
+no task table. The shared bearer token arrives in the ``Authorization`` header
+or as a leading ``{"type": "gateway-auth", "token": ...}`` text frame. An SSH
+helper can use the bearer header on ``/session/<device>`` to authorize a single
+browser origin for that device while the helper stays connected. Origin limits
+which web pages can use the tunnel. Local native clients can set arbitrary
+headers, so both ends of the loopback-only SSH forward must be trusted.
 
 Pairing rules:
 - one agent per device ID: a re-registration takes over and closes the old
@@ -22,8 +22,10 @@ Pairing rules:
 from __future__ import annotations
 
 import argparse
+import ipaddress
 import json
 import os
+import re
 import secrets
 import sys
 import threading
@@ -35,11 +37,34 @@ RECV_TIMEOUT = 600
 AUTH_TIMEOUT = 5
 
 
+def valid_browser_origin(origin: str) -> bool:
+    """Accept one serialized HTTPS origin or a loopback HTTP origin."""
+    if not isinstance(origin, str):
+        return False
+    match = re.fullmatch(
+        r"(https?)://([a-z0-9.-]{1,253}|\[[a-f0-9:]{2,39}\])(?::([1-9][0-9]{0,4}))?", origin)
+    if not match or (match[3] and int(match[3]) > 65535):
+        return False
+    scheme, host, _ = match.groups()
+    if host.startswith("[") or re.fullmatch("[0-9.]+", host):
+        try:
+            address = ipaddress.ip_address(host.strip("[]"))
+        except ValueError:
+            return False
+        if str(address) != host.strip("[]"):
+            return False
+        return scheme == "https" or address.is_loopback
+    if not all(re.fullmatch("[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?", label)
+               for label in host.split(".")):
+        return False
+    return scheme == "https" or host == "localhost"
+
+
 def _parse_path(path: str) -> tuple[str, str] | None:
     if not path.startswith("/"):
         return None
     parts = path.split("/")
-    if len(parts) != 3 or parts[1] not in ("agent", "device") or not parts[2]:
+    if len(parts) != 3 or parts[1] not in ("agent", "device", "session") or not parts[2]:
         return None
     return parts[1], parts[2]
 
@@ -51,11 +76,29 @@ class _Agent:
         self.closed = threading.Event()
 
 
+class _Grant:
+    """One device and origin, shared only by identical authorizations."""
+
+    def __init__(self):
+        self.owners = 0
+        self.hosts = set()
+
+
+def _auth_message(websocket):
+    try:
+        return websocket.recv(timeout=AUTH_TIMEOUT)
+    except TimeoutError:
+        websocket.close(1008, "gateway authentication timeout")
+    except Exception:
+        return None
+
+
 class Gateway:
     def __init__(self, token: str):
         self.token = token
         self.lock = threading.Lock()
         self.agents: dict[str, _Agent] = {}
+        self.grants: dict[tuple[str, str], _Grant] = {}
 
     # -- websockets.sync.server plumbing -----------------------------------
 
@@ -65,46 +108,74 @@ class Gateway:
             websocket.close(1008, "unknown gateway path")
             return
         channel, device = route
-        header = websocket.request.headers.get("Authorization", "")
-        if not secrets.compare_digest(header, f"Bearer {self.token}"):
-            # Browsers cannot set Authorization headers on a WebSocket
-            # handshake; the same credential may arrive as one leading text
-            # control frame instead.
-            if not self._frame_auth(websocket):
+        headers = websocket.request.headers.get_all("Authorization")
+        origins = websocket.request.headers.get_all("Origin")
+        if len(origins) > 1 or (origins and not valid_browser_origin(origins[0])):
+            websocket.close(1008, "invalid browser origin")
+            return
+        master = len(headers) == 1 and secrets.compare_digest(
+            headers[0].encode("utf-8", "surrogatepass"), f"Bearer {self.token}".encode())
+        if channel == "session":
+            if master:
+                self._session(websocket, device)
+            else:
+                websocket.close(1008, "invalid gateway token")
+            return
+        if not master:
+            first = _auth_message(websocket)
+            if first is None:
                 return
+            if channel == "device" and origins and not headers and isinstance(first, bytes):
+                # Browsers using a live SSH grant start with the normal HIL
+                # hello. Keep the original bytes intact for the agent.
+                self._device(websocket, device, origin=origins[0], first=first)
+                return
+            if not self._frame_auth(first):
+                websocket.close(1008, "invalid gateway token")
+                return
+            del first
         if channel == "agent":
             self._agent(websocket, device)
         else:
             self._device(websocket, device)
 
-    def _frame_auth(self, websocket) -> bool:
-        """Authenticate a header-less client (the browser) with one text frame.
-
-        The frame is gateway control traffic, not an HIL frame — the relay
-        itself still never parses HIL traffic, and any text frame after
-        authentication remains a protocol error exactly as before.
-        """
-        try:
-            message = websocket.recv(timeout=AUTH_TIMEOUT)
-        except TimeoutError:
-            websocket.close(1008, "gateway authentication timeout")
-            return False
-        except Exception:
-            return False
-        token = None
+    def _frame_auth(self, message) -> bool:
         if isinstance(message, str):
             try:
                 frame = json.loads(message)
-            except ValueError:
+            except (ValueError, RecursionError):
                 frame = None
             if isinstance(frame, dict) and frame.get("type") == "gateway-auth" \
                     and isinstance(frame.get("token"), str):
-                token = frame["token"]
-        if token is None or not secrets.compare_digest(
-                token.encode("utf-8"), self.token.encode("utf-8")):
-            websocket.close(1008, "invalid gateway token")
-            return False
-        return True
+                return secrets.compare_digest(
+                    frame["token"].encode("utf-8", "surrogatepass"), self.token.encode())
+        return False
+
+    def _session(self, websocket, device: str) -> None:
+        origin = _auth_message(websocket)
+        if origin is None:
+            return
+        if not valid_browser_origin(origin):
+            websocket.close(1008, "invalid browser origin")
+            return
+        key = device, origin
+        with self.lock:
+            grant = self.grants.setdefault(key, _Grant())
+            grant.owners += 1
+        try:
+            websocket.send("ready")
+            websocket.recv()  # only ping/pong and close are allowed after registration
+        except Exception:
+            return
+        finally:
+            with self.lock:
+                grant.owners -= 1
+                if not grant.owners:
+                    del self.grants[key]
+                hosts = tuple(grant.hosts) if not grant.owners else ()
+            for host in hosts:
+                host.close(1008, "gateway session ended")
+        websocket.close(1008, "unexpected session data")
 
     # -- registration -------------------------------------------------------
 
@@ -149,25 +220,38 @@ class Gateway:
             if host is not None:
                 host.close(1011, "device agent disconnected")
 
-    def _device(self, websocket, device):
+    def _device(self, websocket, device, *, origin: str | None = None, first: bytes | None = None):
         # Imported as late as `serve` in main(): the module stays importable
         # without the websockets extra.
         from websockets.exceptions import ConnectionClosedOK
 
+        # Resolve an origin grant and claim the device atomically with
+        # respect to revocation. Never close a client while holding this lock.
+        error = None
         with self.lock:
+            grant = self.grants.get((device, origin)) if origin is not None else None
             agent = self.agents.get(device)
-            if agent is None or agent.closed.is_set():
-                websocket.close(1008, "unknown device")
-                return
-            if agent.host is not None:
-                websocket.close(1008, "device busy")
-                return
-            agent.host = websocket
+            if origin is not None and grant is None:
+                error = "browser session unavailable"
+            elif agent is None or agent.closed.is_set():
+                error = "unknown device"
+            elif agent.host is not None:
+                error = "device busy"
+            else:
+                agent.host = websocket
+                if grant is not None:
+                    grant.hosts.add(websocket)
+        if error:
+            websocket.close(1008, error)
+            return
         released = False
         try:
             while not agent.closed.is_set():
                 try:
-                    message = websocket.recv(timeout=RECV_TIMEOUT)
+                    if first is None:
+                        message = websocket.recv(timeout=RECV_TIMEOUT)
+                    else:
+                        message, first = first, None
                 except TimeoutError:
                     continue
                 except ConnectionClosedOK:
@@ -177,6 +261,8 @@ class Gateway:
                     break
                 except Exception:
                     break
+                if grant is not None and not grant.owners:
+                    break  # discard a queued frame after revocation
                 if isinstance(message, str):
                     websocket.close(1008, "binary frames required")
                     break
@@ -190,6 +276,8 @@ class Gateway:
             # goodbye asks the agent to redial at once; anything abnormal
             # leaves the agent its retry-interval backoff.
             with self.lock:
+                if grant is not None:
+                    grant.hosts.discard(websocket)
                 agent.host = None
                 agent.closed.set()
             websocket.close()

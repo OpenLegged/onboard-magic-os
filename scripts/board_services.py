@@ -5,7 +5,8 @@ Run preflight before install_release.py and install afterwards, using the same
 Python. To upgrade a running installation, finish the session first, then run
 systemctl --user stop omo-hil.target and repeat the installation. For startup
 without login an administrator can enable lingering with loginctl enable-linger.
-Only run info in a private terminal, for example via ssh -t.
+Use connect in the SSH terminal to grant temporary browser access. Only run
+the legacy info command in a private terminal.
 """
 from __future__ import annotations
 
@@ -28,7 +29,7 @@ CONTROLLER = "omo-hil-controller.service"
 GATEWAY = "omo-hil-gateway.service"
 AGENT = "omo-hil-agent.service"
 ENDPOINT = "ws://127.0.0.1:50060"
-DEVICE = r"[A-Za-z0-9_-]{1,64}"
+DEVICE = r"[A-Za-z0-9_][A-Za-z0-9_-]{0,63}"
 HEADER = "# OMO HIL board service manager\n"
 PROC = Path("/proc")
 
@@ -128,7 +129,7 @@ def check_free(port: int) -> None:
             raise ValueError(f"Loopback port {port} unavailable, refusing to take over") from exc
 
 
-def check_existing(storage: Path, device: str) -> None:
+def check_existing(storage: Path, device: str | None) -> None:
     for name in ("botlab-hil-gateway.service", f"botlab-agent-{digest(str(storage))[:12]}.service"):
         existing = status(name)
         if (existing["ActiveState"] not in ("inactive", "failed")
@@ -217,15 +218,20 @@ def manage(root: Path, args: argparse.Namespace) -> dict:
     entry = root / "board_services.py"
     storage = Path.home() / "botlab"
     folder = Path.home() / ".config/systemd/user"
-    if not re.fullmatch(DEVICE, args.device) or args.device.startswith("-"):
+    device = args.device
+    if device is not None and not re.fullmatch(DEVICE, device):
         raise ValueError("Use 1-64 letters, digits, underscores or hyphens, with no leading hyphen")
     if not str(root).isprintable() or storage.is_symlink() or (root / "releases").is_symlink():
         raise ValueError("Invalid OMO runtime or BotLab storage path")
     if entry.is_symlink() or (entry.exists() and not entry.read_text().startswith(HEADER)):
         raise ValueError(f"Refusing to overwrite {entry}")
     if env.is_symlink() or env.exists():
-        if credentials(env)[0] != args.device:
+        stored_device, _ = credentials(env)
+        if device is not None and stored_device != device:
             raise ValueError("This board already has a different device ID")
+        device = stored_device
+    elif device is None and args.op == "install":
+        device = "omo-" + secrets.token_hex(8)
     if args.op == "preflight":
         if not all(re.fullmatch("[0-9a-f]{64}", h) for h in (args.sha256, args.wheelhouse_sha256)):
             raise ValueError("Expected lower-case SHA-256 digests")
@@ -238,16 +244,18 @@ def manage(root: Path, args: argparse.Namespace) -> dict:
                 or not all(os.access(release / "bin" / cmd, os.X_OK)
                            for cmd in ("omo", "botlab-hil-gateway", "botlab-agent"))):
             raise ValueError("Install a verified OMO release first")
-    check_existing(storage, args.device)
-    files = unit_files(root, release, args.device)
+    check_existing(storage, device)
+    # On a new board only install assigns an automatic ID. Preflight checks
+    # for conflicts without publishing a temporary ID or writing any units.
+    files = unit_files(root, release, device or "")
     changed, running = check_units(folder, files, env)
-    report = {"device": args.device, "gateway": ENDPOINT, "target": TARGET,
+    report = {"device": device, "gateway": ENDPOINT, "target": TARGET,
               "release": release.name, "changed": changed}
     if args.op == "preflight":
         return report
     if not env.exists():
         token = secrets.token_urlsafe(32)
-        atomic_write(env, f"# device={args.device}\nBOTLAB_HIL_GATEWAY_TOKEN={token}\n"
+        atomic_write(env, f"# device={device}\nBOTLAB_HIL_GATEWAY_TOKEN={token}\n"
                      f"BOTLAB_HIL_TOKEN={token}\n")
     if changed:
         folder.mkdir(parents=True, exist_ok=True)
@@ -272,6 +280,35 @@ def manage(root: Path, args: argparse.Namespace) -> dict:
                      "note": "Boot without login requires loginctl enable-linger for this user."}
 
 
+def connect_browser(root: Path, origin: str) -> None:
+    """Keep this SSH terminal and one device-specific browser grant alive together."""
+    from botlab.hil.gateway import valid_browser_origin
+    from botlab.hil.wsstream import connect_gateway
+
+    if not valid_browser_origin(origin):
+        raise ValueError("Expected an exact HTTPS origin or loopback HTTP origin without a path")
+    device, token = credentials(root / "board.env")
+    # The SSH command runs in OMO's installed venv. No secret crosses the
+    # tunnel, and the browser cannot enroll an agent or grant another origin.
+    try:
+        stream = connect_gateway(ENDPOINT, "session", device, token)
+        try:
+            stream.websocket.send(origin)
+            if stream.websocket.recv(timeout=5) != "ready":
+                raise ValueError("Unexpected gateway reply")
+            print(f"Device ID: {device}\nGateway: {ENDPOINT}\nBotLab: {origin}\n"
+                  "Keep this SSH terminal open. Press Ctrl+C to disconnect.", flush=True)
+            stream.websocket.recv()
+        finally:
+            stream.close()
+    except KeyboardInterrupt:
+        return
+    except Exception:
+        # Do not echo server-supplied messages or authentication details.
+        raise ValueError("BotLab session ended. Check OMO and run step 2 again.") from None
+    raise ValueError("Unexpected gateway message. Run step 2 again.")
+
+
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="op", required=True)
@@ -279,14 +316,19 @@ def main(argv=None) -> int:
         cmd = commands.add_parser(name)
         cmd.add_argument("--root", type=Path, default=Path("~/.omo/runtime"))
         if name != "info":
-            cmd.add_argument("--device", required=True)
+            cmd.add_argument("--device", help="Use this ID or keep the stored ID (random on first install)")
         if name == "preflight":
             cmd.add_argument("--sha256", required=True)
             cmd.add_argument("--wheelhouse-sha256", required=True)
+    connect = commands.add_parser("connect", help="Authorize this BotLab origin for the SSH session")
+    connect.add_argument("--root", type=Path, default=Path("~/.omo/runtime"))
+    connect.add_argument("--origin", required=True)
     args = parser.parse_args(argv)
     try:
         root = args.root.expanduser().resolve()
-        if args.op == "info":
+        if args.op == "connect":
+            connect_browser(root, args.origin)
+        elif args.op == "info":
             if not sys.stdout.isatty():
                 raise ValueError("Use info only in a private terminal (ssh -t)")
             device, token = credentials(root / "board.env")

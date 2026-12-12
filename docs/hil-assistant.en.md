@@ -9,7 +9,7 @@ Run both steps on **the computer running the BotLab web page**. The computer dow
 
 ## 1. Install OMO on the board
 
-Open a terminal in an **empty directory on your computer**. Choose the commands for your operating system. An AI assistant can perform this step using **only the SSH target supplied by the user**. If it is missing, ask for the username and address. Never guess or use the example address.
+Open a terminal in an **empty directory on your computer** and use the commands for your operating system. The first install generates a device ID starting with `omo-` followed by 16 random hexadecimal characters. For a custom ID, append `--device ID` to the install command. Use 1–64 ASCII letters, digits, underscores or hyphens. The ID cannot start with `-`. Upgrades keep the original ID and reject a conflicting ID.
 
 **macOS or Linux**
 
@@ -26,31 +26,35 @@ Invoke-WebRequest -UseBasicParsing -Uri 'https://raw.githubusercontent.com/OpenL
 py -3 install_board.py user@board.local
 ```
 
-The installer checks the board over SSH. It downloads the `main` branch ZIP from the [official OMO repository](https://github.com/OpenLegged/onboard-magic-os) and matching dependencies on the computer, then transfers them to the board for offline installation. It starts three systemd user services for the OMO simulation, gateway and Agent. Wait for `OMO installed` before proceeding to step 2. Installation runs no project and keeps the pairing token private.
+The installer checks the board over SSH, downloads the `main` ZIP from the [official OMO repository](https://github.com/OpenLegged/onboard-magic-os) and the dependencies on your computer, then transfers them to the board for offline installation. It starts the OMO simulation service, gateway and Agent. Continue when you see `OMO installed`.
 
-## 2. Open the tunnel and pair in your own terminal
+## 2. Authorize the BotLab website and connect
 
-**Run this command yourself in a private terminal on your computer.** It opens the SSH tunnel and displays the connection token. Keep the terminal open while using BotLab. On Windows, leave the quoted command unchanged because it runs on the board.
+Open **Hardware → Add device → Setup guide** and enter the board's SSH address under manual setup. **Copy the second command**, run it in a terminal on your computer and keep it open. The guide automatically fills in `--origin` for the current website. This example uses `https://botlab.enkeebot.com`.
 
 ```bash
-ssh -t -o ExitOnForwardFailure=yes -o ServerAliveInterval=15 -L 127.0.0.1:50060:127.0.0.1:50060 user@board.local 'python3 ~/.omo/runtime/board_services.py info && exec sleep infinity'
+ssh -t -o ExitOnForwardFailure=yes -o ServerAliveInterval=15 -L 127.0.0.1:50060:127.0.0.1:50060 user@board.local '~/.omo/runtime/current/bin/python -I ~/.omo/runtime/board_services.py connect --origin https://botlab.enkeebot.com'
 ```
 
-In BotLab, open **Hardware → Add device**. Enter the gateway endpoint `ws://127.0.0.1:50060` and default device ID `omo-lab`. Paste the token directly from the terminal into the web page, save and confirm that the device connects.
+Return to **Add device** and enter the `Device ID` and `Gateway` shown in the terminal. The default gateway is `ws://127.0.0.1:50060`. Save and click **Connect**. While this SSH session stays open, you can reconnect after refreshing the same website. Closing the SSH session revokes access.
 
-The board runs the full controller and the browser simulates the physics. Apply a trusted project, then deploy it or select a version in **Deployed projects**. Once the simulation is ready, click **Run HIL** in the toolbar. Starting the project executes its Python code on the board. After **Stop** is confirmed, running again opens a new session. **Only HIL is currently available.** It works without a physical robot. The real robot option is disabled. Any configured device inspection records are read-only.
+The board runs the controller and the browser simulates the physics. Apply a trusted project, deploy or select a version under **Deployed projects**, then click **Run HIL** once the simulation is ready. The board will execute the project's Python code. After **Stop** is confirmed, running again starts a new session. The real robot option is disabled. Configured inspection records are read-only.
+
+**Trust boundary**
+
+Use only a trusted computer and board. The origin check blocks browser requests from other sites. Local processes can forge the `Origin` header. The board generates and retains its internal credentials. Hardware credentials never enter the BotLab project.
 
 **For AI assistants**
 
-Keep the token out of chat. Never run a command that displays it, read the token file or ask for the token. Report only verified status, the gateway endpoint and the device ID. Use `<token>` as a placeholder.
+Use only the SSH target supplied by the user. Ask for any missing username or address and whether the user wants a custom device ID in one message. Skip choices the user has already made. Return the complete second command using the actual web origin from the BotLab prompt. Accept only HTTPS or loopback HTTP origins, including just the scheme, host and nondefault port. If the origin is missing or invalid, direct the user to copy the second command from the web page. Never guess the origin or read credential files.
 
 ### Troubleshooting
 
 | Situation | What to do |
 | --- | --- |
 | Download or installation fails | Check that the computer can reach GitHub and the Python package index. For missing wheels, check the board's Python version, architecture and glibc. For SSH or SCP failures, check the target and login permissions. If venv or systemd user services are missing, restore them on the board before retrying. |
-| Port 50060 is busy on the computer | Check where the existing tunnel leads. If it already forwards to this board, the user can run `ssh -t user@board.local 'python3 ~/.omo/runtime/board_services.py info'` in a private terminal to view the token. Leave unfamiliar processes running. |
+| Port 50060 is busy on the computer | Check the existing tunnel. If the board and web origin match, click **Connect**. When switching boards or origins, close your old tunnel first and copy the second command from the new page. Leave unfamiliar processes running. |
 | Port or service conflict on the board | On the board, use `ss -ltnp` to check ports 50060 and 8766 and `systemctl --user list-units --all 'botlab-*' 'omo-hil*'` to identify existing gateway and Agent services. Confirm their purpose and migration plan before making changes. Preserve existing configuration and credentials. |
-| Upgrade or “OMO is active” | Stop the project in BotLab, wait for confirmation and disconnect. On the computer, run `ssh user@board.local 'systemctl --user stop omo-hil.target'`, then repeat both steps from an empty directory. |
+| Upgrade or “OMO is active” | Stop the project in BotLab, wait for confirmation, disconnect and press Ctrl+C in the tunnel terminal. On the computer, run `ssh user@board.local 'systemctl --user stop omo-hil.target'`, then repeat both steps from an empty directory. |
 | Disconnect or reconnect | To disconnect, stop the project, wait for confirmation and press Ctrl+C in the tunnel terminal. After an unexpected disconnect, repeat step 2 and check the last run's status before starting again. |
 | Linger is disabled | User services usually start at login and may stop after the last session ends. For startup at boot without login, ask the board administrator to enable lingering for this account with `loginctl enable-linger`. |

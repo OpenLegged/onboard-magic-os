@@ -17,7 +17,6 @@ from pathlib import Path
 from urllib.request import urlopen
 
 ARCHIVE = "https://github.com/OpenLegged/onboard-magic-os/archive/refs/heads/main.zip"
-DEVICE = "omo-lab"
 PROBE = """
 import json, os, platform, sys, sysconfig, venv
 print(json.dumps(dict(os=sys.platform, machine=platform.machine(),
@@ -86,7 +85,7 @@ def prepare(folder: Path, tags: list[str]) -> None:
     single(wheels, "pip-*.whl")
 
 
-def apply_command(folder: Path) -> str:
+def apply_command(folder: Path, device: str | None = None) -> str:
     """The target only sees local wheels. Supply digests independently over SSH."""
     wheel = single(folder, "onboard_magic_os-*.whl")
     wheels = folder / "wheels"
@@ -95,21 +94,24 @@ def apply_command(folder: Path) -> str:
     checks = ["--sha256", sha256(wheel), "--wheelhouse-sha256",
               hashlib.sha256(manifest.encode()).hexdigest()]
     services = ["python3", "-I", "board_services.py"]
+    options = ["--device", device] if device is not None else []
     # The upload directory is a random, one-use name under the SSH user's home.
     commands = [
         ["cd", folder.name],
-        [*services, "preflight", "--device", DEVICE, *checks],
+        [*services, "preflight", *options, *checks],
         ["python3", "-I", "install_release.py", "install", wheel.name, "--wheelhouse", "wheels",
          "--pip", f"wheels/{pip.name}", *checks],
-        [*services, "install", "--device", DEVICE],
+        [*services, "install", *options],
     ]
     cleanup = f"import shutil; shutil.rmtree({folder.name!r}, ignore_errors=True)"
     return ("( " + " && ".join(map(shlex.join, commands)) + " ); status=$?; "
             + shlex.join(["python3", "-I", "-c", cleanup]) + '; exit "$status"')
 
 
-def install(host: str) -> None:
+def install(host: str, device: str | None = None) -> None:
     host = destination(host)
+    if device is not None and not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_-]{0,63}", device):
+        raise ValueError("Use 1-64 ASCII letters, digits, underscores or hyphens, with no leading hyphen")
     ssh = ["ssh", "-T", host]
     print(f"Checking {host} over SSH…", flush=True)
     info = subprocess.check_output([*ssh, shlex.join(["python3", "-I", "-c", PROBE])], text=True)
@@ -120,16 +122,17 @@ def install(host: str) -> None:
         folder = Path(tmp) / (".omo-upload-" + secrets.token_hex(12))
         folder.mkdir(mode=0o700)
         prepare(folder, tags)
-        command = apply_command(folder)
+        command = apply_command(folder, device)
         print("Transferring the offline installation bundle…", flush=True)
         subprocess.run(["scp", "-r", folder.name, f"{host}:."], cwd=tmp, check=True)
         subprocess.run([*ssh, command], check=True)
-    print(f"OMO installed. Device ID: {DEVICE}. Run step 2 in your private terminal to pair.")
+    print("OMO installed. Run step 2 to connect BotLab over SSH.")
 
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("host", type=destination, help="SSH destination, e.g. user@board.local")
+    parser.add_argument("--device", help="Device ID. Keep the stored ID or generate one if omitted.")
     args = parser.parse_args()
     if sys.version_info < (3, 10):  # noqa: UP036 - bootstrap before the package is installed
         # macOS may resolve python3 to the system 3.9 even when Homebrew Python is available.
@@ -139,7 +142,7 @@ def main() -> int:
                 os.execv(executable, [executable, *sys.argv])
         parser.error("Install Python 3.10+ with pip on this computer.")
     try:
-        install(args.host)
+        install(args.host, args.device)
     except (ValueError, OSError, KeyError, zipfile.BadZipFile, subprocess.CalledProcessError) as exc:
         if isinstance(exc, subprocess.CalledProcessError):
             parser.exit(1, f"Installation stopped: {exc.cmd[0]} exited with code {exc.returncode}.\n")

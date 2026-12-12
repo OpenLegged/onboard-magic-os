@@ -15,6 +15,7 @@ from scripts import board_services as board
 INSTALL = ["install", "--device", "omo-lab"]
 PREFLIGHT = ["preflight", "--device", "omo-lab", "--sha256", "a" * 64,
              "--wheelhouse-sha256", "b" * 64]
+AUTO_PREFLIGHT = ["preflight", *PREFLIGHT[3:]]
 
 
 @pytest.fixture()
@@ -109,6 +110,42 @@ def test_preflight_then_repeat_install_does_not_restart_or_rotate(rig, capsys):
         assert not json.loads(capsys.readouterr().out)["changed"]
     assert token == board.credentials(rig.env)[1]
     assert not rig.commands and not rig.ports
+
+
+def test_automatic_device_allocated_only_on_install_and_reused(rig, monkeypatch, capsys):
+    calls = []
+
+    def token_hex(size):
+        calls.append(size)
+        return "0123456789abcdef"
+
+    monkeypatch.setattr(board.secrets, "token_hex", token_hex)
+    assert board.main(AUTO_PREFLIGHT) == 0
+    assert json.loads(capsys.readouterr().out)["device"] is None
+    assert not calls and not rig.env.exists()
+    assert board.main(["install"]) == 0
+    device, token = board.credentials(rig.env)
+    assert json.loads(capsys.readouterr().out)["device"] == device == "omo-0123456789abcdef"
+    assert f'"--device" "{device}"' in (rig.folder / board.AGENT).read_text()
+    assert len(token) == 43
+    rig.commands.clear()
+    for argv in (AUTO_PREFLIGHT, ["install"], ["install", "--device", device]):
+        assert board.main(argv) == 0
+        assert json.loads(capsys.readouterr().out)["device"] == device
+    assert calls == [8] and not rig.commands
+    assert board.credentials(rig.env) == (device, token)
+
+
+def test_previous_omo_lab_credentials_survive_implicit_upgrade(rig, capsys):
+    token = "old_credential-" + "A" * 28
+    assert len(token) == 43
+    env = f"# device=omo-lab\nBOTLAB_HIL_GATEWAY_TOKEN={token}\nBOTLAB_HIL_TOKEN={token}\n"
+    rig.env.write_text(env)
+    rig.env.chmod(0o600)
+    for argv in (AUTO_PREFLIGHT, ["install"]):
+        assert board.main(argv) == 0
+        assert json.loads(capsys.readouterr().out)["device"] == "omo-lab"
+    assert rig.env.read_text() == env
 
 
 def test_info_only_in_private_tty(rig, monkeypatch, capsys):
@@ -253,3 +290,47 @@ def test_no_info_entry_on_startup_failure(rig, monkeypatch, capsys):
     output = capsys.readouterr()
     assert "not ready" in output.err
     assert board.credentials(rig.env)[1] not in output.out + output.err
+
+
+@pytest.mark.parametrize("reply", ["ready", "unexpected"])
+def test_ssh_connect_keeps_access_in_the_terminal_without_printing_token(rig, capsys, monkeypatch, reply):
+    from botlab.hil import wsstream
+
+    board.main(INSTALL)
+    capsys.readouterr()
+    device, token = board.credentials(rig.env)
+    origin = "http://127.0.0.1:5177"
+    sent = []
+    closed = []
+
+    def recv(timeout=None):
+        if timeout is not None:
+            assert timeout == 5
+            return reply
+        raise KeyboardInterrupt
+
+    def connect(endpoint, channel, identifier, secret):
+        assert (endpoint, channel, identifier, secret) == (board.ENDPOINT, "session", device, token)
+        return SimpleNamespace(websocket=SimpleNamespace(send=sent.append, recv=recv),
+                               close=lambda: closed.append(True))
+
+    monkeypatch.setattr(wsstream, "connect_gateway", connect)
+    args = ["connect", "--origin", origin]
+    if reply == "ready":
+        assert board.main(args) == 0
+    else:
+        with pytest.raises(SystemExit):
+            board.main(args)
+    output = capsys.readouterr()
+    assert sent == [origin] and closed == [True]
+    assert token not in output.out + output.err
+    if reply == "ready":
+        assert f"Device ID: {device}\nGateway: {board.ENDPOINT}\nBotLab: {origin}" in output.out
+    else:
+        assert not output.out
+
+
+def test_ssh_connect_rejects_untrusted_origin_before_dialing(rig, capsys):
+    with pytest.raises(SystemExit):
+        board.main(["connect", "--origin", "http://example.com"])
+    assert "exact HTTPS origin" in capsys.readouterr().err
