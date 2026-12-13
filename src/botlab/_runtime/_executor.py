@@ -15,6 +15,8 @@ the explicit error shapes. Differences are deliberate and documented:
 
 import re
 
+from omo._kernel import native
+
 SIGNAL_SEND_NODE_TYPE = "proc-signal-send"
 SIGNAL_RECEIVE_NODE_TYPE = "proc-signal-receive"
 
@@ -170,7 +172,8 @@ class PlanExecutor:
     def __init__(self, registry):
         self._registry = registry
         self._compiled_nodes = []
-        self._steps = []
+        self._steps = ()
+        self._ops = self._plan = None
         self._id_to_index = {}
         self._observation_bindings = []
 
@@ -200,6 +203,7 @@ class PlanExecutor:
         for index, node_id in enumerate(execution_order_ids):
             self._id_to_index[node_id] = index
 
+        steps = []
         try:
             for index, node_id in enumerate(execution_order_ids):
                 node = node_by_id[node_id]
@@ -285,8 +289,16 @@ class PlanExecutor:
 
                 # Bind the graph once. A processor may replace its output
                 # buffers, so each step still reads the current source slot.
-                self._steps.append((node_id, node["type"], processor, node_links,
-                                    [None] * (max_target_slot + 1)))
+                steps.append((node_id, node["type"], processor, tuple(node_links),
+                              [None] * (max_target_slot + 1)))
+            # An in-flight call owns this schedule even if a callback disposes
+            # the executor. Only the input lists and processor state can change.
+            self._steps = tuple(steps)
+            if native is not None:
+                from ._static_plan import describe
+
+                self._ops = tuple(describe(kind, proc) for _, kind, proc, _, _ in steps)
+                self._plan = native.Plan(self._steps, self._ops)
         except Exception:
             try:
                 self.dispose()
@@ -310,6 +322,8 @@ class PlanExecutor:
         the TS engine only exposes it through computeAsync; here it is an
         explicit channel for the same processors (e.g. proc-clock).
         """
+        if self._plan is not None and native is not None:
+            return self._plan.run(frame, execution_data)
         for node_id, kind, processor, links, inputs in self._steps:
             if not links:
                 inputs = []
@@ -348,7 +362,8 @@ class PlanExecutor:
                     errors.append(error)
 
         self._compiled_nodes = []
-        self._steps = []
+        self._steps = ()
+        self._ops = self._plan = None
         self._id_to_index = {}
         self._observation_bindings = []
 

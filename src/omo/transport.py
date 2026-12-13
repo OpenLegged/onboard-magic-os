@@ -24,7 +24,9 @@ from dataclasses import asdict
 from functools import cache
 
 from ._errors import AdapterError
+from ._kernel import native
 from .contract import (
+    _OUTPUT_KEYS,
     ACTIVE,
     BOTLAB,
     CONTROL,
@@ -33,6 +35,7 @@ from .contract import (
     MUJOCO_CTRL,
     PROTOCOL,
     SIM_DATA_SHAPES,
+    SIMULATION_INPUTS,
     STOP,
     STOPPED,
     TARGET_TYPES,
@@ -47,7 +50,7 @@ from .contract import (
     Range,
     Receipt,
     RobotState,
-    _finite_column,
+    _float_column,
 )
 from .hil_subscription import SCENE_NODES
 
@@ -304,12 +307,17 @@ def decode_state(text: str, *, previous: RobotState | None = None) -> RobotState
     items = document.get("inputs")
     if not isinstance(items, list):
         items, bad = [], True
-    inputs = []
-    for item in items:
-        if isinstance(item, dict) and _text(item.get("name")) and isinstance(item.get("valid"), bool):
-            inputs.append(InputStatus(item["name"], item["valid"]))
-        else:
-            bad = True
+    if (len(items) == 1 and isinstance(items[0], dict)
+            and items[0].get("name") == "simulation" and items[0].get("valid") is True):
+        inputs = SIMULATION_INPUTS
+    else:
+        parsed = []
+        for item in items:
+            if isinstance(item, dict) and _text(item.get("name")) and isinstance(item.get("valid"), bool):
+                parsed.append(InputStatus(item["name"], item["valid"]))
+            else:
+                bad = True
+        inputs = tuple(parsed)
     imu = _imu_sample(document.get("imu"))
     if document.get("imu") is not None and imu is None:
         bad = True
@@ -318,20 +326,25 @@ def decode_state(text: str, *, previous: RobotState | None = None) -> RobotState
         session, bad = None, True
     qpos = qvel = None
     if "qpos" in document or "qvel" in document:
-        coords = (document.get("qpos"), document.get("qvel"))
-        if all(isinstance(row, list) and _finite_column(row) for row in coords):
-            qpos, qvel = (tuple(map(float, row)) for row in coords)
-        else:
+        qpos = _float_column(document.get("qpos"))
+        qvel = _float_column(document.get("qvel")) if qpos is not None else None
+        if qvel is None:
+            qpos = None
             bad = True
     sim_data = None
     if "sim_data" in document:
         fields = document["sim_data"]
-        if (qpos is None or not isinstance(fields, dict)
-                or any(name not in SIM_DATA_SHAPES or not isinstance(values, list)
-                       or not _finite_column(values) for name, values in fields.items())):
+        if qpos is None or not isinstance(fields, dict):
             bad = True
         else:
-            sim_data = {name: tuple(map(float, values)) for name, values in fields.items()}
+            sim_data = {}
+            for name, values in fields.items():
+                column = _float_column(values) if name in SIM_DATA_SHAPES else None
+                if column is None:
+                    sim_data = None
+                    bad = True
+                    break
+                sim_data[name] = column
     controls = None
     if "controls" in document:
         if qpos is None:
@@ -343,8 +356,10 @@ def decode_state(text: str, *, previous: RobotState | None = None) -> RobotState
                 bad = True
     # Only the ordered page connection may reuse a slot. Internal subscribers
     # can skip states, so the bridge always forwards self-contained samples.
-    if previous and (previous.target_id != target_id or previous.generation != counts[0]
-                     or counts[1] < previous.sequence or not all(i.valid for i in previous.inputs)):
+    if previous and ("sensors" in document or "parameters" in document) and (
+        previous.target_id != target_id or previous.generation != counts[0]
+        or counts[1] < previous.sequence or not all(i.valid for i in previous.inputs)
+    ):
         previous = None
     parameters = None
     if "parameters" in document:
@@ -365,11 +380,11 @@ def decode_state(text: str, *, previous: RobotState | None = None) -> RobotState
         if qpos is None:
             bad = True
     if bad:
-        inputs.append(InputStatus(UNREADABLE, False))
+        inputs += (InputStatus(UNREADABLE, False),)
     return RobotState(
         target_id, counts[0], counts[1], float(stamp), status,
-        tuple(joints), tuple(inputs), imu, reason, qpos, qvel, session, sim_data, controls,
-        parameters=parameters, sensors=sensors, paused=paused,
+        tuple(joints), inputs, imu, reason, qpos, qvel, session, sim_data, controls,
+        parameters, sensors, paused,
     )
 
 
@@ -441,6 +456,9 @@ def decode_web_command(text: str):
     return _web_command(_object(text), text)
 
 
+_FRAME_FIELDS = frozenset(CommandFrame.__dataclass_fields__)
+
+
 def decode_relay_command(text: str):
     """Decode once and identify unchanged BotLab controls for the web relay.
 
@@ -463,17 +481,21 @@ def decode_relay_command(text: str):
     if "telemetry" in document and (display is None or document.pop("telemetry") != display):
         return frame, display, False
     reusable = (
-        reusable and document.keys() == CommandFrame.__dataclass_fields__.keys()
+        reusable and document.keys() == _FRAME_FIELDS
         and frame.kind == CONTROL and frame.mode == BOTLAB and frame.targets == ()
         and frame.target_id == "sim" and _count(frame.generation) and _count(frame.sequence)
         and _text(frame.session) and _text(frame.controller) and _text(frame.task)
         and _number(frame.expires_at) is not None
         and isinstance(frame.output, dict) and bool(frame.output)
-        and frame.output.keys() <= {"ctrl", "substepPd"}
+        and frame.output.keys() <= _OUTPUT_KEYS
         and ("ctrl" not in frame.output or isinstance(frame.output["ctrl"], list))
         and ("substepPd" not in frame.output or isinstance(frame.output["substepPd"], dict))
     )
     return frame, display, reusable
+
+
+_DISPLAY_KEYS = ("calls", "inference_ms", "compute_ms", "receipt_ms", "metrics", "readback")
+_DISPLAY_FIELDS = frozenset(_DISPLAY_KEYS)
 
 
 def _web_command(document, text):
@@ -483,14 +505,20 @@ def _web_command(document, text):
         return frame, None
     # An invalid display sample must never prevent the next command or stop.
     if (not _count(telemetry.get("calls"))
-            or any(_number(telemetry.get(k)) is None for k in ("inference_ms", "compute_ms"))
-            or (telemetry.get("receipt_ms") is not None and _number(telemetry["receipt_ms"]) is None)
-            or any(not isinstance(telemetry.get(k), dict)
-                   or any(_number(v) is None for v in telemetry[k].values()) for k in ("metrics", "readback"))):
+            or _number(telemetry.get("inference_ms")) is None
+            or _number(telemetry.get("compute_ms")) is None
+            or (telemetry.get("receipt_ms") is not None and _number(telemetry["receipt_ms"]) is None)):
         return frame, None
-    display = {k: telemetry.get(k) for k in (
-        "calls", "inference_ms", "compute_ms", "receipt_ms", "metrics", "readback",
-    )}
+    for name in ("metrics", "readback"):
+        values = telemetry.get(name)
+        if not isinstance(values, dict):
+            return frame, None
+        for value in values.values():
+            if _number(value) is None:
+                return frame, None
+    if telemetry.keys() == _DISPLAY_FIELDS:
+        return frame, telemetry
+    display = {k: telemetry.get(k) for k in _DISPLAY_KEYS}
     decisions = telemetry.get("decisions")
     events = telemetry.get("sceneEvents")
     keys = telemetry.get("claimedKeys")
@@ -523,17 +551,9 @@ def _command(document, text):
         expires_at = math.inf
     mode = document.get("mode")
     return CommandFrame(
-        target_id=document.get("target_id"),
-        generation=document.get("generation"),
-        session=document.get("session"),
-        controller=document.get("controller"),
-        task=document.get("task"),
-        sequence=document.get("sequence"),
-        expires_at=expires_at,
-        kind=kind,
-        mode=mode,
-        targets=_targets(document.get("targets"), mode),
-        output=document.get("output"),
+        document.get("target_id"), document.get("generation"), document.get("session"),
+        document.get("controller"), document.get("task"), document.get("sequence"),
+        expires_at, kind, mode, _targets(document.get("targets"), mode), document.get("output"),
     )
 
 
@@ -627,6 +647,8 @@ def decode_web_reset(text: str) -> tuple[int, dict | None] | None:
 def _targets(value, mode):
     if not isinstance(value, list):
         return value
+    if not value:
+        return ()
     targets = []
     for item in value:
         target = _target(item, mode)
@@ -689,12 +711,26 @@ def _reject(token: str):
     raise ValueError(f"{token} is not JSON")
 
 
-_dump = json.JSONEncoder(allow_nan=False, separators=(",", ":")).encode
+_encode = json.JSONEncoder(allow_nan=False, separators=(",", ":")).encode
 _decode = json.JSONDecoder(parse_constant=_reject).decode
+
+
+def _dump(value):
+    if native is not None:
+        encoded = native.encode_json(value)
+        if encoded is not NotImplemented:
+            return encoded
+    return _encode(value)
 
 
 def _object(text, *, object_pairs_hook=None) -> dict:
     """The JSON object in ``text``; ``{}`` when the text is not one."""
+    if native is not None:
+        # Native decoding only succeeds for objects with unique keys at
+        # every level. A duplicate must visit the relay's pairs hook below.
+        value = native.decode_json(text)
+        if value is not NotImplemented:
+            return value if isinstance(value, dict) else {}
     try:
         if object_pairs_hook is None and isinstance(text, str):
             value = _decode(text)

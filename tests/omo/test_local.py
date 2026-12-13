@@ -156,13 +156,123 @@ def test_oversized_controller_prefix_never_reads_the_body():
         child.sendall(local._LENGTH.pack(local.MAX_FRAME_BYTES + 1))
         parent.settimeout(.5)
         with pytest.raises(ValueError, match="size"):
-            local._receive(parent)
+            local._Inbox(parent).receive()
 
 
 def test_host_only_accepts_contract_classes_from_its_private_channel():
     parent, child = socket.socketpair()
     with parent, closing(local.HostPort(child.detach(), 1)) as port:
-        assert local._receive(parent) == b"H"
+        assert local._Inbox(parent).receive() == b"H"
         local._send(parent, pickle.dumps(Browser()))
         with pytest.raises(AdapterError, match="invalid sample"):
             port.spin(1)
+
+
+@pytest.mark.parametrize("progress", [0, 1, 5])
+def test_busy_snapshot_link_completes_only_the_unwritten_tail(monkeypatch, progress):
+    parent, child = socket.socketpair()
+    with parent, child:
+        parent.settimeout(1)
+        child.settimeout(1)
+        send = os.write
+
+        def short_write(fd, packet):
+            assert fd == parent.fileno()
+            if not progress:
+                raise BlockingIOError
+            return send(fd, packet[:progress])
+
+        with monkeypatch.context() as patch:
+            patch.setattr(local.os, "write", short_write)
+            local._send(parent, b"the first packet", snapshot=True)
+        local._send(parent, b"next")
+        inbox = local._Inbox(child)
+        assert inbox.receive(1) == b"the first packet"
+        assert inbox.receive(1) == b"next"
+
+
+def test_commands_keep_the_socket_timeout_path(monkeypatch):
+    parent, child = socket.socketpair()
+    with parent, child:
+        parent.settimeout(1)
+        child.settimeout(1)
+        with monkeypatch.context() as patch:
+            patch.setattr(local.os, "write", lambda *_: pytest.fail("unexpected state write"))
+            local._send(parent, b"C{}")
+        assert local._Inbox(child).receive(1) == b"C{}"
+
+
+def test_local_snapshot_preserves_all_fields_and_never_reuses_measurements():
+    state = replace(INITIAL, sequence=13, stamp=.26, session="s", status=ACTIVE,
+                    sim_data={"ctrl": (3.0,)}, parameters={"speed": 4.0},
+                    sensors={"cam": (b"\x00" * 8,)}, controls=(), paused=True)
+    parsed = transport.decode_state(transport.encode_state(state))
+    packet = local._pack(parsed)
+    assert len(packet) < len(pickle.dumps(parsed, protocol=5))
+    parsed.parameters["speed"] = 7.0
+    assert local._unpack(packet) == state
+    assert local._unpack(local._pack(parsed)) == parsed
+    for inputs in ([], [{"name": "simulation", "valid": False}],
+                   [{"name": "simulation", "valid": 1}],
+                   [{"name": "simulation", "valid": True}] * 2):
+        other = transport.decode_state(json.dumps({**json.loads(transport.encode_state(state)), "inputs": inputs}))
+        assert other.inputs != state.inputs
+        assert local._unpack(local._pack(other)) == other
+
+
+def test_wrong_local_snapshot_width_disconnects_the_reader():
+    parent, child = socket.socketpair()
+    with parent, closing(local.HostPort(child.detach(), 1)) as port:
+        assert local._Inbox(parent).receive() == b"H"
+        local._send(parent, pickle.dumps((1, 2)))
+        with pytest.raises(AdapterError, match="invalid sample"):
+            port.spin(1)
+
+
+def test_coalesced_samples_are_delivered_one_per_spin_without_another_write():
+    parent, child = socket.socketpair()
+    with parent, child:
+        inbox = local._Inbox(parent)
+        assert inbox.receive(0) is None
+        parent.settimeout(.3)
+        child.sendall(b"".join(local._LENGTH.pack(len(item)) + item for item in (b"H", b"C{}", b"R{}")))
+        assert [inbox.receive(0) for _ in range(3)] == [b"H", b"C{}", b"R{}"]
+        assert inbox.receive(0) is None
+
+
+@pytest.mark.parametrize("partial", [b"\x00", local._LENGTH.pack(3) + b"ab"])
+def test_partial_frame_does_not_lose_its_progress_timeout(partial):
+    parent, child = socket.socketpair()
+    with parent, child:
+        parent.settimeout(.05)
+        inbox = local._Inbox(parent)
+        child.sendall(local._LENGTH.pack(1) + b"H" + partial)
+        assert inbox.receive() == b"H"
+        with pytest.raises(TimeoutError):
+            inbox.receive()
+
+
+@pytest.mark.parametrize("capacities, expected", [
+    ([440, 440, 1024, 1000], [{5, 6}, {3, 4, 5, 6}]),
+    ([1024, 1024, 1024, 1024], []),
+    ([1024, 0, 440, 1024], []),
+    ([440, 440, 440, 1024], []),
+    ([440, 440, 1024, None], []),
+])
+def test_cpu_preference_respects_allowed_set_and_restores_on_exit(monkeypatch, capacities, expected):
+    changes = []
+
+    def capacity(path):
+        value = capacities[int(path.parent.name[3:]) - 3]
+        if value is None:
+            raise OSError("topology unavailable")
+        return str(value)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(local.sys, "platform", "linux")
+        patch.setattr(local.os, "sched_getaffinity", lambda pid: {3, 4, 5, 6}, raising=False)
+        patch.setattr(local.os, "sched_setaffinity", lambda pid, cpus: changes.append(cpus), raising=False)
+        patch.setattr(local.Path, "read_text", capacity)
+        with pytest.raises(RuntimeError), local.hil_cpus():
+            raise RuntimeError
+    assert changes == expected

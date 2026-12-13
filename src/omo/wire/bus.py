@@ -26,13 +26,16 @@ import threading
 import time
 from collections import deque
 from collections.abc import Callable
+from json.encoder import encode_basestring_ascii as _quote
 
 from botlab.hil.protocol import MAX_FRAME_BYTES
 
 from .._errors import OmoError
+from .._kernel import native
 from ..bus import INFO, STATE
 
 _LENGTH = struct.Struct("!I")
+_decode_json = json.JSONDecoder().decode
 #: Maximum JSON envelope size. The gateway also counts our length prefix.
 MAX_FRAME = MAX_FRAME_BYTES - _LENGTH.size
 
@@ -65,7 +68,13 @@ def _check_length(length: int) -> None:
 
 def encode(topic: str, text: str, *, keep: bool = False) -> bytes:
     """One message as it travels."""
-    body = json.dumps({"topic": topic, "text": text, "keep": bool(keep)}, ensure_ascii=True)
+    # Same spelling as json.dumps and BotLab's encodeOmoWire, without making
+    # an intermediate dictionary and visiting its three constant keys.
+    if type(topic) is str and type(text) is str:
+        flag = "true" if keep else "false"
+        body = f'{{"topic": {_quote(topic)}, "text": {_quote(text)}, "keep": {flag}}}'
+    else:
+        body = json.dumps({"topic": topic, "text": text, "keep": bool(keep)}, ensure_ascii=True)
     _check_length(len(body))  # ASCII escapes make character and byte counts identical.
     return _LENGTH.pack(len(body)) + body.encode("ascii")
 
@@ -83,7 +92,10 @@ def decode(buffer: bytearray) -> tuple[str, str, bool] | None:
     body = buffer[_LENGTH.size : _LENGTH.size + length]
     del buffer[: _LENGTH.size + length]
     try:
-        envelope = json.loads(body)
+        # The ordinary prefix rules out a BOM and UTF-16/32. Keep loads'
+        # encoding detection for any other input.
+        envelope = (_decode_json(body.decode("utf-8", "surrogatepass"))
+                    if body.startswith(b'{"') else json.loads(body))
         topic, text, keep = envelope["topic"], envelope["text"], envelope["keep"]
         if not (
             isinstance(topic, str) and topic and isinstance(text, str) and isinstance(keep, bool)
@@ -339,6 +351,11 @@ class WireBus:
         if not chunk:
             self._lost("the peer closed the connection")
             return False
+        if native is not None and not self._buffer and len(chunk) - _LENGTH.size <= MAX_FRAME:
+            frame = native.decode_envelope(chunk)
+            if frame is not NotImplemented:
+                self._frames.append((*frame, False))
+                return True
         self._buffer += chunk
         try:
             while (frame := decode(self._buffer)) is not None:

@@ -145,6 +145,66 @@ def controller_action(robot_id, layout, action):
     return ("ctrl", vector)
 
 
+_PD_VALUES = ("target", "kps", "kds", "effort_min", "effort_max")
+_PD_OFFSETS = (
+    ("qpos_indices", "qpos_offset"),
+    ("qvel_indices", "qvel_offset"),
+    ("ctrl_indices", "actuator_start"),
+)
+
+
+def _scoped_indices(robot_id, layout, view, cache=None):
+    dimension = layout["dimension"]
+    indices = {}
+    for key, offset in _PD_OFFSETS:
+        base = layout[offset]
+        local = view.get(key)
+        if local is not None:
+            local = np.asarray(local, dtype=np.int64).ravel()
+            if local.size != dimension:
+                raise ValueError(
+                    f"[botlab] {robot_id} substep PD {key} must contain "
+                    f"{dimension} values"
+                )
+        if cache is not None:
+            # A processor may update an index array in place. Compare its
+            # normalized contents and scope, never its object identity.
+            snapshot = None if local is None else local.tobytes()
+            signature = (dimension, base, snapshot)
+            saved = cache.get(key)
+            if saved is not None and saved[0] == signature:
+                indices[key] = saved[1].copy()
+                continue
+            if snapshot is not None:
+                local = np.frombuffer(snapshot, dtype=np.int64)
+        if local is None:
+            absolute = np.arange(base, base + dimension, dtype=np.int64)
+        else:
+            if np.any(local < 0) or np.any(local >= dimension):
+                raise ValueError(
+                    f"[botlab] {robot_id} substep PD {key} index is outside "
+                    f"robot action dimension {dimension}"
+                )
+            absolute = np.asarray(base + local, dtype=np.int64)
+        if cache is not None:
+            cache[key] = (signature, absolute.copy())
+        indices[key] = absolute
+    return indices
+
+
+def single_pd_payload(robot_id, layout, view, index_cache):
+    """One PD owner needs no ctrl buffer, overlap check or concatenation."""
+    indices = _scoped_indices(robot_id, layout, view, index_cache)
+    payload = {}
+    for name in _PD_VALUES:
+        # The processor reuses its live targets and gains. Each returned
+        # frame must keep independent values even when the dtype matches.
+        column = np.array(view[name], dtype=np.float64, order="C", copy=True)
+        payload[name] = column if column.ndim == 1 else column.flatten()
+    payload.update(indices)
+    return payload
+
+
 def compose_scoped_actions(layouts, actions, current_ctrl):
     """Compose per-robot actions into one atomic (ctrl, substep_pd) payload.
 
@@ -187,45 +247,15 @@ def compose_scoped_actions(layouts, actions, current_ctrl):
     if not pd_parts:
         return ctrl, None
 
-    merged = {name: [] for name in (
-        "target", "kps", "kds", "effort_min", "effort_max",
-        "qpos_indices", "qvel_indices", "ctrl_indices",
-    )}
+    merged = {name: [] for name in _PD_VALUES}
+    merged.update({key: [] for key, _ in _PD_OFFSETS})
     for robot_id, layout, view in pd_parts:
-        dimension = layout["dimension"]
-        identity = np.arange(dimension, dtype=np.int64)
-        for key, base in (
-            ("qpos_indices", layout["qpos_offset"]),
-            ("qvel_indices", layout["qvel_offset"]),
-            ("ctrl_indices", layout["actuator_start"]),
-        ):
-            local = view.get(key)
-            if local is None:
-                local = identity
-            else:
-                local = np.asarray(local, dtype=np.int64).ravel()
-                if local.shape[0] != dimension:
-                    raise ValueError(
-                        f"[botlab] {robot_id} substep PD {key} must contain "
-                        f"{dimension} values"
-                    )
-                if np.any(local < 0) or np.any(local >= dimension):
-                    raise ValueError(
-                        f"[botlab] {robot_id} substep PD {key} index is outside "
-                        f"robot action dimension {dimension}"
-                    )
-            merged[key].append(base + local)
-        for name in ("target", "kps", "kds", "effort_min", "effort_max"):
+        for key, absolute in _scoped_indices(robot_id, layout, view).items():
+            merged[key].append(absolute)
+        for name in _PD_VALUES:
             merged[name].append(np.asarray(view[name], dtype=np.float64).ravel())
 
-    payload = {
-        name: np.concatenate(merged[name])
-        for name in ("target", "kps", "kds", "effort_min", "effort_max")
-    }
-    payload["qpos_indices"] = np.concatenate(merged["qpos_indices"]).astype(np.int64)
-    payload["qvel_indices"] = np.concatenate(merged["qvel_indices"]).astype(np.int64)
-    payload["ctrl_indices"] = np.concatenate(merged["ctrl_indices"]).astype(np.int64)
-    return ctrl, payload
+    return ctrl, {name: np.concatenate(parts) for name, parts in merged.items()}
 
 
 class PreparedSubstepPd:

@@ -17,6 +17,8 @@ import operator
 from collections.abc import Mapping
 from dataclasses import dataclass
 
+from ._kernel import native
+
 CONTROL = "control"
 STOP = "stop"
 EFFORT = "effort"
@@ -132,6 +134,10 @@ class InputStatus:
 
     name: str
     valid: bool
+
+
+# A valid browser sample has only this one immutable input descriptor.
+SIMULATION_INPUTS = (InputStatus("simulation", True),)
 
 
 # Simulation state arrays, flattened in the simulator's native order.
@@ -379,6 +385,7 @@ _OUTPUT_KEYS = {"ctrl", "substepPd"}
 _PD_COLUMNS = ("target", "kps", "kds", "effortMin", "effortMax")
 _PD_INDICES = {"ctrlIndices": "nu", "qposIndices": "nq", "qvelIndices": "nv"}
 _PD_KEYS = {*_PD_COLUMNS, *_PD_INDICES}
+_pd_columns = operator.itemgetter(*_PD_COLUMNS, *_PD_INDICES)
 _NUMERIC_TYPES = {int, float}
 _INDEX_TYPES = {int}
 
@@ -395,6 +402,14 @@ def _plain_column(values, types):
 
 
 def _finite_column(values):
+    if native is not None:
+        result = native.finite_column(values)
+        if result is not NotImplemented:
+            return result
+    return _python_finite_column(values)
+
+
+def _python_finite_column(values):
     if _plain_column(values, _NUMERIC_TYPES):
         try:
             return all(map(math.isfinite, values))
@@ -403,7 +418,22 @@ def _finite_column(values):
     return all(map(_number, values))
 
 
+def _float_column(values) -> tuple[float, ...] | None:
+    """Validate and unpack one state vector in the simulator's original order."""
+    if not isinstance(values, list):
+        return None
+    if native is not None:
+        result = native.float_column(values)
+        if result is not NotImplemented:
+            return result
+    return tuple(map(float, values)) if _python_finite_column(values) else None
+
+
 def _valid_indices(values, length):
+    if native is not None:
+        result = native.valid_indices(values, length)
+        if result is not NotImplemented:
+            return result
     if _plain_column(values, _INDEX_TYPES):
         return min(values) >= 0 and max(values) < length
     for i in values:
@@ -424,12 +454,17 @@ def check_output(output, dimensions) -> str | None:
     if "substepPd" not in output:
         return None
     pd = output["substepPd"]
-    if (not isinstance(pd, dict) or pd.keys() != _PD_KEYS
-            or not all(isinstance(v, list) for v in pd.values())
+    if not isinstance(pd, dict) or pd.keys() != _PD_KEYS:
+        return "incomplete substepPd buffers"
+    if (native is not None and type(pd) is dict and type(dimensions) is dict
+            and native.pd_columns(_pd_columns(pd), (nu, dimensions.get("nq"), dimensions.get("nv")))):
+        return None
+    if (not all(isinstance(v, list) for v in pd.values())
             or not pd["target"] or len(set(map(len, pd.values()))) != 1):
         return "incomplete substepPd buffers"
-    if any(not _finite_column(pd[k]) for k in _PD_COLUMNS):
-        return "non-finite substepPd value"
+    for key in _PD_COLUMNS:
+        if not _finite_column(pd[key]):
+            return "non-finite substepPd value"
     if any(map(operator.gt, pd["effortMin"], pd["effortMax"])):
         return "substepPd effortMin exceeds effortMax"
     for name, dimension in _PD_INDICES.items():

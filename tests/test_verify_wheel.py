@@ -11,18 +11,24 @@ import pytest
 VERIFY = runpy.run_path(str(Path(__file__).resolve().parents[1] / "scripts/verify_wheel.py"))
 
 
-def _wheel(tmp_path: Path, *, missing_doc: bool = False, missing_omo: bool = False) -> Path:
+def _wheel(tmp_path: Path, *, missing_doc: bool = False, missing_omo: bool = False,
+           omit: str | None = None) -> Path:
     wheel = tmp_path / "candidate.whl"
     names = [
         "botlab/_cli.py", "botlab/_runtime/run.py", "botlab/sdk/__init__.py",
         "botlab/hil/agent.py", "omo/__init__.py", "omo/_cli.py", "omo/__main__.py",
         "omo/_version.py", "omo/host.py", "omo/local.py", "omo/manage.py", "omo/ros/serve.py", "omo/web_sim.py",
+        "omo/_kernel.py", "omo/_build_native.py", "omo/native/module.cpp", "omo/native/graph.cpp",
+        "omo/native/clip.cpp", "omo/native/stateful.cpp", "botlab/_runtime/_static_plan.py",
+        "omo/native/math.cpp", "omo/native/columns.cpp", "omo/native/wire.cpp", "omo/native/observations.cpp",
     ]
     if missing_omo:
         names = [name for name in names if not name.startswith("omo/")]
     names.extend(f"botlab/docs/{name}" for name in VERIFY["DOCS"])
     if missing_doc:
         names.remove("botlab/docs/error-guide.md")
+    if omit:
+        names.remove(omit)
     with zipfile.ZipFile(wheel, "w") as archive:
         for name in names:
             archive.writestr(name, "fixture")
@@ -37,6 +43,15 @@ def test_gate_requires_bundled_docs(tmp_path):
 def test_gate_requires_omo_runtime_as_well_as_the_sdk(tmp_path):
     with pytest.raises(ValueError, match="omo/host.py"):
         VERIFY["verify_archive"](_wheel(tmp_path, missing_omo=True))
+
+
+@pytest.mark.parametrize("name", [
+    "botlab/_runtime/_static_plan.py", "omo/native/graph.cpp",
+    "omo/native/clip.cpp", "omo/native/stateful.cpp",
+])
+def test_gate_requires_the_plan_compiler_and_its_kernels(tmp_path, name):
+    with pytest.raises(ValueError, match=name):
+        VERIFY["verify_archive"](_wheel(tmp_path, omit=name))
 
 
 def test_gate_refuses_a_ui_snapshot_in_the_wheel(tmp_path):
@@ -75,3 +90,11 @@ def test_core_wheel_rejects_bundled_wasm(tmp_path, name):
 
 def test_core_wheel_without_wasm_passes(tmp_path):
     VERIFY["verify_archive"](_wheel(tmp_path))
+
+
+def test_portable_wheel_must_not_ship_a_build_computer_binary(tmp_path):
+    wheel = _wheel(tmp_path)
+    with zipfile.ZipFile(wheel, "a") as archive:
+        archive.writestr("omo/_native.cpython-312-darwin.so", "binary")
+    with pytest.raises(ValueError, match="host binaries"):
+        VERIFY["verify_archive"](wheel)

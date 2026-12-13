@@ -28,6 +28,18 @@
 
 `omo --version` 显示发行版本。`botlab --version` 显示与网页运行时归档匹配的版本。项目部署版本由 HIL 的 `build_id` 标识。已有 `from botlab import ...` 项目可沿用原入口。旧版 `botlab-python` 与 OMO 都提供 `botlab/`，必须放在独立虚拟环境中。
 
+## 执行内核
+
+两步安装的第 1 步会在目标机离线构建 C++ 扩展，使用目标机已有的 `c++`、支持浮点 `std::to_chars` 和 `std::from_chars` 的 C++17 标准库、对应的 CPython 开发头文件。电脑打出的通用 wheel 携带 C++ 源码。板上缺少工具或编译失败时，安装器显示提示，继续使用同一包中的 Python 执行路径。已编译的扩展若加载或完整性检查失败，安装器会中止切换。
+
+在板上可用下列命令查看当前环境。运行记录的 `runtime.kernel` 也会标记 `cpp` 或 `python`。
+
+```bash
+~/.omo/runtime/current/bin/python -I -c 'from omo._kernel import native; print("cpp" if native else "python")'
+```
+
+安装器将本机生成的扩展摘要记入该版本的 `release.json`。原包和依赖未变时，重复安装会复用已验证的环境。若补装编译工具，下一份新版本会重新构建。不要在已激活的版本目录里手动替换二进制文件。
+
 ## 在电脑上调试（进阶）
 
 在联网电脑的空目录中，从官方 `main` 分支安装到独立的虚拟环境。以下命令适用于 macOS 和 Linux。
@@ -37,6 +49,8 @@ python3 -m venv ~/omo-hil-venv
 ~/omo-hil-venv/bin/python -m pip install "onboard-magic-os[runtime] @ https://github.com/OpenLegged/onboard-magic-os/archive/refs/heads/main.zip"
 ~/omo-hil-venv/bin/omo --version
 ```
+
+直接用 pip 安装后默认走 Python 路径。要在这个独立环境启用 C++，执行 `~/omo-hil-venv/bin/python -m omo._build_native`，然后重新启动程序。源码开发时用 `PYTHONPATH=src python -m omo._build_native`。上述显式构建命令会报告编译错误。
 
 安装成功后先执行 `source ~/omo-hil-venv/bin/activate`。可用 `omo sim` 做原生对照，或用 `omo serve` 调试本机控制器服务。网页连接板卡请使用[两步安装指南](hil-assistant.md)。
 

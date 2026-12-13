@@ -27,6 +27,8 @@ import math
 
 import numpy as np
 
+from omo._kernel import native
+
 from .._quat import quat_multiply
 
 _LCG_MULTIPLIER = 1664525
@@ -210,6 +212,8 @@ class MathProcessor:
         if source is None:
             raise _error("MathProcessor", "Missing input")
         output = self.output_buffers[0]
+        if native is not None and native.affine(source, self._scale, self._offset, output):
+            return
         if len(source) != len(output):
             raise _error(
                 "MathProcessor",
@@ -253,6 +257,7 @@ class VectorMathProcessor:
         apply = self._OPERATIONS.get(operation) if isinstance(operation, str) else None
         if apply is None:
             raise _error(label, f"operation must be one of {', '.join(self._OPERATIONS)}")
+        self._operation = operation
         self._apply = apply
         self._left_dim = left
         self._right_dim = right
@@ -269,6 +274,8 @@ class VectorMathProcessor:
             or len(right) != self._right_dim
         ):
             raise _error(label, "input dimensions changed after init")
+        if native is not None and native.vector_math(self._operation, left, right, self.output_buffers[0]):
+            return
         with np.errstate(divide="ignore", invalid="ignore"):
             result = self._apply(left.astype(np.float64), right.astype(np.float64))
         self.output_buffers[0][:] = result
@@ -647,6 +654,8 @@ class ClampProcessor:
         if source is None:
             raise _error(label, "Missing input")
         output = self.output_buffers[0]
+        if native is not None and native.clamp(source, self._min_values, self._max_values, output):
+            return
         if len(source) != len(output):
             raise _error(
                 label,

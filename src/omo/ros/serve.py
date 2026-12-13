@@ -146,6 +146,8 @@ def run(
         options = dict(namespace=namespace, timeout=timeout, inspection=inspection,
                        device=device, port=address[1])
         if local:
+            from ..local import hil_cpus
+
             def command(folder, seconds, wait):
                 return [
                     sys.executable, "-u", "-c", _ORPHAN_GUARD,
@@ -153,7 +155,8 @@ def run(
                     *host_duration(seconds), "--timeout", repr(wait),
                 ]
 
-            return _run_service(None, wire, root, command=command, **options)
+            with hil_cpus():
+                return _run_service(None, wire, root, command=command, **options)
         from rclpy.node import Node
 
         rclpy.init()

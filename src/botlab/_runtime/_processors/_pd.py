@@ -4,6 +4,8 @@ import math
 
 import numpy as np
 
+from omo._kernel import native
+
 from ._output_common import _first_bad_index, _first_configured, _is_blank, _is_integer, _number
 
 # ---------------------------------------------------------------------------
@@ -165,6 +167,11 @@ class _PDController:
                 f"[{self._context}] target, qpos, qvel, and output must all "
                 f"have {self._dof_count} values"
             )
+        if native is not None and type(output) is np.ndarray and native.position_pd(
+            target, qpos, qvel, self._kps64, self._kds64,
+            self._effort_min64, self._effort_max64, output,
+        ):
+            return
         tau = (
             (np.asarray(target, dtype=np.float64) - np.asarray(qpos, dtype=np.float64))
             * self._kps64

@@ -14,6 +14,7 @@ from types import MappingProxyType, SimpleNamespace
 from typing import TYPE_CHECKING
 
 from ._errors import AdapterError
+from ._kernel import native
 from .contract import ACTIVE, IDLE, MUJOCO_CTRL, SIM_DATA_SHAPES, RobotState
 from .hil_subscription import HilSubscription
 
@@ -25,6 +26,14 @@ _IMU = {"obs-base-ang-vel", "obs-projected-gravity", "obs-imu"}
 
 def _unit_quaternion(values):
     return len(values) == 4 and math.isclose(math.hypot(*values), 1.0, abs_tol=1e-4)
+
+
+def _finite_coordinates(values):
+    if native is not None:
+        result = native.finite_coordinates(values)
+        if result is not NotImplemented:
+            return result
+    return all(map(math.isfinite, values))
 
 
 @dataclass(frozen=True)
@@ -56,12 +65,13 @@ class Observations:
         self._browser_input = False
         self.web = web
         self._quaternions = []
-        free_roots = set()
+        free_roots = {}
         for joint in range(model.njnt):
             kind = model.jnt_type[joint]
             if kind == mujoco.mjtJoint.mjJNT_FREE:
-                free_roots.add(int(model.jnt_qposadr[joint]))
-                self._quaternions.append(model.jnt_qposadr[joint] + 3)
+                offset = int(model.jnt_qposadr[joint])
+                free_roots[offset] = int(model.jnt_dofadr[joint])
+                self._quaternions.append(offset + 3)
             if kind == mujoco.mjtJoint.mjJNT_BALL:
                 self._quaternions.append(model.jnt_qposadr[joint])
         # Match the SDK readers: a floating base supplies its own position,
@@ -88,6 +98,17 @@ class Observations:
                     self.sim_fields.add("cvel")
                 if kind == "obs-base-height":
                     self.sim_fields.add("xpos")
+        self._readers = ()
+        self._batch = ()
+        if web and native is not None:
+            from botlab._runtime._observations._prepared import prepare_reader
+
+            self._readers = tuple(
+                None if b["nodeId"] in self.subscription.sources else prepare_reader(b, model, free_roots)
+                for b in bindings
+            )
+            if all(hasattr(r, "batch") for r in self._readers):
+                self._batch = tuple(r.batch for r in self._readers)
 
     def validate_controls(self, controls, *, simulation):
         if not simulation:
@@ -126,7 +147,7 @@ class Observations:
                     f"simulation requires full qpos[{self.model.nq}] and qvel[{self.model.nv}]"
                     " including floating base and passive joints"
                 )
-            if not all(map(math.isfinite, (*state.qpos, *state.qvel))):
+            if not _finite_coordinates(state.qpos) or not _finite_coordinates(state.qvel):
                 raise AdapterError("non-finite simulation coordinates")
             fields = {} if state.sim_data is None else state.sim_data
             if not isinstance(fields, Mapping):
@@ -218,16 +239,26 @@ class Observations:
     def _fill_bindings(self, state, context):
         import numpy as np
 
+        samples = context.get("samples", {})
+        if self._batch and self._readers and not samples and native is not None:
+            data = context["data"]
+            if native.fill_observations(
+                self._batch, self.bindings, data.qpos, data.qvel, context["last_action"], np.ndarray,
+            ):
+                return
+
         from botlab._runtime._observations import fill_observation
         from botlab._runtime._observations._kinematics import projected_gravity_from_quaternion
         from botlab._runtime._observations._values import transform_vector
 
-        samples = context.get("samples", {})
-        for binding in self.bindings:
+        for index, binding in enumerate(self.bindings):
             source = self.subscription.sources.get(binding["nodeId"])
             if source in samples:
                 # The page has already run the reader, including user transforms.
                 binding["processor"].set_data_all(samples[source])
+                continue
+            reader = self._readers[index] if index < len(self._readers) else None
+            if reader is not None and reader(binding, context["data"], context["last_action"]):
                 continue
             kind = binding["type"]
             if (state.imu is not None and kind in _IMU and binding["data"].get("targetKind") != "body"

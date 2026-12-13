@@ -24,6 +24,7 @@ from botlab._project import python_release_project_digest
 from botlab.hil.artifacts import ProjectStore, build_digest
 from omo import manage
 from omo._errors import OmoError
+from omo._kernel import native
 from omo.bus import COMMAND, STATE
 from omo.manage import CHUNK, EVENT, REPLY, REQUEST, Keeper, Refused, pack_archive, unpack_archive
 from omo.wire import WireBus
@@ -346,6 +347,7 @@ def test_status_says_what_the_device_is_and_that_nothing_is_deployed(managed):
     assert reply["root"].endswith("serve")
     assert reply["runtime"]["python"] == reply["python"]
     assert reply["runtime"]["sdk"]
+    assert reply["runtime"]["kernel"] == ("cpp" if native is not None else "python")
 
 
 def test_a_project_is_deployed_in_chunks_known_by_its_digest_and_only_once(managed):

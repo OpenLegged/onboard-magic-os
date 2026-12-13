@@ -18,7 +18,7 @@ import venv
 from pathlib import Path
 
 CHECK = """
-from importlib import metadata
+from importlib import metadata, util
 import base64, hashlib, json, pathlib, sys
 d = metadata.distribution("onboard-magic-os")
 for file in d.files or ():
@@ -26,6 +26,32 @@ for file in d.files or ():
         digest = hashlib.sha256(file.locate().read_bytes()).digest()
         if base64.urlsafe_b64encode(digest).rstrip(b"=").decode() != file.hash.value:
             raise RuntimeError(f"Installed file differs from RECORD: {file}")
+# The target-specific extension is built after pip, outside the wheel's RECORD.
+# Verify its identity before importing it on a subsequent install or rollback.
+extra = {}
+if util.find_spec("omo._build_native") is not None:
+    spec = util.find_spec("omo._native")
+    digest = None
+    if spec is not None:
+        path = pathlib.Path(spec.origin)
+        if path.is_symlink() or path.parent != d.locate_file("omo"):
+            raise RuntimeError("Unexpected OMO kernel location")
+        digest = hashlib.sha256(path.read_bytes()).hexdigest()
+    extra["native_sha256"] = digest
+    record = pathlib.Path(sys.prefix) / "release.json"
+    if record.exists() and json.loads(record.read_text())["runtime"]["native_sha256"] != digest:
+        raise RuntimeError("Installed OMO kernel changed")
+    from omo._kernel import native
+    # Rollback checks the ABI of the selected release, not the newest wheel.
+    files = {str(file) for file in d.files or ()}
+    methods = ("run_graph", "affine", "vector_math", "clamp", "finite_column", "float_column",
+               "valid_indices", "encode_json", "decode_json")
+    if "omo/native/observations.cpp" in files:
+        methods += ("mux", "position_pd", "observation_unchanged", "finite_coordinates")
+    if "botlab/_runtime/_static_plan.py" in files:
+        methods += ("Plan",)
+    if native is not None and not all(callable(getattr(native, name, None)) for name in methods):
+        raise RuntimeError("Missing OMO kernel methods")
 import botlab, omo, mujoco, numpy, onnxruntime, websockets, yaml
 if d.version != omo.__version__:
     raise RuntimeError("OMO version mismatch")
@@ -40,7 +66,7 @@ except metadata.PackageNotFoundError:
     pass
 else:
     raise RuntimeError("Conflicting botlab-python distribution")
-print(json.dumps({"version": d.version, "botlab": botlab.__version__,
+print(json.dumps({"version": d.version, "botlab": botlab.__version__, **extra,
                   "packages": {p.name: p.version for p in metadata.distributions()}}))
 """
 
@@ -119,6 +145,13 @@ def populate(release: Path, wheel: Path, links: Path, args: argparse.Namespace) 
         [*install, "--no-index", "--only-binary=:all:", "--find-links", links, f"{wheel}[runtime]"],
         env=env, cwd=release, check=True, stdout=sys.stderr,
     )
+    # Old wheels also remain installable for migration and rollback tests.
+    build = ("from importlib.util import find_spec\n"
+             "if find_spec('omo._build_native') is not None:\n"
+             "    from omo._build_native import build\n"
+             "    if build(optional=True): print('Built OMO C++ kernel')")
+    subprocess.run([python, "-I", "-c", build], env=env, cwd=release,
+                   check=True, stdout=sys.stderr)
 
 
 def target(root: Path, name: str) -> Path | None:

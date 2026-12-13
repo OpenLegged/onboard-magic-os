@@ -244,6 +244,11 @@ class ObservationProcessor:
         self.output_buffers[slot][:] = values
 
 
+# Capture these here, before callers can install wrapped class methods.
+_SET_DATA = ObservationProcessor.set_data
+_SET_OUTPUT_DATA = ObservationProcessor._set_output_data
+
+
 # Every obs-* node type of SimulationEngine.ts's ProcessorRegistry (the
 # registry text is the source of truth; obs-camera and obs-height-scan go
 # through the same passive holder and are fed by fill_observation).

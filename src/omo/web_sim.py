@@ -16,6 +16,7 @@ from .bus import COMMAND, INFO, RECEIPT, RESET, STATE
 from .contract import (
     FAULT,
     IDLE,
+    SIMULATION_INPUTS,
     STOP,
     CommandFrame,
     Gate,
@@ -159,10 +160,13 @@ class WebSimulation:
             # An invalid input must reach a running host, never masquerade as
             # the previous good sample. Block new starts until it is valid.
             self._reason = None
-            names = [item.name for item in state.inputs]
+            complete = state.inputs is SIMULATION_INPUTS
+            if not complete:
+                names = [item.name for item in state.inputs]
+                complete = ("simulation" in names and len(set(names)) == len(names)
+                            and all(item.valid for item in state.inputs))
             if (state.joints or state.imu is not None
-                    or "simulation" not in names or len(set(names)) != len(names)
-                    or not all(item.valid for item in state.inputs)
+                    or not complete
                     or state.qpos is None or state.qvel is None):
                 self._reason = "incomplete simulation sample"
             elif len(state.qpos) > info.dimensions["nq"] or len(state.qvel) > info.dimensions["nv"]:

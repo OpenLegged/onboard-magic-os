@@ -34,6 +34,12 @@ jobs:
       - name: Lint
         run: uv run --no-sync ruff check .
 
+      - name: Check portable execution before compiling the extension
+        run: uv run --no-sync pytest tests/runtime/test_executor.py tests/omo/test_transport.py tests/omo/test_output_numeric.py
+
+      - name: Build C++ control and transport kernels
+        run: uv run --no-sync python -m omo._build_native
+
       - name: Test package and native runtime behavior
         run: |
           mkdir -p tmp

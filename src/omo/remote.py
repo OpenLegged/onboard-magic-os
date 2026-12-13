@@ -23,6 +23,7 @@ from .contract import (
     FAULT,
     IDLE,
     PROTOCOL,
+    SIMULATION_INPUTS,
     STOP,
     Actuation,
     AdapterInfo,
@@ -310,7 +311,7 @@ class RemoteAdapter:
                 )
             ):
                 self._error = "state belongs to another session"
-            elif _same_moment(before, state):
+            elif state.sequence == before.sequence and state.stamp == before.stamp:
                 # Heartbeats may repeat a sample. Never replace its measurements
                 # or refresh its age with another copy of that period.
                 if any(not item.valid for item in state.inputs):
@@ -354,10 +355,11 @@ class RemoteAdapter:
 def _same_moment(last: RobotState, now: RobotState) -> bool:
     """Whether two states tell of one control period on the adapter: a state
     is after another when its generation, its period or its clock moved."""
-    return (now.generation, now.sequence, now.stamp) == (
-        last.generation, last.sequence, last.stamp,
-    )
+    return (now.sequence == last.sequence and now.generation == last.generation
+            and now.stamp == last.stamp)
 
 
 def _unreadable(state: RobotState) -> bool:
+    if state.inputs is SIMULATION_INPUTS:
+        return False
     return any(item.name == transport.UNREADABLE and not item.valid for item in state.inputs)

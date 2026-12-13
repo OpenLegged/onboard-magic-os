@@ -13,9 +13,11 @@ import pickle
 import select
 import socket
 import struct
+import sys
 import threading
 import time
 from contextlib import contextmanager, suppress
+from pathlib import Path
 
 from botlab.hil.protocol import MAX_FRAME_BYTES
 
@@ -32,6 +34,38 @@ _CLASSES = {cls.__name__: cls for cls in (*_TYPES, contract.InputStatus, contrac
 _OPERATIONS = {COMMAND: b"C", RESET: b"R"}
 
 
+@contextmanager
+def hil_cpus():
+    """Keep a local HIL session on the faster cluster of asymmetric Linux boards.
+
+    Only narrow the launching thread's allowed set. New gateway threads and the
+    host inherit that set. Never change priorities, other services or governors.
+    """
+    previous = None
+    if sys.platform == "linux":
+        try:
+            allowed = os.sched_getaffinity(0)
+            capacity = {
+                n: int(Path(f"/sys/devices/system/cpu/cpu{n}/cpu_capacity").read_text())
+                for n in allowed
+            }
+            peak = max(capacity.values())
+            # Allow a near-equal performance cluster, leave homogeneous or
+            # very small CPU sets alone. Missing topology means no preference.
+            fast = {n for n, value in capacity.items() if value * 4 >= peak * 3}
+            if min(capacity.values()) > 0 and 2 <= len(fast) < len(allowed):
+                os.sched_setaffinity(0, fast)
+                previous = allowed
+        except (AttributeError, OSError, ValueError):
+            pass
+    try:
+        yield
+    finally:
+        if previous is not None:
+            with suppress(OSError):
+                os.sched_setaffinity(0, previous)
+
+
 class _SampleReader(pickle.Unpickler):
     """Only invoked by the host, on the inherited socket from its parent."""
 
@@ -41,32 +75,82 @@ class _SampleReader(pickle.Unpickler):
         raise pickle.UnpicklingError("unexpected type in local HIL sample")
 
 
-def _send(sock, body):
+def _pack(value):
+    # The private channel always runs both endpoints from the same release.
+    # Pack ordinary simulation samples positionally, without class and field
+    # descriptors. All dynamic columns still belong to this exact sequence.
+    if (type(value) is contract.RobotState and value.target_id == "sim"
+            and not value.joints and value.imu is None and value.inputs is contract.SIMULATION_INPUTS):
+        value = (value.generation, value.sequence, value.stamp, value.status, value.reason,
+                 value.qpos, value.qvel, value.session, value.sim_data, value.controls,
+                 value.parameters, value.sensors, value.paused)
+    return pickle.dumps(value, protocol=5)
+
+
+def _unpack(packet):
+    value = _SampleReader(io.BytesIO(packet)).load()
+    if type(value) is tuple:
+        if len(value) != 13:
+            raise ValueError("invalid simulation snapshot")
+        return contract.RobotState("sim", *value[:4], (), contract.SIMULATION_INPUTS, None, *value[4:])
+    return value
+
+
+def _send(sock, body, *, snapshot=False):
     if len(body) > MAX_FRAME_BYTES:
         raise FrameTooLarge("local HIL message exceeds the gateway frame limit")
-    sock.sendall(_LENGTH.pack(len(body)) + body)
+    packet = _LENGTH.pack(len(body)) + body
+    if not snapshot:
+        sock.sendall(packet)
+        return
+    # The service uses a timed socket, hence a nonblocking descriptor.
+    # Try the state snapshot immediately and poll only for the unsent tail.
+    try:
+        written = os.write(sock.fileno(), packet)
+    except BlockingIOError:
+        written = 0
+    if written < len(packet):
+        sock.sendall(memoryview(packet)[written:])
 
 
-def _read(sock, length):
-    chunk = sock.recv(length)
-    if not chunk:
-        raise EOFError
-    if len(chunk) == length:
-        return chunk
-    data = bytearray(chunk)
-    while len(data) < length:
-        chunk = sock.recv(length - len(data))
-        if not chunk:
-            raise EOFError
-        data.extend(chunk)
-    return data
+class _Inbox:
+    """One read for common frames. Keep any following receipt or state in order."""
 
+    def __init__(self, sock):
+        self.sock = sock
+        self.tail = b""
 
-def _receive(sock):
-    length, = _LENGTH.unpack(_read(sock, _LENGTH.size))
-    if not 0 < length <= MAX_FRAME_BYTES:
-        raise ValueError("invalid local HIL message size")
-    return _read(sock, length)
+    def receive(self, wait=None):
+        sock = self.sock
+        data = self.tail
+        if not data:
+            if not select.select([sock], [], [], wait)[0]:
+                return None
+            # Single reader on a POSIX socketpair. A timed recv would poll
+            # the same descriptor again after select has reported readiness.
+            data = os.read(sock.fileno(), 8192)
+            if not data:
+                raise EOFError
+        if len(data) < _LENGTH.size:
+            data = self._complete(data, _LENGTH.size)
+        length, = _LENGTH.unpack_from(data)
+        if not 0 < length <= MAX_FRAME_BYTES:
+            raise ValueError("invalid local HIL message size")
+        end = _LENGTH.size + length
+        if len(data) < end:
+            data = self._complete(data, end)
+        self.tail = data[end:]
+        return data[_LENGTH.size:end]
+
+    def _complete(self, data, end):
+        # Large or fragmented packets retain the socket's progress timeout.
+        result = bytearray(data)
+        while len(result) < end:
+            chunk = self.sock.recv(end - len(result))
+            if not chunk:
+                raise EOFError
+            result.extend(chunk)
+        return result
 
 
 class LocalSimulation(WebSimulation):
@@ -125,18 +209,18 @@ class LocalSimulation(WebSimulation):
             # host ignores unchanged moments, except faults and pause renewals.
             moment = value.generation, value.sequence, value.stamp, value.session, value.status
             if (moment == self._sample and not value.paused and value.status != contract.FAULT
-                    and all(item.valid for item in value.inputs)):
+                    and (value.inputs is contract.SIMULATION_INPUTS or all(item.valid for item in value.inputs))):
                 return
             self._sample = moment
         try:
-            _send(self._host, pickle.dumps(value, protocol=5))
+            _send(self._host, _pack(value), snapshot=topic == STATE)
         except OSError:
             self.disconnect()
 
     def _serve(self, sock, connection):
         try:
-            select.select([sock], [], [])
-            if _receive(sock) != b"H":
+            inbox = _Inbox(sock)
+            if inbox.receive() != b"H":
                 return
             with self._lock:
                 if (self._host is not sock or self._link != connection
@@ -146,8 +230,7 @@ class LocalSimulation(WebSimulation):
                 self._emit(INFO, self.info)
                 self._publish_state()
             while True:
-                select.select([sock], [], [])
-                packet = _receive(sock)
+                packet = inbox.receive()
                 with self._lock:
                     if (self._host is not sock or self._link != connection
                             or not self.page.is_current(connection)):
@@ -174,6 +257,7 @@ class HostPort:
         os.set_inheritable(fd, False)
         self._socket = socket.socket(fileno=fd)
         self._socket.settimeout(timeout)
+        self._inbox = _Inbox(self._socket)
         self._callbacks = {}
         _send(self._socket, b"H")
 
@@ -192,9 +276,10 @@ class HostPort:
 
     def spin(self, seconds):
         try:
-            if not select.select([self._socket], [], [], seconds)[0]:
+            packet = self._inbox.receive(seconds)
+            if packet is None:
                 return
-            sample = _SampleReader(io.BytesIO(_receive(self._socket))).load()
+            sample = _unpack(packet)
             topic = _TYPES[type(sample)]
         except (EOFError, OSError, KeyError, ValueError, pickle.UnpicklingError) as error:
             raise AdapterError("local HIL service disconnected or sent an invalid sample") from error

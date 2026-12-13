@@ -18,3 +18,6 @@ tmp/
 # Native library logs and stray session artifacts
 MUJOCO_LOG.TXT
 :memory:.ses
+
+# Target-specific Python extension, compiled after wheel installation
+/src/omo/_native*.so

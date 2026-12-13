@@ -121,7 +121,12 @@ def verify_archive(wheel: Path) -> None:
             "botlab/_cli.py", "botlab/_runtime/run.py", "botlab/sdk/__init__.py",
             "botlab/hil/agent.py", "omo/__init__.py", "omo/_cli.py", "omo/__main__.py",
             "omo/_version.py", "omo/host.py", "omo/local.py", "omo/manage.py", "omo/ros/serve.py", "omo/web_sim.py",
+            "omo/_kernel.py", "omo/_build_native.py", "omo/native/module.cpp", "omo/native/graph.cpp",
+            "omo/native/clip.cpp", "omo/native/stateful.cpp", "botlab/_runtime/_static_plan.py",
+            "omo/native/math.cpp", "omo/native/columns.cpp", "omo/native/wire.cpp", "omo/native/observations.cpp",
         })
+        if any(name.endswith((".so", ".pyd", ".dylib")) for name in names):
+            raise ValueError("portable wheel must not contain host binaries")
         if any(".wasm" in name for name in names):
             raise ValueError("core wheel must not contain WASM runtimes (including compressed copies)")
         if any(name.startswith("botlab/ui/") for name in names):

@@ -199,6 +199,7 @@ class LocalRuntimeSession:
         self._custom_step_active = False
         self._custom_step_actions = {}
         self._layouts = {}
+        self._pd_index_cache = {}
         self._custom_bindings = []
         self._sensor_bindings = {}
         self._metrics = {}
@@ -1209,9 +1210,10 @@ class LocalRuntimeSession:
             raise RuntimeError("[botlab] PolicyController PD output is unavailable")
         # The PD processor emits robot-local indices, just like a controller
         # group. Resolve all three absolute index arrays before worker stepping.
-        from ._physics_ctrl import compose_scoped_actions
+        from ._physics_ctrl import single_pd_payload
 
-        return compose_scoped_actions(self._layouts, {self._plan_robot_id: ("pd", view)}, ())
+        robot_id = self._plan_robot_id
+        return None, single_pd_payload(robot_id, self._layouts[robot_id], view, self._pd_index_cache)
 
     def _fill_parameters(self, name):
         import botlab_host

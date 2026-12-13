@@ -18,6 +18,8 @@ import math
 
 import numpy as np
 
+from omo._kernel import native
+
 
 def _processor_error(label, message):
     return ValueError(f"[{label}] {message}")
@@ -333,6 +335,10 @@ class MuxProcessor:
 
     def compute(self, inputs):
         output = self.output_buffers[0]
+        if native is not None and type(output) is np.ndarray and native.mux(
+            inputs, self._offsets, output,
+        ):
+            return
         for slot in range(len(inputs)):
             source = inputs[slot]
             if source is None:
