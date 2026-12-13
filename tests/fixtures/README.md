@@ -5,6 +5,11 @@
 `processorGoldenExport.test.ts`. Both repositories replay these traces to check
 that native and browser processors preserve the same numerical behavior.
 
+`omo-controller.json` mirrors BotLab's `src/domain/hil/golden/omo-controller.json`.
+It covers the protocol v3 handshake, reset, state and a mixed control frame.
+With both checkouts present, `tests/omo/test_browser_contract.py` checks both
+fixtures against the browser sources.
+
 `site-runtime-cases.json`, `project-digest-vectors.json`,
 `display-protocol.json` and `command-input.json` are mirrored by
 `scripts/sync_sdk.py` from BotLab's `scripts/fixtures/`, where

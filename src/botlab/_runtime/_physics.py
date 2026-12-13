@@ -17,7 +17,13 @@ import re
 import numpy as np
 
 from ..sdk._runtime_types import Frame
-from ._physics_ctrl import PreparedSubstepPd, compose_scoped_actions
+from ._physics_ctrl import (
+    PreparedSubstepPd,
+    compose_scoped_actions,
+    controller_action,
+    robot_snapshot,
+    sensor_snapshot,
+)
 
 # mujocoWorkerInitialPose.ts resetSimulationData, ``resetPlacement: 'nearby'``:
 # the respawn placement searches a 0.75 m grid (4 rings -> 81 candidates,
@@ -159,19 +165,12 @@ class MujocoPhysics:
             raise ValueError(f"[botlab] {label} must be a non-negative integer")
         return int(value)
 
-    @staticmethod
-    def _positive_integer(value, label):
-        number = MujocoPhysics._non_negative_integer(value, label)
-        if number == 0:
-            raise ValueError(f"[botlab] {label} must be a positive integer")
-        return number
-
     def _robot_layout(self, robot_id):
         """Scope-aware layout: config offsets are robot-local; the composed
         model shifts them by the robot's scope start."""
         resource = self._robot_resource(robot_id)
         config = resource.get("config") or {}
-        dimension = self._positive_integer(
+        dimension = self._non_negative_integer(
             config.get("actionDimension"), f"{robot_id}.actionDimension"
         )
         qpos_offset = self._non_negative_integer(
@@ -185,47 +184,13 @@ class MujocoPhysics:
             raise ValueError(f'[botlab] MuJoCo scope for robot "{robot_id}" is unavailable')
         abs_qpos = scope["qpos_start"] + qpos_offset
         abs_qvel = scope["qvel_start"] + qvel_offset
-        if abs_qpos + dimension > len(self.data.qpos):
-            raise ValueError(
-                f"[botlab] {robot_id} joint qpos range is outside MuJoCo qpos"
-            )
-        if abs_qvel + dimension > len(self.data.qvel):
-            raise ValueError(
-                f"[botlab] {robot_id} joint qvel range is outside MuJoCo qvel"
-            )
         actuator_start = scope["actuator_start"]
-        if actuator_start + dimension > len(self.data.ctrl):
+        if actuator_start + dimension > self.model.nu:
             raise ValueError(
                 f"[botlab] {robot_id} action dimension {dimension} exceeds "
                 f"MuJoCo ctrl length {len(self.data.ctrl)}"
             )
         return resource, dimension, abs_qpos, abs_qvel, scope
-
-    def _actuator_joint_order(self, resource, dimension):
-        """Robot-local actuator ctrl indices (actuatorJointOrder preset)."""
-        raw = (resource.get("config") or {}).get("actuatorJointOrder")
-        if raw is None:
-            return np.arange(dimension, dtype=np.int64)
-        if (
-            not isinstance(raw, list)
-            or len(raw) != dimension
-            or any(
-                isinstance(value, bool)
-                or not isinstance(value, (int, np.integer))
-                or value < 0
-                or value >= dimension
-                for value in raw
-            )
-        ):
-            raise ValueError(
-                f"[botlab] {resource['id']}.actuatorJointOrder must contain "
-                f"{dimension} robot-local ctrl indices"
-            )
-        if len(set(raw)) != dimension:
-            raise ValueError(
-                f"[botlab] {resource['id']}.actuatorJointOrder must not contain duplicates"
-            )
-        return np.asarray(raw, dtype=np.int64)
 
     @classmethod
     def from_xml_string(cls, xml, mujoco_module, **kwargs):
@@ -419,6 +384,9 @@ class MujocoPhysics:
         return None
 
     def fill_observations(self, executor, last_action=None, parameters=None):
+        self.fill_bindings(executor.observation_bindings, last_action, parameters)
+
+    def fill_bindings(self, bindings, last_action=None, parameters=None):
         from ._observations import camera_frames, fill_observation, height_scan
 
         context = {
@@ -429,29 +397,16 @@ class MujocoPhysics:
             "height_scan": lambda spec: height_scan(self.model, self.data, spec),
             "camera_frames": lambda spec: camera_frames(self.model, self.data, spec),
         }
-        for binding in executor.observation_bindings:
+        for binding in bindings:
             fill_observation(binding, context)
 
     def robot_observation(self, robot_id, bindings=None):
-        _resource, dimension, qpos_offset, qvel_offset, scope = self._robot_layout(robot_id)
-        actuator_start = scope["actuator_start"]
-        qpos = self.data.qpos[scope["qpos_start"] : qpos_offset + dimension].tolist()
-        qvel = self.data.qvel[scope["qvel_start"] : qvel_offset + dimension].tolist()
-        actuator_force = np.asarray(self.data.actuator_force, dtype=np.float64)
-        result = {
-            "qpos": qpos,
-            "qvel": qvel,
-            "joint_position": qpos[-dimension:],
-            "joint_velocity": qvel[-dimension:],
-            "joint_torque": actuator_force[actuator_start : actuator_start + dimension].tolist(),
-            "base_position": qpos[:3],
-            "base_quaternion": qpos[3:7],
-            "base_velocity": qvel[:6],
-        }
+        layout = self.robot_layout(robot_id)
+        result = robot_snapshot(layout, self.data)
         if bindings:
             from ._observations import get_mujoco_observation
 
-            context = {"model": self.model, "data": self.data, "namePrefix": scope["name_prefix"]}
+            context = {"model": self.model, "data": self.data, "namePrefix": layout["name_prefix"]}
             for name, signal in bindings.items():
                 context["nodeData"] = signal["data"]
                 values = get_mujoco_observation(signal["type"], context)
@@ -498,84 +453,25 @@ class MujocoPhysics:
 
     def sensor_observation(self, sensor_id, channel=None):
         del channel  # Sensor.observe selects a channel from the returned snapshot.
-        from ._observations import camera_frames, read_camera_config
+        from ._observations import camera_frames
 
         resource = self._resource(sensor_id, "sensor")
         spec = dict(resource.get("config") or {})
         # The resource config is already resolved by this adapter. Do not send
         # resourceId back through the process-global offline host lookup.
         spec["nodeId"] = f"sensor:{sensor_id}"
-        config = read_camera_config(spec)
         frames = camera_frames(self.model, self.data, spec)
         sequence = self._sensor_sequences.get(str(sensor_id), 0) + 1
         self._sensor_sequences[str(sensor_id)] = sequence
-        width, height = config["width"], config["height"]
-        names = ("rgb",) if config["outputMode"] == "rgb" else (
-            ("depth",) if config["outputMode"] == "depth" else ("rgb", "depth")
-        )
-        snapshot = {}
-        for name, values in zip(names, frames):
-            snapshot[name] = {
-                "data": np.asarray(values, dtype=np.float32).tolist(),
-                "shape": [height, width, 3] if name == "rgb" else [height, width],
-                "sequence": sequence,
-                "age_steps": 0,
-            }
-        return snapshot
+        return sensor_snapshot(spec, frames, sequence)
 
     def apply_action(self, robot_id, action):
-        resource, dimension, qpos_offset, qvel_offset, scope = self._robot_layout(robot_id)
+        """Queue an action for callers driving the physics adapter directly."""
         if str(robot_id) in self._pending:
             raise RuntimeError(
                 f'[botlab] Controller.step must produce exactly one action for robot "{robot_id}"'
             )
-        if isinstance(action, dict) and action.get("kind") == "position-pd":
-            values = {}
-            for source, target in (
-                ("target", "target"),
-                ("kp", "kps"),
-                ("kd", "kds"),
-                ("effort_limit", "effort"),
-            ):
-                vector = np.asarray(action.get(source), dtype=np.float64)
-                if vector.ndim != 1 or len(vector) != dimension:
-                    raise ValueError(
-                        f"[botlab] position-pd.{source} must contain {dimension} values"
-                    )
-                if not np.all(np.isfinite(vector)):
-                    bad = int(np.flatnonzero(~np.isfinite(vector))[0])
-                    raise ValueError(
-                        f"[botlab] position-pd.{source}[{bad}] must be finite"
-                    )
-                values[target] = vector
-            if np.any(values["effort"] <= 0):
-                raise ValueError(
-                    "[botlab] position-pd.effort_limit values must be positive"
-                )
-            indices = np.arange(dimension, dtype=np.int64)
-            # 机器人局部索引；compose_payloads 在 step 时统一平移到组合模型的
-            # 绝对下标（scope + preset offset）。
-            self._pending[str(robot_id)] = ("pd", {
-                "target": values["target"],
-                "kps": values["kps"],
-                "kds": values["kds"],
-                "effort_min": -values["effort"],
-                "effort_max": values["effort"],
-                "qpos_indices": indices,
-                "qvel_indices": indices,
-                "ctrl_indices": self._actuator_joint_order(resource, dimension),
-            })
-            return
-
-        vector = np.asarray(action, dtype=np.float64)
-        if vector.ndim != 1 or len(vector) != dimension:
-            raise ValueError(
-                f"[botlab] ctrl action must contain {dimension} values"
-            )
-        if not np.all(np.isfinite(vector)):
-            bad = int(np.flatnonzero(~np.isfinite(vector))[0])
-            raise ValueError(f"[botlab] ctrl action[{bad}] must be finite")
-        self._pending[str(robot_id)] = ("ctrl", vector)
+        self._pending[str(robot_id)] = controller_action(robot_id, self.robot_layout(robot_id), action)
 
     def request_reset(self, reason, spec=None):
         del reason

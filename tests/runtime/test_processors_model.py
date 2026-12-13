@@ -641,6 +641,21 @@ class TestModelProcessorFakes(unittest.TestCase):
             processor.output_buffers[0], np.zeros(2, np.float32)
         )
 
+    def test_policy_bank_enabled_slot_skips_inference_and_clears_previous_output(self):
+        session = _FakeSession(
+            inputs=[_FakeNodeArg("obs", [1, 2])],
+            outputs=[_FakeNodeArg("out", [1, 2])],
+            output_fn=lambda names, feeds: [feeds["obs"] * 2],
+        )
+        policy = {"key": "walk", "mode": 0, "inputSlot": 1, "resourceId": self.attach(session)}
+        processor = self.init_policy_processor([policy], [1, 2, 1], enabledSlot=2)
+        for gate, calls in [(0, 0), (1, 1), (0, 1), (1, 2)]:
+            processor.compute([np.array([0]), np.array([3, 4], np.float32), np.array([gate])])
+            np.testing.assert_array_equal(processor.output_buffers[0], [gate * 6, gate * 8])
+            self.assertEqual(len(session.runs), calls)
+        with self.assertRaisesRegex(ValueError, "enabled"):
+            self.init_policy_processor([policy], [1, 2, 2], enabledSlot=2)
+
     def test_policy_bank_reuses_one_session_for_shared_resource(self):
         session = _FakeSession(
             inputs=[_FakeNodeArg("obs", [1, 2])],

@@ -50,6 +50,7 @@ class RemoteAdapter:
         self._state: RobotState | None = None
         self._receipt: Receipt | None = None
         self._in_flight: CommandFrame | None = None
+        self._step: CommandFrame | None = None  # the single web control awaiting physics
         self._sent_at = 0.0
         self.receipt_ms: float | None = None
         self._interrupted = False
@@ -145,15 +146,9 @@ class RemoteAdapter:
         answer in time is reported as one that refused: the host stops
         either way. Only a receipt for this target, generation, session,
         operation and sequence can acknowledge the frame."""
-        refused = self.submit(frame, telemetry=telemetry)
-        return refused if refused is not None else self.confirm()
-
-    def submit(self, frame: CommandFrame, *, telemetry=None) -> Receipt | None:
-        """Send without blocking the next computation. Only STOP may preempt
-        an outstanding command. A local refusal is returned immediately."""
         if not isinstance(frame, CommandFrame):
             return Receipt(False, None, "frame: not a CommandFrame", self.time)
-        if self._in_flight is not None and frame.kind != STOP:
+        if (self._in_flight or self._step) and frame.kind != STOP:
             raise AdapterError("previous command still pending")
         self._seen = self._arrivals
         self._last = self._state
@@ -163,26 +158,18 @@ class RemoteAdapter:
             self._error or self._bus.now - self._received_at > self._timeout
         ):
             return Receipt(False, frame.sequence, self._error or "the state expired", self.time)
+        if frame.kind == CONTROL and self.info.web_hil:
+            if frame.sequence != self._last.sequence + 1:
+                return Receipt(False, frame.sequence, "expected the next simulation control", self.time)
+            self._step = frame
+        else:
+            self._step = None
         self._in_flight = frame
         try:
+            text = transport.encode_frame(frame, telemetry=telemetry)
             self._checkpoint()
             self._sent_at = self._bus.now
-            self._bus.publish(COMMAND, transport.encode_frame(frame, telemetry=telemetry))
-        except BaseException:
-            self._in_flight = None
-            raise
-        return None
-
-    @property
-    def answered(self) -> bool:
-        return self._receipt is not None
-
-    def confirm(self) -> Receipt:
-        """Match the outstanding reply within the timeout measured from submission."""
-        frame = self._in_flight
-        if frame is None:
-            raise AdapterError("no command pending")
-        try:
+            self._bus.publish(COMMAND, text)
             answered = self._await(
                 lambda: self._receipt is not None, f"a receipt for command {frame.sequence}",
                 required=False, deadline=self._sent_at + self._timeout,
@@ -198,19 +185,6 @@ class RemoteAdapter:
         if self._receipt.accepted and frame.kind == CONTROL:
             self._session = frame.session
         return self._receipt
-
-    def next_tick(self, due: float | None, period: float) -> float:
-        """Service subscriptions until the local control deadline. An early
-        message never starts a tick. Skip missed slots without losing phase."""
-        now = self._bus.now
-        if due is None:
-            return now + period
-        while (remaining := due - self._bus.now) > 0:
-            self._checkpoint()
-            self._bus.spin(min(remaining, _STEP))
-        self._checkpoint()
-        now = self._bus.now
-        return due + (1 + math.floor((now - due) / period)) * period
 
     def advance(self) -> PeriodReport | None:
         """Wait for the state after the last one — after it by the adapter's
@@ -231,6 +205,7 @@ class RemoteAdapter:
             required=False,
         ):
             return None
+        self._step = None
         self._seen = self._arrivals
         self._last = state = self._state
         if self._error:
@@ -248,6 +223,7 @@ class RemoteAdapter:
         physics is the adapter's to restore."""
         before = self.generation
         self._reset_to = before + 1
+        self._step = None
         self._error = None
         try:
             self._bus.publish(RESET, transport.encode_reset(before, project=project))
@@ -285,7 +261,7 @@ class RemoteAdapter:
     def _on_info(self, text: str) -> None:
         try:
             info = transport.decode_info(text)
-            if info.protocol != PROTOCOL:
+            if not info.web_hil and info.protocol != PROTOCOL:
                 raise AdapterError("adapter protocol v2 required for session-bound receipts")
         except AdapterError as error:
             if self._info is None:
@@ -321,7 +297,9 @@ class RemoteAdapter:
             elif session is None and before.session is None and state.session is not None:
                 self._error = "unexpected session before the first command"
             elif session and state.session != session and not (
-                state.session is None and state.status == IDLE and self._session is None
+                state.session is None and state.status == IDLE and (
+                    self._session is None or (self._step and before.session is None and _same_moment(before, state))
+                )
             ):
                 self._error = "state belongs to another session"
             elif _same_moment(before, state):
@@ -334,6 +312,10 @@ class RemoteAdapter:
                 return
             elif state.sequence <= before.sequence or state.stamp <= before.stamp:
                 self._error = "state sequence or timestamp did not advance"
+            elif self._info is not None and self.info.web_hil and not self.info.matches_step(
+                before, state, self._step,
+            ):
+                self._error = state.reason or "simulation did not advance one period for the control"
         if self._error:
             if self._state is None:
                 raise AdapterError(self._error)
@@ -349,7 +331,8 @@ class RemoteAdapter:
         receipt = transport.decode_receipt(text)
         if receipt is None:
             return
-        if not receipt.answers(self._in_flight) or receipt.stamp < self._last.stamp:
+        if (not receipt.answers(self._in_flight) or receipt.stamp < self._last.stamp
+                or (self._step is not None and receipt.stamp != self._last.stamp)):
             self._stray = receipt
             return
         self._receipt = receipt

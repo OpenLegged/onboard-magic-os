@@ -1,0 +1,41 @@
+{
+  "info": {
+    "target_id": "sim",
+    "protocol": 3,
+    "control_period": 0.02,
+    "timestep": 0.002,
+    "modes": ["botlab"],
+    "dimensions": { "nq": 2, "nv": 2, "nu": 2 }
+  },
+  "state": {
+    "target_id": "sim", "generation": 1, "sequence": 0, "stamp": 0,
+    "status": "idle", "reason": null, "session": null,
+    "inputs": [{ "name": "simulation", "valid": true }], "imu": null,
+    "qpos": [0.125, -0.25], "qvel": [0.5, 0]
+  },
+  "command": {
+    "target_id": "sim", "generation": 1, "session": "session", "controller": "omo", "task": "run",
+    "sequence": 1, "expires_at": 0.04, "kind": "control", "mode": "botlab", "targets": [],
+    "output": {
+      "ctrl": [0.125, 0],
+      "substepPd": {
+        "target": [0.5], "kps": [8], "kds": [1], "effortMin": [-4], "effortMax": [4],
+        "qposIndices": [1], "qvelIndices": [1], "ctrlIndices": [1]
+      }
+    },
+    "telemetry": {
+      "metrics": { "speed": 0.25 }, "readback": { "forward": 0.5 },
+      "calls": 1, "inference_ms": 0.2, "compute_ms": 0.5, "receipt_ms": null,
+      "decisions": [{ "nodeId": "controller", "stateCode": 2, "elapsedSteps": 1, "simTime": 0 }],
+      "sceneEvents": [{ "name": "move", "value": 3 }]
+    }
+  },
+  "reset": {
+    "generation": 1,
+    "project": {
+      "plans": [], "fields": ["ctrl", "actuator_force"],
+      "robot": { "nq": 2, "nv": 2 },
+      "motionReset": { "motionId": "move", "robotId": "arm", "frame": 0, "rootBody": 0 }
+    }
+  }
+}

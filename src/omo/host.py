@@ -1,8 +1,8 @@
 """Run a compiled BotLab graph from adapter snapshots.
 
-Only the adapter steps physics. Web HIL samples the latest observation on
-the board clock and overlaps one receipt with the next computation. Native
-adapters keep their explicit state/command/advance cycle.
+A control period consumes a RobotState, computes one CommandFrame, waits
+for its receipt, then waits for the adapter's next state. Only the adapter
+steps physics. Local and remote hosts use the same observation bindings.
 
 A fault requests a stop. An unconfirmed stop leaves the host in fault,
 with recovery and reset blocked. A confirmed remote stop ends the command
@@ -21,7 +21,6 @@ from .botlab_project import CompiledProject, ProjectNotSupported
 from .contract import (
     ACTIVE,
     IDLE,
-    PROJECT_MODES,
     STOP,
     CommandFrame,
     PeriodReport,
@@ -73,8 +72,7 @@ class ControlHost:
     state. An adapter in another process offers the same calls
     (:class:`omo.remote.RemoteAdapter`) and reports ``remote``. ``validity_s`` is how
     long a command stays executable after the state it was computed from;
-    two control periods by default. Web HIL holds the latest project target
-    until replaced or stopped, irrespective of this native deadline.
+    two control periods by default.
     """
 
     def __init__(
@@ -165,32 +163,25 @@ class ControlHost:
         self.released = False
         self._sequence = 0
         self._began = self.adapter.time
-        self._due = None
-        self._pending = None
+        self._advanced = 0
         self._timings = Timings(1 / self._project.control_hz, history=record_timings and not self._web_hil)
         self._state = RUNNING
         return self._session
 
     def tick(self, *, parameters=None, commands=None) -> TickReport:
         """Run one control period: state, graph, command, adapter."""
-        return self._tick(parameters, commands, pipeline=False)
-
-    def _tick(self, parameters, commands, *, pipeline: bool) -> TickReport:
         self._require(RUNNING, "tick")
         adapter = self.adapter
-        if self._web_hil:
-            self._due = adapter.next_tick(self._due, self._timings.period_s)
-            if self._pending and adapter.answered:
-                failure = self._confirm_pending()
-                if failure:
-                    return failure
         state = (adapter.state() if adapter.remote
                  else adapter.snapshot(fields=self._project.observations.sim_fields))
         self.steps += 1
         started = (self.steps, state.stamp)
         self._timings.began()
-        if self._web_hil and state.status not in (IDLE, ACTIVE):
-            return self._fault(*started, f"the adapter {state.status}: {state.reason}")
+        if self._web_hil:
+            if state.status not in (IDLE, ACTIVE):
+                return self._fault(*started, f"the adapter {state.status}: {state.reason}")
+            if state.sequence != self._sequence:
+                return self._fault(*started, "simulation state does not match the last control")
         invalid = [item.name for item in state.inputs if not item.valid]
         if invalid:
             return self._fault(
@@ -199,9 +190,13 @@ class ControlHost:
         try:
             if (state.target_id, state.generation) != self._binding:
                 raise AdapterError("state does not belong to the bound target and generation")
+            generation = state.generation
             result = self._project.compute(
                 state, simulation=True, parameters=parameters, commands=commands,
+                reset=self._reset_web_scene if self._web_hil else None,
             )
+            if self._binding[1] != generation:
+                state = adapter.state()
             frame = self._project.output.frame(
                 state, result, session=self._session, sequence=self._sequence + 1,
                 validity_s=self._validity, controller=self._controller, task=self._task,
@@ -212,23 +207,11 @@ class ControlHost:
             self._fault(*started, f"the controller raised {type(error).__name__}: {error}")
             raise
         self._timings.computed()
-        if self._web_hil:
-            # No backlog. An outstanding receipt can overlap this computation
-            # but must match before another control may leave the host.
-            failure = self._confirm_pending()
-            if failure:
-                return failure
         self._sequence = frame.sequence
         if self._web_hil:
             telemetry = self._project.telemetry() | self._timings.latest_ms()
             telemetry["receipt_ms"] = adapter.receipt_ms
-            if pipeline and not result.completed:
-                receipt = adapter.submit(frame, telemetry=telemetry)
-                if receipt is None:
-                    self._pending = (*started, frame.sequence)
-                    return TickReport(*started, frame.sequence, None, None, None)
-            else:
-                receipt = adapter.command(frame, telemetry=telemetry)
+            receipt = adapter.command(frame, telemetry=telemetry)
         else:
             receipt = adapter.command(frame)
         self._timings.answered()
@@ -239,39 +222,25 @@ class ControlHost:
                 sequence=frame.sequence, receipt=receipt,
             )
         self.accepted += 1
-        period = None if self._web_hil else adapter.advance()
-        if not self._web_hil and period is None:
+        period = adapter.advance()
+        if period is None:
             return self._fault(
                 *started, "the adapter is silent: no state arrived for this control period",
                 sequence=frame.sequence, receipt=receipt,
             )
-        if period and period.status != ACTIVE and not _before_the_frame(period, receipt):
+        if period.status != ACTIVE and (self._web_hil or not _before_the_frame(period, receipt)):
             # the adapter ended the command itself
             return self._fault(
                 *started, f"the adapter {period.status}: {period.reason}",
                 sequence=frame.sequence, receipt=receipt, period=period,
             )
+        self._advanced += 1
         ended = None
         if result.completed:
             self.stop()
             ended = self._reason or "the run completed"
         return TickReport(
             self.steps, state.stamp, frame.sequence, receipt, period, ended
-        )
-
-    def _confirm_pending(self) -> TickReport | None:
-        if not self._pending:
-            return None
-        step, stamp, sequence = self._pending
-        receipt = self.adapter.confirm()
-        self._pending = None
-        if receipt.accepted:
-            self.accepted += 1
-            return None
-        self.rejected += 1
-        return self._fault(
-            step, stamp, f"command {sequence} was refused: {receipt.reason}",
-            sequence=sequence, receipt=receipt,
         )
 
     def stop(self) -> Receipt:
@@ -308,8 +277,8 @@ class ControlHost:
         for _ in ticks:
             if self._state != RUNNING:
                 break
-            self._tick(None, None, pipeline=self._web_hil)
-        if self._state == RUNNING and not self._confirm_pending():
+            self.tick()
+        if self._state == RUNNING:
             self.stop()
         return self._summary(self._reason)
 
@@ -329,8 +298,9 @@ class ControlHost:
     def _summary(self, reason: str | None) -> RunSummary:
         final = self.adapter.state()
         began = final.stamp if self._began is None else self._began
+        elapsed = self._advanced / self._project.control_hz if self._web_hil else final.stamp - began
         return RunSummary(
-            final.stamp - began, self.steps, self.accepted, self.rejected,
+            elapsed, self.steps, self.accepted, self.rejected,
             self._state, reason, {item.name: item.position for item in final.joints},
             None if self._timings is None else self._timings.report(),
             self.stop_confirmed, self.released,
@@ -357,25 +327,31 @@ class ControlHost:
         try:
             info = self.adapter.info if self.adapter.remote else None
             self._project.prepare(info)
-            # Only the browser advertises both project output modes.
-            self._web_hil = (info is not None and info.target_id == "sim"
-                             and set(info.modes) == set(PROJECT_MODES))
-            if self.adapter.remote:
-                self._project.observations.validate(
-                    self.adapter.state(), simulation=True, before_subscription=self._web_hil,
-                )
+            self._web_hil = info is not None and info.web_hil
+            # Compiling a large project can outlive the page's idle sample.
+            # In HIL only the fresh, subscribed generation is an input.
+            if self.adapter.remote and not self._web_hil:
+                self._project.observations.validate(self.adapter.state(), simulation=True)
         except (ProjectNotSupported, AdapterError) as error:
             return str(error)
         return None
 
+    def _reset_web_scene(self, reason=None, spec=None):
+        """Discard any pre-reset output and resume at the new page sample."""
+        subscription = self._project.web_subscription()
+        if spec is not None:
+            subscription["motionReset"] = spec
+        generation = self.adapter.reset(project=subscription)
+        self._binding = (self.adapter.target_id, generation)
+        self._sequence = 0
+        return self.adapter.state()
+
     def _reset_all(self) -> None:
         self._project.reset(reset_physics=not self.adapter.remote)
         if self._web_hil:
-            generation = self.adapter.reset(project=self._project.web_subscription())
-            self._project.observations.validate(self.adapter.state(), simulation=True)
+            self._project.observations.validate(self._reset_web_scene(), simulation=True)
         else:
-            generation = self.adapter.reset()
-        self._binding = (self.adapter.target_id, generation)
+            self._binding = (self.adapter.target_id, self.adapter.reset())
         self.stop_confirmed = None
         self.released = False
         self._sequence = 0

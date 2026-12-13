@@ -10,11 +10,11 @@ import pytest
 from omo import transport
 from omo._errors import AdapterError
 from omo.botlab_project import CompiledProject
-from omo.bus import INFO, RESET, STATE, MemoryBus
-from omo.contract import PROJECT_MODES, AdapterInfo, InputStatus
+from omo.bus import COMMAND, INFO, RESET, STATE, MemoryBus
+from omo.contract import ACTIVE, InputStatus
 from omo.sim import SimAdapter
 from omo.web_sim import WebSimulation
-from tests.omo.conftest import write_arm_project
+from tests.omo.conftest import browser_info, browser_state, write_arm_project
 from tests.omo.test_web_sim import INITIAL, Page
 
 CONTROLLER = '''from botlab import PolicyController, Robot, Sensor, concat, project
@@ -46,7 +46,7 @@ def arm(tmp_path):
     directory = write_arm_project(tmp_path / "arm", controller=CONTROLLER)
     with closing(CompiledProject(directory)) as project:
         sim = SimAdapter(project.physics.model, project.physics.data)
-        info = AdapterInfo("sim", sim.joints, sim.actuation, 2, 0.02, 0.005, PROJECT_MODES, sim.limits)
+        info = browser_info(sim.model)
         project.prepare(info)
         project.reset(reset_physics=False)
         subscription = project.web_subscription()
@@ -63,7 +63,7 @@ def arm(tmp_path):
             down["id"]: (floats(0, 0.125), floats(2)),
             floor["id"]: (floats(-1, -0.25),),
         }
-        yield project, info, replace(sim.snapshot(fields=subscription["fields"]), sensors=samples), by_mode
+        yield project, info, replace(browser_state(sim.snapshot(fields=subscription["fields"])), sensors=samples), by_mode
 
 
 @pytest.mark.parametrize("reconnect", [False, True])
@@ -105,11 +105,15 @@ def test_browser_subscription_and_deltas_reach_the_graph_as_complete_samples(arm
 
     monkeypatch.setattr(mujoco, "Renderer", forbidden)
     monkeypatch.setattr(mujoco, "mj_ray", forbidden)
-    assert list(project.compute(received[-1], simulation=True).control) == [0.5, 2.125]
+    result = project.compute(received[-1], simulation=True)
+    assert list(result.control) == [0.5, 2.125]
+    frame = project.output.frame(received[-1], result, session="test", sequence=1, validity_s=0.04)
+    bus.publish(COMMAND, transport.encode_frame(frame))
+    bus.spin(0.01)
 
     down = nodes["depth"]["id"]
     front = nodes["rgbd"]["id"]
-    second = replace(first, sequence=1, stamp=0.02, sensors={
+    second = replace(first, session=frame.session, status=ACTIVE, sequence=1, stamp=0.02, sensors={
         **first.sensors,
         front: (first.sensors[front][0], floats(0.75, 1)),
         down: (first.sensors[down][0], floats(0)),
@@ -147,7 +151,7 @@ def test_incomplete_or_corrupt_samples_are_rejected_before_computation(arm):
             project.compute(state, simulation=True)
     with pytest.raises(AdapterError, match="require a simulation state"):
         project.compute(first, simulation=False)
-    assert project.compute(first, simulation=True).index == 0
+    assert project.compute(first, simulation=True).frame.index == 0
 
 
 def test_sensor_delta_is_scoped_to_the_previous_valid_state_of_this_generation():

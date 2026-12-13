@@ -123,15 +123,9 @@ def test_failed_run_is_not_counted(tmp_path, monkeypatch):
 
 
 def test_only_finite_project_scalars_are_serialized(tmp_path):
-    from botlab._runtime import _command_input
-
     with arm(tmp_path, "value") as (project, state):
-        project.compute(state, simulation=True)
-        project._metrics.record_metrics(0.0, {"ok": 0.25, "bad": float("nan"), "invalid": True})
-        _command_input.report_command_readback("unrelated", {"parameterNames": ["another"]}, [1.0])
-        try:
-            _command_input.report_command_readback("commands", {"parameterNames": ["gain"]}, [float("inf")])
-            assert json.loads(json.dumps(project.telemetry(), allow_nan=False)) == {**EMPTY, "metrics": {"ok": 0.25}}
-        finally:
-            _command_input.release_command_node("unrelated")
-            _command_input.release_command_node("commands")
+        result = project.compute(state, simulation=True)
+        result.metrics.clear()
+        result.metrics.update({"ok": 0.25, "bad": float("nan"), "invalid": True})
+        result.readback["gain"] = float("inf")
+        assert json.loads(json.dumps(project.telemetry(), allow_nan=False)) == {**EMPTY, "metrics": {"ok": 0.25}}

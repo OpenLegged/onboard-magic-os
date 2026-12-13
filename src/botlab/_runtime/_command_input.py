@@ -370,6 +370,21 @@ def set_touch(enabled, button_ids):
     _INPUT["touch_buttons"] = frozenset(button_ids)
 
 
+def set_input_snapshot(samples):
+    """Install a complete input snapshot, returning the previous state."""
+    previous = _INPUT.copy()
+    by_type = {sample["type"]: sample for sample in samples}
+    set_pressed_keys(by_type.get("keys", {}).get("pressed", ()))
+    set_gamepads(by_type.get("gamepad", {}).get("pads", ()))
+    touch = by_type.get("touch", {})
+    set_touch(touch.get("active", False), touch.get("pressed", ()))
+    return previous
+
+
+def restore_input_snapshot(previous):
+    _INPUT.update(previous)
+
+
 def set_clock(clock):
     """Pin the ramp clock (tests replay the shared golden with fixed timestamps)."""
     global _now_seconds

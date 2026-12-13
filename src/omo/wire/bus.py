@@ -27,12 +27,14 @@ import time
 from collections import deque
 from collections.abc import Callable
 
+from botlab.hil.protocol import MAX_FRAME_BYTES
+
 from .._errors import OmoError
 from ..bus import INFO, STATE
 
-#: The longest message this bus carries, envelope included. A state is about
-#: a kilobyte: what announces more is not an OMO message.
-MAX_FRAME = 1 << 20
+_LENGTH = struct.Struct("!I")
+#: Maximum JSON envelope size. The gateway also counts our length prefix.
+MAX_FRAME = MAX_FRAME_BYTES - _LENGTH.size
 
 #: What a peer is told first, when this side published on these topics: what
 #: the adapter is, and where it is now. So a host that joins late — or one
@@ -41,7 +43,6 @@ MAX_FRAME = 1 << 20
 #: it, not for the next one.
 ON_CONNECT = (INFO, STATE)
 
-_LENGTH = struct.Struct("!I")
 _CHUNK = 65536
 #: How long :meth:`WireBus.spin_forever` spins at a time.
 _SLICE = 0.1
@@ -50,10 +51,23 @@ _CLOSED = "this bus is closed"
 _IDLE = (TimeoutError, BlockingIOError)
 
 
+class FrameTooLarge(OmoError):
+    """A wire message exceeds the gateway's WebSocket payload limit."""
+
+
+def _check_length(length: int) -> None:
+    if length > MAX_FRAME:
+        raise FrameTooLarge(
+            f"wire frame of {length + _LENGTH.size} bytes exceeds the "
+            f"{MAX_FRAME + _LENGTH.size} byte limit including the length prefix"
+        )
+
+
 def encode(topic: str, text: str, *, keep: bool = False) -> bytes:
     """One message as it travels."""
-    body = json.dumps({"topic": topic, "text": text, "keep": bool(keep)}).encode()
-    return _LENGTH.pack(len(body)) + body
+    body = json.dumps({"topic": topic, "text": text, "keep": bool(keep)}, ensure_ascii=True)
+    _check_length(len(body))  # ASCII escapes make character and byte counts identical.
+    return _LENGTH.pack(len(body)) + body.encode("ascii")
 
 
 def decode(buffer: bytearray) -> tuple[str, str, bool] | None:
@@ -63,13 +77,10 @@ def decode(buffer: bytearray) -> tuple[str, str, bool] | None:
     if len(buffer) < _LENGTH.size:
         return None
     (length,) = _LENGTH.unpack_from(buffer)
-    if length > MAX_FRAME:
-        raise OmoError(
-            f"a message of {length} bytes was announced; this bus carries at most {MAX_FRAME}"
-        )
+    _check_length(length)
     if len(buffer) < _LENGTH.size + length:
         return None
-    body = bytes(buffer[_LENGTH.size : _LENGTH.size + length])
+    body = buffer[_LENGTH.size : _LENGTH.size + length]
     del buffer[: _LENGTH.size + length]
     try:
         envelope = json.loads(body)

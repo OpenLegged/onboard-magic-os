@@ -166,16 +166,12 @@ def _declared_parameter(pid: str, value: Any) -> dict:
 
 
 def _assert_robot_config(resource: dict) -> None:
-    for field, minimum in (
-        ("actionDimension", 1),
-        ("jointQposOffset", 0),
-        ("jointQvelOffset", 0),
-    ):
+    # A passive robot declares zero actuator slots, as in pythonDeclaredProject.ts.
+    for field in ("actionDimension", "jointQposOffset", "jointQvelOffset"):
         value = resource["config"].get(field)
-        if isinstance(value, bool) or not isinstance(value, int) or value < minimum:
-            comparator = "positive" if minimum == 1 else "non-negative"
+        if isinstance(value, bool) or not isinstance(value, int) or value < 0:
             raise BotLabError(
-                f"[botlab] Robot {resource['id']!r} needs a {comparator} integer {field}"
+                f"[botlab] Robot {resource['id']!r} needs a non-negative integer {field}"
             )
 
 
@@ -1133,6 +1129,20 @@ def registerReset(proxy):  # noqa: N802
     if _runtime_session is not None:
         return _runtime_session.registerReset(proxy)
     _active().register_custom_controller()
+
+
+def registerComputation(name, compute, reset):  # noqa: N802
+    if _runtime_session is not None:
+        return _runtime_session.registerComputation(name, compute, reset)
+    # The static host only records nodes and edges. The project source
+    # registers its live computations when an execution host opens it.
+    _active()
+
+
+def emitScene(event):  # noqa: N802
+    if _runtime_session is None:
+        raise BotLabError("emit_scene requires an active graph")
+    _runtime_session.emitScene(event)
 
 
 def registerObservations(robot_id, bindings):  # noqa: N802

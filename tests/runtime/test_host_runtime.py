@@ -46,7 +46,7 @@ class SpyPhysics:
         self.calls = []
         self.resets = []
         self.applied = []
-        self.observations = {"robot-1": {"joint_position": [1.0, 2.0, 3.0]}}
+        self.data = SimpleNamespace(qpos=[1.0], qvel=[0.0], ctrl=[0.0], actuator_force=[0.0])
         self.stop_after = stop_after
         self.control_steps = 0
 
@@ -82,9 +82,14 @@ class SpyPhysics:
     def place_body(self, body_id, offset):
         self.calls.append(("place", body_id, list(offset)))
 
-    def robot_observation(self, robot_id, bindings=None):
-        self.calls.append(("observe", robot_id))
-        return self.observations[robot_id]
+    def robot_layout(self, robot_id):
+        offset = 0 if robot_id == "robot-1" else 1
+        return dict(dimension=1, qpos_start=offset, qvel_start=offset, actuator_start=offset,
+                    qpos_offset=offset, qvel_offset=offset, name_prefix="")
+
+    def fill_bindings(self, bindings, last_action, parameters):
+        for binding in bindings:
+            binding["processor"].set_data([self.data.qpos[binding["qposOffset"]]])
 
     def apply_action(self, robot_id, action):
         self.calls.append(("apply", robot_id, list(action)))
@@ -269,7 +274,6 @@ class SessionPlanLoopTest(unittest.TestCase):
                 }
 
         physics = SpyPhysics(stop_after=1)
-        physics.compose_payloads = mock.Mock(side_effect=lambda actions: (None, actions["robot-1"][1]))
         session = _host_runtime.LocalRuntimeSession(
             physics,
             registry={**FAKE_REGISTRY, "proc-pd": PdStub},
@@ -294,7 +298,7 @@ class SessionPlanLoopTest(unittest.TestCase):
         _label, _steps, ctrl, substep_pd = pd_calls[0]
         self.assertIsNone(ctrl)
         self.assertEqual(substep_pd["target"], [0.5])
-        physics.compose_payloads.assert_called_once_with({"robot-1": ("pd", substep_pd)})
+        self.assertEqual(list(substep_pd["ctrl_indices"]), [0])
 
     def test_plan_metrics_publish_scalar_node_outputs_every_step(self):
         display = FakeDisplay()
@@ -407,7 +411,8 @@ class SessionCustomLoopTest(unittest.TestCase):
 
     def test_custom_step_samples_every_robot_before_the_first_callback(self):
         physics = SpyPhysics(stop_after=2)
-        physics.observations["robot-2"] = {"joint_position": [4.0]}
+        physics.data = SimpleNamespace(qpos=[1.0, 4.0], qvel=[0.0, 0.0],
+                                       ctrl=[0.0, 0.0], actuator_force=[0.0, 0.0])
         session = _host_runtime.LocalRuntimeSession(physics)
         self.addCleanup(session.close)
         botlab_host.set_runtime_session(session)
@@ -417,11 +422,12 @@ class SessionCustomLoopTest(unittest.TestCase):
             botlab_host.registerObservations("robot-2", fields)
 
         async def step_callback(dt, time, index):
-            physics.observations["robot-2"] = {"joint_position": [5.0]}
+            physics.data.qpos[1] = 5.0
             session.applyAction("robot-1", [0.0])
             await asyncio.sleep(0)
             sample = botlab_host.observe("robot-2")
             self.assertEqual(sample["joint_position"], [4.0 + index])
+            self.assertEqual(sample["extra"], [4.0 + index])
             sample["joint_position"][0] = 99
             self.assertEqual(botlab_host.observe("robot-2")["joint_position"], [4.0 + index])
             session.applyAction("robot-2", [0.0])
@@ -430,7 +436,7 @@ class SessionCustomLoopTest(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "before Simulation.run"):
             botlab_host.registerObservations("robot-1", fields)
         self.assertEqual(session.run(), 2)
-        self.assertEqual(physics.calls.count(("observe", "robot-2")), 2)
+        self.assertEqual(physics.applied, [])  # Controller evaluation never writes into physics.
         with self.assertRaisesRegex(RuntimeError, "active Controller.step"):
             botlab_host.observe("robot-2")
 
@@ -442,17 +448,17 @@ class SessionCustomLoopTest(unittest.TestCase):
 
         def step_callback(dt, time, index):
             observation = session.observe("robot-1")
-            seen.append((observation, dt, time, index))
+            seen.append((observation["joint_position"], dt, time, index))
             session.applyAction("robot-1", [float(index)])
 
         session.registerStep(step_callback, ["robot-1"])
         steps = session.run()
         self.assertEqual(steps, 2)
-        self.assertEqual(seen[0], ({"joint_position": [1.0, 2.0, 3.0]}, 0.02, 0.0, 0))
-        self.assertEqual(physics.applied, [[0.0], [1.0]])
+        self.assertEqual(seen[0], ([1.0], 0.02, 0.0, 0))
+        self.assertEqual(physics.applied, [])
         self.assertEqual(
-            physics.calls[:5],
-            ["reset", ("observe", "robot-1"), ("apply", "robot-1", [0.0]), ("step", 4, None, None), "after"],
+            physics.calls,
+            ["reset", ("step", 4, [0.0], None), "after", ("step", 4, [1.0], None), "after"],
         )
 
 
@@ -968,7 +974,7 @@ class PooledModelRuntimePathTest(unittest.TestCase):
 
         session.registerStep(step_callback, ["robot-1"])
         self.assertEqual(session.run(), 2)
-        self.assertEqual(physics.applied, [[1.0], [2.0]])
+        self.assertEqual([list(c[2]) for c in physics.calls if c[0] == "step"], [[1.0], [2.0]])
 
     def test_async_action_hook_modifier_runs_inside_plan_loop(self):
         from botlab._runtime._processors._output import ActionHookProcessor

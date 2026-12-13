@@ -834,20 +834,11 @@ def test_the_service_carries_the_graph_to_the_stream_and_is_managed_on_it(tmp_pa
         page.spin(0.03)
         assert not states and not commands
         assert not ask("status")["simulation"]["ready"]
-        from omo.contract import (
-            Actuation,
-            AdapterInfo,
-            CommandFrame,
-            InputStatus,
-            JointSample,
-            MujocoCtrl,
-            RobotState,
-        )
+        from omo.contract import AdapterInfo, CommandFrame, InputStatus, RobotState
         from omo.transport import encode_frame, encode_info, encode_state
 
-        info = AdapterInfo("sim", ("arm",), {"arm": Actuation(0, 0, 0)}, 2, 0.02, 0.005, ("mujoco_ctrl", "substep_pd"))
-        sample = RobotState("sim", 1, 0, 0, "idle", (JointSample("arm", 0, 0, 0),),
-                            (InputStatus("joint_state", True),),
+        info = AdapterInfo.browser(nq=1, nv=1, nu=1, control_period=0.02, timestep=0.005)
+        sample = RobotState("sim", 1, 0, 0, "idle", (), (InputStatus("simulation", True),),
                             qpos=(0.0,), qvel=(0.0,))
         page.publish("info", encode_info(info), keep=True)
         page.publish(STATE, encode_state(sample))
@@ -857,7 +848,7 @@ def test_the_service_carries_the_graph_to_the_stream_and_is_managed_on_it(tmp_pa
                 break
         assert states and json.loads(states[0])["generation"] == 1
         frame = CommandFrame("sim", 1, "example", "c", "task", 1, 0.04,
-                             mode="mujoco_ctrl", targets=(("arm", MujocoCtrl(0.0)),))
+                             mode="botlab", output={"ctrl": [0.0]})
         side.publish(COMMAND, encode_frame(frame))
         until(lambda: commands)
         assert commands[0] == encode_frame(frame)

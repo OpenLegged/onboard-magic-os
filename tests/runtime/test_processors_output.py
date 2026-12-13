@@ -913,6 +913,18 @@ class MotionSampleProcessorTest(unittest.TestCase):
         processor.compute([f32([0.49])])
         np.testing.assert_allclose(processor.output_buffers[0], [20], **TOLERANCE)
 
+    def test_nearest_selection_preserves_vector_order_and_rebuilds_after_dispose(self):
+        processor = self.processor(channel="body_position", indices=[1, 0, 1], interpolation="nearest")
+        processor.compute([f32([0.25])])
+        np.testing.assert_array_equal(processor.output_buffers[0], [8, 8, 8, 3, 4, 5, 8, 8, 8])
+        processor.dispose()
+        processor.init({
+            "motionData": sample_motion_data(), "motionPath": "motions/two-dof",
+            "channel": "joint_velocity", "indices": [0, 1], "interpolation": "nearest", "loop": True,
+        }, [1])
+        processor.compute([f32([1.25])])
+        np.testing.assert_array_equal(processor.output_buffers[0], [1, 2])
+
     def test_nearest_quaternion_sampling_normalizes(self):
         processor = self.processor(channel="body_quaternion", indices=[0],
                                    interpolation="nearest")

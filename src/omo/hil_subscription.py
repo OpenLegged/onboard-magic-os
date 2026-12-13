@@ -5,11 +5,13 @@ nodes. The controller consumes those slots without a second scene model.
 """
 from __future__ import annotations
 
+import json
+
 from ._errors import AdapterError
 from .contract import SIM_DATA_SHAPES
 
 SCENE_NODES = (
-    "obs-camera", "obs-height-scan", "obs-mujoco-query", "obs-projected-gravity",
+    "obs-camera", "obs-height-scan", "obs-mujoco-query", "obs-projected-gravity", "obs-user-input",
     "obs-base-height", "obs-base-lin-vel", "obs-base-ang-vel", "obs-imu",
 )
 
@@ -58,10 +60,12 @@ def _sensor(binding):
 
 
 class HilSubscription:
-    def __init__(self, model, bindings, *, web, free):
+    def __init__(self, model, bindings, *, web, free_roots):
         self.robot = {"nq": model.nq, "nv": model.nv} if web else None
         self.fields = set() if web else simulation_fields(bindings)
         self.sensors = {}
+        self.sources = {}
+        slots = {}
         for binding in bindings:
             kind, data = binding["type"], binding["data"]
             if kind not in SCENE_NODES:
@@ -72,11 +76,20 @@ class HilSubscription:
                 continue
             # Free-base readers already have the robot coordinates. Resolve
             # named entities, contact data and sensor channels in the scene.
-            if kind not in ("obs-camera", "obs-height-scan", "obs-mujoco-query") and free:
+            is_free = binding.get("qposOffset", 0) in free_roots
+            if kind not in ("obs-camera", "obs-height-scan", "obs-mujoco-query", "obs-user-input") and is_free:
                 if (data.get("targetKind") != "body" and data.get("gravityTargetKind") != "body"
                         and not data.get("imuSensors")):
                     continue
-            self.sensors[binding["nodeId"]] = _sensor(binding)
+            node = _sensor(binding)
+            if kind == "obs-user-input":
+                node["data"] = {"keys": data["keys"], "dim": data["dim"]}
+            # Fan one scene sample out to every branch reading the same
+            # scoped signal. Cameras may carry per-node noise and age.
+            key = json.dumps([kind, node["data"], node["dims"]], sort_keys=True)
+            source = node["id"] if kind == "obs-camera" else slots.setdefault(key, node["id"])
+            self.sources[node["id"]] = source
+            self.sensors.setdefault(source, node)
 
     def describe(self, plans, parameters):
         project = {"plans": plans, "fields": sorted(self.fields)}

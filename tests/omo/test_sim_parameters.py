@@ -9,9 +9,9 @@ import pytest
 from omo import transport
 from omo._errors import AdapterError
 from omo.botlab_project import CompiledProject
-from omo.contract import IDLE, PROJECT_MODES, AdapterInfo, InputStatus, RobotState
+from omo.contract import IDLE, InputStatus, RobotState
 from omo.sim import SimAdapter
-from tests.omo.conftest import write_arm_project
+from tests.omo.conftest import browser_info, browser_state, write_arm_project
 
 SAMPLE = RobotState("sim", 1, 0, 0.0, IDLE, (), (InputStatus("joint_state", True),),
                     qpos=(0.0,), qvel=(0.0,))
@@ -83,12 +83,13 @@ def test_web_subscription_matches_declarations(arm):
 def test_web_run_requires_all_declared_parameters_even_on_the_first_step(arm):
     project, sample = arm
     sim = SimAdapter(project.physics.model, project.physics.data)
-    project.prepare(AdapterInfo("sim", sim.joints, sim.actuation, 2, 0.02, 0.005, PROJECT_MODES, sim.limits))
+    project.prepare(browser_info(sim.model))
+    sample = browser_state(sample)
     project.reset(reset_physics=False)
     with pytest.raises(AdapterError, match="missing declared browser parameters"):
         project.compute(sample, simulation=True)
     result = project.compute(replace(sample, parameters={"gain": 0.5, "mode": 2}), simulation=True)
-    assert result.index == 0 and list(result.control) == [0.5, 2]
+    assert result.frame.index == 0 and list(result.control) == [0.5, 2]
 
 
 def test_initial_parameters_select_duration_and_live_changes_drive_the_graph(arm):

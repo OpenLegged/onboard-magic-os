@@ -222,3 +222,19 @@ def native(project, steps=40):
             data = run.physics.data
             records.append(np.concatenate([data.qpos, data.qvel, data.ctrl]))
     return np.array(records)
+
+
+def browser_info(model, *, extra_qpos=0, extra_qvel=0):
+    from omo.contract import AdapterInfo
+
+    return AdapterInfo.browser(nq=model.nq + extra_qpos, nv=model.nv + extra_qvel, nu=model.nu,
+                               control_period=0.02, timestep=model.opt.timestep)
+
+
+def browser_state(sample):
+    """Use the scene arrays from a local snapshot without any joint mapping."""
+    from dataclasses import replace
+
+    from omo.contract import InputStatus
+
+    return replace(sample, joints=(), imu=None, inputs=(InputStatus("simulation", True),))

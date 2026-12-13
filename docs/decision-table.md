@@ -8,7 +8,8 @@
 | 需求 | 用什么 | 不要用 |
 |------|--------|--------|
 | 每帧按条件二选一（便宜分支） | `where(cond, a, b)` | — |
-| 每帧按条件二选一（昂贵分支） | `mode_select` + 状态 | `where`（两边都执行） |
+| 每拍只推理选中的技能 | `policy_bank(mode, ...)`，可用 `enabled=` 暂停该节点推理 | `where`（两边都执行） |
+| 多机器人共用一次比赛决策 | 共用一个 `compute` 节点的输出 | 在每个球员分支重复构造决策节点 |
 | 按键触发技能切换 | `commands(mappings=...)` + `state_machine` | Python `if`（构图期只跑一次） |
 | 翻倒/姿态自动恢复 | `state_machine` 的 `when` 转移 | — |
 | 定时返回（N 步后切状态） | `after_steps=N` 转移 | `frame.index` 手算（可行但脆） |
@@ -26,6 +27,8 @@
 | 观测缩放（训练时乘了系数） | `scale=` 参数原样写 |
 | 深度图入观测 | `sensor.depth_frame()` + `delay(..., age=frame.age_steps)` + `resize` |
 | 控制图读取场景刚体位置 | 直接使用 `robot.body_position("ball")`，无需附加清单 |
+| 逐拍处理组合按键和手柄输入 | `user_input(keys)` 接入 [`compute`](./component-reference.md#自定义计算节点)，用 `UserInput(values["controls"], keys)` 读取 |
+| 网页 HIL 动态调参 | `project(parameters=...)` 声明，控制拍内读取 `sim.parameters.get(name)` 或接入指令轴 |
 | 自定义 Python 控制器需要额外字段 | 构造时 `robot.bind_observations(ball_pos=robot.body_position("ball"))`，每拍读 `observation["ball_pos"]` |
 | 读平台没有命名的状态 | `robot.mujoco("site.xpos", 3, target="tool")` |
 | 外部观察者需要场景真值 | `declare_observation(observation_profile(bodies=["ball"]))` 供特权控制会话读取 |
@@ -44,6 +47,7 @@
 | 速度/力矩控制 | `robot.velocity_pd` / `robot.effort_control` + `control=` |
 | 静止/调试工程 | `PositionController` |
 | 网页仿真与 HIL 共用场景计分、射门辅助 | [浏览器场景回调](./project-setup.md#浏览器场景回调)，控制图独立运行 |
+| 多名球员共用球场、独立输出动作 | [多机器人控制图](./project-setup.md#多机器人控制图)，每台机器人一个控制器，场景事件用 `sim.emit_scene(event)` |
 
 ## 判断法：这行代码该落在哪一层
 
@@ -53,7 +57,9 @@
   只要末端落在 Signal 表达式上。
 - **每帧变且是数据变换** → 上表选节点。
 - **每帧变且是分支/循环** → 控制流组件（state_machine / mode_select / where / phase_clock）。
-- **每帧变且白名单拼不出来** → 逃生口（见下），但要接受其限制。
+- **需要逐拍 Python 运算并部署到网页 HIL** → 用 `compute` 声明输入和输出，保留控制图与模型调度。
+  它需要 Python 运行时，不能导出为纯静态控制计划。
+- **要自行接管整个控制步** → 自定义控制器，适用于编辑器或本地运行。OMO 不支持以下两种回调。
 
 ## 逃生口与限制（CLI 语境）
 

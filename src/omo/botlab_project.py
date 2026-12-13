@@ -8,59 +8,25 @@ from __future__ import annotations
 
 import math
 from collections.abc import Mapping
-from dataclasses import dataclass
+from typing import TYPE_CHECKING
 
 from ._errors import AdapterError, OmoError
-from .contract import PROJECT_MODES
 from .hil_subscription import simulation_fields
 from .observations import Observations
-from .output import OutputLayout
+from .output import BrowserOutput, OutputLayout
+
+if TYPE_CHECKING:
+    from botlab import ControllerOutput
 
 
 class ProjectNotSupported(OmoError):
     """The project's controller cannot be run as an OMO command source."""
 
 
-class _ProjectMetrics:
-    """Latest published scalars and successful inference calls for one run."""
-
-    def __init__(self):
-        self.reset()
-
-    def reset(self):
-        self.metrics = {}
-        self.calls = 0
-        self.inference_ms = 0.0
-
-    def record_metrics(self, time_s, values):
-        # compute_plan already made the snapshot for its recorder.
-        self.metrics = values
-
-    def record_inference(self, elapsed_ns):
-        self.calls += 1
-        self.inference_ms = elapsed_ns / 1_000_000
-
-
 def _finite_values(values):
     return {key: float(value) for key, value in values.items()
             if isinstance(key, str) and key and len(key) <= 256
             and type(value) in (int, float) and math.isfinite(value)}
-
-
-@dataclass(frozen=True)
-class ComputeResult:
-    """One control step's output, before any physics advanced.
-
-    ``pd`` is the plan's position PD buffers with absolute model indices;
-    ``control`` is a raw actuator vector, one value per actuator of the
-    model. A plan produces one of the two.
-    """
-
-    index: int
-    time: float
-    control: list | None
-    pd: dict | None
-    completed: bool
 
 
 class CompiledProject:
@@ -74,9 +40,7 @@ class CompiledProject:
         from botlab import open_headless
 
         self._run = open_headless(directory)
-        self._metrics = _ProjectMetrics()
-        self._command_nodes = ()
-        self._machines = {}
+        self._result = None
         self._step_index = 0
         self._last_action = None
 
@@ -91,11 +55,11 @@ class CompiledProject:
 
     @property
     def control_hz(self) -> int:
-        return self._run.session._control_hz
+        return self._run.control_hz
 
     @property
     def physics_hz(self) -> int:
-        return self._run.session._physics_hz
+        return self._run.physics_hz
 
     @property
     def decimation(self) -> int:
@@ -105,79 +69,50 @@ class CompiledProject:
     def completed(self) -> bool:
         return self._run.session.completed
 
-    def has_plan(self) -> bool:
-        """False for a project driven from Python (``Controller.step``),
-        which registers no compiled plan."""
-        return self._run.session._executor is not None
-
     def snapshot_fields(self):
         """Extra arrays selected by the simulation project's own queries."""
-        executor = self._run.session._executor
-        return simulation_fields(executor.observation_bindings) if executor is not None else set()
-
-    def requests_own_resets(self) -> bool:
-        """True when the plan asks for a reset while running
-        (``resetOnChange``)."""
-        nodes = self._run.session._plan_nodes or []
-        return any(
-            (node.get("data") or {}).get("resetOnChange") is not None for node in nodes
-        )
+        session = self._run.session
+        return simulation_fields(session.observation_bindings()) | session.controller_fields()
 
     def prepare(self, info=None):
-        """Validate static project/backend compatibility before reset or output."""
+        """Choose the destination before inspecting any joint mapping."""
         session = self._run.session
-        if not self.has_plan():
-            raise ProjectNotSupported(
-                "the project registered no controller plan; OMO runs graph projects "
-                "(PolicyController), not Python Controller.step projects"
-            )
-        if session._modifier is not None:
-            raise ProjectNotSupported("OMO cannot run a Python action callback")
-        if self.requests_own_resets():
-            raise ProjectNotSupported("the plan asks for its own resets (resetOnChange); OMO resets only between runs")
+        if not session.compiled_plans() and not session.has_custom_controller:
+            raise ProjectNotSupported("the project did not register a controller")
         model = self.physics.model
         if info and (
             not math.isclose(info.control_period, 1 / self.control_hz, rel_tol=1e-6)
             or not math.isclose(info.timestep, model.opt.timestep, rel_tol=1e-6)
         ):
             raise AdapterError("the backend control period or physics timestep differs from the project")
-        self.output = OutputLayout(model, session._control_payload(), info)
-        web = info is not None and info.target_id == "sim" and set(info.modes) == set(PROJECT_MODES)
-        self.observations = Observations(model, self.output, session._executor.observation_bindings, web=web)
-        self._command_nodes = tuple(binding["nodeId"] for binding in self.observations.bindings
-                                    if binding["type"] == "obs-commands")
-        session.set_recorder(self._metrics)
-        self._machines.clear()
-        for node in session._plan_nodes:
-            processor = session._executor.get_processor(node["id"])
-            if processor is None:
-                continue
-            if node["type"] == "model-onnx":
-                processor.on_inference = self._metrics.record_inference
-            elif node["type"] == "proc-state-machine":
-                self._machines[node["id"]] = processor
+        web = info is not None and info.web_hil
+        if web:
+            self.output = BrowserOutput(model, info)
+        else:
+            if session.has_custom_controller:
+                raise ProjectNotSupported("a joint backend requires a static controller output")
+            self.output = OutputLayout(model, session._control_payload(), info)
+        self.observations = Observations(model, self.output, session.observation_bindings(), web=web)
+        self.observations.sim_fields.update(session.controller_fields())
 
     def telemetry(self) -> dict:
-        """A JSON-safe sample for the current run, independent of control frequency."""
-        from botlab._runtime._command_input import command_readback
-
-        stats = self._metrics
+        """Serialize the same result as a local step. Deliver scene events once."""
+        step = self._result
+        if step is None:
+            return {"metrics": {}, "readback": {}, "calls": 0, "inference_ms": 0.0}
         result = {
-            "metrics": _finite_values(stats.metrics),
-            "readback": _finite_values(command_readback(self._command_nodes)) if self._step_index else {},
-            "calls": stats.calls,
-            "inference_ms": stats.inference_ms,
+            "metrics": _finite_values(step.metrics),
+            "readback": _finite_values(step.readback),
+            "calls": step.calls,
+            "inference_ms": step.inference_ms,
         }
-        # Same scalar slots as BotLab's reportScalarState. The page selects
-        # the declared control profile, including projects without metrics.
-        if self._machines and self._step_index:
-            decisions = []
-            for name, machine in self._machines.items():
-                code, steps = (float(slot[0]) for slot in machine.output_buffers[:2])
-                if code.is_integer() and steps.is_integer():
-                    decisions.append({"nodeId": name, "stateCode": int(code), "elapsedSteps": int(steps),
-                                      "simTime": self._sample_time})
-            result["decisions"] = decisions
+        if step.scene_events and not self._events_sent:
+            result["sceneEvents"] = step.scene_events
+            self._events_sent = True
+        if step.decisions:
+            result["decisions"] = step.decisions
+        if step.claimed_keys:
+            result["claimedKeys"] = step.claimed_keys
         return result
 
     def web_subscription(self):
@@ -189,23 +124,25 @@ class CompiledProject:
     @property
     def action(self):
         """The policy's latest action for numerical comparisons."""
+        if isinstance(self._last_action, dict):
+            return {key: values.copy() for key, values in self._last_action.items()}
         return None if self._last_action is None else self._last_action.copy()
 
-    def compute(self, state, *, simulation: bool, parameters=None, commands=None, dt=None) -> ComputeResult:
+    def compute(self, state, *, simulation: bool, parameters=None, commands=None, dt=None,
+                reset=None) -> ControllerOutput:
         """Evaluate one state and the optional parameter and discrete input changes.
 
         Parameters persist like BotLab's sliders. Set a mapped command to
         None to release its override. The caller owns time and physics.
         """
+        from botlab import ControllerInput
+
         session = self._run.session
-        if not self.has_plan():
-            raise ProjectNotSupported(
-                "the project registered no controller plan; OMO runs graph projects "
-                "(PolicyController), not Python Controller.step projects"
-            )
+        if session.has_controller_group and not simulation:
+            raise ProjectNotSupported("multi-robot controllers require simulation")
         if session.completed:
             raise ProjectNotSupported("the run is completed; reset before computing again")
-        period = 1.0 / session._control_hz
+        period = 1.0 / self.control_hz
         if dt is None:
             dt = period
         if not math.isfinite(dt) or not math.isclose(dt, period, rel_tol=1e-6):
@@ -219,41 +156,44 @@ class CompiledProject:
                 self._run.set_command(name, value)
 
         def fill(last_action, read_parameter):
-            self.observations.fill(state, last_action, read_parameter, simulation=simulation)
+            return self.observations.fill(state, last_action, read_parameter, simulation=simulation)
 
-        # Apply the browser snapshot before compute_plan reads even its first
-        # step's end condition. Keep native overrides independent of web input.
-        previous = {}
-        if (self.observations.subscription.robot and self._run.manifest["parameters"]
-                and state.parameters is None):
-            raise AdapterError("missing declared browser parameters")
-        if state.parameters is not None:
-            if not simulation:
-                raise AdapterError("browser parameters require a simulation state")
-            if (not isinstance(state.parameters, Mapping)
-                    or state.parameters.keys() != self._run.manifest["parameters"].keys()):
-                raise AdapterError("browser parameters must match the project's declarations")
-        try:
-            for name, value in (state.parameters or {}).items():
-                previous[name] = session._fill_parameters(name)
-                self._run.set_parameter(name, value)
-            frame, self._last_action, control, pd = session.compute_plan(
-                self._step_index, self._last_action, fill_observations=fill,
-            )
-        finally:
-            for name, value in previous.items():
-                self._run.set_parameter(name, value)
-        self._sample_time = state.stamp
+        def reset_scene(reason, spec):
+            nonlocal state
+            state = reset(reason, spec)
+            check_parameters()
+            return state.stamp
+
+        def check_parameters():
+            declared = self._run.manifest["parameters"]
+            if self.observations.web and declared and state.parameters is None:
+                raise AdapterError("missing declared browser parameters")
+            if state.parameters is not None:
+                if not simulation:
+                    raise AdapterError("browser parameters require a simulation state")
+                if not isinstance(state.parameters, Mapping) or state.parameters.keys() != declared.keys():
+                    raise AdapterError("browser parameters must match the project's declarations")
+
+        check_parameters()
+        if state.controls is not None:
+            self.observations.validate_controls(state.controls, simulation=simulation)
+        step = session.compute_control(ControllerInput(
+            index=self._step_index, last_action=self._last_action, fill_observations=fill,
+            reset=reset_scene if reset is not None else None,
+            parameters=state.parameters, commands=state.controls,
+        ))
         self._step_index += 1
-        session.complete_plan_step()
-        return ComputeResult(frame.index, frame.time, control, pd, session.completed)
+        self._result = step
+        self._events_sent = False
+        self._last_action = step.action
+        return step
 
     def reset(self, *, reset_physics=True) -> None:
         """Reset the plan. A remote simulator owns its own physics reset."""
         if hasattr(self, "observations"):
             self.observations.release_controls()
         self._run.session.reset_for_run(reset_physics=reset_physics)
-        self._metrics.reset()
+        self._result = None
         self._step_index = 0
         self._last_action = None
 

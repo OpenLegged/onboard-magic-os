@@ -28,6 +28,123 @@ def mapped_index(indices, index, source_length, field_name):
     return int(source_index)
 
 
+def sensor_snapshot(spec, frames, sequence):
+    """Package native or received camera slots as one SDK Sensor.observe sample."""
+    from ._observations import read_camera_config
+
+    config = read_camera_config(spec)
+    width, height = config["width"], config["height"]
+    names = ("rgb",) if config["outputMode"] == "rgb" else (
+        ("depth",) if config["outputMode"] == "depth" else ("rgb", "depth")
+    )
+    snapshot = {}
+    for name, values in zip(names, frames):
+        snapshot[name] = {
+            "data": np.asarray(values, dtype=np.float32).tolist(),
+            "shape": [height, width, 3] if name == "rgb" else [height, width],
+            "sequence": sequence,
+            "age_steps": int(frames[-1][0]) if spec.get("includeAgeSteps") else 0,
+        }
+    return snapshot
+
+def robot_snapshot(layout, data):
+    """Build the SDK callback fields exclusively from one supplied state."""
+    dimension = layout["dimension"]
+    actuator_start = layout["actuator_start"]
+    qpos_start = layout["qpos_start"]
+    qvel_start = layout["qvel_start"]
+    joints = layout["qpos_offset"]
+    velocities = layout["qvel_offset"]
+    qpos = np.asarray(data.qpos[qpos_start : joints + dimension], dtype=np.float64).tolist()
+    qvel = np.asarray(data.qvel[qvel_start : velocities + dimension], dtype=np.float64).tolist()
+    return {
+        "qpos": qpos,
+        "qvel": qvel,
+        "joint_position": qpos[joints - qpos_start:],
+        "joint_velocity": qvel[velocities - qvel_start:],
+        "joint_torque": np.asarray(data.actuator_force[actuator_start : actuator_start + dimension], dtype=np.float64).tolist(),
+        "base_position": qpos[:3],
+        "base_quaternion": qpos[3:7],
+        "base_velocity": qvel[:6],
+    }
+
+
+def _actuator_joint_order(robot_id, raw, dimension):
+    """Robot-local actuator ctrl indices (actuatorJointOrder preset)."""
+    if raw is None:
+        return np.arange(dimension, dtype=np.int64)
+    if (
+        not isinstance(raw, list)
+        or len(raw) != dimension
+        or any(
+            isinstance(value, bool)
+            or not isinstance(value, (int, np.integer))
+            or value < 0
+            or value >= dimension
+            for value in raw
+        )
+    ):
+        raise ValueError(
+            f"[botlab] {robot_id}.actuatorJointOrder must contain "
+            f"{dimension} robot-local ctrl indices"
+        )
+    if len(set(raw)) != dimension:
+        raise ValueError(
+            f"[botlab] {robot_id}.actuatorJointOrder must not contain duplicates"
+        )
+    return np.asarray(raw, dtype=np.int64)
+
+
+def controller_action(robot_id, layout, action):
+    """Validate one callback's action and return a robot-local payload."""
+    dimension = layout["dimension"]
+    if isinstance(action, dict) and action.get("kind") == "position-pd":
+        values = {}
+        for source, target in (
+            ("target", "target"),
+            ("kp", "kps"),
+            ("kd", "kds"),
+            ("effort_limit", "effort"),
+        ):
+            vector = np.asarray(action.get(source), dtype=np.float64)
+            if vector.ndim != 1 or len(vector) != dimension:
+                raise ValueError(
+                    f"[botlab] position-pd.{source} must contain {dimension} values"
+                )
+            if not np.all(np.isfinite(vector)):
+                bad = int(np.flatnonzero(~np.isfinite(vector))[0])
+                raise ValueError(
+                    f"[botlab] position-pd.{source}[{bad}] must be finite"
+                )
+            values[target] = vector
+        if np.any(values["effort"] <= 0):
+            raise ValueError(
+                "[botlab] position-pd.effort_limit values must be positive"
+            )
+        indices = np.arange(dimension, dtype=np.int64)
+        # Scope offsets are applied once by compose_scoped_actions.
+        return ("pd", {
+            "target": values["target"],
+            "kps": values["kps"],
+            "kds": values["kds"],
+            "effort_min": -values["effort"],
+            "effort_max": values["effort"],
+            "qpos_indices": indices,
+            "qvel_indices": indices,
+            "ctrl_indices": _actuator_joint_order(robot_id, layout.get("ctrl_order"), dimension),
+        })
+
+    vector = np.asarray(action, dtype=np.float64)
+    if vector.ndim != 1 or len(vector) != dimension:
+        raise ValueError(
+            f"[botlab] ctrl action must contain {dimension} values"
+        )
+    if not np.all(np.isfinite(vector)):
+        bad = int(np.flatnonzero(~np.isfinite(vector))[0])
+        raise ValueError(f"[botlab] ctrl action[{bad}] must be finite")
+    return ("ctrl", vector)
+
+
 def compose_scoped_actions(layouts, actions, current_ctrl):
     """Compose per-robot actions into one atomic (ctrl, substep_pd) payload.
 

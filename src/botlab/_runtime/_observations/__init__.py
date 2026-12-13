@@ -251,6 +251,7 @@ REGISTRY = {
     node_type: ObservationProcessor
     for node_type in (
         "obs-qpos",
+        "obs-user-input",
         "obs-qvel",
         "obs-imu",
         "obs-constant",
@@ -309,10 +310,8 @@ def _raw_state_end(node_data, start, source, label):
 
 
 def _imu_vector(context):
-    quat = _root_quaternion(context["model"], context["data"], context.get("nodeData"))
-    ang_vel = _base_angular_velocity(
-        context["model"], context["data"], context.get("nodeData")
-    )
+    quat = _root_quaternion(context)
+    ang_vel = _base_angular_velocity(context)
     return np.concatenate([quat, ang_vel]).astype(np.float32)
 
 
@@ -377,7 +376,7 @@ def _read_qvel(context):
 
 def _read_dof_pos(context):
     model, data, node_data = context["model"], context["data"], context.get("nodeData")
-    start = context.get("qposOffset", 0) + _root_qpos_offset(model, data)
+    start = context.get("qposOffset", 0) + _root_qpos_offset(model, data, context)
     return transform_vector(
         _float32_slice(
             data.qpos,
@@ -391,7 +390,7 @@ def _read_dof_pos(context):
 
 def _read_dof_vel(context):
     model, data, node_data = context["model"], context["data"], context.get("nodeData")
-    start = context.get("qvelOffset", 0) + _root_qvel_offset(model, data)
+    start = context.get("qvelOffset", 0) + _root_qvel_offset(model, data, context)
     return transform_vector(
         _float32_slice(
             data.qvel,
@@ -403,31 +402,45 @@ def _read_dof_vel(context):
     )
 
 
+def _read_user_input(context):
+    from .._command_input import (
+        _pad_button_pressed,
+        normalize_command_key_code,
+        pressed_keys,
+        resolve_gamepad_slot,
+    )
+
+    keys = context["nodeData"]["keys"]
+    down = pressed_keys()
+    vector = [float(normalize_command_key_code(code, "user_input") in down) for code in keys]
+    for slot in range(4):
+        pad = resolve_gamepad_slot(slot)
+        axes = pad["axes"] if pad else ()
+        buttons = pad["buttons"] if pad else ()
+        vector.extend(max(-1.0, min(1.0, axes[i])) if i < len(axes) else 0.0 for i in range(4))
+        vector.extend(float(_pad_button_pressed(buttons, i)) for i in range(17))
+    return np.asarray(vector, dtype=np.float32)
+
+
 _OBSERVATION_READERS = {
+    "obs-user-input": _read_user_input,
     "obs-qpos": _read_qpos,
     "obs-qvel": _read_qvel,
     "obs-dof-pos": _read_dof_pos,
     "obs-dof-vel": _read_dof_vel,
     "obs-base-height": lambda context: transform_vector(
-        _base_height(context["model"], context["data"]), context.get("nodeData")
+        _base_height(context), context.get("nodeData")
     ),
     "obs-base-lin-vel": lambda context: transform_vector(
-        _base_linear_velocity(context["model"], context["data"], context.get("nodeData")),
+        _base_linear_velocity(context),
         context.get("nodeData"),
     ),
     "obs-base-ang-vel": lambda context: transform_vector(
-        _base_angular_velocity(context["model"], context["data"], context.get("nodeData")),
+        _base_angular_velocity(context),
         context.get("nodeData"),
     ),
     "obs-projected-gravity": lambda context: transform_vector(
-        projected_gravity_from_quaternion(
-            _projected_gravity_quaternion(
-                context["model"],
-                context["data"],
-                context.get("nodeData"),
-                context.get("namePrefix", ""),
-            )
-        ),
+        projected_gravity_from_quaternion(_projected_gravity_quaternion(context)),
         context.get("nodeData"),
     ),
     "obs-imu": lambda context: transform_vector(
@@ -437,7 +450,7 @@ _OBSERVATION_READERS = {
     "obs-commands": lambda context: _command_vector(
         context.get("nodeData"),
         context.get("nodeId"),
-        {"model": context["model"], "data": context["data"]},
+        context,
     ),
     "obs-actions": _actions_vector,
     "obs-mujoco-query": lambda context: transform_vector(
@@ -621,6 +634,8 @@ def fill_observation(binding, context):
         # The depth noise stream keys on the node id, like the TS renderer's
         # per-nodeId depth frame index.
         spec.setdefault("nodeId", node_id)
+        if isinstance(processor, ObservationProcessor):
+            processor._camera_node_id = spec["nodeId"]
         processor.set_data_all(camera_frames(spec))
         return
 
@@ -650,6 +665,9 @@ def fill_observation(binding, context):
     if node_type == "obs-commands":
         _write_command_parameters(binding["data"], context)
 
+    previous = context.get("last_action")
+    if node_type == "obs-actions" and binding.get("owner") and previous is not None:
+        previous = previous[binding["owner"]]
     values = get_mujoco_observation(
         node_type,
         {
@@ -657,7 +675,7 @@ def fill_observation(binding, context):
             "model": context["model"],
             "data": context["data"],
             "nodeData": binding.get("data"),
-            "lastAction": context.get("last_action"),
+            "lastAction": previous,
             "qposOffset": binding.get("qposOffset", 0),
             "qvelOffset": binding.get("qvelOffset", 0),
             "snapshot": context.get("snapshot"),

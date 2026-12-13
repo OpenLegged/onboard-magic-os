@@ -76,6 +76,13 @@ def replay(golden_path, atol=1e-9):
             config["nodeType"] = type_name
             _inject_motion_assets(case, config)
             processor.init(config, list(case["inputDims"]))
+            if type_name == "proc-python" and config["computation"] == "echo_with_frame":
+                # Match the fixed local operation in processorGoldenExport.test.ts.
+                processor.bind(
+                    lambda outputs: outputs,
+                    lambda vectors, dt, time, index: [vectors[0], [index]],
+                    lambda: None,
+                )
         except Exception as error:  # noqa: BLE001 - reported, not swallowed
             failures.append({"type": type_name, "reason": f"init failed: {error}"})
             continue

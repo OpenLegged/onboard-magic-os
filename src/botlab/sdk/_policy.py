@@ -288,8 +288,9 @@ def policy_bank(
     sources=None,
     control_decimation=1,
     call_id=None,
+    enabled=None,
 ):
-    """Run exactly one ONNX policy (or explicit model pipeline) for ``mode``.
+    """Run one enabled ONNX policy (or explicit model pipeline) for ``mode``.
 
     Pass prebuilt ``inputs`` with the low-level two-table API, or pass named
     ``sources`` and combined policy specs containing both ``fields`` and the
@@ -393,7 +394,10 @@ def policy_bank(
                 "policy_bank control_decimation",
             ),
             "policies": normalized,
+            **({"enabledSlot": len(state_signals) + 1} if enabled is not None else {}),
         },
-        (mode, *state_signals),
+        (mode, *state_signals) if enabled is None else (
+            mode, *state_signals, _require_signal(enabled, "policy_bank enabled"),
+        ),
         node_id=call_id,
     )

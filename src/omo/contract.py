@@ -23,8 +23,8 @@ POSITION_PD = "position_pd"
 MODES = (EFFORT, POSITION_PD)
 # A simulation capability. Never include it in the hardware mode set.
 MUJOCO_CTRL = "mujoco_ctrl"
-SUBSTEP_PD = "substep_pd"
-PROJECT_MODES = (MUJOCO_CTRL, SUBSTEP_PD)
+BOTLAB = "botlab"
+WEB_PROTOCOL = 3
 PROTOCOL = 2
 
 # What the adapter is doing with the session's command. Every state carries
@@ -80,6 +80,28 @@ class AdapterInfo:
     timestep: float | None = None
     modes: tuple[str, ...] = ()
     limits: Mapping[str, JointLimits] | None = None
+    dimensions: Mapping[str, int] | None = None
+
+    @classmethod
+    def browser(cls, *, nq, nv, nu, control_period, timestep):
+        """The scene advertises array widths, without a joint or drive table."""
+        return cls("sim", (), {}, WEB_PROTOCOL, control_period, timestep, (BOTLAB,),
+                   dimensions={"nq": nq, "nv": nv, "nu": nu})
+
+    @property
+    def web_hil(self) -> bool:
+        return (self.protocol == WEB_PROTOCOL and self.target_id == "sim"
+                and self.modes == (BOTLAB,) and self.dimensions is not None)
+
+    def matches_step(self, before: RobotState, after: RobotState, frame: CommandFrame | None) -> bool:
+        """One browser control advances one period, from any initial simulation time."""
+        return (
+            frame is not None and frame.kind == CONTROL
+            and after.session == frame.session and after.status == ACTIVE
+            and after.sequence == frame.sequence == before.sequence + 1
+            and self.control_period is not None
+            and math.isclose(after.stamp - before.stamp, self.control_period, rel_tol=1e-6)
+        )
 
 
 @dataclass(frozen=True)
@@ -206,29 +228,19 @@ class MujocoCtrl:
     ctrl: float
 
 
-@dataclass(frozen=True)
-class SubstepPd:
-    """One slot of BotLab's project-declared substep PD buffers."""
-
-    target: float
-    kp: float
-    kd: float
-    effort_min: float
-    effort_max: float
-
-
-Target = PositionPd | Effort | MujocoCtrl | SubstepPd
+Target = PositionPd | Effort | MujocoCtrl
 TARGET_TYPES = {
-    EFFORT: Effort, POSITION_PD: PositionPd, MUJOCO_CTRL: MujocoCtrl, SUBSTEP_PD: SubstepPd,
+    EFFORT: Effort, POSITION_PD: PositionPd, MUJOCO_CTRL: MujocoCtrl,
 }
-WIRE_MODES = tuple(TARGET_TYPES)
+WIRE_MODES = (*TARGET_TYPES, BOTLAB)
 
 
 @dataclass(frozen=True)
 class CommandFrame:
     """One command to one robot.
 
-    A control frame carries a target per authorized joint in one mode. A
+    A browser control carries the BotLab output. A joint command carries
+    a target per authorized joint in one mode. A
     stop frame carries nothing else: it ends the session's command and is
     accepted whatever its sequence or expiry. ``expires_at`` is read on the
     adapter clock and a frame is executed at actuator updates strictly
@@ -245,6 +257,7 @@ class CommandFrame:
     kind: str = CONTROL
     mode: str = POSITION_PD
     targets: tuple[tuple[str, Target], ...] = ()
+    output: dict | None = None
 
 
 @dataclass(frozen=True)
@@ -259,6 +272,7 @@ class Gate:
     joints: Mapping[str, JointLimits]
     session: str | None = None
     last_sequence: int = -1
+    dimensions: Mapping[str, int] | None = None
 
 
 @dataclass(frozen=True)
@@ -340,12 +354,9 @@ def check_frame(frame: CommandFrame, gate: Gate, *, now: float | None) -> str | 
             f"old sequence {frame.sequence}: the last applied is {gate.last_sequence}; "
             "a resend does not extend a command"
         )
-    # Only the browser simulator has no actuator deadline. A delayed
-    # update still changes the simulated trajectory. All other checks apply.
     if now is None:
-        if gate.target_id != "sim" or set(gate.modes) != set(PROJECT_MODES):
-            return "missing adapter clock"
-    elif now >= frame.expires_at:
+        return "missing adapter clock"
+    if now >= frame.expires_at:
         return (
             f"expired at {frame.expires_at:g} s; the adapter clock reads {now:g} s"
         )
@@ -354,7 +365,41 @@ def check_frame(frame: CommandFrame, gate: Gate, *, now: float | None) -> str | 
             f"mode {frame.mode!r} is not supported; this adapter takes "
             + ", ".join(gate.modes)
         )
+    if frame.mode == BOTLAB:
+        if gate.target_id != "sim" or gate.modes != (BOTLAB,) or gate.dimensions is None:
+            return "BotLab output requires a browser simulation"
+        return check_output(frame.output, gate.dimensions)
     return _check_targets(frame, gate)
+
+
+def check_output(output, dimensions) -> str | None:
+    """Validate a complete BotLab step before handing its buffers to physics."""
+    if not isinstance(output, dict) or not output or output.keys() - {"ctrl", "substepPd"}:
+        return "expected BotLab ctrl and/or substepPd"
+    nu = dimensions["nu"]
+    if "ctrl" in output:
+        ctrl = output["ctrl"]
+        if not isinstance(ctrl, list) or len(ctrl) != nu or not all(map(_number, ctrl)):
+            return f"expected finite ctrl[{nu}]"
+    if "substepPd" not in output:
+        return None
+    pd = output["substepPd"]
+    columns = {"target", "kps", "kds", "effortMin", "effortMax"}
+    indices = {"ctrlIndices": nu, "qposIndices": dimensions["nq"], "qvelIndices": dimensions["nv"]}
+    if (not isinstance(pd, dict) or pd.keys() != columns | indices.keys()
+            or not all(isinstance(v, list) for v in pd.values())
+            or not pd["target"] or len({len(v) for v in pd.values()}) != 1):
+        return "incomplete substepPd buffers"
+    if any(not all(map(_number, pd[k])) for k in columns):
+        return "non-finite substepPd value"
+    if any(lo > hi for lo, hi in zip(pd["effortMin"], pd["effortMax"], strict=True)):
+        return "substepPd effortMin exceeds effortMax"
+    for name, length in indices.items():
+        if any(not _count(i) or i >= length for i in pd[name]):
+            return f"invalid substepPd.{name} index"
+    if len(set(pd["ctrlIndices"])) != len(pd["ctrlIndices"]):
+        return "duplicate substepPd actuator"
+    return None
 
 
 def _check_targets(frame: CommandFrame, gate: Gate) -> str | None:
@@ -386,10 +431,6 @@ def _check_target(name: str, target: Target, limits: JointLimits) -> str | None:
     if isinstance(target, MujocoCtrl):
         # The gate checked that ctrl is finite. MuJoCo applies ctrlrange and
         # forcerange at different stages, neither is the joint position range.
-        return None
-    if isinstance(target, SubstepPd):
-        if target.effort_min > target.effort_max:
-            return f"{where}: effort_min exceeds effort_max"
         return None
     if isinstance(target, Effort):
         return _outside(where, "tau", target.tau, limits.effort)
@@ -442,11 +483,15 @@ def _malformed(frame: CommandFrame) -> str | None:
     if frame.kind not in (CONTROL, STOP):
         return f"frame.kind: {frame.kind!r} is not one of {CONTROL}, {STOP}"
     if frame.kind == STOP:
-        if frame.mode != "" or frame.targets != ():
+        if frame.mode != "" or frame.targets != () or frame.output is not None:
             return "frame: a stop frame carries no mode and no targets"
         return None
     if frame.mode not in WIRE_MODES:
         return f"frame.mode: {frame.mode!r} is not one of {', '.join(WIRE_MODES)}"
+    if frame.mode == BOTLAB:
+        return None if frame.targets == () else "BotLab outputs cannot carry joint targets"
+    if frame.output is not None:
+        return "joint commands cannot carry BotLab outputs"
     if not isinstance(frame.targets, (tuple, list)) or not frame.targets:
         return "frame.targets: must be a non-empty list of (joint name, target)"
     for item in frame.targets:

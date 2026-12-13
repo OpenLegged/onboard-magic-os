@@ -202,14 +202,12 @@ def test_a_command_that_cannot_live_a_control_period_is_a_fault(tmp_path):
     (NO_PLAN_MAIN, None),
     (None, CUSTOM_CONTROLLER),
 ])
-def test_a_project_without_a_compiled_plan_is_not_ready(tmp_path, main, controller):
+def test_joint_backend_requires_static_outputs(tmp_path, main, controller):
     options = {"main": main} if main else {"controller": controller}
     with ControlHost(write_arm_project(tmp_path / "arm", **options)) as host:
         assert host.state == NOT_READY
-        assert host.reason == (
-            "the project registered no controller plan; OMO runs graph projects "
-            "(PolicyController), not Python Controller.step projects"
-        )
+        assert host.reason == ("a joint backend requires a static controller output" if controller
+                               else "the project did not register a controller")
         assert host.adapter.generation == 1
         with pytest.raises(HostError, match="cannot start while the host is not_ready"):
             host.start()

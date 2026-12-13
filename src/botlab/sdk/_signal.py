@@ -43,6 +43,7 @@ class Signal:
         "_data",
         "_inputs",
         "_node_id",
+        "_robot_id",
         "_modify",
         "_node",
         "_output_slot",
@@ -54,6 +55,7 @@ class Signal:
         self._data = data
         self._inputs = tuple(inputs)
         self._node_id = node_id
+        self._robot_id = None
         self._modify = modify
         self._node = self
         self._output_slot = 0
@@ -235,6 +237,7 @@ class Signal:
         output._data = self._data
         output._inputs = self._inputs
         output._node_id = self._node_id
+        output._robot_id = self._robot_id
         output._modify = self._modify
         output._node = self._node
         output._output_slot = slot

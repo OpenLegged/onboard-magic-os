@@ -11,12 +11,9 @@ from omo.botlab_project import CompiledProject
 from omo.bus import INFO, STATE, MemoryBus
 from omo.contract import (
     IDLE,
-    PROJECT_MODES,
     SIM_DATA_CORE,
-    Actuation,
     AdapterInfo,
     InputStatus,
-    JointSample,
     RobotState,
 )
 from omo.manage import Refused
@@ -24,10 +21,9 @@ from omo.sim import SimAdapter
 from omo.web_sim import WebSimulation
 from tests.omo.conftest import ARM_CONTROLLER, write_arm_project
 
-DESCRIPTION = AdapterInfo("sim", ("j",), {"j": Actuation(0, 0, 0)},
-                          2, 0.02, 0.005, PROJECT_MODES)
-SAMPLE = RobotState("sim", 1, 0, 0.0, IDLE, (JointSample("j", 0.0, 0.0, -0.12),),
-                    (InputStatus("joint_state", True),), qpos=(0.0,), qvel=(0.0,),
+DESCRIPTION = AdapterInfo.browser(nq=1, nv=1, nu=1, control_period=.02, timestep=.005)
+SAMPLE = RobotState("sim", 1, 0, 0.0, IDLE, (),
+                    (InputStatus("simulation", True),), qpos=(0.0,), qvel=(0.0,),
                     sim_data={"sensordata": (0.1, -0.2, 0.3), "ctrl": (0.57,), "xquat": (1.0, 0.0, 0.0, 0.0)})
 
 
@@ -220,7 +216,7 @@ def test_pd_observations_using_coordinates_and_last_action_do_not_need_sim_data(
         project.reset()
         state = SimAdapter(project.physics.model, project.physics.data).snapshot()
         for _ in range(2):
-            assert project.compute(replace(state, sim_data=None), simulation=True).pd is not None
+            assert project.compute(replace(state, sim_data=None), simulation=True).substep_pd is not None
 
 
 @pytest.mark.parametrize(("expression", "dependencies"), [

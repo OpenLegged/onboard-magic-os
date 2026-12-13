@@ -195,6 +195,14 @@ class MathProcessor:
             self._offset = _broadcast_operand(config.get("offset"), dim, "offset")
         else:
             raise _error("MathProcessor", f'unsupported operation "{operation}"')
+        # Round operands to Float32 once, then calculate in binary64 like
+        # JavaScript. Only the final store rounds the affine result.
+        if dim == 1:
+            self._scale = float(self._scale[0])
+            self._offset = float(self._offset[0])
+        else:
+            self._scale = self._scale.astype(np.float64)
+            self._offset = self._offset.astype(np.float64)
         self.output_buffers = [np.zeros(dim, dtype=np.float32)]
 
     def compute(self, inputs):
@@ -207,12 +215,10 @@ class MathProcessor:
                 "MathProcessor",
                 f"input length changed from {len(output)} to {len(source)}",
             )
-        result = (
-            source.astype(np.float64)
-            * self._scale.astype(np.float64)
-            + self._offset.astype(np.float64)
-        )
-        output[:] = result
+        if len(output) == 1:
+            output[0] = float(source[0]) * self._scale + self._offset
+        else:
+            output[:] = source * self._scale + self._offset
 
 
 class VectorMathProcessor:

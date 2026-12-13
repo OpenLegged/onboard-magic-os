@@ -8,10 +8,12 @@ import json
 import socket
 import threading
 import time
+from unittest.mock import Mock
 
 import numpy as np
 import pytest
 
+from botlab.hil.protocol import MAX_FRAME_BYTES
 from omo import transport
 from omo._errors import OmoError
 from omo.botlab_project import CompiledProject
@@ -21,7 +23,8 @@ from omo.host import FAULT, STANDBY, ControlHost
 from omo.remote import RemoteAdapter
 from omo.ros.bus import RosBus
 from omo.sim.node import FRAME, PERIOD, SimNode
-from omo.wire import WireBus, decode, encode
+from omo.wire import MAX_FRAME, WireBus, decode, encode
+from omo.wire import bus as wire
 from omo.wire.relay import Relay
 from tests.omo.conftest import FAR, native, write_arm_project
 from tests.omo.test_ros import Graph, stand_in
@@ -210,6 +213,35 @@ def test_a_message_is_four_bytes_of_length_then_json():
     assert decode(buffer) == ("state", 'a "state"', True)
     assert buffer == bytearray()
     assert decode(bytearray(frame[:5])) is None  # not whole yet
+
+
+def test_frame_limit_counts_the_prefix_and_rejects_an_oversize_header_immediately():
+    assert MAX_FRAME + 4 == MAX_FRAME_BYTES == 48 * 1024 * 1024
+    assert decode(bytearray(MAX_FRAME.to_bytes(4, "big"))) is None
+    with pytest.raises(wire.FrameTooLarge, match=str(MAX_FRAME_BYTES + 1)):
+        decode(bytearray((MAX_FRAME + 1).to_bytes(4, "big")))
+    text = "x" * (1024 * 1024 + 1)
+    assert decode(bytearray(encode(STATE, text))) == (STATE, text, False)
+
+
+def test_encoded_envelope_limit_is_checked_before_caching_or_delivery(monkeypatch):
+    # Shrink the budget to test exact fits, including non-ASCII JSON escapes.
+    text = '相机 "1"'
+    frame = encode(STATE, text, keep=True)
+    monkeypatch.setattr(wire, "MAX_FRAME", len(frame) - 4)
+    bus = WireBus()
+    bus.publish(STATE, text, keep=True)
+    with pytest.raises(wire.FrameTooLarge):
+        bus.publish(STATE, text + "x", keep=True)
+    peer = Mock()
+    bus.attach(peer)
+    with pytest.raises(wire.FrameTooLarge, match=str(len(frame) + 1)):
+        bus.publish(STATE, text + "x", keep=True)
+    peer.sendall.assert_called_once_with(frame)
+    kept = []
+    bus.subscribe(STATE, kept.append, keep=True)
+    assert kept == [text]
+    bus.close()
 
 
 def test_a_bus_takes_one_listener_and_one_peer():

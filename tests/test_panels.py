@@ -101,12 +101,15 @@ def test_panels_do_not_change_control_plan(project_dir):
     assert after.project_digest != before.project_digest
 
 
-def test_hil_runtime_channels_survive_release_without_changing_the_control_plan(project_dir):
+def test_shared_runtime_channels_survive_release_without_changing_the_control_plan(project_dir):
     channels = [
-        "runtime:hilInferenceCalls",
-        "runtime:hilInferenceMs",
-        "runtime:hilComputeMs",
-        "runtime:hilReceiptMs",
+        "runtime:inferenceCalls",
+        "runtime:inferenceMs",
+        "runtime:computeMs",
+        "runtime:receiptMs",
+        "runtime:targetControlHz",
+        "runtime:loopMs",
+        "runtime:overheadMs",
     ]
     before = load_project(project_dir)
     _declare_panels(project_dir, {"watch": {"watch": channels}, "metrics": {"tiles": channels}})

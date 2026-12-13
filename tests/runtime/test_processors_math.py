@@ -35,6 +35,20 @@ class MathProcessorTest(unittest.TestCase):
             processor.output_buffers[0], [11.0, 18.0, 33.0], rtol=1e-6, atol=1e-7
         )
 
+    def test_affine_rounds_to_float32_only_after_the_addition(self):
+        # Multiplication in float32 would round away the low bits before cancellation.
+        x = float(np.float32(1 + 2**-23))
+        bias = -(1 + 2**-22)
+        for dim in (1, 3):
+            processor = init_processor(
+                _math.MathProcessor, {"operation": "affine", "scale": x, "offset": bias}, [dim]
+            )
+            for value in (x, 1.0, -x):
+                source = np.full(dim, value, dtype=np.float32)
+                processor.compute([source])
+                expected = np.full(dim, value * x + bias, dtype=np.float32)
+                np.testing.assert_array_equal(processor.output_buffers[0], expected)
+
     def test_multiply_scalar_and_affine_vectors(self):
         multiply = init_processor(
             _math.MathProcessor, {"operation": "multiply", "value": 0.5}, [2]

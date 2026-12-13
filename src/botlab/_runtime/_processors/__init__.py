@@ -5,7 +5,7 @@ classes; ``build_registry`` merges them. A missing group module fails loudly —
 the local runtime is only complete when every group is ported.
 """
 
-_GROUP_MODULES = ("_parts", "_math", "_temporal", "_modes", "_output", "_model")
+_GROUP_MODULES = ("_parts", "_math", "_temporal", "_modes", "_output", "_model", "_python")
 
 
 def build_registry():

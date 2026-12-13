@@ -1,4 +1,4 @@
-"""Resolve plan slots into semantic joint targets once, before a run."""
+"""Forward BotLab buffers to a browser or map them for a joint-based backend."""
 
 from __future__ import annotations
 
@@ -7,23 +7,45 @@ from dataclasses import replace
 
 from ._errors import AdapterError
 from .contract import (
+    BOTLAB,
     CONTROL,
     EFFORT,
     MODES,
     MUJOCO_CTRL,
     POSITION_PD,
-    PROJECT_MODES,
-    SUBSTEP_PD,
     CommandFrame,
     Effort,
     Gate,
     MujocoCtrl,
     PositionPd,
     RobotState,
-    SubstepPd,
     check_frame,
+    check_output,
 )
-from .sim.mujoco_adapter import read_joints
+
+
+class BrowserOutput:
+    """The web scene can include passive coordinates after the project robots."""
+
+    mode = BOTLAB
+
+    def __init__(self, model, info):
+        dims = info.dimensions
+        if dims["nu"] != model.nu or dims["nq"] < model.nq or dims["nv"] < model.nv:
+            raise AdapterError("the simulation dimensions do not match the project")
+        self.dimensions = {"nq": model.nq, "nv": model.nv, "nu": model.nu}
+
+    def frame(self, state, result, *, session, sequence, validity_s,
+              controller="omo", task="run") -> CommandFrame:
+        if not math.isfinite(validity_s) or validity_s <= 0:
+            raise AdapterError("command validity must be positive and finite")
+        output = result.action_buffers()
+        if problem := check_output(output, self.dimensions):
+            raise AdapterError(problem)
+        return CommandFrame(
+            state.target_id, state.generation, session, controller, task, sequence,
+            state.stamp + validity_s, CONTROL, BOTLAB, output=output,
+        )
 
 
 class OutputLayout:
@@ -31,6 +53,8 @@ class OutputLayout:
 
     def __init__(self, model, payload, info=None):
         import mujoco
+
+        from .sim.mujoco_adapter import read_joints
 
         entries, modes = read_joints(mujoco, model)
         self.actuation = {name: pair[0] for name, pair in entries.items()}
@@ -40,11 +64,7 @@ class OutputLayout:
         if info and (info.actuation != self.actuation or info.joints != tuple(entries)):
             raise AdapterError("the backend joint order or actuator indices differ from the project")
         control, pd = payload
-        if info and any(mode in PROJECT_MODES for mode in info.modes):
-            # The browser owns physics. Forward the project's own buffers, with
-            # no conversion to hardware targets or second layer of PD limits.
-            self.mode = SUBSTEP_PD if pd is not None else MUJOCO_CTRL
-        elif modes == (MUJOCO_CTRL,):
+        if modes == (MUJOCO_CTRL,):
             if pd is not None:
                 raise AdapterError("software position PD requires direct torque actuators; "
                                    "use control= for native MuJoCo actuators")
@@ -91,8 +111,7 @@ class OutputLayout:
             target, kp, kd, low, high = (
                 float(pd[field][slot]) for field in ("target", "kps", "kds", "effort_min", "effort_max")
             )
-            value = (SubstepPd(target, kp, kd, low, high) if self.mode == SUBSTEP_PD
-                     else PositionPd(target, 0.0, kp, kd, 0.0, low, high))
+            value = PositionPd(target, 0.0, kp, kd, 0.0, low, high)
             targets.append((name, value))
         return tuple(targets)
 
@@ -102,5 +121,5 @@ class OutputLayout:
             raise AdapterError("command validity must be positive and finite")
         return CommandFrame(
             state.target_id, state.generation, session, controller, task, sequence,
-            state.stamp + validity_s, CONTROL, self.mode, self.targets(result.control, result.pd),
+            state.stamp + validity_s, CONTROL, self.mode, self.targets(result.control, result.substep_pd),
         )

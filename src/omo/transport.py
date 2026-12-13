@@ -26,16 +26,17 @@ from functools import cache
 from ._errors import AdapterError
 from .contract import (
     ACTIVE,
+    BOTLAB,
     CONTROL,
     FAULT,
     IDLE,
-    PROJECT_MODES,
+    MUJOCO_CTRL,
     PROTOCOL,
     SIM_DATA_SHAPES,
     STOP,
     STOPPED,
     TARGET_TYPES,
-    WIRE_MODES,
+    WEB_PROTOCOL,
     Actuation,
     AdapterInfo,
     CommandFrame,
@@ -59,6 +60,11 @@ _VECTORS = (("orientation", 4), ("angular_velocity", 3), ("linear_acceleration",
 
 
 def encode_info(info: AdapterInfo) -> str:
+    if info.protocol == WEB_PROTOCOL:
+        return _dump({
+            "target_id": info.target_id, "protocol": info.protocol, "modes": list(info.modes),
+            "control_period": info.control_period, "timestep": info.timestep, "dimensions": info.dimensions,
+        })
     return _dump(
         {
             "target_id": info.target_id,
@@ -164,6 +170,20 @@ def decode_info(text: str) -> AdapterInfo:
     field that is not understood: nothing can be driven without it."""
     document = _object(text)
     target_id = document.get("target_id")
+    protocol = document.get("protocol", 1)
+    period, step = document.get("control_period"), document.get("timestep")
+    modes = document.get("modes")
+    if _count(protocol) and protocol == WEB_PROTOCOL:
+        dimensions = document.get("dimensions")
+        if (target_id != "sim" or modes != [BOTLAB]
+                or document.keys() - {"target_id", "protocol", "modes", "control_period", "timestep", "dimensions"}):
+            raise AdapterError("web HIL requires BotLab project outputs")
+        if (_number(period) is None or _number(step) is None or not 0 < step <= period):
+            raise AdapterError("invalid simulation control_period/timestep")
+        if (not isinstance(dimensions, dict) or dimensions.keys() != {"nq", "nv", "nu"}
+                or not all(map(_count, dimensions.values()))):
+            raise AdapterError("invalid simulation dimensions")
+        return AdapterInfo.browser(**dimensions, control_period=period, timestep=step)
     joints = document.get("joints")
     actuation = document.get("actuation")
     problem = None
@@ -194,17 +214,15 @@ def decode_info(text: str) -> AdapterInfo:
                 if len({getattr(entry, field) for entry in entries.values()}) != len(entries):
                     problem = f"actuation: two joints share one {field}"
                     break
-    protocol = document.get("protocol", 1)
-    period, step = document.get("control_period"), document.get("timestep")
-    modes = document.get("modes")
     if not _count(protocol) or protocol not in (1, PROTOCOL):
         problem = "protocol"
     elif protocol == PROTOCOL:
         if _number(period) is None or _number(step) is None or not 0 < step <= period:
             problem = "control_period/timestep"
-        elif not (isinstance(modes, list) and modes and all(mode in WIRE_MODES for mode in modes)):
+        elif not (isinstance(modes, list) and modes
+                  and all(isinstance(mode, str) and mode in TARGET_TYPES for mode in modes)):
             problem = "modes"
-        elif any(mode in PROJECT_MODES for mode in modes) and not set(modes) <= set(PROJECT_MODES):
+        elif MUJOCO_CTRL in modes and modes != [MUJOCO_CTRL]:
             problem = "modes"
     if problem is not None:
         raise AdapterError(f"the adapter's description is not understood: {problem}")
@@ -268,7 +286,7 @@ def decode_state(text: str, *, previous: RobotState | None = None) -> RobotState
     reason = document.get("reason")
     if reason is not None and not isinstance(reason, str):
         reason, bad = None, True
-    items = document.get("joints")
+    items = document.get("joints", [] if target_id == "sim" and "qpos" in document else None)
     if not isinstance(items, list):
         items, bad = [], True
     joints = []
@@ -296,9 +314,9 @@ def decode_state(text: str, *, previous: RobotState | None = None) -> RobotState
     qpos = qvel = None
     if "qpos" in document or "qvel" in document:
         coords = (document.get("qpos"), document.get("qvel"))
-        if all(isinstance(row, list) and row and all(_number(x) is not None for x in row)
+        if all(isinstance(row, list) and None not in map(_number, row)
                for row in coords):
-            qpos, qvel = (tuple(float(x) for x in row) for row in coords)
+            qpos, qvel = (tuple(map(float, row)) for row in coords)
         else:
             bad = True
     sim_data = None
@@ -392,6 +410,7 @@ def encode_frame(frame: CommandFrame, *, telemetry=None) -> str:
             "kind": frame.kind,
             "mode": frame.mode,
             "targets": targets,
+            **({"output": frame.output} if frame.output is not None else {}),
             **({"telemetry": telemetry} if telemetry is not None and frame.kind == CONTROL else {}),
         }
     )
@@ -431,6 +450,12 @@ def decode_web_command(text: str):
         "calls", "inference_ms", "compute_ms", "receipt_ms", "metrics", "readback",
     )}
     decisions = telemetry.get("decisions")
+    events = telemetry.get("sceneEvents")
+    keys = telemetry.get("claimedKeys")
+    if isinstance(keys, list) and keys and all(map(_text, keys)):
+        display["claimedKeys"] = keys
+    if isinstance(events, list) and events and all(isinstance(item, dict) for item in events):
+        display["sceneEvents"] = events
     if isinstance(decisions, list) and all(
         isinstance(item, dict) and set(item) == {"nodeId", "stateCode", "elapsedSteps", "simTime"}
         and _text(item["nodeId"]) and type(item["stateCode"]) is int and _count(item["elapsedSteps"])
@@ -459,6 +484,7 @@ def _command(document, text):
         kind=kind,
         mode=mode,
         targets=_targets(document.get("targets"), mode),
+        output=document.get("output"),
     )
 
 
@@ -480,8 +506,21 @@ def decode_web_reset(text: str) -> tuple[int, dict | None] | None:
         return generation, None
     project = document.get("project")
     if (len(document) != 2 or not isinstance(project, dict) or not {"plans", "fields"} <= project.keys()
-            or project.keys() - {"plans", "fields", "robot", "sensors", "parameters"}):
+            or project.keys() - {"plans", "fields", "robot", "sensors", "parameters", "motionReset"}):
         return None
+    if "motionReset" in project:
+        spec = project["motionReset"]
+        if (not isinstance(spec, dict)
+                or spec.keys() - {"motionId", "robotId", "frame", "rootBody", "jointIndices"}
+                or not _text(spec.get("motionId"))
+                or ("robotId" in spec and not _text(spec["robotId"]))
+                or not _count(spec.get("frame")) or not _count(spec.get("rootBody"))):
+            return None
+        if "jointIndices" in spec:
+            indices = spec["jointIndices"]
+            if (not isinstance(indices, list) or not indices or not all(map(_count, indices))
+                    or len(set(indices)) != len(indices)):
+                return None
     if "parameters" in project:
         names = project["parameters"]
         if (not isinstance(names, list) or not names or not all(map(_text, names))
@@ -502,21 +541,28 @@ def decode_web_reset(text: str) -> tuple[int, dict | None] | None:
             seen.add(node["id"])
     fields, plans = project["fields"], project["plans"]
     if (not isinstance(fields, list) or any(not _text(name) or name not in SIM_DATA_SHAPES for name in fields)
-            or len(set(fields)) != len(fields) or not isinstance(plans, list) or len(plans) != 1):
+            or len(set(fields)) != len(fields) or not isinstance(plans, list)):
         return None
     if "robot" in project:
         robot = project["robot"]
         if (not isinstance(robot, dict) or robot.keys() != {"nq", "nv"}
-                or any(not _count(value) or not value for value in robot.values())):
+                or not all(map(_count, robot.values()))):
             return None
-    plan = plans[0]
-    if (not isinstance(plan, dict) or set(plan) != {"owner", "nodes"}
-            or plan["owner"] is not None or not isinstance(plan["nodes"], list)):
-        return None
-    for node in plan["nodes"]:
-        if (not isinstance(node, dict) or set(node) != {"id", "type", "data"}
-                or not _text(node["id"]) or node["type"] != "obs-commands" or not isinstance(node["data"], dict)):
+    owners, commands = set(), set()
+    for plan in plans:
+        if (not isinstance(plan, dict) or set(plan) != {"owner", "nodes"}
+                or not isinstance(plan["nodes"], list)):
             return None
+        owner = plan["owner"]
+        if not (_text(owner) or (owner is None and len(plans) == 1)) or owner in owners:
+            return None
+        owners.add(owner)
+        for node in plan["nodes"]:
+            if (not isinstance(node, dict) or set(node) != {"id", "type", "data"}
+                    or not _text(node["id"]) or node["id"] in commands
+                    or node["type"] != "obs-commands" or not isinstance(node["data"], dict)):
+                return None
+            commands.add(node["id"])
     # Node data is opaque here. An overflowing JSON exponent must not break
     # forwarding when the bridge serializes the updated page generation.
     try:
@@ -547,18 +593,20 @@ def _target(item, mode):
         return None
     build = TARGET_TYPES[mode]
     fields = build.__dataclass_fields__
-    if set(item[1]) != set(fields):
+    if item[1].keys() != fields.keys():
         return None
-    return (item[0], build(**{field: item[1][field] for field in fields}))
+    return (item[0], build(**item[1]))
 
 
 def _joint_sample(item) -> JointSample | None:
     if not (isinstance(item, dict) and _text(item.get("name"))):
         return None
-    values = [_number(item.get(field)) for field in ("position", "velocity", "effort")]
-    if any(value is None for value in values):
+    position = _number(item.get("position"))
+    velocity = _number(item.get("velocity"))
+    effort = _number(item.get("effort"))
+    if position is None or velocity is None or effort is None:
         return None
-    return JointSample(item["name"], float(values[0]), float(values[1]), float(values[2]))
+    return JointSample(item["name"], float(position), float(velocity), float(effort))
 
 
 def _imu(sample: ImuSample | None) -> dict | None:
@@ -616,7 +664,7 @@ def _count(value) -> bool:
 def _number(value):
     """A finite number as it is; ``None`` for anything else, which is also
     what JSON cannot carry."""
-    if isinstance(value, bool) or not isinstance(value, (int, float)):
+    if type(value) is not float and (isinstance(value, bool) or not isinstance(value, (int, float))):
         return None
     try:
         finite = math.isfinite(value)

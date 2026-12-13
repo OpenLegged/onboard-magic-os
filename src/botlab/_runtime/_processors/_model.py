@@ -175,6 +175,11 @@ class ModelProcessor:
 
         policies = config.get("policies")
         self._step_count = 0
+        self._enabled_slot = config.get("enabledSlot")
+        if self._enabled_slot is not None and (
+                type(self._enabled_slot) is not int or self._enabled_slot != len(input_dims) - 1
+                or not policies or input_dims[-1] != 1):
+            raise ValueError("policy bank enabled must be a scalar input")
         self._use_policy_bank = isinstance(policies, (list, tuple)) and bool(policies)
         self._policy_runtimes = []
         self._last_policy_mode = None
@@ -217,6 +222,10 @@ class ModelProcessor:
 
     def compute(self, inputs):
         if self._use_policy_bank:
+            if self._enabled_slot is not None and inputs[self._enabled_slot][0] <= 0:
+                self.output_buffers[0].fill(0)
+                self._step_count = 0
+                return
             self._compute_policy_bank(inputs)
             return
         input_values = inputs[0] if inputs else None

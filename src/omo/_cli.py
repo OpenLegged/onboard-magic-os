@@ -37,12 +37,13 @@ from pathlib import Path
 
 from . import __version__
 from ._errors import OmoError
-from .adapter.manifest import load_manifest
 
 _OPEN_FAILURES = (OmoError, RuntimeError, ValueError, FileNotFoundError)
 
 
 def _cmd_adapter_check(args: argparse.Namespace) -> int:
+    from .adapter.manifest import load_manifest
+
     manifest = load_manifest(Path(args.path))
     if args.json:
         print(
@@ -70,8 +71,10 @@ def _cmd_adapter_check(args: argparse.Namespace) -> int:
 
 def _describe(host) -> None:
     project, adapter = host.project, host.adapter
+    layout = (f"{adapter.info.dimensions['nu']} actuator inputs" if adapter.remote and adapter.info.web_hil
+              else f"{len(adapter.joints)} joints ({', '.join(adapter.joints)})")
     print(
-        f"{project.name}: {len(adapter.joints)} joints ({', '.join(adapter.joints)}), "
+        f"{project.name}: {layout}, "
         f"control {project.control_hz} Hz, physics {project.physics_hz} Hz"
     )
 
@@ -82,7 +85,8 @@ def _print_summary(summary) -> None:
         f"{summary.accepted} commands accepted, {summary.rejected} refused"
     )
     print(f"host: {summary.state}" + (f" — {summary.reason}" if summary.reason else ""))
-    print("joints: " + " ".join(f"{name}={value:+.6f}" for name, value in summary.joints.items()))
+    if summary.joints:
+        print("joints: " + " ".join(f"{name}={value:+.6f}" for name, value in summary.joints.items()))
     print("omo-result: " + json.dumps({
         "stop_confirmed": getattr(summary, "stop_confirmed", None),
         "released": getattr(summary, "released", None),
@@ -263,6 +267,36 @@ def _host_duration(parser):
                           help="run the simulator until stopped, completed or disconnected")
 
 
+def _register_adapter_commands(commands):
+    for action, help_text in (
+        ("list-io", "list expected endpoints offline"),
+        ("inspect", "read the ROS graph and optionally sample inputs; never publish"),
+        ("replay", "map a recording and optionally compute proposals offline"),
+    ):
+        parser = commands.add_parser(action, help=help_text)
+        parser.add_argument("path", help="adapter package directory or YAML manifest")
+        parser.add_argument("--json", action="store_true", help="emit a JSON report")
+        if action == "inspect":
+            parser.add_argument("--timeout", type=float, default=6.0,
+                                help="discovery duration and separate sample timeout, in seconds")
+            parser.add_argument("--samples", type=int, default=0, help="input pairs to capture")
+        if action == "replay":
+            parser.add_argument("recording", type=Path, help="JSON report from inspect --samples")
+            parser.add_argument("--project", type=Path, help="trusted local project, offline only")
+            parser.add_argument("--reference", type=Path, help="compare with an earlier replay JSON")
+            parser.add_argument("--atol", type=float, default=0, help="absolute comparison tolerance")
+        if action != "list-io":
+            parser.add_argument("--device-id", required=action == "replay")
+            parser.add_argument("--calibration", type=Path, required=action == "replay")
+        parser.set_defaults(func=_run_adapter, action=action)
+
+
+def _run_adapter(args):
+    from .real.cli import run
+
+    return run(args)
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="omo", description="Onboard Magic OS device runtime.")
     parser.add_argument("--version", action="version", version=f"omo {__version__}")
@@ -276,9 +310,7 @@ def build_parser() -> argparse.ArgumentParser:
     check.add_argument("path", help="adapter package directory, or the manifest file")
     check.add_argument("--json", action="store_true", help="print a JSON document")
     check.set_defaults(func=_cmd_adapter_check)
-    from .real.cli import register_cli
-
-    register_cli(adapter_commands)
+    _register_adapter_commands(adapter_commands)
 
     sim = commands.add_parser("sim", help="run a BotLab project through the chain in simulation")
     sim.add_argument("project", help="BotLab project directory")

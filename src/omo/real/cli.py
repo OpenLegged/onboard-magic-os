@@ -5,7 +5,6 @@ from __future__ import annotations
 import json
 import math
 from dataclasses import asdict
-from pathlib import Path
 
 from .._errors import AdapterError, OmoError
 from ..adapter.manifest import load_manifest, read_yaml
@@ -14,31 +13,7 @@ from .reader import read_ros
 from .samples import map_recording
 
 
-def register_cli(commands):
-    for action, help_text in (
-        ("list-io", "list expected endpoints offline"),
-        ("inspect", "read the ROS graph and optionally sample inputs; never publish"),
-        ("replay", "map a recording and optionally compute proposals offline"),
-    ):
-        parser = commands.add_parser(action, help=help_text)
-        parser.add_argument("path", help="adapter package directory or YAML manifest")
-        parser.add_argument("--json", action="store_true", help="emit a JSON report")
-        if action == "inspect":
-            parser.add_argument("--timeout", type=float, default=6.0,
-                                help="discovery duration and separate sample timeout, in seconds")
-            parser.add_argument("--samples", type=int, default=0, help="input pairs to capture")
-        if action == "replay":
-            parser.add_argument("recording", type=Path, help="JSON report from inspect --samples")
-            parser.add_argument("--project", type=Path, help="trusted local project, offline only")
-            parser.add_argument("--reference", type=Path, help="compare with an earlier replay JSON")
-            parser.add_argument("--atol", type=float, default=0, help="absolute comparison tolerance")
-        if action != "list-io":
-            parser.add_argument("--device-id", required=action == "replay")
-            parser.add_argument("--calibration", type=Path, required=action == "replay")
-        parser.set_defaults(func=_run, action=action)
-
-
-def _run(args):
+def run(args):
     try:
         manifest = load_manifest(args.path)
         report = describe(manifest)

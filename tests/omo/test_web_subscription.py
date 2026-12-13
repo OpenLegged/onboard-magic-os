@@ -11,13 +11,13 @@ from omo import transport
 from omo._errors import AdapterError
 from omo.botlab_project import CompiledProject
 from omo.bus import COMMAND, INFO, RESET, STATE, MemoryBus
-from omo.contract import MUJOCO_CTRL, PROJECT_MODES, AdapterInfo
+from omo.contract import MUJOCO_CTRL
 from omo.host import STANDBY, ControlHost
 from omo.remote import RemoteAdapter
 from omo.sim import SimAdapter
 from omo.sim.node import SimNode
 from omo.web_sim import WebSimulation
-from tests.omo.conftest import ARM_CONTROLLER, write_arm_project
+from tests.omo.conftest import ARM_CONTROLLER, browser_info, browser_state, write_arm_project
 from tests.omo.test_web_sim import Page
 
 NODE = {"id": "commands", "type": "obs-commands", "data": {"commandMode": "keyboard"}}
@@ -51,7 +51,10 @@ def test_web_reset_forwards_only_current_subscription_with_page_generation():
     {"generation": 1, "project": {**PROJECT, "fields": ["ctrl", "ctrl"]}},
     {"generation": 1, "project": {**PROJECT, "robot": {"nq": 6, "nv": False}}},
     {"generation": 1, "project": {**PROJECT, "robot": {"nq": 6}}},
-    {"generation": 1, "project": {**PROJECT, "plans": [{"owner": "other", "nodes": []}]}},
+    {"generation": 1, "project": {**PROJECT, "plans": [{"owner": "", "nodes": []}]}},
+    {"generation": 1, "project": {**PROJECT, "plans": [PLAN, {"owner": "other", "nodes": []}]}},
+    {"generation": 1, "project": {**PROJECT, "plans": [{"owner": "one", "nodes": []}] * 2}},
+    {"generation": 1, "project": {**PROJECT, "plans": [{**PLAN, "owner": key} for key in ("a", "b")]}},
     {"generation": 1, "project": {**PROJECT, "plans": [{**PLAN, "nodes": [{**NODE, "type": "reset"}]}]}},
 ])
 def test_bad_subscriptions_cannot_reset_the_page(bad):
@@ -81,11 +84,11 @@ def test_remote_host_subscribes_before_requiring_extra_fields_on_the_first_sampl
     page.subscribe(COMMAND, commands.append)
     with closing(CompiledProject(folder)) as model:
         sim = SimAdapter(model.physics.model, model.physics.data)
-        info = AdapterInfo("sim", sim.joints, sim.actuation, 2, 0.02, 0.005, PROJECT_MODES, sim.limits)
+        info = browser_info(sim.model, extra_qpos=7, extra_qvel=6)
 
         def describe(project=None):
             page.publish(INFO, transport.encode_info(info))
-            sample = sim.snapshot()
+            sample = browser_state(sim.snapshot())
             if project is None:
                 # Before subscription the page also has a scene free joint.
                 sample = replace(sample, qpos=sample.qpos + (0.,) * 7, qvel=sample.qvel + (0.,) * 6)

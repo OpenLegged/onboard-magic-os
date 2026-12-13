@@ -52,6 +52,7 @@ manifest（`observation`）；浏览器运行时把 `world_bodies` 发布给特�
 | `robot.qpos(indices, default=, scale=)` / `qvel(...)` | len(indices) | 直接按 MuJoCo 索引读 |
 | `robot.mujoco(query, size, target=, start=, scale=)` | size | 逃生口：`sensor.data` 等原生查询，`size` 必填 |
 | `robot.commands(*names, ...)` | len(names) | 轴上下界来自参数 `range` |
+| `user_input(keys)` | 去重后的键数 + 84 | 按声明顺序采样键盘与 4 个手柄槽位，交给 `UserInput` 解读 |
 | `sensor.depth(max_age=)` | 相机宽×高 | 超龄报错，无兜底 |
 | `sensor.depth_frame(max_age=)` | data + age_steps | 共享一次采样 |
 
@@ -79,7 +80,7 @@ manifest（`observation`）；浏览器运行时把 `world_bodies` 发布给特�
 | `scale * sig + offset` | 仿射 | 折叠为单节点 |
 | `history(src, size, stride=1, layout=, order=)` | 时间堆叠 | `layout="by-frame"`(IsaacGym) / `"by-term"`(IsaacLab) **必须显式** |
 | `delay(src, total_steps, age=, fill=0.0)` | 显式总延迟 | `age` 接 `depth_frame().age_steps` 计入已发生延迟 |
-| `where(cond, a, b)` | 逐帧二选一 | 两边都执行（不短路）；昂贵分支用 `mode_select` |
+| `where(cond, a, b)` | 逐帧二选一 | 两边都执行。跳过未启用的推理用 `policy_bank(..., enabled=...)` |
 | `all_of / any_of / logical_not` 或 `& \| ~` | 布尔组合 | 操作数必须是布尔 Signal |
 | `sig.gt/gte/lt/lte/eq/ne(other)` 或比较运算符 | 比较节点 | |
 | `sig.at(i)` | 取标量 | 索引必须在维度内 |
@@ -88,7 +89,32 @@ manifest（`observation`）；浏览器运行时把 `world_bodies` 发布给特�
 | `one_hot(src, size)` / `one_hot_index(src, threshold=, default=)` | 独热 | |
 | `motion_reference(...)` | motion 参考信号 | 见 Robot/Controller API 文档 |
 
-## 控制流（每帧分支的唯一合法形态）
+### 自定义计算节点
+
+`compute(name, *, inputs, outputs, run, reset=None)` 接收具名 Signal，返回按输出名索引的
+Signal 字典。`run(values, frame)` 读取本拍的向量副本，返回与 `outputs` 同名、等长的有限数值向量。
+标量也用长度 1 的向量。`run` 可同步或异步，可选的 `reset()` 必须同步且不接收参数。
+
+```python
+from botlab import UserInput, compute, user_input
+
+def player_input():
+    keys = ["Space"]
+
+    def decide(values, frame):
+        controls = UserInput(values["controls"], keys)
+        shoot = controls.key_pressed("Space") or controls.gamepad_pressed(0, gamepad=0)
+        return {"shoot": [float(shoot)]}
+
+    return compute("input", inputs={"controls": user_input(keys)},
+                   outputs={"shoot": 1}, run=decide)["shoot"]
+```
+
+构图时调用一次 `player_input()`，把结果接入控制图。按键用 `KeyboardEvent.code`，读取未声明的键会报错。
+手柄槽位为 0–3，每个槽位有 4 个轴和 17 个按钮，可用 `controls.gamepad_axis(0, gamepad=0)` 读轴。
+节点名在工程内唯一。多个机器人共用一次 `compute` 调用的输出时，每拍只执行一次 `run`。
+
+## 控制流
 
 | 调用 | 用途 | 备注 |
 |------|------|------|
@@ -106,8 +132,8 @@ transition 行字段：`from`（默认 any）/ `command`（指令脉冲，优先
 | 调用 | 用途 | 关键契约 |
 |------|------|---------|
 | `model(*inputs, input_name=, output_name=, constants=, control_decimation=, call_id=)` | 单模型推理 | 输出宽度来自 ONNX session；同模型多调用共享 session |
-| `policy_bank(mode, inputs= 或 sources=, policies=[], control_decimation=, call_id=)` | 多策略调度 | 每 mode 唯一；`sources`+`fields` 是高层写法 |
-| `sig.action(*, modify=None)` | 标记动作 | **全计划有且仅有一个**；`modify` 见限制章节 |
+| `policy_bank(mode, inputs= 或 sources=, policies=[], control_decimation=, call_id=, enabled=)` | 多策略调度 | `enabled` 可接标量 Signal。值 ≤ 0 时跳过本节点推理，输出全零并重置降频计数 |
+| `sig.action(*, modify=None)` | 标记动作 | 每个机器人分支恰好一个，供本机 `last_action()` 读取。OMO 不支持 `modify` |
 | `PolicyController(robot, *, target= 或 control=, kp=, kd=, effort_limit=)` | 输出段 | 二选一；`target`=平台 PD，`control`=直通 actuator |
 | `PositionController(robot, kp=, kd=, effort_limit=, target=)` | 定值保持 | 无策略的静止/调试工程 |
 | `robot.velocity_pd(target)` / `robot.effort_control(effort)` | 速度/力矩输出 | 产 native effort 信号，传 `control=` |

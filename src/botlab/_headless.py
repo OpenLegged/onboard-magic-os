@@ -26,26 +26,14 @@ from __future__ import annotations
 import os
 import sys
 import warnings
+from dataclasses import replace
 from pathlib import Path
 
+from ._control import ControllerOutput
 from ._project import evict_project_modules
 
-
-class StepRecord:
-    """What one control step produced, snapshotted after physics advanced.
-
-    ``action`` is the policy's raw action (the ``Signal.action()`` output),
-    ``control`` the raw ctrl payload when the plan writes one directly;
-    ``substep_pd`` is the plan's live substep PD view, already consumed by
-    the step that produced it. Custom-controller steps carry ``None`` for
-    all three — their actions go through ``Robot.apply_action`` instead.
-    """
-
-    def __init__(self, frame, action, control, substep_pd):
-        self.frame = frame
-        self.action = action
-        self.control = control
-        self.substep_pd = substep_pd
+# A headless step returns the same result as independent controller execution.
+StepRecord = ControllerOutput
 
 
 class HeadlessRun:
@@ -135,14 +123,14 @@ class HeadlessRun:
 
     def _command_node(self, node_id) -> dict:
         """Validate one mapped commands node from the live plan and describe it."""
-        if self.session._executor is None:
+        if not self.session.compiled_plans():
             raise RuntimeError(
                 "[botlab] command injection needs a compiled policy plan; this "
                 "project runs a custom controller"
             )
         node_id = str(node_id)
         known = []
-        for binding in self.session._executor.observation_bindings:
+        for binding in self.session.observation_bindings():
             data = binding.get("data") or {}
             if binding["type"] != "obs-commands" or data.get("commandEncoding") != "mapped":
                 continue
@@ -188,26 +176,14 @@ class HeadlessRun:
             raise RuntimeError("headless run is closed")
         if not self._reset_done:
             self.reset()
-        session = self.session
-        if session._executor is not None:
-            import numpy as np
+        import numpy as np
 
-            frame, action, ctrl, substep_pd = session.plan_step(
-                self._step_index, self._last_action
-            )
-            self._last_action = action
-            control = None if ctrl is None else np.array(ctrl, dtype=np.float32)
-            self._step_index += 1
-            return StepRecord(frame, action, control, substep_pd)
-
-        if session._step_callback is None:
-            raise RuntimeError(
-                "headless run has no controller; the project's main.py never called "
-                "Simulation.run()"
-            )
-        frame = session.custom_step(self._step_index)
+        result = self.session.step_native(self._step_index, self._last_action)
+        self._last_action = result.action
         self._step_index += 1
-        return StepRecord(frame, None, None, None)
+        if result.control is not None:
+            result = replace(result, control=np.array(result.control, copy=True))
+        return result
 
     def steps(self, count, on_step=None) -> list[StepRecord]:
         """Run up to ``count`` control steps, stopping on completion or if physics asks."""

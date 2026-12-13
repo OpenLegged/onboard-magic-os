@@ -14,20 +14,18 @@ from omo.contract import (
     CommandFrame,
     InputStatus,
     JointSample,
-    MujocoCtrl,
     Receipt,
     RobotState,
 )
 from omo.manage import Refused
 from omo.ros.serve import _inspection, run
 from omo.web_sim import WebSimulation
+from omo.wire import bus as wire
 
-INFO_V2 = AdapterInfo("sim", ("j",), {"j": Actuation(0, 0, 0)}, 2, 0.02, 0.005, ("mujoco_ctrl", "substep_pd"))
-INITIAL = RobotState("sim", 1, 0, 0, "idle", (JointSample("j", 0, 0, 0),),
-                     (InputStatus("joint_state", True),),
+BROWSER = AdapterInfo.browser(nq=1, nv=1, nu=1, control_period=.02, timestep=.005)
+INITIAL = RobotState("sim", 1, 0, 0, "idle", (), (InputStatus("simulation", True),),
                      qpos=(0.0,), qvel=(0.0,))
-FRAME = CommandFrame("sim", 1, "session", "c", "task", 1, 0.04,
-                     mode="mujoco_ctrl", targets=(("j", MujocoCtrl(0.0)),))
+FRAME = CommandFrame("sim", 1, "session", "c", "task", 1, 0.04, mode="botlab", output={"ctrl": [0.0]})
 
 
 class Page(MemoryBus):
@@ -35,7 +33,7 @@ class Page(MemoryBus):
     connection = 1
 
     def handshake(self):
-        self.publish(INFO, transport.encode_info(INFO_V2))
+        self.publish(INFO, transport.encode_info(BROWSER))
         self.publish(STATE, transport.encode_state(INITIAL))
         self.spin(0.01)
 
@@ -57,34 +55,72 @@ def test_web_metrics_travel_with_accepted_controls_across_generation_translation
     page.spin(0.01)
     assert received == [(FRAME, telemetry)]
     assert transport.decode_frame(transport.encode_frame(frame, telemetry=telemetry)) == frame
-    stop = replace(frame, kind="stop", targets=(), mode="")
+    stop = replace(frame, kind="stop", output=None, targets=(), mode="")
     assert "telemetry" not in json.loads(transport.encode_frame(stop, telemetry=telemetry))
     bad = transport.encode_frame(frame, telemetry=telemetry).replace('"policy_mode":2', '"policy_mode":1e400')
     assert transport.decode_web_command(bad) == (frame, None)
 
 
-def test_late_project_action_reaches_browser_but_cannot_override_session_or_sequence():
-    from omo.contract import Gate, JointLimits, check_frame
-
+def test_controls_require_the_current_clock_session_and_next_sequence():
     bus, page = MemoryBus(), Page()
     WebSimulation(bus, page)
     commands, replies = [], []
     page.subscribe(COMMAND, lambda s: commands.append(transport.decode_frame(s)))
     bus.subscribe(RECEIPT, lambda s: replies.append(transport.decode_receipt(s)))
     page.handshake()
-    page.publish(STATE, transport.encode_state(replace(INITIAL, stamp=3, sequence=150)))
-    page.spin(.01)
-    for frame in (FRAME, FRAME, replace(FRAME, sequence=2, session="old")):
+    for frame in (replace(FRAME, expires_at=0), replace(FRAME, sequence=2),
+                  FRAME, FRAME, replace(FRAME, sequence=2, session="old")):
         bus.publish(COMMAND, transport.encode_frame(frame))
     bus.spin(.01)
     page.spin(.01)
     assert commands == [FRAME]
-    assert "old sequence" in replies[0].reason
-    assert "session mismatch" in replies[1].reason
+    assert "expired" in replies[0].reason
+    assert "next simulation control" in replies[1].reason
+    assert "old sequence" in replies[2].reason
+    assert "session mismatch" in replies[3].reason
 
-    gate = Gate("sim", 1, INFO_V2.modes, {"j": JointLimits()})
-    assert "expired" in check_frame(FRAME, gate, now=3)
-    assert check_frame(FRAME, replace(gate, modes=("mujoco_ctrl",)), now=None) == "missing adapter clock"
+
+@pytest.mark.parametrize("state_first", [False, True])
+def test_relay_requires_both_an_exact_receipt_and_one_physics_period(state_first):
+    bus, page = MemoryBus(), Page()
+    WebSimulation(bus, page)
+    commands = []
+    page.subscribe(COMMAND, lambda s: commands.append(transport.decode_frame(s)))
+    page.handshake()
+
+    def send(frame):
+        bus.publish(COMMAND, transport.encode_frame(frame))
+        bus.spin(.01)
+        page.spin(.01)
+
+    send(FRAME)
+    second = replace(FRAME, sequence=2, expires_at=0.06)
+    reply = Receipt(True, 1, None, 0, "sim", 1, "session", FRAME.kind)
+    state = replace(INITIAL, status="active", session="session", sequence=1, stamp=0.02)
+    pair = [(RECEIPT, transport.encode_receipt(reply)), (STATE, transport.encode_state(state))]
+    if state_first:
+        pair.reverse()
+    page.publish(RECEIPT, transport.encode_receipt(replace(reply, stamp=0.02)))
+    for item, expected in zip(pair, [[FRAME], [FRAME, second]], strict=True):
+        page.publish(*item)
+        page.spin(.01)
+        send(second)
+        assert commands == expected
+
+
+@pytest.mark.parametrize("sequence,stamp", [(0, 0.02), (2, 0.04), (1, 0.04)])
+def test_relay_blocks_skipped_or_repeated_physics_periods(sequence, stamp):
+    bus, page = MemoryBus(), Page()
+    sim = WebSimulation(bus, page)
+    page.handshake()
+    bus.publish(COMMAND, transport.encode_frame(FRAME))
+    bus.spin(.01)
+    bad = replace(INITIAL, session=FRAME.session, status="active", sequence=sequence, stamp=stamp)
+    page.publish(STATE, transport.encode_state(bad))
+    page.spin(.01)
+    with pytest.raises(Refused, match="one period"):
+        sim.check_ready()
+    assert sim.state.stamp == 0
 
 
 def test_identity_translation_and_old_frames_cannot_cross_connections():
@@ -131,11 +167,11 @@ def test_identity_translation_and_old_frames_cannot_cross_connections():
 def test_profile_free_handshake_requires_a_complete_simulation_model():
     bus, page = MemoryBus(), Page()
     sim = WebSimulation(bus, page)
-    page.publish(INFO, transport.encode_info(replace(INFO_V2, protocol=1)))
+    page.publish(INFO, transport.encode_info(AdapterInfo("sim", ("j",), {"j": Actuation(0, 0, 0)})))
     page.spin(0.01)
     with pytest.raises(Refused, match="protocol"):
         sim.check_ready()
-    page.publish(INFO, transport.encode_info(INFO_V2))
+    page.publish(INFO, transport.encode_info(BROWSER))
     page.publish(STATE, transport.encode_state(replace(INITIAL, target_id="robot")))
     page.spin(0.01)
     assert not sim.status()["ready"]
@@ -184,6 +220,54 @@ def test_invalid_state_blocks_start_and_reaches_running_host(bad):
     assert any(not item.valid for item in received[-1].inputs)
 
 
+def test_oversize_expanded_state_faults_the_host_and_keeps_the_stop_clock(monkeypatch):
+    bus, page = wire.WireBus(), Page()
+    sim = WebSimulation(bus, page)
+    commands, samples = [], []
+    page.subscribe(COMMAND, lambda text: commands.append(transport.decode_frame(text)))
+    bus.subscribe(STATE, lambda text: samples.append(transport.decode_state(text)))
+    # Both browser messages fit separately. The second reuses the first slot.
+    initial = replace(INITIAL, sensors={"camera": (bytes(512), bytes(4))})
+    active = replace(initial, status="active", session=FRAME.session, sequence=1, stamp=.02,
+                     sensors={"camera": (bytes(512), bytes(512))})
+    document = json.loads(transport.encode_state(active))
+    document["sensors"]["camera"][0] = None
+    update = json.dumps(document)
+    monkeypatch.setattr(wire, "MAX_FRAME", 1200)
+    wire.encode(STATE, update)
+    page.publish(INFO, transport.encode_info(BROWSER))
+    page.publish(STATE, transport.encode_state(initial))
+    page.spin(.01)
+    bus.spin(.01)
+    sim.check_ready()
+
+    bus.publish(COMMAND, transport.encode_frame(FRAME))
+    bus.spin(.01)
+    reply = Receipt(True, 1, None, 0, "sim", 1, FRAME.session, FRAME.kind)
+    page.publish(RECEIPT, transport.encode_receipt(reply))
+    page.publish(STATE, update)
+    page.spin(.01)
+    bus.spin(.01)
+    with pytest.raises(Refused, match="simulation state too large"):
+        sim.check_ready()
+    fault = samples[-1]
+    assert fault == sim.state and fault.status == "fault" and fault.sensors is None
+    assert fault.inputs == (InputStatus(transport.UNREADABLE, False),)
+    assert (fault.sequence, fault.stamp, fault.session) == (1, .02, FRAME.session)
+    bus.publish(COMMAND, transport.encode_frame(replace(FRAME, sequence=2)))
+    bus.spin(.01)
+    stop = replace(FRAME, kind="stop", output=None, mode="", expires_at=float("inf"))
+    bus.publish(COMMAND, transport.encode_frame(stop))
+    bus.spin(.01)
+    page.spin(.01)
+    assert commands == [FRAME, stop]
+    page.publish(RECEIPT, transport.encode_receipt(replace(reply, stamp=.02, kind="stop")))
+    page.spin(.01)
+    page.handshake()
+    sim.check_ready()
+    bus.close()
+
+
 @pytest.mark.parametrize("accepted", [False, True])
 def test_stop_supersedes_control_and_only_confirmed_stop_permits_reset(accepted):
     bus, page = MemoryBus(), Page()
@@ -192,7 +276,7 @@ def test_stop_supersedes_control_and_only_confirmed_stop_permits_reset(accepted)
     page.subscribe(COMMAND, lambda s: commands.append(transport.decode_frame(s)))
     page.subscribe(RESET, resets.append)
     page.handshake()
-    stop = replace(FRAME, kind="stop", mode="", targets=(), expires_at=float("inf"))
+    stop = replace(FRAME, kind="stop", output=None, mode="", targets=(), expires_at=float("inf"))
     for frame in (FRAME, replace(FRAME, sequence=2), stop, replace(FRAME, sequence=3)):
         bus.publish(COMMAND, transport.encode_frame(frame))
     bus.publish(RESET, transport.encode_reset(1))
@@ -214,10 +298,10 @@ def test_stop_supersedes_control_and_only_confirmed_stop_permits_reset(accepted)
 
 
 @pytest.mark.parametrize("modes", [("effort", "position_pd"), ("mujoco_ctrl",), ("substep_pd",)])
-def test_web_hil_requires_both_project_output_modes(modes):
+def test_web_hil_rejects_joint_command_modes(modes):
     page = Page()
     sim = WebSimulation(MemoryBus(), page)
-    page.publish(INFO, transport.encode_info(replace(INFO_V2, modes=modes)))
+    page.publish(INFO, transport.encode_info(replace(BROWSER, modes=modes)))
     page.spin(0.01)
     with pytest.raises(Refused, match="BotLab project outputs"):
         sim.check_ready()
@@ -230,9 +314,9 @@ def test_project_outputs_cross_the_web_node_unchanged(tmp_path, raw):
     pytest.importorskip("mujoco")
     pytest.importorskip("onnxruntime")
     from omo.botlab_project import CompiledProject
-    from omo.contract import MODES, PROJECT_MODES, Gate, SubstepPd, check_frame
+    from omo.contract import MODES, Gate, check_frame
     from omo.sim import SimAdapter
-    from tests.omo.conftest import ARM_CONTROLLER, write_arm_project
+    from tests.omo.conftest import ARM_CONTROLLER, browser_info, browser_state, write_arm_project
 
     # Test both raw motor commands and project PD. In ordinary simulation the
     # MJCF, not an extra host-side gate, limits what reaches the joint.
@@ -245,18 +329,22 @@ def test_project_outputs_cross_the_web_node_unchanged(tmp_path, raw):
     page.subscribe(COMMAND, lambda text: seen.append(transport.decode_frame(text)))
     with closing(CompiledProject(path)) as project:
         adapter = SimAdapter(project.physics.model, project.physics.data)
-        info = AdapterInfo("sim", adapter.joints, adapter.actuation, 2, 0.02, 0.005,
-                           PROJECT_MODES, adapter.limits)
+        info = browser_info(adapter.model)
         page.publish(INFO, transport.encode_info(info))
-        page.publish(STATE, transport.encode_state(adapter.snapshot()))
+        page.publish(STATE, transport.encode_state(browser_state(adapter.snapshot())))
         page.spin(0.01)
         web.check_ready()
         project.prepare(web.info)
         project.reset()
         result = project.compute(web.state, simulation=True)
         frame = project.output.frame(web.state, result, session="test", sequence=1, validity_s=0.04)
-        expected = MujocoCtrl(1.5) if raw else SubstepPd(1.5, 10, 0.5, -5, 5)
-        assert frame.targets[0] == ("joint0", expected)
+        assert frame.mode == "botlab" and frame.targets == ()
+        if raw:
+            assert frame.output == {"ctrl": [1.5, -2.0]}
+        else:
+            pd = frame.output["substepPd"]
+            assert pd["target"] == [1.5, -2.0]
+            assert [pd[k][0] for k in ("kps", "kds", "effortMin", "effortMax")] == [10, 0.5, -5, 5]
         hardware = Gate("sim", frame.generation, MODES, adapter.limits)
         assert "not supported" in check_frame(frame, hardware, now=0)
         bus.publish(COMMAND, transport.encode_frame(frame))

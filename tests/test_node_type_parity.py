@@ -12,9 +12,8 @@ layout ``<workspace>/onboard-magic-os`` + ``<workspace>/BotLab``) or through
 ``BOTLAB_ENGINE_REPO``; without it the parity test skips locally — the parser
 itself stays covered by the inline-snippet unit tests below. With
 ``BOTLAB_REQUIRE_ENGINE_REPO=1`` a missing repository is a hard failure.
-.github/workflows/ci.yml does not check out BotLab (it is a separate private
-repository), so CI currently skips this test and does not set the variable;
-set it once the workflow checks the engine repo out.
+BotLab's controller-parity job runs this check with both repositories.
+The standalone OMO job can run without the private BotLab checkout.
 
 ``test_whitelist_matches_local_processor_registries`` is the in-repo
 counterpart: it needs no engine checkout and pins the whitelist to what the

@@ -25,6 +25,7 @@ sys.modules.setdefault("botlab_host", _host)
 
 # Headless verification lives outside the mirror: it adapts the runner's
 # assembly (_runtime/run.py) into a step-by-step public API.
+from ._control import ControllerInput, ControllerOutput  # noqa: E402
 from ._headless import HeadlessRun, StepRecord, load_motion, open_headless  # noqa: E402
 from .sdk import (  # noqa: E402
     Controller,
@@ -42,6 +43,7 @@ from .sdk import (  # noqa: E402
     Sensor,
     Signal,
     Simulation,
+    UserInput,
     absolute,
     action,
     affine,
@@ -49,6 +51,7 @@ from .sdk import (  # noqa: E402
     any_of,
     clip,
     clock,
+    compute,
     concat,
     constant,
     control_profile,
@@ -107,12 +110,15 @@ from .sdk import (  # noqa: E402
     state_machine,
     take,
     tangent_normal,
+    user_input,
     waypoint_tracking,
     where,
 )
 
 __all__ = [
     "Controller",
+    "ControllerInput",
+    "ControllerOutput",
     "Frame",
     "HeadlessRun",
     "HistoryBuffer",
@@ -128,6 +134,7 @@ __all__ = [
     "Sensor",
     "Signal",
     "Simulation",
+    "UserInput",
     "StepRecord",
     "absolute",
     "action",
@@ -136,6 +143,7 @@ __all__ = [
     "any_of",
     "clip",
     "clock",
+    "compute",
     "concat",
     "constant",
     "control_profile",
@@ -196,6 +204,7 @@ __all__ = [
     "state_machine",
     "take",
     "tangent_normal",
+    "user_input",
     "waypoint_tracking",
     "where",
 ]

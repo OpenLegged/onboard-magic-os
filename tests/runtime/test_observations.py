@@ -76,6 +76,7 @@ MJCF = """
 # SimulationEngine.ts ProcessorRegistry obs-* keys, hardcoded as the drift
 # guard the TS side cannot provide at test time.
 EXPECTED_OBS_NODE_TYPES = [
+    "obs-user-input",
     "obs-qpos",
     "obs-qvel",
     "obs-imu",

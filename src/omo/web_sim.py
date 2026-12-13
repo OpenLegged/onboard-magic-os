@@ -14,17 +14,18 @@ from . import transport
 from ._errors import AdapterError
 from .bus import COMMAND, INFO, RECEIPT, RESET, STATE
 from .contract import (
+    FAULT,
     IDLE,
-    PROJECT_MODES,
     STOP,
     CommandFrame,
     Gate,
     InputStatus,
-    JointLimits,
     Receipt,
+    RobotState,
 )
 from .contract import check_frame as validate
 from .manage import Refused
+from .wire.bus import FrameTooLarge
 
 
 class WebSimulation:
@@ -48,7 +49,7 @@ class WebSimulation:
         self._session = None
         self._stop = None
         self._confirmed = False
-        self._last = -1
+        self._last: CommandFrame | None = None
         self._seen = 0.0
         self._reason = reason
 
@@ -94,17 +95,12 @@ class WebSimulation:
             self._clear(None)
             try:
                 info = transport.decode_info(text)
-                if info.protocol != 2:
-                    raise AdapterError("web simulation requires protocol 2")
-                if set(info.modes) != set(PROJECT_MODES):
-                    raise AdapterError("web HIL requires BotLab project outputs, update the BotLab page")
-                if info.target_id != "sim":
-                    raise AdapterError("expected the web simulation target")
+                if not info.web_hil:
+                    raise AdapterError("web simulation requires protocol 3, update the BotLab page")
             except AdapterError as error:
                 self._reason = str(error)
                 return
             self.info = info
-            self._limits = info.limits or dict.fromkeys(info.joints, JointLimits())
             self.bus.publish(INFO, transport.encode_info(info), keep=True)
 
     def _observe(self, text):
@@ -130,29 +126,28 @@ class WebSimulation:
                   or (previous.session is not None and state.session is None)):
                 return
             elif ((state.sequence, state.stamp) != (previous.sequence, previous.stamp)
-                  and (state.sequence <= previous.sequence or state.stamp <= previous.stamp)):
+                  and not info.matches_step(previous, state, self._last)):
+                # Report the fault without advancing the trusted clock used for STOP.
+                self._reason = state.reason or "simulation did not advance one period for the control"
+                self.state = replace(previous, inputs=(InputStatus(transport.UNREADABLE, False),))
+                self._publish_state(transport.encode_state(self.state))
                 return
             # An invalid input must reach a running host, never masquerade as
             # the previous good sample. Block new starts until it is valid.
             self._reason = None
             names = [item.name for item in state.inputs]
-            if (tuple(j.name for j in state.joints) != info.joints
-                    or "joint_state" not in names or len(set(names)) != len(names)
+            if (state.joints or state.imu is not None
+                    or "simulation" not in names or len(set(names)) != len(names)
                     or not all(item.valid for item in state.inputs)
                     or state.qpos is None or state.qvel is None):
                 self._reason = "incomplete simulation sample"
+            elif len(state.qpos) > info.dimensions["nq"] or len(state.qvel) > info.dimensions["nv"]:
+                self._reason = "simulation coordinates exceed scene dimensions"
             elif state.sim_data and any(
-                    len(state.sim_data[name]) != len(info.actuation)
+                    len(state.sim_data[name]) != info.dimensions["nu"]
                     for name in ("ctrl", "actuator_force", "actuator_length", "actuator_velocity")
                     if name in state.sim_data):
                 self._reason = "simulation actuator buffers do not match the adapter"
-            elif any(a.qpos >= len(state.qpos) or a.dof >= len(state.qvel)
-                     for a in info.actuation.values()):
-                self._reason = "joint mapping exceeds state dimensions"
-            elif any(j.position != state.qpos[info.actuation[j.name].qpos]
-                     or j.velocity != state.qvel[info.actuation[j.name].dof]
-                     for j in state.joints):
-                self._reason = "joint sample disagrees with model coordinates"
             elif previous is not None and state.sequence == previous.sequence:
                 # A heartbeat can report a stop, but cannot rewrite physics.
                 if (state.qpos, state.qvel, state.joints, state.imu, state.sim_data, state.sensors) != (
@@ -169,7 +164,22 @@ class WebSimulation:
             self._seen = time.monotonic()
             # Resolve references here, ahead of any lossy ROS publication.
             rewrite = self._offset or self._reason or state.sensors or state.parameters
-            self.bus.publish(STATE, transport.encode_state(self.state) if rewrite else text)
+            self._publish_state(transport.encode_state(self.state) if rewrite else text)
+
+    def _publish_state(self, text):
+        try:
+            self.bus.publish(STATE, text)
+        except FrameTooLarge as error:
+            # Resolved slots can exceed the limit even when the page frame fits.
+            # Replace the cached sample with a fault, keeping the clock for STOP.
+            state = self.state
+            self._reason = f"simulation state too large: {error}"
+            self.state = RobotState(
+                state.target_id, state.generation, state.sequence, state.stamp, FAULT,
+                (), (InputStatus(transport.UNREADABLE, False),),
+                reason=self._reason, session=state.session,
+            )
+            self.bus.publish(STATE, transport.encode_state(self.state))
 
     def _command(self, text):
         with self._lock:
@@ -177,15 +187,17 @@ class WebSimulation:
             frame, telemetry = transport.decode_web_command(text)
             if not isinstance(frame, CommandFrame) or state is None or not self._connected():
                 return
-            gate = Gate(info.target_id, state.generation, info.modes, self._limits,
-                        self._session, self._last)
-            reason = validate(frame, gate, now=None)
+            gate = Gate(info.target_id, state.generation, info.modes, {},
+                        self._session, self._last.sequence if self._last else -1, info.dimensions)
+            reason = validate(frame, gate, now=state.stamp)
             if frame.kind != STOP:
                 reason = reason or self.status()["reason"]
                 if self._stop:
                     reason = reason or "reset required after stop"
                 elif self._pending:
                     reason = reason or "previous command still pending"
+                elif frame.sequence != state.sequence + 1:
+                    reason = reason or "expected the next simulation control"
             elif self._stop and frame != self._stop:
                 reason = reason or "another stop is already bound to this generation"
             if reason:
@@ -199,7 +211,7 @@ class WebSimulation:
             if frame.kind == STOP:
                 self._stop = frame
             else:
-                self._last = frame.sequence
+                self._last = frame
             outgoing = replace(frame, generation=frame.generation - self._offset)
             self.page.publish(COMMAND, transport.encode_frame(outgoing, telemetry=telemetry))
 
@@ -210,7 +222,8 @@ class WebSimulation:
                     or self._pending is None or not self._connected()):
                 return
             response = replace(response, generation=response.generation + self._offset)
-            if response.answers(self._pending) and response.stamp >= self._sent_at:
+            if (response.answers(self._pending) and response.stamp >= self._sent_at
+                    and (self._pending.kind == STOP or response.stamp == self._sent_at)):
                 if self._pending.kind == STOP:
                     self._confirmed = response.accepted
                 self._pending = None

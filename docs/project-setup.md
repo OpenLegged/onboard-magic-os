@@ -160,6 +160,28 @@ my-robot-project/
 `observation.yaml`。自定义 Python 控制器可在构造时[绑定具名观测](./component-reference.md#自定义-python-控制器的具名观测)，
 随后在 `step(observation, frame)` 中读取本拍的值。
 
+网页 HIL 根据控制图自动订阅观测。多个分支读取同一机器人、同一配置的场景信号时共用样本，
+相机按节点独立处理。浏览器从同一拍的仿真状态采集场景数据，并同步
+`project(parameters=...)` 声明的当前参数值。构图时读到的数值只取一次，动态值应接入
+`robot.commands(...)` 或在 `compute` 的 `run` 中用 `sim.parameters.get(name)` 读取。
+
+## 多机器人控制图
+
+以 BotLab 的 `public/templates/g1-soccer-multiplayer` 为例，网页仿真和 OMO 网页 HIL
+使用同一份 `controller.py`。默认四名球员各控制 31 个关节，共用一个球场。
+
+1. 在 `create_controller(sim)` 中构造一次 `compute("match", ...)`，接入各球员的位姿、
+   足球位置和速度、`user_input(keys)`。各分支共用本拍的比赛决策。
+2. 所有球员共用五个技能模型，每人独立维护历史和动作反馈。各球员的 `policy_bank`
+   运行当前技能，切换期间才用 `enabled=blending` 启用目标技能的推理。
+3. 返回控制器列表，每台已声明的机器人恰好对应一个控制器。用机器人句柄读取本机或队友的
+   观测，`qpos`、`qvel` 的索引从各自机器人起点算起，`last_action()` 只读本机。
+   球场刚体沿用原名，例如 `robots[0].body_position("soccerball")`。
+
+OMO 的多机器人控制仅用于仿真。各分支可以分别使用 `target=` 和 `control=`。
+网页先应用执行器向量，再在每个物理子步更新 PD 指定的执行器。控制器可以按项目声明
+使用动作回调、参数重置和结束条件。依赖球场刚体的工程需要浏览器加载 `Scene`。
+
 ## 浏览器场景回调
 
 单人足球示例把行走策略留在控制图中，计分和射门辅助交给浏览器。
@@ -186,6 +208,9 @@ def create_scene(sim):
 
 网页仿真和网页 HIL 都在浏览器推进本拍物理前调用 `step(observation, frame)`。
 该函数无需返回动作。HIL 时控制图与策略推理仍在板端执行。
+
+多人足球在比赛决策中用 `sim.emit_scene(event)` 发出可序列化为 JSON 的字典。
+`scene.py` 的 `step` 遍历 `sim.scene_events`，在本拍应用摆球、球员复位和场景标注。
 
 ## 接线总览
 
