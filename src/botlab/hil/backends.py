@@ -21,7 +21,8 @@ class OnnxRuntimeBackend:
             raise HilError("Install numpy and onnxruntime on the target to use this backend") from exc
         self.np, self.ort = np, ort
 
-    def describe(self):
+    @staticmethod
+    def describe():
         return {"backend": "onnxruntime", "provider": "CPUExecutionProvider", "dtypes": ["float32"]}
 
     def load(self, path: Path):

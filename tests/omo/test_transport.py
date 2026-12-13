@@ -230,6 +230,26 @@ def test_a_state_that_cannot_be_read_carries_an_invalid_input(text):
     assert received.inputs[-1] == InputStatus(UNREADABLE, False)
 
 
+@pytest.mark.parametrize("bad", [True, None, "3", HUGE, "overflow"])
+@pytest.mark.parametrize("field", ["qpos", "qvel", "ctrl"])
+def test_long_simulation_vectors_reject_non_numeric_or_unrepresentable_elements(field, bad):
+    row = [0.0, 1] * 11
+    broken = [*row[:-1], bad]
+    values = {name: broken if name == field else row for name in ("qpos", "qvel", "ctrl")}
+    ctrl = values.pop("ctrl")
+    text = document(**values, sim_data={"ctrl": ctrl}).replace('"overflow"', '1e400')
+    assert transport.decode_state(text).inputs[-1] == InputStatus(UNREADABLE, False)
+
+
+def test_long_mixed_numeric_vectors_are_still_read_as_floats():
+    row = [1, -0.5] * 11
+    text = document(qpos=row, qvel=row, sim_data={"ctrl": row})
+    received = transport.decode_state(text)
+    assert all(item.valid for item in received.inputs)
+    for values in (received.qpos, received.qvel, received.sim_data["ctrl"]):
+        assert values == tuple(row) and all(type(x) is float for x in values)
+
+
 def test_the_rest_of_a_partly_unreadable_state_stays_readable():
     received = transport.decode_state(document(stamp=None))
     assert (received.stamp, received.status, received.imu) == (0.0, ACTIVE, state().imu)

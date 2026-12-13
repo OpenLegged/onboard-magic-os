@@ -16,7 +16,7 @@ def _wheel(tmp_path: Path, *, missing_doc: bool = False, missing_omo: bool = Fal
     names = [
         "botlab/_cli.py", "botlab/_runtime/run.py", "botlab/sdk/__init__.py",
         "botlab/hil/agent.py", "omo/__init__.py", "omo/_cli.py", "omo/__main__.py",
-        "omo/_version.py", "omo/host.py", "omo/manage.py", "omo/ros/serve.py", "omo/web_sim.py",
+        "omo/_version.py", "omo/host.py", "omo/local.py", "omo/manage.py", "omo/ros/serve.py", "omo/web_sim.py",
     ]
     if missing_omo:
         names = [name for name in names if not name.startswith("omo/")]

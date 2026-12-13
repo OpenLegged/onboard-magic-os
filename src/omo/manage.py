@@ -44,6 +44,7 @@ import threading
 import time
 from collections import deque
 from collections.abc import Callable, Iterable
+from contextlib import nullcontext
 from importlib import metadata
 from pathlib import Path
 
@@ -293,7 +294,8 @@ class _Run:
     """A run going: its record as the page reads it, its process, what it
     printed. ``done`` is set once the record says how it ended."""
 
-    def __init__(self, record: dict, process: subprocess.Popen, log, workspace) -> None:
+    def __init__(self, record: dict, process: subprocess.Popen, log, workspace, idle_marker=None) -> None:
+        self.idle_marker = idle_marker
         self.workspace = workspace
         self.record = record
         self.process = process
@@ -431,6 +433,7 @@ class Keeper:
         *,
         command: Callable[[Path, float | None, float], list[str]] | None = None,
         simulation=None,
+        channel=None,
         inspection: Callable[[], dict] | None = None,
         ros: str | None = None,
         namespace: str = "/omo",
@@ -444,6 +447,7 @@ class Keeper:
             lambda folder, seconds, wait: host_command(folder, seconds, wait, namespace)
         )
         self._simulation = simulation
+        self._channel = channel
         self._runtime = _runtime_record()
         self._inspection = inspection
         self._ros = ros
@@ -511,7 +515,7 @@ class Keeper:
             or not isinstance(request.get("op"), str)
         ):
             return
-        self._queue.put((getattr(self._bus, "connection", 0), request))
+        self._queue.put((self._bus.connection, request))
 
     def _work(self) -> None:
         try:
@@ -519,14 +523,14 @@ class Keeper:
                 try:
                     asked = self._queue.get(timeout=0.5)
                 except queue.Empty:
-                    if self._connection is not None and not getattr(self._bus, "connected", True):
+                    if self._connection is not None and not self._bus.is_current(self._connection):
                         self._store.cancel_stagings(self._owner)
                         self._connection = None
                     continue
                 if asked is None:
                     break
                 connection, request = asked
-                if connection != getattr(self._bus, "connection", 0):
+                if not self._bus.is_current(connection):
                     continue
                 if self._connection != connection:
                     self._store.cancel_stagings(self._owner)
@@ -545,8 +549,8 @@ class Keeper:
             answer = {"ok": False, "error": str(error)}
         except Exception as error:  # the service's own fault, said as whose it is
             answer = {"ok": False, "error": f"the service failed: {type(error).__name__}: {error}"}
-        if self._connection == getattr(self._bus, "connection", 0):
-            self._bus.publish(REPLY, json.dumps({"id": request["id"], **answer}))
+        self._bus.publish(REPLY, json.dumps({"id": request["id"], **answer}),
+                          expected_connection=self._connection)
 
     def _notice(self, event: str, **what) -> None:
         """What the device says unasked — to whoever is listening, and to
@@ -569,6 +573,7 @@ class Keeper:
             "service": "omo",
             "capabilities": {
                 "simulation": self._simulation is not None,
+                "pause": self._simulation is not None,
                 "inspect": self._inspection is not None,
                 "hardware_output": False,
                 "projects": 1, "deploymentVersions": 1, "stagedDeploy": 1,
@@ -645,23 +650,32 @@ class Keeper:
         self, deployed: dict, workspace: tempfile.TemporaryDirectory, seconds: float | None, timeout: float, number: int
     ) -> _Run:
         folder = Path(workspace.name)
+        idle_marker = self._simulation.idle_marker() if self._simulation is not None else None
         log = open(self._runs / f"{number}.log", "w", encoding="utf-8")
         try:
-            process = subprocess.Popen(
-                self._command(folder, seconds, timeout),
-                cwd=str(self._runs),  # Resolve the installed host before importing any project code.
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.STDOUT,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                bufsize=1,
-                env=_host_environment(),
-            )
+            command = self._command(folder, seconds, timeout)
+            with (self._channel.attach(self._connection) if self._channel else nullcontext()) as fd:
+                if fd is not None:
+                    command = [*command, "--local-fd", str(fd)]
+                process = subprocess.Popen(
+                    command,
+                    pass_fds=() if fd is None else (fd,),
+                    cwd=str(self._runs),  # Resolve the installed host before importing any project code.
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.STDOUT,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    bufsize=1,
+                    env=_host_environment(),
+                )
         except OSError as error:
             log.close()
             raise Refused(f"cannot start the control host: {error}") from error
+        except BaseException:
+            log.close()
+            raise
         record = {
             "id": number,
             "project": deployed["project"]["id"],
@@ -679,7 +693,7 @@ class Keeper:
             "pid": process.pid,
             "started_at": time.time(),
         }
-        return _Run(record, process, log, workspace)
+        return _Run(record, process, log, workspace, idle_marker)
 
     def _next_run_number(self) -> int:
         numbers = [0]
@@ -753,6 +767,8 @@ class Keeper:
         try:
             code = run.process.wait()
         finally:
+            if self._channel is not None:
+                self._channel.disconnect()
             if overdue is not None:
                 overdue.cancel()
         run.log.close()
@@ -772,7 +788,13 @@ class Keeper:
                     break
         if (self._simulation is not None and ended in ("finished", "stopped")
                 and result["stop_confirmed"] is None):
-            result["stop_confirmed"] = False
+            # During startup the process may exit before issuing anything.
+            # This is cancellation, never a fabricated STOP acknowledgement.
+            if (ended == "stopped" and run.ended_by == "page" and run.idle_marker is not None
+                    and self._simulation.idle_marker() == run.idle_marker):
+                result["cancelled_before_control"] = True
+            else:
+                result["stop_confirmed"] = False
         if result["stop_confirmed"] is False:
             ended = "failed"
         ended_at = time.time()

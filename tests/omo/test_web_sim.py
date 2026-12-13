@@ -32,10 +32,34 @@ class Page(MemoryBus):
     connected = True
     connection = 1
 
+    def publish(self, topic, text, *, keep=False, expected_connection=None):
+        if expected_connection is None or expected_connection == self.connection:
+            super().publish(topic, text, keep=keep)
+
     def handshake(self):
         self.publish(INFO, transport.encode_info(BROWSER))
         self.publish(STATE, transport.encode_state(INITIAL))
         self.spin(0.01)
+
+
+def test_idle_marker_excludes_prior_commands_and_reconnections_even_after_reset():
+    bus, page = MemoryBus(), Page()
+    web = WebSimulation(bus, page)
+    assert web.idle_marker() is None
+    page.handshake()
+    before = web.idle_marker()
+    assert before is not None
+    page.handshake()
+    assert web.idle_marker() == before
+    bus.publish(COMMAND, transport.encode_frame(replace(FRAME, generation=2)))
+    bus.spin(.01)
+    assert web.idle_marker() is None
+    page.handshake()
+    after = web.idle_marker()
+    assert after is not None and after != before
+    page.connection += 1
+    page.handshake()
+    assert web.idle_marker() != after
 
 
 def test_web_metrics_travel_with_accepted_controls_across_generation_translation():
@@ -59,6 +83,72 @@ def test_web_metrics_travel_with_accepted_controls_across_generation_translation
     assert "telemetry" not in json.loads(transport.encode_frame(stop, telemetry=telemetry))
     bad = transport.encode_frame(frame, telemetry=telemetry).replace('"policy_mode":2', '"policy_mode":1e400')
     assert transport.decode_web_command(bad) == (frame, None)
+
+
+def test_relay_keeps_explicit_pause_on_rewritten_heartbeat_only():
+    bus, page = MemoryBus(), Page()
+    web = WebSimulation(bus, page)
+    states = []
+    bus.subscribe(STATE, lambda text: states.append(transport.decode_state(text)))
+    page.handshake()
+    page.connection += 1
+    page.handshake()
+    frame = replace(FRAME, generation=2)
+    bus.publish(COMMAND, transport.encode_frame(frame))
+    bus.spin(.01)
+    paused = replace(INITIAL, session=frame.session, status="active", paused=True)
+    resumed = replace(paused, sequence=1, stamp=.02, paused=False)
+    page.publish(STATE, transport.encode_state(paused))
+    page.publish(STATE, transport.encode_state(resumed))
+    page.spin(.01)
+    bus.spin(.01)
+    web.check_ready()
+    assert states[-2:] == [replace(state, generation=2) for state in (paused, resumed)]
+    assert "paused" not in json.loads(transport.encode_state(resumed))
+    broken = json.loads(transport.encode_state(paused)) | {"paused": 1}
+    assert not all(item.valid for item in transport.decode_state(json.dumps(broken)).inputs)
+
+
+def test_relay_strips_extra_fields_shadowed_values_and_invalid_display_data():
+    bus, page = MemoryBus(), Page()
+    WebSimulation(bus, page)
+    commands, replies = [], []
+    page.subscribe(COMMAND, commands.append)
+    bus.subscribe(RECEIPT, replies.append)
+    page.handshake()
+    telemetry = {"metrics": {}, "readback": {}, "calls": 1,
+                 "inference_ms": 0.5, "compute_ms": 3, "receipt_ms": None}
+    control = transport.encode_frame(FRAME, telemetry=telemetry)
+    # The decoder uses the last key. Never forward the unvalidated first one.
+    bus.publish(COMMAND, control.replace('"ctrl":', '"ctrl":[1e400],"ctrl":'))
+    bus.spin(.01)
+    receipt = Receipt(True, 1, None, 0, "sim", 1, FRAME.session, FRAME.kind)
+    page.publish(RECEIPT, json.dumps({**json.loads(transport.encode_receipt(receipt)), "extra": 7}))
+    page.spin(.01)
+    bus.spin(.01)
+    assert "1e400" not in commands[0]
+    assert json.loads(commands[0]) == json.loads(control)
+    assert json.loads(replies[0]) == json.loads(transport.encode_receipt(receipt))
+
+    stop = replace(FRAME, kind="stop", output=None, mode="", expires_at=float("inf"))
+    bus.publish(COMMAND, json.dumps({**json.loads(transport.encode_frame(stop)), "telemetry": telemetry}))
+    bus.spin(.01)
+    page.spin(.01)
+    assert commands[-1] == transport.encode_frame(stop)
+
+
+@pytest.mark.parametrize("extra", [{"extra": 1}, {"telemetry": {"calls": -1}}])
+def test_relay_sanitizes_control_without_rejecting_its_output(extra):
+    bus, page = MemoryBus(), Page()
+    WebSimulation(bus, page)
+    commands = []
+    page.subscribe(COMMAND, commands.append)
+    page.handshake()
+    command = transport.encode_frame(FRAME)
+    bus.publish(COMMAND, json.dumps({**json.loads(command), **extra}))
+    bus.spin(.01)
+    page.spin(.01)
+    assert commands == [command]
 
 
 def test_controls_require_the_current_clock_session_and_next_sequence():

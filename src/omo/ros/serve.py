@@ -38,12 +38,46 @@ def _inspection(path: Path) -> dict:
     return public
 
 
-def _run_service(bus, wire, root, *, namespace, timeout, inspection, **options):
-    simulation = WebSimulation(bus, wire, timeout=timeout)
+def _gateway(device, port, root, wire):
+    """Serve the paired page on this process, without dialing another agent."""
+    from botlab.hil.agent import AgentState, serve_stream
+    from botlab.hil.backends import OnnxRuntimeBackend
+    from botlab.hil.gateway import Gateway, make_server
+    from botlab.hil.worker import WorkerBackend
+
+    if not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_-]{0,63}", device):
+        raise OmoError("invalid device ID")
+    token = os.environ.pop("BOTLAB_HIL_GATEWAY_TOKEN", None)
+    if not token:
+        raise OmoError("the board gateway needs BOTLAB_HIL_GATEWAY_TOKEN")
+    backend = WorkerBackend("onnxruntime", metadata=OnnxRuntimeBackend.describe())
+    agent = AgentState(root / "cache" / "models", backend, root=root, pipes={"omo": wire.serve_peer})
+
+    def paired(stream):
+        try:
+            serve_stream(agent, stream)
+        finally:
+            agent.disconnect(stream)
+
+    try:
+        return make_server(Gateway(token, local=(device, paired)), "127.0.0.1", port)
+    except OSError as error:
+        raise OmoError(f"cannot listen on 127.0.0.1:{port}: {error}") from error
+
+
+def _run_service(bus, wire, root, *, namespace, timeout, inspection, device, port, **options):
+    if bus is None:
+        from ..local import LocalSimulation
+
+        simulation = LocalSimulation(wire, timeout=timeout)
+        options["channel"] = simulation
+    else:
+        simulation = WebSimulation(bus, wire, timeout=timeout)
     keeper = Keeper(
         wire, root, namespace=namespace, timeout=timeout, simulation=simulation,
         inspection=(lambda: _inspection(inspection)) if inspection else None, **options,
     )
+    server = _gateway(device, port, root, wire) if device is not None else None
     errors = []
 
     def spin():
@@ -53,19 +87,32 @@ def _run_service(bus, wire, root, *, namespace, timeout, inspection, **options):
             errors.append(error)
         finally:
             wire.close()
+            if server is not None:
+                server.shutdown()
 
-    keeper.start()
-    thread = threading.Thread(target=spin, name="omo-simulation", daemon=True)
-    thread.start()
+    thread = threading.Thread(target=spin, name="omo-simulation", daemon=True) if bus is not None else None
     try:
+        keeper.start()
         print(f"deployments and run records under {root}", flush=True)
-        wire.spin_forever()
+        # The simulation can fail and close the listener as soon as it starts.
+        if server is not None:
+            print(f"BotLab HIL gateway: ws://127.0.0.1:{server.socket.getsockname()[1]}", flush=True)
+        if thread is not None:
+            thread.start()
+        if server is None:
+            wire.spin_forever()
+        else:
+            server.serve_forever()
     except KeyboardInterrupt:
         pass
     finally:
         keeper.close()
-        bus.close()
-        thread.join()
+        if bus is not None:
+            bus.close()
+        if thread is not None and thread.ident is not None:
+            thread.join()
+        elif server is not None:
+            server.shutdown()
     if errors:
         raise errors[0]
     return 0
@@ -79,8 +126,9 @@ def run(
     timeout: float = 5.0,
     local: bool = False,
     inspection: Path | None = None,
+    device: str | None = None,
 ) -> int:
-    """Use a trusted, loopback-only byte pipe supplied by BotLab's paired agent."""
+    """Expose a single paired device, or a loopback pipe for an external agent."""
     if address[0] not in ("127.0.0.1", "localhost"):
         raise OmoError("management requires loopback; use the paired gateway or an SSH tunnel")
     if not re.fullmatch(r"/[a-zA-Z_][a-zA-Z0-9_]*(?:/[a-zA-Z_][a-zA-Z0-9_]*)*", namespace):
@@ -91,26 +139,21 @@ def run(
     if not local:
         rclpy = require_ros()
     wire = WireBus()
-    wire.listen("127.0.0.1", address[1])
-    print(f"waiting for the adapter on 127.0.0.1:{wire.port}", flush=True)
+    if device is None:
+        wire.listen("127.0.0.1", address[1])
+        print(f"waiting for the adapter on 127.0.0.1:{wire.port}", flush=True)
     try:
-        options = dict(namespace=namespace, timeout=timeout, inspection=inspection)
+        options = dict(namespace=namespace, timeout=timeout, inspection=inspection,
+                       device=device, port=address[1])
         if local:
-            bus = WireBus()
-            bus.listen("127.0.0.1", 0)
-
             def command(folder, seconds, wait):
                 return [
                     sys.executable, "-u", "-c", _ORPHAN_GUARD,
                     sys.executable, "-u", "-m", "omo", "wire", "host", str(folder),
-                    "--to", f"127.0.0.1:{bus.port}", *host_duration(seconds),
-                    "--timeout", repr(wait),
+                    *host_duration(seconds), "--timeout", repr(wait),
                 ]
 
-            try:
-                return _run_service(bus, wire, root, command=command, **options)
-            finally:
-                bus.close()
+            return _run_service(None, wire, root, command=command, **options)
         from rclpy.node import Node
 
         rclpy.init()

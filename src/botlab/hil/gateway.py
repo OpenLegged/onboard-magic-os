@@ -31,6 +31,7 @@ import threading
 from pathlib import Path
 
 from .protocol import GATEWAY_LOOPBACK_HOSTS, LEASE_RELEASE_CLOSE_CODE, MAX_FRAME_BYTES, HilError
+from .wsstream import WebSocketStream
 
 RECV_TIMEOUT = 600
 AUTH_TIMEOUT = 5
@@ -83,12 +84,43 @@ class _Grant:
         self.hosts = set()
 
 
+class _LocalStream(WebSocketStream):
+    """A revoked grant invalidates both WebSocket and partially read stream data."""
+
+    def __init__(self, websocket, grant, stopped):
+        super().__init__(websocket)
+        self.grant = grant
+        self.stopped = stopped
+
+    def check_lease(self):
+        """Reject messages already queued by a protocol reader when the grant ended."""
+        if self.stopped.is_set() or (self.grant is not None and not self.grant.owners):
+            raise OSError("gateway session ended")
+
+    def recv(self, bufsize):
+        self.check_lease()
+        data = super().recv(bufsize)
+        self.check_lease()  # The grant may have ended while recv was blocked.
+        return data
+
+    def sendall(self, data):
+        self.check_lease()
+        if len(data) > MAX_FRAME_BYTES:
+            raise OSError("gateway frame exceeds the frame limit")
+        super().sendall(data)
+
+
 class Gateway:
-    def __init__(self, token: str):
+    """Pair with resident agents or one built-in (device_id, serve_stream) handler."""
+
+    def __init__(self, token: str, *, local=None):
         self.token = token
         self.lock = threading.Lock()
         self.agents: dict[str, _Agent] = {}
         self.grants: dict[tuple[str, str], _Grant] = {}
+        self.local = local
+        if local is not None:
+            self.agents[local[0]] = _Agent(None)  # Permanent registration, same pairing lock.
 
     # -- websockets.sync.server plumbing -----------------------------------
 
@@ -112,6 +144,9 @@ class Gateway:
         if len(headers) != 1 or not secrets.compare_digest(
                 headers[0].encode("utf-8", "surrogatepass"), f"Bearer {self.token}".encode()):
             websocket.close(1008, "invalid gateway token")
+            return
+        if self.local is not None and (device != self.local[0] or channel == "agent"):
+            websocket.close(1008, "unknown device" if device != self.local[0] else "agent registration disabled")
             return
         if channel == "session":
             self._session(websocket, device)
@@ -194,7 +229,7 @@ class Gateway:
                 host.close(1011, "device agent disconnected")
 
     def _device(self, websocket, device, *, origin: str | None = None):
-        # Imported as late as `serve` in main(): the module stays importable
+        # Imported as late as `serve` in make_server(): the module stays importable
         # without the websockets extra.
         from websockets.exceptions import ConnectionClosedOK
 
@@ -219,6 +254,12 @@ class Gateway:
             return
         released = False
         try:
+            if self.local is not None:
+                try:
+                    self.local[1](_LocalStream(websocket, grant, agent.closed))
+                except (OSError, EOFError, HilError):
+                    pass  # The local session ended. Its callback owns AgentState cleanup.
+                return
             while not agent.closed.is_set():
                 try:
                     message = websocket.recv(timeout=RECV_TIMEOUT)
@@ -249,11 +290,75 @@ class Gateway:
                 if grant is not None:
                     grant.hosts.discard(websocket)
                 agent.host = None
-                agent.closed.set()
+                if self.local is None:
+                    agent.closed.set()
             websocket.close()
-            agent.websocket.close(
-                LEASE_RELEASE_CLOSE_CODE if released else 1011,
-                "coordinator disconnected")
+            if self.local is None:
+                agent.websocket.close(
+                    LEASE_RELEASE_CLOSE_CODE if released else 1011,
+                    "coordinator disconnected")
+
+
+class _LocalServer:
+    """Also close idle /session and pre-pipe /device handlers on websockets 16."""
+
+    def __init__(self, gateway, bind):
+        self.gateway = gateway
+        self.stopped = gateway.agents[gateway.local[0]].closed
+        self.connections = set()
+        self.started = False
+        self.server = bind(self._handle)
+        self.socket = self.server.socket
+
+    def _handle(self, websocket):
+        with self.gateway.lock:
+            self.connections.add(websocket)
+        try:
+            if self.stopped.is_set():
+                websocket.close(1001, "gateway stopping")
+            else:
+                self.gateway.handler(websocket)
+        finally:
+            with self.gateway.lock:
+                self.connections.discard(websocket)
+
+    def serve_forever(self):
+        with self.gateway.lock:
+            if self.stopped.is_set():
+                return
+            self.started = True
+        self.server.serve_forever()
+
+    def shutdown(self):
+        with self.gateway.lock:
+            if self.stopped.is_set():
+                return
+            self.stopped.set()
+            connections = tuple(self.connections)
+        if not self.started:
+            # websockets 17 shutdown waits for serve_forever to exit, even
+            # if the simulation failed before the server could start.
+            self.socket.close()
+            return
+        for websocket in connections:
+            websocket.close(1001, "gateway stopping")
+        self.server.shutdown()
+
+
+def make_server(gateway: Gateway, host: str, port: int):
+    """Bind a loopback gateway with the same framing and liveness limits in both modes."""
+    if host not in GATEWAY_LOOPBACK_HOSTS:
+        raise HilError("Gateway requires a loopback address; use SSH forwarding for remote clients")
+    try:
+        from websockets.sync.server import serve
+    except ImportError as exc:
+        raise HilError('The gateway needs websockets. See https://github.com/OpenLegged/onboard-magic-os/blob/main/docs/hil-assistant.en.md') from exc
+
+    def bind(handler):
+        return serve(handler, host, port, max_size=MAX_FRAME_BYTES, compression=None,
+                     ping_interval=20, ping_timeout=20)
+
+    return _LocalServer(gateway, bind) if gateway.local is not None else bind(gateway.handler)
 
 
 GATEWAY_UNIT = "botlab-hil-gateway.service"
@@ -330,16 +435,10 @@ def main(argv=None) -> int:
     parser.add_argument("--print-token", action="store_true",
                         help="print the shared token at startup (operator channel only)")
     options = parser.parse_args(argv)
-    try:
-        from websockets.sync.server import serve
-    except ImportError as exc:
-        raise HilError('The gateway needs websockets. See https://github.com/OpenLegged/onboard-magic-os/blob/main/docs/hil-assistant.en.md') from exc
     token = os.environ.get("BOTLAB_HIL_GATEWAY_TOKEN") or secrets.token_urlsafe(32)
     gateway = Gateway(token)
     try:
-        server = serve(gateway.handler, options.host, options.port,
-                       max_size=MAX_FRAME_BYTES, compression=None,
-                       ping_interval=20, ping_timeout=20)
+        server = make_server(gateway, options.host, options.port)
     except OSError as error:
         print(f"Gateway cannot listen on {options.host}:{options.port}: {error}", file=sys.stderr)
         return 2

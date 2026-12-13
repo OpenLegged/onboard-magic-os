@@ -270,8 +270,8 @@ REGISTRY = {
 }
 
 
-def _dim_bounded_end(node_data, start, source, label):
-    """Narrow an offset-based slice to the observation's declared dim."""
+def _dim_bounded_end(node_data, start):
+    """Compute the requested end. _float32_slice validates it against the source."""
     raw = _first_present(node_data or {}, ("dim",))
     if raw is None or raw == "":
         return None
@@ -281,32 +281,16 @@ def _dim_bounded_end(node_data, start, source, label):
             "mujocoObservations",
             f"observation dimension must be positive, got {raw}",
         )
-    end = start + int(math.floor(dim))
-    if source is not None:
-        length = len(_flat(source, label))
-        if end > length:
-            raise _error(
-                "mujocoObservations",
-                f"{label} slice {start}:{end} exceeds length {length}",
-            )
-    return end
+    return start + math.floor(dim)
 
 
-def _raw_state_end(node_data, start, source, label):
+def _raw_state_end(node_data, start):
     indices = parse_number_list((node_data or {}).get("indices"), "indices")
     if not indices:
-        return _dim_bounded_end(node_data, start, source, label)
+        return _dim_bounded_end(node_data, start)
     if any(value < 0 or not _is_integer(value) for value in indices):
         raise _error("mujocoObservations", "indices must be non-negative integers")
-    end = start + int(max(indices)) + 1
-    if source is not None:
-        length = len(_flat(source, label))
-        if end > length:
-            raise _error(
-                "mujocoObservations",
-                f"{label} slice {start}:{end} exceeds length {length}",
-            )
-    return end
+    return start + int(max(indices)) + 1
 
 
 def _imu_vector(context):
@@ -354,7 +338,7 @@ def _read_qpos(context):
             data.qpos,
             "data.qpos",
             qpos_offset,
-            _raw_state_end(node_data, qpos_offset, data.qpos, "data.qpos"),
+            _raw_state_end(node_data, qpos_offset),
         ),
         node_data,
     )
@@ -368,7 +352,7 @@ def _read_qvel(context):
             data.qvel,
             "data.qvel",
             qvel_offset,
-            _raw_state_end(node_data, qvel_offset, data.qvel, "data.qvel"),
+            _raw_state_end(node_data, qvel_offset),
         ),
         node_data,
     )
@@ -382,7 +366,7 @@ def _read_dof_pos(context):
             data.qpos,
             "data.qpos",
             start,
-            _dim_bounded_end(node_data, start, data.qpos, "data.qpos"),
+            _dim_bounded_end(node_data, start),
         ),
         node_data,
     )
@@ -396,7 +380,7 @@ def _read_dof_vel(context):
             data.qvel,
             "data.qvel",
             start,
-            _dim_bounded_end(node_data, start, data.qvel, "data.qvel"),
+            _dim_bounded_end(node_data, start),
         ),
         node_data,
     )

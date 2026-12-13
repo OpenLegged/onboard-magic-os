@@ -79,3 +79,41 @@ def test_joint_readers_check_the_entire_live_slice_before_gathering(kind, field)
     context["nodeData"]["dim"] = 4
     with pytest.raises(ValueError, match="slice 0:4 exceeds length 3"):
         get_mujoco_observation(kind, context)
+
+
+def test_float64_action_keeps_scalar_conversion_for_subnormals():
+    raw = np.array([1e-39], dtype=np.float64)
+    with np.errstate(under="raise"):
+        expected = _values.vector_from(raw.tolist(), 1, "action")
+        actual = _values.vector_from(raw, 1, "action")
+    assert actual.tobytes() == expected.tobytes()
+
+
+@pytest.mark.parametrize("dtype", [np.float32, np.float64])
+@pytest.mark.parametrize("dim", [2, 3, 5])
+def test_action_arrays_match_scalar_conversion_and_never_alias(dtype, dim):
+    raw = np.array([-0.0, 0, 1.00000006, 0, -0.1], dtype=dtype)[::2]
+    context = {"model": SimpleNamespace(nu=3), "data": SimpleNamespace(),
+               "nodeData": {"dim": dim}, "lastAction": raw}
+    actions = get_mujoco_observation("obs-actions", context)
+    expected = get_mujoco_observation("obs-actions", dict(context, lastAction=raw.tolist()))
+    assert actions.dtype == np.float32 and actions.tobytes() == expected.tobytes()
+    assert not np.shares_memory(actions, raw)
+    raw[-1] = np.inf
+    with pytest.raises(ValueError, match="obs-actions must contain finite numbers"):
+        get_mujoco_observation("obs-actions", context)
+
+
+@pytest.mark.parametrize("kind,field", [("obs-qpos", "qpos"), ("obs-qvel", "qvel")])
+def test_state_slice_checks_dynamic_offset_and_reports_first_nonfinite_in_slice(kind, field):
+    source = np.array([np.nan, 1.0, 2.0, 3.0, np.inf])
+    context = {"data": SimpleNamespace(**{field: source}), field + "Offset": 1,
+               "nodeData": {"indices": [2, 0]}}
+    np.testing.assert_array_equal(get_mujoco_observation(kind, context), [3, 1])
+    context[field + "Offset"] = 3
+    with pytest.raises(ValueError, match="slice 3:6 exceeds length 5"):
+        get_mujoco_observation(kind, context)
+    context[field + "Offset"] = 1
+    source[2:4] = [np.nan, np.inf]
+    with pytest.raises(ValueError, match=rf"{field}\[1\] must be finite"):
+        get_mujoco_observation(kind, context)

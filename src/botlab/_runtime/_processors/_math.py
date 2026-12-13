@@ -619,12 +619,24 @@ class ClampProcessor:
         self._min_values = np.zeros(0, dtype=np.float64)
         self._max_values = np.zeros(0, dtype=np.float64)
 
+    @staticmethod
+    def _limits(raw, dim, field):
+        values = _coerce_limit_vector(raw, dim, "ClampProcessor", field)
+        # Preserve array aliases and the float64 clip loop's signed-zero ties.
+        if isinstance(raw, np.ndarray) or not values.all():
+            return values
+        # Keep float32 signals in their native dtype when the limits are
+        # exact. Rounding a finer limit here could hide an inverted range.
+        with np.errstate(over="ignore", under="ignore"):
+            compact = values.astype(np.float32)
+        return compact if np.array_equal(compact, values) else values
+
     def init(self, config, input_dims):
         label = "ClampProcessor"
         dim = _require_input_dim(input_dims, label)
         self.output_buffers = [np.zeros(dim, dtype=np.float32)]
-        self._min_values = _coerce_limit_vector(config.get("min"), dim, label, "min")
-        self._max_values = _coerce_limit_vector(config.get("max"), dim, label, "max")
+        self._min_values = self._limits(config.get("min"), dim, "min")
+        self._max_values = self._limits(config.get("max"), dim, "max")
         if (self._min_values > self._max_values).any():
             index = int(np.flatnonzero(self._min_values > self._max_values)[0])
             raise _error(label, f"min[{index}] must be <= max[{index}]")
@@ -642,7 +654,7 @@ class ClampProcessor:
             )
         if not np.isfinite(source).all():
             raise _error(label, f"input[{_first_nonfinite_index(source)}] is not finite")
-        np.clip(source, self._min_values, self._max_values, out=output)
+        np.asarray(source).clip(self._min_values, self._max_values, out=output)
 
 
 class SignalFilterProcessor:

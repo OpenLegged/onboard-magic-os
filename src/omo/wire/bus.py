@@ -130,6 +130,18 @@ class WireBus:
     def connected(self) -> bool:
         return self._stream is not None
 
+    def is_current(self, connection: int) -> bool:
+        """Queued work belongs to one live peer, including its gateway lease."""
+        stream = self._stream
+        if stream is None or self.connection != connection:
+            return False
+        try:
+            if check := getattr(stream, "check_lease", None):
+                check()
+        except OSError:
+            return False
+        return self._stream is stream
+
     @property
     def gone(self) -> str | None:
         """Why this bus has no peer and will have none; ``None`` while that
@@ -170,6 +182,25 @@ class WireBus:
         self._require_free()
         self._connected(stream)
 
+    def serve_peer(self, stream) -> None:
+        """Handle one already paired page on its connection thread.
+
+        The gateway serializes leases. Keep the service's subscriptions
+        between pages, but never carry partial or queued input across leases.
+        This side has no timers: the controller owns its own clock.
+        """
+        self.attach(stream)
+        try:
+            while self.connected:
+                if self._read(stream, None):
+                    while self._frames:
+                        stream.check_lease()
+                        self._hand_over()
+        finally:
+            with self._lock:
+                self._drop("page disconnected")
+                self._gone = None
+
     def close(self) -> None:
         """End this bus, from whichever thread. A spin in progress ends
         quietly; a later one is an error."""
@@ -190,6 +221,9 @@ class WireBus:
 
     def _connected(self, stream) -> None:
         with self._lock:
+            if self._closed:
+                _shut(stream)
+                return
             self.connection += 1
             self._stream = stream
             for topic in ON_CONNECT:
@@ -198,9 +232,14 @@ class WireBus:
 
     # -- the bus -------------------------------------------------------------
 
-    def publish(self, topic: str, text: str, *, keep: bool = False) -> None:
+    def publish(self, topic: str, text: str, *, keep: bool = False,
+                expected_connection: int | None = None) -> None:
         frame = encode(topic, text, keep=keep)
         with self._lock:
+            # Encoding a large reply can span a reconnect. Never send it to
+            # the next page, even if that page has reused the same request ID.
+            if expected_connection is not None and not self.is_current(expected_connection):
+                return
             if topic in ON_CONNECT or keep:
                 self._sent[topic] = frame
             if keep:
@@ -287,7 +326,7 @@ class WireBus:
         self._connected(stream)
         return True
 
-    def _read(self, stream, wait: float) -> bool:
+    def _read(self, stream, wait: float | None) -> bool:
         """Read what the peer sent into messages waiting to be handed over."""
         stream.settimeout(wait)
         try:
@@ -370,9 +409,12 @@ def _unlag(stream) -> None:
 def _shut(stream) -> None:
     """End a stream from whichever thread. ``shutdown`` comes first: it wakes
     a read that waits on the stream in the thread that spins."""
-    shutdown = getattr(stream, "shutdown", None)
-    for end in (lambda: shutdown(socket.SHUT_RDWR), stream.close):
+    if shutdown := getattr(stream, "shutdown", None):
         try:
-            end()
+            shutdown(socket.SHUT_RDWR)
         except OSError:
             pass
+    try:
+        stream.close()
+    except OSError:
+        pass

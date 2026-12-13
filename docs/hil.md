@@ -436,9 +436,8 @@ The terminal reports the device ID and gateway URL, normally
 `ws://127.0.0.1:50060`. These are the only fields needed to add a device.
 
 - The SSH command forwards local port 50060 and runs
-  `board_services.py connect --origin` on the board. The helper checks the
-  gateway, Agent and controller service, starts only those that are down and
-  waits for all three to be ready. It never restarts a running service or
+  `board_services.py connect --origin` on the board. The helper starts OMO if needed and
+  waits for the board service to own the gateway listener. It never restarts a running service or
   launches a project. The helper authenticates
   to `/session/<device>` with the board's internal credential, sends one
   exact origin and holds the WebSocket open. The gateway accepts HTTPS
@@ -459,6 +458,11 @@ The terminal reports the device ID and gateway URL, normally
 Use trusted computers and boards. Origin checks block other websites in
 the browser, but local processes can forge the header. Authorization covers
 the entire origin, including other pages on that origin.
+
+The installer runs `omo serve --device <id>` as one service. The gateway
+hands the authorized connection to the built-in Agent. After `pipe.open`,
+the simulation and deployment service uses that same stream. Each running
+project still has its own controller process.
 
 #### Native clients
 

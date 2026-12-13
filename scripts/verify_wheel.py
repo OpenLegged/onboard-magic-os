@@ -120,7 +120,7 @@ def verify_archive(wheel: Path) -> None:
         required.update({
             "botlab/_cli.py", "botlab/_runtime/run.py", "botlab/sdk/__init__.py",
             "botlab/hil/agent.py", "omo/__init__.py", "omo/_cli.py", "omo/__main__.py",
-            "omo/_version.py", "omo/host.py", "omo/manage.py", "omo/ros/serve.py", "omo/web_sim.py",
+            "omo/_version.py", "omo/host.py", "omo/local.py", "omo/manage.py", "omo/ros/serve.py", "omo/web_sim.py",
         })
         if any(".wasm" in name for name in names):
             raise ValueError("core wheel must not contain WASM runtimes (including compressed copies)")

@@ -36,13 +36,25 @@ class WebSimulation:
         self._link = -1
         self._epoch = 0
         self._offset = 0
+        self._command_count = 0  # Survives resets within a page connection.
         self._clear("waiting for a simulation model")
         page.subscribe(INFO, self._describe)
         page.subscribe(STATE, self._observe)
         page.subscribe(RECEIPT, self._receipt)
         page.subscribe("omo/sim/detach", self._detach)
-        bus.subscribe(COMMAND, self._command)
-        bus.subscribe(RESET, self._reset)
+        if bus is not None:
+            bus.subscribe(COMMAND, self._command)
+            bus.subscribe(RESET, self._reset)
+
+    def _emit(self, topic, value, *, original=None):
+        """ROS subscribers can skip samples. Publish self-contained values."""
+        if topic == STATE:
+            text = original if original is not None else transport.encode_state(value)
+        elif topic == INFO:
+            text = transport.encode_info(value)
+        else:
+            text = transport.encode_receipt(value)
+        self.bus.publish(topic, text, keep=topic == INFO)
 
     def _clear(self, reason):
         self.info = self.state = self._pending = None
@@ -60,17 +72,21 @@ class WebSimulation:
     def _connected(self):
         return self.page.connected and self._link == self.page.connection
 
+    def _issue(self):
+        """Check readiness under the simulation lock without building a UI report."""
+        if not self._connected():
+            return "waiting for the simulation connection"
+        if self._stop and not self._confirmed:
+            return "simulation stop unconfirmed"
+        if self.state is None:
+            return self._reason or "waiting for the initial state"
+        if time.monotonic() - self._seen > self.timeout:
+            return "simulation samples have expired"
+        return self._reason
+
     def status(self):
         with self._lock:
-            issue = self._reason
-            if not self._connected():
-                issue = "waiting for the simulation connection"
-            elif self._stop and not self._confirmed:
-                issue = "simulation stop unconfirmed"
-            elif self.state is None:
-                issue = issue or "waiting for the initial state"
-            elif time.monotonic() - self._seen > self.timeout:
-                issue = "simulation samples have expired"
+            issue = self._issue()
             info = self.info
             return {
                 "ready": issue is None, "reason": issue,
@@ -87,6 +103,14 @@ class WebSimulation:
         if not status["ready"]:
             raise Refused(status["reason"])
 
+    def idle_marker(self):
+        """Compare before launch and after exit to prove no command reached the page."""
+        with self._lock:
+            if (self._issue() is None and self.state.status == IDLE
+                    and self._session is None and self._pending is None):
+                return self._link, self._command_count
+            return None
+
     def _describe(self, text):
         with self._lock:
             if self._connected() and self._stop and not self._confirmed:
@@ -101,7 +125,7 @@ class WebSimulation:
                 self._reason = str(error)
                 return
             self.info = info
-            self.bus.publish(INFO, transport.encode_info(info), keep=True)
+            self._emit(INFO, info)
 
     def _observe(self, text):
         with self._lock:
@@ -130,7 +154,7 @@ class WebSimulation:
                 # Report the fault without advancing the trusted clock used for STOP.
                 self._reason = state.reason or "simulation did not advance one period for the control"
                 self.state = replace(previous, inputs=(InputStatus(transport.UNREADABLE, False),))
-                self._publish_state(transport.encode_state(self.state))
+                self._publish_state()
                 return
             # An invalid input must reach a running host, never masquerade as
             # the previous good sample. Block new starts until it is valid.
@@ -164,11 +188,11 @@ class WebSimulation:
             self._seen = time.monotonic()
             # Resolve references here, ahead of any lossy ROS publication.
             rewrite = self._offset or self._reason or state.sensors or state.parameters
-            self._publish_state(transport.encode_state(self.state) if rewrite else text)
+            self._publish_state(None if rewrite else text)
 
-    def _publish_state(self, text):
+    def _publish_state(self, original=None):
         try:
-            self.bus.publish(STATE, text)
+            self._emit(STATE, self.state, original=original)
         except FrameTooLarge as error:
             # Resolved slots can exceed the limit even when the page frame fits.
             # Replace the cached sample with a fault, keeping the clock for STOP.
@@ -179,19 +203,19 @@ class WebSimulation:
                 (), (InputStatus(transport.UNREADABLE, False),),
                 reason=self._reason, session=state.session,
             )
-            self.bus.publish(STATE, transport.encode_state(self.state))
+            self._emit(STATE, self.state)
 
     def _command(self, text):
         with self._lock:
             state, info = self.state, self.info
-            frame, telemetry = transport.decode_web_command(text)
+            frame, telemetry, reusable = transport.decode_relay_command(text)
             if not isinstance(frame, CommandFrame) or state is None or not self._connected():
                 return
             gate = Gate(info.target_id, state.generation, info.modes, {},
                         self._session, self._last.sequence if self._last else -1, info.dimensions)
             reason = validate(frame, gate, now=state.stamp)
             if frame.kind != STOP:
-                reason = reason or self.status()["reason"]
+                reason = reason or self._issue()
                 if self._stop:
                     reason = reason or "reset required after stop"
                 elif self._pending:
@@ -203,8 +227,12 @@ class WebSimulation:
             if reason:
                 denied = Receipt(False, frame.sequence, reason, state.stamp, frame.target_id,
                                  frame.generation, frame.session, frame.kind)
-                self.bus.publish(RECEIPT, transport.encode_receipt(denied))
+                self._emit(RECEIPT, denied)
                 return
+            if self._offset or not reusable:
+                outgoing = replace(frame, generation=frame.generation - self._offset) if self._offset else frame
+                text = transport.encode_frame(outgoing, telemetry=telemetry)
+            self._command_count += 1
             self._pending = frame
             self._sent_at = state.stamp
             self._session = frame.session
@@ -212,8 +240,7 @@ class WebSimulation:
                 self._stop = frame
             else:
                 self._last = frame
-            outgoing = replace(frame, generation=frame.generation - self._offset)
-            self.page.publish(COMMAND, transport.encode_frame(outgoing, telemetry=telemetry))
+            self.page.publish(COMMAND, text, expected_connection=self._link)
 
     def _receipt(self, text):
         with self._lock:
@@ -221,13 +248,14 @@ class WebSimulation:
             if (response is None or response.generation is None
                     or self._pending is None or not self._connected()):
                 return
-            response = replace(response, generation=response.generation + self._offset)
+            if self._offset:
+                response = replace(response, generation=response.generation + self._offset)
             if (response.answers(self._pending) and response.stamp >= self._sent_at
                     and (self._pending.kind == STOP or response.stamp == self._sent_at)):
                 if self._pending.kind == STOP:
                     self._confirmed = response.accepted
                 self._pending = None
-                self.bus.publish(RECEIPT, transport.encode_receipt(response))
+                self._emit(RECEIPT, response)
 
     def _reset(self, text):
         with self._lock:
@@ -237,4 +265,5 @@ class WebSimulation:
             requested, project = request
             if (self._connected() and self.state is not None and requested == self.state.generation
                     and (not self._stop or self._confirmed)):
-                self.page.publish(RESET, transport.encode_reset(requested - self._offset, project=project))
+                self.page.publish(RESET, transport.encode_reset(requested - self._offset, project=project),
+                                  expected_connection=self._link)

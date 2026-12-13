@@ -29,9 +29,7 @@ def rig(tmp_path, monkeypatch):
     key = f"{sys.implementation.cache_tag}/{'a' * 64}/{'b' * 64}"
     release = root / "releases" / hashlib.sha256(key.encode()).hexdigest()
     (release / "bin").mkdir(parents=True)
-    for cmd in ("omo", "botlab-hil-gateway", "botlab-agent"):
-        path = release / "bin" / cmd
-        path.touch(mode=0o700)
+    (release / "bin/omo").touch(mode=0o700)
     (release / "release.json").write_text("{}")
     (root / "current").symlink_to(release)
     folder = tmp_path / ".config/systemd/user"
@@ -44,10 +42,15 @@ def rig(tmp_path, monkeypatch):
             return "".join(f"{key}={value}\n" for key, value in unit.items())
         commands.append((op, *args))
         if op == "daemon-reload":
+            for name in list(services):
+                if services[name].get("FragmentPath") == str(folder / name) and not (folder / name).exists():
+                    del services[name]
             for file in folder.iterdir():
                 services.setdefault(file.name, {"LoadState": "loaded", "ActiveState": "inactive",
                                                 "UnitFileState": "disabled",
                                                 "FragmentPath": str(file), "MainPID": 0})
+        elif op == "disable":
+            services[args[-1]]["UnitFileState"] = "disabled"
         elif op == "start":
             for name in args:
                 services[name].update(ActiveState="active", MainPID=list(services).index(name) + 100)
@@ -55,19 +58,15 @@ def rig(tmp_path, monkeypatch):
             pytest.fail(f"unexpected systemctl {op}")
         return ""
 
-    def proc_sockets():
+    def proc_sockets(port=50060, address="0100007F", state="0A", inode=12):
         net = board.PROC / "net"
-        net.mkdir(parents=True)
-        lines = ["header"]
-        for name, port in [(board.CONTROLLER, 8766), (board.GATEWAY, 50060), (board.AGENT, 50060)]:
-            pid = str(services[name]["MainPID"])
-            fds = board.PROC / pid / "fd"
+        net.mkdir(parents=True, exist_ok=True)
+        pid = str(services[board.CONTROLLER]["MainPID"])
+        fds = board.PROC / pid / "fd"
+        if not fds.exists():
             fds.mkdir(parents=True)
-            (fds / "4").symlink_to(f"socket:[{pid}]")
-            addr = f"0100007F:{port:04X}"
-            row = f"local {addr} 01" if name == board.AGENT else f"{addr} remote 0A"
-            lines.append(f"0: {row} - - - - - {pid}")
-        (net / "tcp").write_text("\n".join(lines))
+            (fds / "4").symlink_to("socket:[12]")
+        (net / "tcp").write_text(f"header\n0: {address}:{port:04X} remote {state} - - - - - {inode}\n")
 
     original_ready = board.ready
     monkeypatch.setattr(board, "systemctl", systemctl)
@@ -83,7 +82,7 @@ def test_preflight_then_repeat_install_does_not_restart_or_rotate(rig, capsys):
     assert board.main(PREFLIGHT) == 0
     assert json.loads(capsys.readouterr().out)["release"] == rig.release.name
     assert not rig.folder.exists() and not rig.commands and not rig.env.exists()
-    assert rig.ports == [8766, 50060]
+    assert rig.ports == [50060]
     assert board.main(INSTALL) == 0
     output = capsys.readouterr()
     report = json.loads(output.out)
@@ -97,25 +96,25 @@ def test_preflight_then_repeat_install_does_not_restart_or_rotate(rig, capsys):
     assert rig.commands == [("daemon-reload",)]
     assert all(unit["ActiveState"] == "inactive" for unit in rig.services.values())
     units = {file.name: file.read_text() for file in rig.folder.iterdir()}
-    assert set(units) == {board.TARGET, board.CONTROLLER, board.GATEWAY, board.AGENT}
+    assert set(units) == {board.TARGET, board.CONTROLLER}
     assert all(token not in unit and "--print-token" not in unit for unit in units.values())
-    for name in (board.CONTROLLER, board.GATEWAY, board.AGENT):
-        assert name in units[board.TARGET]
-        assert "PartOf=omo-hil.target" in units[name]
-        assert str(rig.release / "bin") in units[name]
-        assert (f"EnvironmentFile={rig.env}" in units[name]) == (name != board.CONTROLLER)
-        assert (str(Path.home() / "botlab") in units[name]) == (name != board.GATEWAY)
-    assert '"serve" "--listen" "127.0.0.1:8766"' in units[board.CONTROLLER]
-    assert '"ros"' not in units[board.CONTROLLER]
-    assert '"--host" "127.0.0.1" "--port" "50060"' in units[board.GATEWAY]
-    assert '"--pipe" "omo=127.0.0.1:8766"' in units[board.AGENT]
+    assert f"Wants={board.CONTROLLER}\n" in units[board.TARGET]
+    service = units[board.CONTROLLER]
+    assert "PartOf=omo-hil.target" in service
+    assert f"EnvironmentFile={rig.env}" in service
+    assert "UnsetEnvironment=PYTHONPATH PYTHONHOME" in service
+    assert "UnsetEnvironment=BOTLAB_HIL_TOKEN" in service
+    assert "BOTLAB_HIL_GATEWAY_TOKEN" not in service
+    assert (f'ExecStart="{rig.release}/bin/omo" "serve" "--device" "omo-lab" '
+            f'"--listen" "127.0.0.1:50060" "--root" "{Path.home()}/botlab"\n') in service
+    assert all(word not in service for word in ("8766", "--pipe", '"ros"'))
     rig.commands.clear()
     rig.ports.clear()
     for argv in (PREFLIGHT, INSTALL):
         assert board.main(argv) == 0
         assert not json.loads(capsys.readouterr().out)["changed"]
     assert token == board.credentials(rig.env)[1]
-    assert not rig.commands and rig.ports == [8766, 50060] * 2
+    assert not rig.commands and rig.ports == [50060] * 2
 
 
 def test_automatic_device_allocated_only_on_install_and_reused(rig, monkeypatch, capsys):
@@ -132,7 +131,7 @@ def test_automatic_device_allocated_only_on_install_and_reused(rig, monkeypatch,
     assert board.main(["install"]) == 0
     device, token = board.credentials(rig.env)
     assert json.loads(capsys.readouterr().out)["device"] == device == "omo-0123456789abcdef"
-    assert f'"--device" "{device}"' in (rig.folder / board.AGENT).read_text()
+    assert f'"--device" "{device}"' in (rig.folder / board.CONTROLLER).read_text()
     assert len(token) == 43
     rig.commands.clear()
     for argv in (AUTO_PREFLIGHT, ["install"], ["install", "--device", device]):
@@ -177,11 +176,84 @@ def test_upgrade_requires_stopped_target_and_keeps_token(rig, capsys):
     (rig.root / "current").symlink_to(release)
     assert not rig.commands
     board.main(INSTALL)
-    assert str(release) in (rig.folder / board.AGENT).read_text()
+    assert str(release) in (rig.folder / board.CONTROLLER).read_text()
     assert token == board.credentials(rig.env)[1]
     assert rig.commands == [("daemon-reload",)]
     assert rig.services[board.TARGET]["UnitFileState"] == "enabled"
     assert all(unit["ActiveState"] == "inactive" for unit in rig.services.values())
+
+
+@pytest.fixture()
+def three_services(rig):
+    board.main(INSTALL)
+    bodies = {
+        board.TARGET: f"[Unit]\nWants={board.CONTROLLER} {board.GATEWAY} {board.AGENT}\n",
+        board.CONTROLLER: "[Service]\nExecStart=/old/omo serve --listen 127.0.0.1:8766\n",
+        board.GATEWAY: "[Service]\nExecStart=/old/botlab-hil-gateway --port 50060\n",
+        board.AGENT: "[Service]\nExecStart=/old/botlab-agent connect --device omo-lab\n",
+    }
+    for name, body in bodies.items():
+        marker = f"# OMO {board.digest(str(rig.root))} {board.digest(body)}"
+        (rig.folder / name).write_text(f"{marker}\n{body}")
+    board.systemctl("daemon-reload")
+    rig.services[board.TARGET]["UnitFileState"] = "enabled"
+    rig.commands.clear()
+    rig.ports.clear()
+    return rig
+
+
+@pytest.mark.parametrize("enabled", [False, True])
+def test_migrate_stopped_services_preserving_id_credentials_and_target(three_services, enabled, capsys):
+    rig = three_services
+    saved = rig.env.read_bytes()
+    rig.services[board.GATEWAY]["UnitFileState"] = "enabled" if enabled else "static"
+    rig.services[board.AGENT]["UnitFileState"] = "enabled-runtime" if enabled else "static"
+    assert board.main(AUTO_PREFLIGHT) == 0
+    assert not rig.commands and len(list(rig.folder.iterdir())) == 4
+    assert board.main(["install"]) == 0
+    expected = [("disable", "--no-reload", board.GATEWAY),
+                ("disable", "--no-reload", "--runtime", board.AGENT)] if enabled else []
+    assert rig.commands == [*expected, ("daemon-reload",)]
+    assert rig.ports == [50060, 50060]
+    assert set(rig.services) == {board.TARGET, board.CONTROLLER}
+    assert rig.services[board.TARGET]["UnitFileState"] == "enabled"
+    assert all(unit["ActiveState"] == "inactive" for unit in rig.services.values())
+    assert f"Wants={board.CONTROLLER}\n" in (rig.folder / board.TARGET).read_text()
+    assert '"--device" "omo-lab"' in (rig.folder / board.CONTROLLER).read_text()
+    assert rig.env.read_bytes() == saved
+    output = capsys.readouterr()
+    assert board.credentials(rig.env)[1] not in output.out + output.err
+    rig.commands.clear()
+    assert board.main(["install"]) == 0
+    board.ensure_services(rig.root, "omo-lab")
+    assert rig.commands == [("start", board.TARGET, board.CONTROLLER)]
+
+
+@pytest.mark.parametrize("conflict", ["active", "transition", "edited", "external", "drop-in", "symlink"])
+def test_refuse_unsafe_migration_before_changing_any_service(three_services, conflict):
+    rig = three_services
+    agent = rig.services[board.AGENT]
+    path = rig.folder / board.AGENT
+    rig.services[board.GATEWAY]["UnitFileState"] = "enabled"
+    if conflict == "active":
+        agent["ActiveState"] = "active"
+    elif conflict == "transition":
+        agent["ActiveState"] = "activating"
+    elif conflict == "edited":
+        path.write_text(path.read_text() + "# user edits")
+    elif conflict == "external":
+        agent["FragmentPath"] = "/etc/systemd/user/" + board.AGENT
+    elif conflict == "drop-in":
+        agent["DropInPaths"] = "/user/override.conf"
+    else:
+        path.unlink()
+        path.symlink_to(rig.folder / board.GATEWAY)
+    saved = {file: file.read_bytes() for file in [*rig.folder.iterdir(), rig.env, rig.entry]}
+    for argv in (PREFLIGHT, INSTALL, CONNECT):
+        with pytest.raises(SystemExit):
+            board.main(argv)
+    assert not rig.commands and not rig.ports
+    assert all(file.read_bytes() == value for file, value in saved.items())
 
 
 @pytest.mark.parametrize("conflict", ["unit", "drop-in", "legacy", "port", "script", "token"])
@@ -225,7 +297,7 @@ def test_reject_credential_or_unit_drift_without_restart_or_disclosure(rig, caps
     if change == "device":
         argv = ["install", "--device", "another-board"]
     if change == "unit":
-        unit = rig.folder / board.AGENT
+        unit = rig.folder / board.CONTROLLER
         unit.write_text(unit.read_text() + "# edited")
     with pytest.raises(SystemExit):
         board.main(argv)
@@ -252,9 +324,12 @@ def test_conflicting_manual_agent_can_be_retrying_with_free_ports(rig, capsys):
 def test_readiness_checks_service_socket_owners_without_requesting_a_lease(rig):
     board.main(INSTALL)
     board.ensure_services(rig.root, "omo-lab")
+    for change in (dict(port=8766), dict(address="00000000"), dict(state="01"), dict(inode=42)):
+        rig.proc_sockets(**change)
+        assert not rig.ready()
     rig.proc_sockets()
     assert rig.ready()
-    rig.services[board.AGENT]["MainPID"] = rig.services[board.CONTROLLER]["MainPID"]
+    rig.services[board.CONTROLLER]["MainPID"] += 1
     assert not rig.ready()
 
 
@@ -286,7 +361,7 @@ def test_startup_timeout_blocks_authorization_and_keeps_installed_helper(rig, mo
 
 
 @pytest.mark.parametrize(("name", "ports"), [
-    (board.CONTROLLER, [8766]), (board.GATEWAY, [50060]), (board.AGENT, []),
+    (board.CONTROLLER, [50060]), (board.TARGET, []),
 ])
 def test_only_start_missing_member_of_active_target(rig, name, ports):
     board.main(INSTALL)
@@ -303,18 +378,18 @@ def test_only_start_missing_member_of_active_target(rig, name, ports):
 
 def test_connect_waits_for_stopping_members_then_rechecks_all_units(rig, monkeypatch):
     board.main(INSTALL)
-    rig.services[board.AGENT]["ActiveState"] = "deactivating"
-    rig.services[board.GATEWAY]["ActiveState"] = "active"
+    rig.services[board.TARGET]["ActiveState"] = "deactivating"
+    rig.services[board.CONTROLLER]["ActiveState"] = "active"
     rig.commands.clear()
 
     def finish_stopping(_):
         assert not rig.commands
-        rig.services[board.GATEWAY]["ActiveState"] = "inactive"
-        rig.services[board.AGENT]["ActiveState"] = "inactive"
+        rig.services[board.CONTROLLER]["ActiveState"] = "inactive"
+        rig.services[board.TARGET]["ActiveState"] = "inactive"
 
     monkeypatch.setattr(board.time, "sleep", finish_stopping)
     board.ensure_services(rig.root, "omo-lab")
-    assert rig.commands == [("start", board.TARGET, board.CONTROLLER, board.GATEWAY, board.AGENT)]
+    assert rig.commands == [("start", board.TARGET, board.CONTROLLER)]
 
 
 @pytest.mark.parametrize("conflict", ["unit", "port", "credentials", "missing", "transition"])
@@ -325,7 +400,7 @@ def test_connect_checks_install_before_starting_or_authorizing(rig, monkeypatch,
     board.main(INSTALL)
     rig.commands.clear()
     if conflict == "unit":
-        rig.services[board.GATEWAY]["DropInPaths"] = "/user/override.conf"
+        rig.services[board.CONTROLLER]["DropInPaths"] = "/user/override.conf"
     elif conflict == "port":
         def busy(port):
             raise ValueError(f"{port} unavailable")
@@ -334,8 +409,8 @@ def test_connect_checks_install_before_starting_or_authorizing(rig, monkeypatch,
     elif conflict == "credentials":
         rig.env.chmod(0o644)
     elif conflict == "missing":
-        (rig.folder / board.AGENT).unlink()
-        del rig.services[board.AGENT]
+        (rig.folder / board.CONTROLLER).unlink()
+        del rig.services[board.CONTROLLER]
     else:
         rig.services[board.TARGET]["ActiveState"] = "deactivating"
         times = iter([0, 21])
@@ -387,8 +462,7 @@ def test_ssh_connect_keeps_access_in_the_terminal_without_printing_token(rig, ca
             board.main(CONNECT)
     output = capsys.readouterr()
     assert events == ["check", "wait", "check", "grant"]
-    assert rig.commands == [("daemon-reload",), ("start", board.TARGET, board.CONTROLLER,
-                                                 board.GATEWAY, board.AGENT)]
+    assert rig.commands == [("daemon-reload",), ("start", board.TARGET, board.CONTROLLER)]
     assert sent == [origin] and closed == [True]
     assert token not in output.out + output.err
     assert "usage:" not in output.err

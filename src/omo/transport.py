@@ -47,6 +47,7 @@ from .contract import (
     Range,
     Receipt,
     RobotState,
+    _finite_column,
 )
 from .hil_subscription import SCENE_NODES
 
@@ -93,6 +94,7 @@ def encode_state(state: RobotState) -> str:
             "sequence": state.sequence,
             "stamp": _number(state.stamp),
             "status": state.status,
+            **({"paused": True} if state.paused else {}),
             "reason": state.reason,
             "joints": [
                 {
@@ -283,6 +285,9 @@ def decode_state(text: str, *, previous: RobotState | None = None) -> RobotState
     status = document.get("status")
     if status not in (IDLE, ACTIVE, STOPPED, FAULT):
         status, bad = "", True
+    paused = document.get("paused", False)
+    if not isinstance(paused, bool):
+        paused, bad = False, True
     reason = document.get("reason")
     if reason is not None and not isinstance(reason, str):
         reason, bad = None, True
@@ -314,8 +319,7 @@ def decode_state(text: str, *, previous: RobotState | None = None) -> RobotState
     qpos = qvel = None
     if "qpos" in document or "qvel" in document:
         coords = (document.get("qpos"), document.get("qvel"))
-        if all(isinstance(row, list) and None not in map(_number, row)
-               for row in coords):
+        if all(isinstance(row, list) and _finite_column(row) for row in coords):
             qpos, qvel = (tuple(map(float, row)) for row in coords)
         else:
             bad = True
@@ -324,7 +328,7 @@ def decode_state(text: str, *, previous: RobotState | None = None) -> RobotState
         fields = document["sim_data"]
         if (qpos is None or not isinstance(fields, dict)
                 or any(name not in SIM_DATA_SHAPES or not isinstance(values, list)
-                       or any(_number(x) is None for x in values) for name, values in fields.items())):
+                       or not _finite_column(values) for name, values in fields.items())):
             bad = True
         else:
             sim_data = {name: tuple(map(float, values)) for name, values in fields.items()}
@@ -365,7 +369,7 @@ def decode_state(text: str, *, previous: RobotState | None = None) -> RobotState
     return RobotState(
         target_id, counts[0], counts[1], float(stamp), status,
         tuple(joints), tuple(inputs), imu, reason, qpos, qvel, session, sim_data, controls,
-        parameters=parameters, sensors=sensors,
+        parameters=parameters, sensors=sensors, paused=paused,
     )
 
 
@@ -434,7 +438,45 @@ def decode_frame(text: str):
 
 def decode_web_command(text: str):
     """Keep optional display data out of the command contract and the gate."""
-    document = _object(text)
+    return _web_command(_object(text), text)
+
+
+def decode_relay_command(text: str):
+    """Decode once and identify unchanged BotLab controls for the web relay.
+
+    Reuse still requires the normal frame gate (including all output buffers)
+    and an unchanged generation. Other messages use the sanitized encoder.
+    """
+    reusable = isinstance(text, str)
+
+    def fields(pairs):
+        # Keep the decoder's last-key-wins behavior, but never forward a
+        # shadowed value, even inside a nested output or display object.
+        nonlocal reusable
+        obj = dict(pairs)
+        if len(obj) != len(pairs):
+            reusable = False
+        return obj
+
+    document = _object(text, object_pairs_hook=fields)
+    frame, display = _web_command(document, text)
+    if "telemetry" in document and (display is None or document.pop("telemetry") != display):
+        return frame, display, False
+    reusable = (
+        reusable and document.keys() == CommandFrame.__dataclass_fields__.keys()
+        and frame.kind == CONTROL and frame.mode == BOTLAB and frame.targets == ()
+        and frame.target_id == "sim" and _count(frame.generation) and _count(frame.sequence)
+        and _text(frame.session) and _text(frame.controller) and _text(frame.task)
+        and _number(frame.expires_at) is not None
+        and isinstance(frame.output, dict) and bool(frame.output)
+        and frame.output.keys() <= {"ctrl", "substepPd"}
+        and ("ctrl" not in frame.output or isinstance(frame.output["ctrl"], list))
+        and ("substepPd" not in frame.output or isinstance(frame.output["substepPd"], dict))
+    )
+    return frame, display, reusable
+
+
+def _web_command(document, text):
     frame = _command(document, text)
     telemetry = document.get("telemetry")
     if not isinstance(telemetry, dict) or document.get("kind") != CONTROL:
@@ -455,7 +497,14 @@ def decode_web_command(text: str):
     if isinstance(keys, list) and keys and all(map(_text, keys)):
         display["claimedKeys"] = keys
     if isinstance(events, list) and events and all(isinstance(item, dict) for item in events):
-        display["sceneEvents"] = events
+        # Event payloads are the only free-form display values. JSON exponent
+        # overflow inside one must not break the command or other metrics.
+        try:
+            _dump(events)
+        except (ValueError, RecursionError):
+            pass
+        else:
+            display["sceneEvents"] = events
     if isinstance(decisions, list) and all(
         isinstance(item, dict) and set(item) == {"nodeId", "stateCode", "elapsedSteps", "simTime"}
         and _text(item["nodeId"]) and type(item["stateCode"]) is int and _count(item["elapsedSteps"])
@@ -635,22 +684,25 @@ def _imu_sample(item) -> ImuSample | None:
     return ImuSample(*vectors)
 
 
-def _dump(document: dict) -> str:
-    return json.dumps(document, allow_nan=False, separators=(",", ":"))
-
-
-def _object(text) -> dict:
-    """The JSON object in ``text``; ``{}`` when the text is not one."""
-    try:
-        value = json.loads(text, parse_constant=_reject)
-    except (TypeError, ValueError, RecursionError):
-        return {}
-    return value if isinstance(value, dict) else {}
-
-
 def _reject(token: str):
     """``NaN`` and ``Infinity`` are not JSON."""
     raise ValueError(f"{token} is not JSON")
+
+
+_dump = json.JSONEncoder(allow_nan=False, separators=(",", ":")).encode
+_decode = json.JSONDecoder(parse_constant=_reject).decode
+
+
+def _object(text, *, object_pairs_hook=None) -> dict:
+    """The JSON object in ``text``; ``{}`` when the text is not one."""
+    try:
+        if object_pairs_hook is None and isinstance(text, str):
+            value = _decode(text)
+        else:
+            value = json.loads(text, parse_constant=_reject, object_pairs_hook=object_pairs_hook)
+    except (TypeError, ValueError, RecursionError):
+        return {}
+    return value if isinstance(value, dict) else {}
 
 
 def _text(value) -> bool:

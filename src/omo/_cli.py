@@ -15,6 +15,8 @@
   byte stream, so that it drives an adapter that is not on ROS 2: the
   simulated robot behind ``omo wire sim``, or ``--listen`` to wait for it.
   Needs ROS 2.
+- ``omo serve --device ID`` — one loopback gateway and web simulation
+  service, with each project running in its own controller process.
 - ``omo ros serve --listen HOST:PORT`` — the device's service for the
   full-controller HIL: that relay's stream, and on it the management of the
   control host's runs (``omo.manage``) — the page deploys a project, starts
@@ -189,8 +191,10 @@ def _cmd_ros_serve(args: argparse.Namespace) -> int:
     from .ros.serve import run
 
     try:
+        default = "127.0.0.1:50060" if args.device is not None else "127.0.0.1:8766"
         return run(
-            _address(args.listen), args.root, namespace=args.namespace, timeout=args.timeout,
+            _address(args.listen if args.listen is not None else default), args.root,
+            namespace=args.namespace, timeout=args.timeout, device=args.device,
             local=args.command == "serve", inspection=args.inspection,
         )
     except _OPEN_FAILURES as error:
@@ -230,14 +234,21 @@ def _cmd_wire_host(args: argparse.Namespace) -> int:
 
     host = None
     try:
-        address = _address(args.to)
-        bus = WireBus()
-        bus.dial(*address)
+        if args.local_fd is not None:
+            from .local import HostPort
+
+            bus = HostPort(args.local_fd, args.timeout)
+            endpoint = "local HIL service"
+        else:
+            address = _address(args.to)
+            bus = WireBus()
+            bus.dial(*address)
+            endpoint = f"{address[0]}:{address[1]}"
         try:
             adapter = RemoteAdapter(bus, timeout_s=args.timeout)
             with ControlHost(args.project, adapter=adapter) as host:
                 _describe(host)
-                print(f"adapter: {adapter.target_id} at {address[0]}:{address[1]}")
+                print(f"adapter: {adapter.target_id} at {endpoint}")
                 return _run_remote(host, args.seconds)
         finally:
             bus.close()
@@ -352,7 +363,8 @@ def build_parser() -> argparse.ArgumentParser:
         (nodes, "serve BotLab projects and web simulation on the ROS 2 graph"),
     ):
         service = group.add_parser("serve", help=description)
-        service.add_argument("--listen", default="127.0.0.1:8766", help="loopback agent pipe")
+        service.add_argument("--device", help="serve this device directly on the authorized BotLab gateway")
+        service.add_argument("--listen", help="loopback address (gateway: 127.0.0.1:50060, agent pipe: 127.0.0.1:8766)")
         service.add_argument("--root", type=Path, help="HIL project and run records (default: ~/botlab)")
         service.add_argument("--namespace", default="/omo", help="internal ROS topic namespace")
         service.add_argument("--timeout", type=float, default=5.0, help="simulation timeout in seconds")
@@ -389,7 +401,9 @@ def build_parser() -> argparse.ArgumentParser:
         "host", help="the control host: it drives the adapter over the stream"
     )
     wire_host.add_argument("project", help="BotLab project directory, the same one")
-    wire_host.add_argument("--to", required=True, help="the adapter's address, host:port")
+    endpoint = wire_host.add_mutually_exclusive_group(required=True)
+    endpoint.add_argument("--to", help="the adapter's address, host:port")
+    endpoint.add_argument("--local-fd", type=int, help=argparse.SUPPRESS)
     _host_duration(wire_host)
     wire_host.add_argument(
         "--timeout",

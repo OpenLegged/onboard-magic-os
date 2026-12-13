@@ -226,6 +226,13 @@ class CompileStepTest(unittest.TestCase):
         add = executor.get_processor("add")
         constant = executor.get_processor("c")
         self.assertIs(add.saw_inputs[0], constant.output_buffers[0])
+        # Neither the slot nor the list of output buffers has a fixed identity.
+        constant.output_buffers = [[4.0]]
+        trace = {}
+        executor.step(trace)
+        self.assertIs(trace["add_in"], constant.output_buffers[0])
+        self.assertIs(trace["sink_in"], add.output_buffers[0])
+        self.assertEqual(executor.get_processor("sink").received, [[5.0]])
 
     def test_execution_data_keys_match_engine_contract(self):
         executor = self.compile_plan(

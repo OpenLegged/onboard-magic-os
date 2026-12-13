@@ -22,13 +22,15 @@ curl -fsSL https://raw.githubusercontent.com/OpenLegged/onboard-magic-os/main/sc
 ssh -t -o ExitOnForwardFailure=yes -o ServerAliveInterval=15 -L 127.0.0.1:50060:127.0.0.1:50060 user@board.local '~/.omo/runtime/current/bin/python -I ~/.omo/runtime/board_services.py connect --origin https://botlab.enkeebot.com'
 ```
 
-这条命令建立 SSH 转发，检查网关、Agent 和控制器服务，只启动未运行的服务，等三者就绪后授权当前网页。它不会重启已有服务或运行项目。若服务已停止，下次连接只需重做第 2 步。
+这条命令建立 SSH 转发，检查并按需启动 OMO 服务，确认网关就绪后授权当前网页。它不会重启已有服务或运行项目。若服务已停止，下次连接只需重做第 2 步。
 
 回到「添加设备」，只填终端显示的设备 ID 和网关地址（默认 `ws://127.0.0.1:50060`），保存后点「连接」。SSH 会话保持期间，刷新同一网站后也能重连。按 Ctrl+C 结束转发并撤销授权，不主动停止服务。
 
 硬件凭据不会写入项目。网页来源校验会拦截其他网站的浏览器请求，但本地进程可以伪造 `Origin`，请只在可信电脑和板卡上使用。
 
-连接后应用可信项目，在「已部署项目」中部署或选择版本，待仿真就绪后点击顶部「运行 HIL」。启动会在板卡执行项目 Python 代码。网页每收到一条有效控制指令就推进一个项目控制周期，并把新状态发回板卡。等待指令时仿真时间保持不变，运行时长不设上限。打开「指标」可比较实际与目标控制频率、板端计算与闭环耗时，详见[网页 HIL 计时](docs/s1-config-and-lifecycle.md#网页-hil-与离线仿真)。点击「停止」后请等设备确认，再切版或重新运行。项目执行完毕、通信超时或故障也会结束运行。
+连接后打开可信项目，点击顶部「运行」。BotLab 会自动编译、部署，再在板卡运行标有「当前版本」的控制器。板卡会执行项目 Python 代码。在「已部署项目」中可以切换版本，也可以点「部署当前项目」直接编译并部署工作区修改。单独部署不会启动控制器。详见[部署与切换版本](docs/install-release.md#部署与切换版本)。
+
+网页每收到一条有效控制指令就推进一个项目控制周期，并把新状态发回板卡。等待指令时仿真时间保持不变，运行时长不设上限。打开「指标」可比较实际与目标控制频率、板端计算与闭环耗时，详见[网页 HIL 计时](docs/s1-config-and-lifecycle.md#网页-hil-与离线仿真)。点击「停止」后请等设备确认，再切版或重新运行。项目执行完毕、通信超时或故障也会结束运行。
 
 ## 其他使用场景
 
@@ -135,17 +137,20 @@ custom ID. Upgrades preserve the ID and internal credentials on the board.
 
 In **Hardware → Add device → Setup guide**, enter the SSH address and run
 the second command generated for this site's origin. It sets up SSH forwarding,
-starts only services that are down and waits for the gateway, Agent and controller
-service before authorizing the site. It never starts a project. Enter the device ID
+starts the OMO service if needed and waits for its gateway to be ready
+before authorizing the site. It never starts a project. Enter the device ID
 and gateway URL shown in the terminal, save and click **Connect**. You can
 reconnect after refreshing the same site while the SSH session remains open.
-Ctrl+C ends forwarding and authorization without stopping the services.
-If they stop later, repeat step 2. Use trusted computers and boards because local
+Ctrl+C ends forwarding and authorization without stopping OMO.
+If OMO stops later, repeat step 2. Use trusted computers and boards because local
 processes can forge the `Origin` header. Projects contain no hardware credentials.
 
 BotLab detects the `omo` pipe and defaults to **HIL**. The board runs the
-controller and the browser simulates the robot. Choose a version under
-**Deployed projects** and use **Run HIL** and **Stop** in the toolbar.
+controller and the browser simulates the robot. **Run** compiles and
+deploys the workspace, then starts the current version. Under **Deployed
+projects**, select an older controller or use **Deploy current project**
+to compile edits and make that build current without starting a run.
+Wait for **Stop** to finish before switching or deleting versions on the board.
 Physical robot output is disabled.
 
 ### Compatibility with older model agents

@@ -464,6 +464,35 @@ class SpatialMathProcessorTest(unittest.TestCase):
 
 
 class ClampProcessorTest(unittest.TestCase):
+    def test_exact_and_fine_limits_match_float64_clipping_bit_for_bit(self):
+        for low, high in (
+            (-18.0, 18.0),
+            ([-1.0, -0.0, 0.0, -2.0], [0.0, 1.0, 1.0, 2.0]),
+            ([-1.1, -1.0e-50, -0.1, -1.0e100], [1.0, 0.0, 1.0, 1.1]),
+        ):
+            with self.subTest(low=low), np.errstate(over="raise", under="raise"):
+                processor = init_processor(_math.ClampProcessor, {"min": low, "max": high}, [4])
+                output = processor.output_buffers[0]
+                for source in (f32(-21, -0.0, +0.0, 21), f32(1.25, 2, -1, -1.25)):
+                    expected = np.empty_like(source)
+                    np.clip(source, np.full(4, low, dtype=np.float64),
+                            np.full(4, high, dtype=np.float64), out=expected)
+                    processor.compute([source])
+                    self.assertIs(processor.output_buffers[0], output)
+                    self.assertEqual(output.tobytes(), expected.tobytes())
+
+    def test_bounds_that_round_to_the_same_float32_can_still_be_inverted(self):
+        with self.assertRaisesRegex(ValueError, r"min\[0\] must be <= max\[0\]"):
+            _math.ClampProcessor().init({"min": math.nextafter(1.0, 2.0), "max": 1.0}, [1])
+
+    def test_scalar_bound_preserves_signed_zero_ties(self):
+        processor = init_processor(_math.ClampProcessor, {"min": 0.0, "max": 1.0}, [1])
+        source = f32(-0.0)
+        expected = np.empty_like(source)
+        np.clip(source, np.array([0.0]), np.array([1.0]), out=expected)
+        processor.compute([source])
+        self.assertEqual(processor.output_buffers[0].tobytes(), expected.tobytes())
+
     def test_clamps_against_scalar_and_vector_limits(self):
         processor = init_processor(
             _math.ClampProcessor, {"min": -1.0, "max": [2.0, 0.5]}, [2]

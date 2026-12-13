@@ -18,6 +18,7 @@ from . import transport
 from ._errors import AdapterError
 from .bus import COMMAND, INFO, RECEIPT, RESET, STATE, Bus
 from .contract import (
+    ACTIVE,
     CONTROL,
     FAULT,
     IDLE,
@@ -51,6 +52,7 @@ class RemoteAdapter:
         self._receipt: Receipt | None = None
         self._in_flight: CommandFrame | None = None
         self._step: CommandFrame | None = None  # the single web control awaiting physics
+        self._paused_at: float | None = None
         self._sent_at = 0.0
         self.receipt_ms: float | None = None
         self._interrupted = False
@@ -197,12 +199,13 @@ class RemoteAdapter:
         fault on the adapter's side: nothing is computed from it and nothing
         waits for a better one."""
         last = self._last
+        self._paused_at = None
         if not self._await(
             lambda: self._error is not None or (
                 self._arrivals > self._seen and not _same_moment(last, self._state)
             ),
             "the next state from the adapter",
-            required=False,
+            required=False, allow_pause=self._step is not None,
         ):
             return None
         self._step = None
@@ -244,12 +247,17 @@ class RemoteAdapter:
     # -- internals ----------------------------------------------------------
 
     def _await(self, done: Callable[[], bool], what: str, *, required: bool = True,
-               deadline: float | None = None) -> bool:
+               deadline: float | None = None, allow_pause: bool = False) -> bool:
         """Spin until ``done`` holds or the timeout passes. A required wait
         raises; an optional one returns ``False``."""
         limit = self._bus.now + self._timeout if deadline is None else deadline
         while not done():
             self._checkpoint()
+            # A pause renews only the pending web physics wait. Receipts, STOP,
+            # real devices and the age of the measured state keep their deadlines.
+            if allow_pause and self._paused_at is not None and self._paused_at <= limit:
+                limit = self._paused_at + self._timeout
+                self._paused_at = None
             remaining = limit - self._bus.now
             if remaining <= 0:
                 if required:
@@ -258,9 +266,9 @@ class RemoteAdapter:
             self._bus.spin(min(remaining, _STEP))
         return True
 
-    def _on_info(self, text: str) -> None:
+    def _on_info(self, text: str | AdapterInfo) -> None:
         try:
-            info = transport.decode_info(text)
+            info = text if isinstance(text, AdapterInfo) else transport.decode_info(text)
             if not info.web_hil and info.protocol != PROTOCOL:
                 raise AdapterError("adapter protocol v2 required for session-bound receipts")
         except AdapterError as error:
@@ -274,8 +282,8 @@ class RemoteAdapter:
         self._info = info
         self._joint_of = {entry.actuator: name for name, entry in info.actuation.items()}
 
-    def _on_state(self, text: str) -> None:
-        state = transport.decode_state(text)
+    def _on_state(self, text: str | RobotState) -> None:
+        state = text if isinstance(text, RobotState) else transport.decode_state(text)
         if self._error:
             return
         if _unreadable(state):
@@ -309,6 +317,10 @@ class RemoteAdapter:
                     self._error = "invalid input on a repeated state"
                 elif state.status == FAULT:
                     self._error = state.reason or "adapter reported a fault"
+                elif (state.paused and self._step is not None and state.status == ACTIVE
+                      and state.session == self._step.session
+                      and state.sequence + 1 == self._step.sequence):
+                    self._paused_at = self._bus.now
                 return
             elif state.sequence <= before.sequence or state.stamp <= before.stamp:
                 self._error = "state sequence or timestamp did not advance"
@@ -325,10 +337,10 @@ class RemoteAdapter:
         self._state = state
         self._arrivals += 1
 
-    def _on_receipt(self, text: str) -> None:
+    def _on_receipt(self, text: str | Receipt) -> None:
         if self._in_flight is None or self._receipt is not None:
             return
-        receipt = transport.decode_receipt(text)
+        receipt = text if isinstance(text, Receipt) else transport.decode_receipt(text)
         if receipt is None:
             return
         if (not receipt.answers(self._in_flight) or receipt.stamp < self._last.stamp

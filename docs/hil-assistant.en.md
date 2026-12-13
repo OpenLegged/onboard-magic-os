@@ -36,11 +36,11 @@ Open **Hardware → Add device → Setup guide** and enter the board's SSH addre
 ssh -t -o ExitOnForwardFailure=yes -o ServerAliveInterval=15 -L 127.0.0.1:50060:127.0.0.1:50060 user@board.local '~/.omo/runtime/current/bin/python -I ~/.omo/runtime/board_services.py connect --origin https://botlab.enkeebot.com'
 ```
 
-The command sets up SSH forwarding. The board checks the gateway, Agent and controller service, starts only those that are down and waits for all three to be ready before authorizing the website. It never restarts running services or launches a project.
+The command sets up SSH forwarding. The board starts OMO if needed and waits for its gateway to be ready before authorizing the website. It never restarts a running service or launches a project.
 
 Return to **Add device** and enter the `Device ID` and `Gateway` shown in the terminal. The default gateway is `ws://127.0.0.1:50060`. Save and click **Connect**. While this SSH session stays open, you can reconnect after refreshing the same website.
 
-The board runs the controller and the browser simulates the physics. Apply a trusted project, deploy or select a version under **Deployed projects**, then click **Run HIL** once the simulation is ready. The board will execute the project's Python code. After **Stop** is confirmed, running again starts a new session. The real robot option is disabled. Configured inspection records are read-only.
+Open a trusted project and click **Run**. BotLab compiles and deploys the workspace, then starts the current version. The board executes the project's Python code and the browser simulates the physics. After the first physics step, click **Pause** to hold the simulation. Keep the page connected. **Resume** continues the same run if the workspace is unchanged. Choose **Stop** in the run menu to end the session. Under **Deployed projects**, select a version or click **Deploy current project** to compile and deploy edits without starting a run. Wait for **Stop** to finish before switching or deleting versions. The real robot option is disabled. Configured inspection records are read-only.
 
 **Trust boundary**
 
@@ -56,7 +56,7 @@ Use only the SSH target supplied by the user. Ask for any missing username or ad
 | --- | --- |
 | Download or installation fails | Check that the computer can reach GitHub and the Python package index. For missing wheels, check the board's Python version, architecture and glibc. For SSH or SCP failures, check the target and login permissions. If venv or systemd user services are missing, restore them on the board before retrying. |
 | Port 50060 is busy on the computer | Check the existing tunnel. If the board and web origin match, click **Connect**. When switching boards or origins, close your old tunnel first and copy the second command from the new page. Leave unfamiliar processes running. |
-| Port or service conflict on the board | On the board, use `ss -ltnp` to check ports 50060 and 8766 and `systemctl --user list-units --all 'botlab-*' 'omo-hil*'` to identify existing gateway and Agent services. Confirm their purpose and migration plan before making changes. Preserve existing configuration and credentials. |
+| Port or service conflict on the board | On the board, use `ss -ltnp` to check loopback port 50060 and `systemctl --user list-units --all 'botlab-*' 'omo-hil*'` to identify existing gateway and Agent services. Confirm their purpose and migration plan before making changes. Preserve existing configuration and credentials. |
 | Upgrade or “OMO is active” | Older installations need this one-time update to the connection helper. Stop the project in BotLab, wait for confirmation, disconnect and press Ctrl+C in the tunnel terminal. On the computer, run `ssh user@board.local 'systemctl --user stop omo-hil.target'`, then repeat step 1 from an empty directory and connect with step 2. |
 | Disconnect or reconnect | Stop the project and wait for confirmation. Ctrl+C in the tunnel terminal ends forwarding and revokes access without stopping the services. If services stop or SSH drops, repeat only step 2 and check the last run's status before starting again. |
 | Linger is disabled | The system may stop user services after the last login ends. Step 2 starts them on demand. For automatic startup at boot without login, enable autostart for `omo-hil.target` and ask the administrator to enable lingering for this account with `loginctl enable-linger`. |

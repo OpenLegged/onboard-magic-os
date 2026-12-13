@@ -68,7 +68,7 @@ class AgentState:
         self.store = ProjectStore(root if root is not None else self.models_dir.parent / "botlab")
         self.loaded = None
         self.project_owner = None
-        #: Named byte pipes to services on this device: ``{name: (host, port)}``.
+        #: A named pipe is a loopback address or a handler in this process.
         self.pipes = dict(pipes or {})
 
     def device(self):
@@ -235,7 +235,17 @@ class AgentState:
         if not isinstance(name, str) or name not in self.pipes:
             known = ", ".join(sorted(self.pipes)) or "none"
             raise HilError(f"No pipe named {name!r} on this device; it offers: {known}")
-        host, port = self.pipes[name]
+        endpoint = self.pipes[name]
+        if callable(endpoint):
+            # After this acknowledgement the pipe owns the stream. In
+            # particular, never send an agent error into the new protocol.
+            send(stream, {"ok": True, "pipe": name})
+            try:
+                endpoint(stream)
+            except Exception as error:
+                raise PipeEnded(name) from error
+            raise PipeEnded(name)
+        host, port = endpoint
         try:
             peer = socket.create_connection((host, port), timeout=_PIPE_DIAL_TIMEOUT)
         except OSError as error:
@@ -386,6 +396,8 @@ def serve_stream(state: AgentState, stream) -> str | None:
             # first frame. Transport pings own connection liveness, so a read
             # timeout is not a lease failure — keep waiting for traffic.
             continue
+        if check := getattr(stream, "check_lease", None):
+            check()
         try:
             result = state.dispatch(stream, message)
             send(stream, {"ok": True, **result})

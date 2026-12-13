@@ -39,6 +39,19 @@ class Browser:
     def heartbeat(self):
         self.bus.publish(STATE, transport.encode_state(self.state))
 
+    def pause_for(self, seconds, **change):
+        """Keep the current sample while a control is held, never advancing physics."""
+        until = self.bus.now + seconds
+
+        def beat():
+            if self.frames and self.bus.now < until:
+                frame = self.frames[-1][1]
+                if frame.sequence == self.state.sequence + 1:
+                    paused = replace(self.state, status=ACTIVE, session=frame.session, paused=True)
+                    self.bus.publish(STATE, transport.encode_state(replace(paused, **change)))
+
+        self.bus.every(.03, beat)
+
     def reset(self, text):
         generation, _ = transport.decode_web_reset(text)
         self.state = replace(self.initial, generation=generation + 1)
@@ -194,6 +207,63 @@ def test_heartbeats_alone_never_complete_even_the_last_control(rig):
     assert report.steps == report.accepted == 1
     assert "silent" in report.reason
     assert page.bus.now < .25
+
+
+def test_pause_can_hold_multiple_steps_without_recomputing_or_aging_the_next_sample(rig):
+    page, host = rig
+    page.step_delay = .5  # longer than three timeouts, even for the first control
+    page.pause_for(1.1)
+    report = host.run(.04)
+    assert report.state == STANDBY and report.stop_confirmed
+    assert report.seconds == pytest.approx(.04)
+    assert [(f.sequence, f.session) for _, f, _ in page.frames] == [(1, host.session), (2, host.session)]
+    assert page.frames[1][0] - page.frames[0][0] == pytest.approx(.5, abs=.011)
+    assert page.frames[1][2]["receipt_ms"] == pytest.approx(0)
+    assert page.stops[0][1] == 2
+
+
+def test_ordinary_heartbeats_after_pause_still_time_out(rig):
+    page, host = rig
+    page.step_delay = None
+    page.pause_for(.42)
+    report = host.run(None)
+    assert report.state == FAULT and "silent" in report.reason
+    assert report.stop_confirmed and page.stops[0][1] == 0
+    assert .5 < page.bus.now < .65
+
+
+@pytest.mark.parametrize("change", [{"session": "other"}, {"status": "idle"}, {"session": None},
+                                    {"generation": 12}, {"sequence": 1, "stamp": 3.145}])
+def test_pause_only_holds_the_same_active_sample_of_the_pending_session(rig, change):
+    page, host = rig
+    page.step_delay = None
+    page.pause_for(.6, **change)
+    report = host.run(.02)
+    assert report.state == FAULT and report.stop_confirmed
+    assert page.bus.now < .25 and page.stops[0][1] == 0
+
+
+def test_pause_does_not_extend_the_receipt_timeout(rig):
+    page, host = rig
+    page.step_delay = page.receipt_delay = None
+    page.pause_for(.6)
+    report = host.run(None)
+    assert report.state == FAULT and "no receipt" in report.reason
+    assert report.stop_confirmed and page.bus.now < .25
+
+
+def test_stop_interrupts_a_long_pause_without_stepping(rig):
+    page, host = rig
+    page.step_delay = None
+    page.pause_for(2)
+    page.after(.6, host.adapter.request_interrupt)
+    with pytest.raises(KeyboardInterrupt):
+        host.run(None)
+    report = host.interrupt()
+    assert report.state == STANDBY and report.stop_confirmed
+    assert report.seconds == 0 and report.accepted == len(page.frames) == 1
+    assert page.stops[0][1] == 0 and host.adapter.session is None
+    assert .6 < page.bus.now < .7
 
 
 @pytest.mark.parametrize("waiting_for_receipt", [False, True])

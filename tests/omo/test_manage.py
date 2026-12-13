@@ -340,6 +340,7 @@ def test_status_says_what_the_device_is_and_that_nothing_is_deployed(managed):
     reply = managed.ask("status")
     assert reply["ok"]
     assert reply["service"] == "omo" and reply["ros"] == "humble"
+    assert reply["capabilities"]["pause"] is False  # no web simulation attached
     assert reply["version"] == manage.__version__ and reply["python"] == ".".join(map(str, sys.version_info[:3]))
     assert (reply["projects"], reply["run"], reply["chunk"]) == ([], None, CHUNK)
     assert reply["root"].endswith("serve")
@@ -502,6 +503,38 @@ def test_a_run_that_faults_or_cannot_open_is_failed_with_its_own_words(tmp_path,
         held.close()
 
 
+@pytest.mark.parametrize("after", [(1, 0), (1, 1), (2, 0), None])
+def test_cancel_before_first_control_requires_an_unchanged_idle_page(tmp_path, after):
+    class Simulation:
+        marker = (1, 0)
+
+        def idle_marker(self):
+            return self.marker
+
+        def check_ready(self):
+            pass
+
+        def status(self):
+            return {"ready": True}
+
+    simulation = Simulation()
+    held = Managed(tmp_path, command=a_host("import time; time.sleep(30)"), simulation=simulation)
+    try:
+        held.connect()
+        held.deploy()
+        assert held.ask("start", **START)["ok"]
+        simulation.marker = after
+        ended = held.ask("stop")["run"]
+        if after == (1, 0):
+            assert ended["cancelled_before_control"] and ended["ended"] == "stopped"
+            assert ended["stop_confirmed"] is None
+        else:
+            assert "cancelled_before_control" not in ended
+            assert ended["ended"] == "failed" and ended["stop_confirmed"] is False
+    finally:
+        held.close()
+
+
 def test_the_page_stops_a_run_with_an_interrupt_and_a_stubborn_one_is_made_to(tmp_path, monkeypatch):
     monkeypatch.setattr(manage, "INTERRUPT_S", 1.0)
     monkeypatch.setattr(manage, "TERMINATE_S", 0.5)
@@ -574,7 +607,8 @@ def test_ros_and_wire_hosts_receive_the_same_duration_and_transport_timeout(tmp_
 
     def inspect(bus, wire, root, **options):
         command = options["command"](tmp_path, duration, 2.5)
-        assert command[command.index("--to"):] == ["--to", f"127.0.0.1:{bus.port}", *flags, "--timeout", "2.5"]
+        assert bus is None and "--to" not in command
+        assert command[command.index(str(tmp_path)) + 1:] == [*flags, "--timeout", "2.5"]
         return 0
 
     monkeypatch.setattr(serve, "_run_service", inspect)
@@ -856,6 +890,7 @@ def test_the_service_carries_the_graph_to_the_stream_and_is_managed_on_it(tmp_pa
         # Management, on the same stream.
         status = ask("status")
         assert status["ok"] and status["service"] == "omo" and status["root"] == str(root)
+        assert status["capabilities"]["pause"] is True
         assert (status["ros"], status["projects"], status["run"]) == (os.environ.get("ROS_DISTRO"), [], None)
         record = deploy_as_the_page(ask)
         assert record["current_build_id"] == START["build_id"]

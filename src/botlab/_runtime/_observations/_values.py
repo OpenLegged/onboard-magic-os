@@ -44,7 +44,7 @@ def _flat(source, label):
         raise _error("mujocoObservations", f"{label} is missing or not array-like") from None
     if array.ndim == 0:
         raise _error("mujocoObservations", f"{label} is missing or not array-like")
-    return array.reshape(-1)
+    return array if array.ndim == 1 else array.reshape(-1)
 
 
 def _float32_slice(source, label, start=0, end=None):
@@ -63,9 +63,9 @@ def _float32_slice(source, label, start=0, end=None):
         )
     safe_end = length if end is None else end
     output = values[start:safe_end]
-    bad = np.flatnonzero(~np.isfinite(output))
-    if len(bad):
-        raise _error("mujocoObservations", f"{label}[{int(bad[0])}] must be finite")
+    finite = np.isfinite(output)
+    if not finite.all():
+        raise _error("mujocoObservations", f"{label}[{finite.argmin()}] must be finite")
     return output.astype(np.float32)
 
 
@@ -133,6 +133,13 @@ def vector_from(raw, dim, label, fallback=0.0):
         raise _error("mujocoObservations", f"{label} dimension must be a positive integer")
     dim = int(dim)
     output = np.full(dim, fallback, dtype=np.float32)
+    # Runtime actions are already numeric. Check the entire input before any
+    # truncation, just as parse_number_list does for user-provided values.
+    if type(raw) is np.ndarray and raw.ndim == 1 and raw.dtype == np.float32:
+        if not np.isfinite(raw).all():
+            raise _error("mujocoObservations", f"{label} must contain finite numbers")
+        output[:raw.size] = raw[:dim]
+        return output
     values = parse_number_list(raw, label)
     if not values:
         return output
@@ -203,14 +210,19 @@ def _mapping(length, indices, defaults, scale):
 _cached_mapping = lru_cache(maxsize=64, typed=True)(_mapping)
 
 
-def _coefficients(raw):
-    if isinstance(raw, (list, tuple)):
-        return tuple(_coefficients(value) for value in raw)
+def _coefficient(raw):
     # Python keys equate -0.0 and 0.0. Numeric strings keep the sign through
     # parse_number_list, including for in-place edits to a vector of scales.
     if isinstance(raw, (float, np.floating)) and raw == 0:
         return str(raw)
     return raw
+
+
+def _coefficients(raw):
+    # Only flat number lists are valid. Leave nested inputs for the parser.
+    if isinstance(raw, (list, tuple)):
+        return tuple(map(_coefficient, raw))
+    return _coefficient(raw)
 
 
 def transform_vector(values, config):
@@ -239,9 +251,9 @@ def transform_vector(values, config):
 
 def _finite_copy(values, label):
     values = _flat(values, label)
-    bad = np.flatnonzero(~np.isfinite(values))
-    if len(bad):
-        raise _error("botlab", f"{label}[{int(bad[0])}] must be finite")
+    finite = np.isfinite(values)
+    if not finite.all():
+        raise _error("botlab", f"{label}[{finite.argmin()}] must be finite")
     return values.astype(np.float32)
 
 

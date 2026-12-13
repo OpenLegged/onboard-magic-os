@@ -170,10 +170,8 @@ class PlanExecutor:
     def __init__(self, registry):
         self._registry = registry
         self._compiled_nodes = []
-        self._links = []
-        self._step_input_buffers = []
+        self._steps = []
         self._id_to_index = {}
-        self._frame = None
         self._observation_bindings = []
 
     @property
@@ -255,7 +253,7 @@ class PlanExecutor:
                         input_segments[target_slot] = segments[source_slot]
                     else:
                         input_segments[target_slot] = [len(source_output)]
-                    node_links.append((source_index, source_slot, target_slot))
+                    node_links.append((source_processor, source_slot, target_slot))
 
                 processor = processor_class()
                 self._compiled_nodes.append(
@@ -285,8 +283,10 @@ class PlanExecutor:
                         }
                     )
 
-                self._links.append(node_links)
-                self._step_input_buffers.append([None] * (max_target_slot + 1))
+                # Bind the graph once. A processor may replace its output
+                # buffers, so each step still reads the current source slot.
+                self._steps.append((node_id, node["type"], processor, node_links,
+                                    [None] * (max_target_slot + 1)))
         except Exception:
             try:
                 self.dispose()
@@ -310,45 +310,26 @@ class PlanExecutor:
         the TS engine only exposes it through computeAsync; here it is an
         explicit channel for the same processors (e.g. proc-clock).
         """
-        self._frame = frame
-        for index, compiled in enumerate(self._compiled_nodes):
-            node_links = self._links[index]
-            inputs = self._step_input_buffers[index]
-
-            if node_links:
-                for source_index, source_slot, target_slot in node_links:
-                    source_buffer = self._compiled_nodes[source_index]["processor"].output_buffers[
-                        source_slot
-                    ]
-                    inputs[target_slot] = source_buffer
-                    if execution_data is not None:
-                        node_id = compiled["id"]
-                        execution_data[f"{node_id}_in-{target_slot}"] = source_buffer
-                        if target_slot == 0:
-                            execution_data[f"{node_id}_in"] = source_buffer
-                self._compute(compiled, inputs)
-            else:
-                self._compute(compiled, [])
-
+        for node_id, kind, processor, links, inputs in self._steps:
+            if not links:
+                inputs = []
+            for source, source_slot, target_slot in links:
+                buffer = source.output_buffers[source_slot]
+                inputs[target_slot] = buffer
+                if execution_data is not None:
+                    execution_data[f"{node_id}_in-{target_slot}"] = buffer
+                    if target_slot == 0:
+                        execution_data[f"{node_id}_in"] = buffer
+            try:
+                if frame is not None and getattr(processor, "uses_frame", False):
+                    processor.compute(inputs, frame)
+                else:
+                    processor.compute(inputs)
+            except Exception as error:
+                raise ValueError(f"Node {node_id} ({kind}) compute failed: {error}") from error
             if execution_data is not None:
-                outputs = compiled["processor"].output_buffers
-                for slot in range(len(outputs)):
-                    execution_data[
-                        _output_execution_key(compiled["id"], slot)
-                    ] = outputs[slot]
-        self._frame = None
-
-    def _compute(self, compiled, inputs):
-        processor = compiled["processor"]
-        try:
-            if self._frame is not None and getattr(processor, "uses_frame", False):
-                processor.compute(inputs, self._frame)
-            else:
-                processor.compute(inputs)
-        except Exception as error:
-            raise ValueError(
-                f"Node {compiled['id']} ({compiled['type']}) compute failed: {error}"
-            ) from error
+                for slot, output in enumerate(processor.output_buffers):
+                    execution_data[_output_execution_key(node_id, slot)] = output
 
     def reset(self):
         for compiled in self._compiled_nodes:
@@ -367,8 +348,7 @@ class PlanExecutor:
                     errors.append(error)
 
         self._compiled_nodes = []
-        self._links = []
-        self._step_input_buffers = []
+        self._steps = []
         self._id_to_index = {}
         self._observation_bindings = []
 

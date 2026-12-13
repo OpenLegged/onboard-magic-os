@@ -13,6 +13,7 @@ encodes it however it wants; whatever it decodes is checked here again.
 from __future__ import annotations
 
 import math
+import operator
 from collections.abc import Mapping
 from dataclasses import dataclass
 
@@ -97,7 +98,7 @@ class AdapterInfo:
         """One browser control advances one period, from any initial simulation time."""
         return (
             frame is not None and frame.kind == CONTROL
-            and after.session == frame.session and after.status == ACTIVE
+            and after.session == frame.session and after.status == ACTIVE and not after.paused
             and after.sequence == frame.sequence == before.sequence + 1
             and self.control_period is not None
             and math.isclose(after.stamp - before.stamp, self.control_period, rel_tol=1e-6)
@@ -196,6 +197,8 @@ class RobotState:
     parameters: Mapping[str, float] | None = None
     # Browser observation slots, by compiled node id, as little-endian float32.
     sensors: Mapping[str, tuple[bytes, ...]] | None = None
+    # A browser heartbeat holding the pending control at the last physics boundary.
+    paused: bool = False
 
 
 @dataclass(frozen=True)
@@ -372,30 +375,65 @@ def check_frame(frame: CommandFrame, gate: Gate, *, now: float | None) -> str | 
     return _check_targets(frame, gate)
 
 
+_OUTPUT_KEYS = {"ctrl", "substepPd"}
+_PD_COLUMNS = ("target", "kps", "kds", "effortMin", "effortMax")
+_PD_INDICES = {"ctrlIndices": "nu", "qposIndices": "nq", "qvelIndices": "nv"}
+_PD_KEYS = {*_PD_COLUMNS, *_PD_INDICES}
+_NUMERIC_TYPES = {int, float}
+_INDEX_TYPES = {int}
+
+
+def _plain_column(values, types):
+    # For short columns the scalar checks cost less than a separate type pass.
+    # Check exact types before using builtins that would also accept bool.
+    if len(values) < 8 or type(values) is not list:
+        return False
+    try:
+        return set(map(type, values)) <= types
+    except TypeError:  # A numeric subclass may have an unhashable metaclass.
+        return False
+
+
+def _finite_column(values):
+    if _plain_column(values, _NUMERIC_TYPES):
+        try:
+            return all(map(math.isfinite, values))
+        except OverflowError:
+            return False  # An integer outside the finite float range.
+    return all(map(_number, values))
+
+
+def _valid_indices(values, length):
+    if _plain_column(values, _INDEX_TYPES):
+        return min(values) >= 0 and max(values) < length
+    for i in values:
+        if not _count(i) or i >= length:
+            return False
+    return True
+
+
 def check_output(output, dimensions) -> str | None:
     """Validate a complete BotLab step before handing its buffers to physics."""
-    if not isinstance(output, dict) or not output or output.keys() - {"ctrl", "substepPd"}:
+    if not isinstance(output, dict) or not output or not output.keys() <= _OUTPUT_KEYS:
         return "expected BotLab ctrl and/or substepPd"
     nu = dimensions["nu"]
     if "ctrl" in output:
         ctrl = output["ctrl"]
-        if not isinstance(ctrl, list) or len(ctrl) != nu or not all(map(_number, ctrl)):
+        if not isinstance(ctrl, list) or len(ctrl) != nu or not _finite_column(ctrl):
             return f"expected finite ctrl[{nu}]"
     if "substepPd" not in output:
         return None
     pd = output["substepPd"]
-    columns = {"target", "kps", "kds", "effortMin", "effortMax"}
-    indices = {"ctrlIndices": nu, "qposIndices": dimensions["nq"], "qvelIndices": dimensions["nv"]}
-    if (not isinstance(pd, dict) or pd.keys() != columns | indices.keys()
+    if (not isinstance(pd, dict) or pd.keys() != _PD_KEYS
             or not all(isinstance(v, list) for v in pd.values())
-            or not pd["target"] or len({len(v) for v in pd.values()}) != 1):
+            or not pd["target"] or len(set(map(len, pd.values()))) != 1):
         return "incomplete substepPd buffers"
-    if any(not all(map(_number, pd[k])) for k in columns):
+    if any(not _finite_column(pd[k]) for k in _PD_COLUMNS):
         return "non-finite substepPd value"
-    if any(lo > hi for lo, hi in zip(pd["effortMin"], pd["effortMax"], strict=True)):
+    if any(map(operator.gt, pd["effortMin"], pd["effortMax"])):
         return "substepPd effortMin exceeds effortMax"
-    for name, length in indices.items():
-        if any(not _count(i) or i >= length for i in pd[name]):
+    for name, dimension in _PD_INDICES.items():
+        if not _valid_indices(pd[name], dimensions[dimension]):
             return f"invalid substepPd.{name} index"
     if len(set(pd["ctrlIndices"])) != len(pd["ctrlIndices"]):
         return "duplicate substepPd actuator"
@@ -521,10 +559,14 @@ def _text(value) -> bool:
 
 
 def _count(value) -> bool:
+    if type(value) is int:
+        return value >= 0
     return isinstance(value, int) and not isinstance(value, bool) and value >= 0
 
 
 def _number(value) -> bool:
+    if type(value) is float:
+        return math.isfinite(value)
     if not isinstance(value, (int, float)) or isinstance(value, bool):
         return False
     try:

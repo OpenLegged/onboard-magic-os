@@ -1,11 +1,11 @@
 # OMO HIL board service manager
-"""Manage the Linux user's OMO web simulation services, with no ROS or robot output.
+"""Manage the Linux user's OMO web simulation service, with no ROS or robot output.
 
 Run preflight before install_release.py and install afterwards, using the same
 Python. To upgrade a running installation, finish the session first, then run
 systemctl --user stop omo-hil.target and repeat the installation. Installation
-leaves login startup settings alone. Use connect in the SSH terminal to start
-missing services and grant temporary browser access.
+preserves the target's login startup setting. Use connect in the SSH terminal
+to start the service as needed and grant temporary browser access.
 """
 from __future__ import annotations
 
@@ -25,9 +25,12 @@ from pathlib import Path
 
 TARGET = "omo-hil.target"
 CONTROLLER = "omo-hil-controller.service"
+# Older installations ran the gateway and agent separately.
 GATEWAY = "omo-hil-gateway.service"
 AGENT = "omo-hil-agent.service"
-ENDPOINT = "ws://127.0.0.1:50060"
+PORT = 50060
+ADDRESS = f"127.0.0.1:{PORT}"
+ENDPOINT = f"ws://{ADDRESS}"
 DEVICE = r"[A-Za-z0-9_][A-Za-z0-9_-]{0,63}"
 HEADER = "# OMO HIL board service manager\n"
 PROC = Path("/proc")
@@ -62,36 +65,22 @@ def credentials(path: Path) -> tuple[str, str]:
 
 
 def unit_files(root: Path, release: Path, device: str) -> dict[str, str]:
-    # Pin all three processes to a single verified release even if current
-    # moves later. A crash and automatic restart must not mix two releases.
-    storage = Path.home() / "botlab"
-    services = {
-        CONTROLLER: ["omo", "serve", "--listen", "127.0.0.1:8766", "--root", storage],
-        GATEWAY: ["botlab-hil-gateway", "--host", "127.0.0.1", "--port", "50060"],
-        AGENT: ["botlab-agent", "connect", "--gateway", ENDPOINT, "--device", device,
-                "--root", storage, "--pipe", "omo=127.0.0.1:8766"],
+    # Pin automatic restarts to the verified release even if current moves.
+    command = [release / "bin/omo", "serve", "--device", device, "--listen", ADDRESS,
+               "--root", Path.home() / "botlab"]
+    start = " ".join(json.dumps(str(part).replace("%", "%%").replace("$", "$$"), ensure_ascii=False)
+                     for part in command)
+    files = {
+        TARGET: ("[Unit]\nDescription=OMO web simulation\n"
+                 f"Wants={CONTROLLER}\n\n[Install]\nWantedBy=default.target\n"),
+        CONTROLLER: "\n".join([
+            "[Unit]", "Description=OMO web simulation controller", f"PartOf={TARGET}", "",
+            "[Service]", "Type=exec", "UMask=0077", "Environment=PYTHONNOUSERSITE=1",
+            "EnvironmentFile=" + str(root / "board.env").replace("%", "%%"),
+            "UnsetEnvironment=PYTHONPATH PYTHONHOME", "UnsetEnvironment=BOTLAB_HIL_TOKEN",
+            f"ExecStart={start}", "Restart=on-failure", "RestartSec=3", "",
+        ]),
     }
-    files = {TARGET: "[Unit]\nDescription=OMO web simulation\n"
-             f"Wants={' '.join(services)}\n\n[Install]\nWantedBy=default.target\n"}
-    for name, (binary, *args) in services.items():
-        lines = ["[Unit]", f"Description=OMO web simulation ({name})", f"PartOf={TARGET}"]
-        if name == AGENT:
-            lines.append(f"After={CONTROLLER} {GATEWAY}")
-        lines += ["", "[Service]", "Type=exec", "UMask=0077", "Environment=PYTHONNOUSERSITE=1",
-                  "UnsetEnvironment=PYTHONPATH PYTHONHOME"]
-        if name != AGENT:
-            lines.append("UnsetEnvironment=BOTLAB_HIL_TOKEN")
-        if name != GATEWAY:
-            lines.append("UnsetEnvironment=BOTLAB_HIL_GATEWAY_TOKEN")
-        if name != CONTROLLER:
-            lines.append("EnvironmentFile=" + str(root / "board.env").replace("%", "%%"))
-        command = [release / "bin" / binary, *args]
-        lines.append("ExecStart=" + " ".join(
-            json.dumps(str(part).replace("%", "%%").replace("$", "$$"), ensure_ascii=False)
-            for part in command
-        ))
-        lines += ["Restart=on-failure", "RestartSec=3", ""]
-        files[name] = "\n".join(lines)
     return {name: f"# OMO {digest(str(root))} {digest(body)}\n{body}" for name, body in files.items()}
 
 
@@ -113,8 +102,7 @@ def installed_release(root: Path) -> Path:
     release = (root / "current").resolve(strict=True)
     if (not (root / "current").is_symlink() or release.parent != root / "releases"
             or not (release / "release.json").is_file()
-            or not all(os.access(release / "bin" / cmd, os.X_OK)
-                       for cmd in ("omo", "botlab-hil-gateway", "botlab-agent"))):
+            or not os.access(release / "bin/omo", os.X_OK)):
         raise ValueError("Install a verified OMO release first")
     return release
 
@@ -139,8 +127,8 @@ def check_existing(storage: Path, device: str | None) -> None:
         pid = pid_file.read_text().strip()
         if pid.isdecimal() and (PROC / pid).exists():
             raise ValueError("Existing BotLab provisioning Agent is running")
-    # A manually launched outbound Agent can be retrying while both ports
-    # are free. Ignore our own service and never report process arguments.
+    # A manually launched outbound Agent can be retrying while the port is
+    # free. Ignore our old managed service and never report process arguments.
     managed = status(AGENT).get("MainPID")
     for path in PROC.glob("[0-9]*/cmdline"):
         try:
@@ -162,10 +150,12 @@ def check_existing(storage: Path, device: str | None) -> None:
             raise ValueError("Another BotLab Agent uses this device or storage. Stop it before migrating.")
 
 
-def inspect_units(folder: Path, files: dict[str, str], env: Path) -> tuple[bool, dict[str, str]]:
+def inspect_units(folder: Path, files: dict[str, str], env: Path) -> tuple[bool, dict[str, str], dict[str, str]]:
     changed = False
     states = {}
-    for name, expected in files.items():
+    retired = {}
+    # Check ownership and activity of old units before removing either one.
+    for name, expected in (files | {GATEWAY: None, AGENT: None}).items():
         path = folder / name
         current = status(name)
         if (path.is_symlink() or current.get("DropInPaths")
@@ -173,34 +163,39 @@ def inspect_units(folder: Path, files: dict[str, str], env: Path) -> tuple[bool,
                 or current["LoadState"] not in ("loaded", "not-found")):
             raise ValueError(f"Conflicting systemd unit {name}")
         if path.exists():
+            if not path.is_file():
+                raise ValueError(f"Conflicting systemd unit {name}")
             actual = path.read_text(encoding="utf-8")
             marker, _, body = actual.partition("\n")
             if marker != f"# OMO {digest(str(env.parent))} {digest(body)}" or not env.exists():
                 raise ValueError(f"Unmanaged unit or missing credentials for {name}")
             changed |= actual != expected or current["LoadState"] != "loaded"
-        elif current["LoadState"] != "not-found":
+            if expected is None:
+                retired[name] = current.get("UnitFileState", "")
+        elif (current["LoadState"] != "not-found" or current["ActiveState"] not in ("inactive", "failed")
+              or current.get("UnitFileState", "").startswith("enabled")):
             raise ValueError(f"Conflicting systemd unit {name}")
+        elif expected is None:
+            continue
         else:
             changed = True
         states[name] = current["ActiveState"]
-    return changed, states
+    return changed, states, retired
 
 
 def ready() -> bool:
-    # Observe the owning processes without opening an HIL lease or sending
-    # bytes to the controller. The agent dials out to the gateway.
+    # Check the controller's listener without opening a browser lease.
+    service = status(CONTROLLER)
+    pid = int(service.get("MainPID", "0"))
+    if not pid or service["ActiveState"] != "active":
+        return False
     rows = [line.split() for line in (PROC / "net/tcp").read_text().splitlines()[1:]]
-    for name, port, side, state in ((CONTROLLER, 8766, 1, "0A"), (GATEWAY, 50060, 1, "0A"),
-                                    (AGENT, 50060, 2, "01")):
-        pid = int(status(name).get("MainPID", "0"))
-        sockets = {f"socket:[{row[9]}]" for row in rows
-                   if row[side] == f"0100007F:{port:04X}" and row[3] == state}
-        try:
-            if not pid or not any(os.readlink(fd) in sockets for fd in (PROC / str(pid) / "fd").iterdir()):
-                return False
-        except FileNotFoundError:
-            return False  # short-lived fd or a process just restarted
-    return True
+    sockets = {f"socket:[{row[9]}]" for row in rows
+               if row[1] == f"0100007F:{PORT:04X}" and row[3] == "0A"}
+    try:
+        return any(os.readlink(fd) in sockets for fd in (PROC / str(pid) / "fd").iterdir())
+    except FileNotFoundError:
+        return False  # short-lived fd or a process just restarted
 
 
 def manage(root: Path, args: argparse.Namespace) -> dict:
@@ -233,7 +228,7 @@ def manage(root: Path, args: argparse.Namespace) -> dict:
     # On a new board only install assigns an automatic ID. Preflight checks
     # for conflicts without publishing a temporary ID or writing any units.
     files = unit_files(root, release, device or "")
-    changed, states = inspect_units(folder, files, env)
+    changed, states, retired = inspect_units(folder, files, env)
     for name, state in states.items():
         if state not in ("inactive", "active", "failed"):
             raise ValueError(f"{name} is transitioning. Retry when stable.")
@@ -242,8 +237,7 @@ def manage(root: Path, args: argparse.Namespace) -> dict:
             raise ValueError(f"OMO is active. Finish the session, run systemctl --user stop {TARGET} "
                              "and retry the installation.")
     else:
-        check_free(8766)
-        check_free(50060)
+        check_free(PORT)
     report = {"device": device, "gateway": ENDPOINT, "target": TARGET,
               "release": release.name, "changed": changed}
     if args.op == "preflight":
@@ -254,8 +248,14 @@ def manage(root: Path, args: argparse.Namespace) -> dict:
                      f"BOTLAB_HIL_TOKEN={token}\n")
     if changed:
         folder.mkdir(parents=True, exist_ok=True)
+        for name, setting in retired.items():
+            if setting.startswith("enabled"):
+                runtime = ["--runtime"] if setting == "enabled-runtime" else []
+                systemctl("disable", "--no-reload", *runtime, name)
         for name, body in files.items():
             atomic_write(folder / name, body)
+        for name in retired:
+            (folder / name).unlink()
         systemctl("daemon-reload")
     source = Path(__file__).read_text(encoding="utf-8")
     if not entry.exists() or entry.read_text(encoding="utf-8") != source:
@@ -269,7 +269,7 @@ def ensure_services(root: Path, device: str) -> None:
     deadline = time.monotonic() + 20
     # Stopping the target can return before its members finish stopping.
     while True:
-        changed, states = inspect_units(Path.home() / ".config/systemd/user", files, root / "board.env")
+        changed, states, _ = inspect_units(Path.home() / ".config/systemd/user", files, root / "board.env")
         if changed:
             raise ValueError("OMO services do not match the installed release. Run step 1 again.")
         if set(states.values()) <= {"inactive", "failed", "active"}:
@@ -281,15 +281,13 @@ def ensure_services(root: Path, device: str) -> None:
     if missing:
         check_existing(Path.home() / "botlab", device)
         if CONTROLLER in missing:
-            check_free(8766)
-        if GATEWAY in missing:
-            check_free(50060)
+            check_free(PORT)
         # An active target can have a stopped member. Start it explicitly.
         systemctl("start", *missing)
     while not ready():
         if time.monotonic() >= deadline:
             raise ValueError(f"OMO services are not ready. Check systemctl --user status {TARGET} "
-                             f"{CONTROLLER} {GATEWAY} {AGENT}. No running services were stopped.")
+                             f"{CONTROLLER}. No running services were stopped.")
         time.sleep(0.5)
 
 

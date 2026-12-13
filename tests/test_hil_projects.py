@@ -16,6 +16,7 @@ import pytest
 from botlab._project import PROJECT_IDENTITY_FILE, STANDARD_PYTHON_MAIN
 from botlab.hil.agent import AgentState
 from botlab.hil.artifacts import ProjectStore, build_digest, build_project, validate_artifact
+from botlab.hil.backends import OnnxRuntimeBackend
 from botlab.hil.protocol import MAX_CHUNK_BYTES, HilError
 from botlab.hil.worker import WorkerBackend
 
@@ -393,13 +394,16 @@ def test_worker_hang_times_out_and_next_session_recovers(tmp_path):
         worker.reset()
 
 
-def test_isolated_worker_runs_real_onnx(tmp_path):
+@pytest.mark.parametrize("lazy", [False, True])
+def test_isolated_worker_runs_real_onnx(tmp_path, lazy):
     pytest.importorskip("onnxruntime")
     import math
-    worker = WorkerBackend("onnxruntime")
+    worker = WorkerBackend("onnxruntime", metadata=OnnxRuntimeBackend.describe() if lazy else None)
     model = tmp_path / "identity.onnx"
     model.write_bytes(MODEL)
     try:
+        assert worker.describe() == OnnxRuntimeBackend.describe()
+        assert (worker.process is None) is lazy
         handle, inputs, outputs = worker.load(model)
         shape = inputs[0]["shape"]
         data = [float(index) for index in range(math.prod(shape))]

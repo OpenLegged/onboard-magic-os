@@ -512,6 +512,23 @@ def test_no_state_after_an_accepted_command_is_a_silent_adapter(tmp_path):
         assert (report.sequence, report.receipt.accepted, report.period) == (1, True, None)
 
 
+def test_non_web_adapter_cannot_extend_a_period_with_a_pause_flag(tmp_path):
+    class Paused(SimNode):
+        def _on_period(self):
+            if self._bus.now < 1.5:
+                sample = dataclasses.replace(self.adapter.snapshot(), paused=True)
+                self._bus.publish(STATE, transport.encode_state(sample))
+
+    with Loopback(tmp_path / "sim", node=Paused) as sim, hosted(sim, tmp_path / "host") as host:
+        assert not host.adapter.info.web_hil
+        host.start()
+        began = sim.bus.now
+        report = host.tick()
+        assert report.receipt.accepted and report.period is None
+        assert host.state == FAULT and "silent" in host.reason
+        assert 1.0 <= sim.bus.now - began < 1.1
+
+
 def test_missing_floating_base_is_refused_before_reset(tmp_path):
     class DropsCoordinates(SimNode):
         def _publish_state(self):
