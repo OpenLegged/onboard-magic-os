@@ -224,7 +224,7 @@ class Observations:
         context = {"model": model, "data": data, "last_action": last_action, "parameters": parameters}
         if samples:
             context["samples"] = samples
-        self._fill_bindings(state, context)
+        self._fill_bindings(state, context, simulation)
         return data
 
     def release_controls(self):
@@ -236,7 +236,7 @@ class Observations:
                     release_command_node(binding["nodeId"])
             self._browser_input = False
 
-    def _fill_bindings(self, state, context):
+    def _fill_bindings(self, state, context, simulation):
         import numpy as np
 
         samples = context.get("samples", {})
@@ -269,7 +269,10 @@ class Observations:
                 elif kind == "obs-base-ang-vel":
                     vector = imu.angular_velocity
                 else:
-                    vector = projected_gravity_from_quaternion(imu.orientation)
+                    # SDK root observations read a float32 quaternion before projection.
+                    # Match that rounding point for measurements, retaining raw IMU precision elsewhere.
+                    quat = imu.orientation if simulation else np.asarray(imu.orientation, dtype=np.float32)
+                    vector = projected_gravity_from_quaternion(quat)
                 binding["processor"].set_data(transform_vector(np.asarray(vector, dtype=np.float32), binding["data"]))
             else:
                 fill_observation(binding, context)

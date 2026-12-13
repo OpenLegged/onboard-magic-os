@@ -14,6 +14,7 @@ the explicit error shapes. Differences are deliberate and documented:
 """
 
 import re
+from contextlib import contextmanager
 
 from omo._kernel import native
 
@@ -314,6 +315,43 @@ class PlanExecutor:
         if index is None or index >= len(self._compiled_nodes):
             return None
         return self._compiled_nodes[index]["processor"]
+
+    @contextmanager
+    def available_metrics(self, unavailable, metrics):
+        """Omit optional branches that depend on unavailable observations.
+
+        Keep every sink and the feedback action, even if an input is absent.
+        The caller must still validate their observation bindings before stepping.
+        """
+        # Links contain processor references, including virtual signal edges.
+        # Walk downstream once to identify metrics with unavailable inputs.
+        blocked = set()
+        for node_id, _, proc, links, _ in self._steps:
+            if node_id in unavailable or any(id(source) in blocked for source, _, _ in links):
+                blocked.add(id(proc))
+        needed = {id(proc) for proc in metrics} - blocked
+        # Retain exactly the upstream closure of the remaining roots.
+        for _, kind, proc, links, _ in reversed(self._steps):
+            if kind in SINK_NODE_TYPES or kind == "proc-action-hook" or id(proc) in needed:
+                needed.add(id(proc))
+                needed.update(id(source) for source, _, _ in links)
+        if len(needed) == len(self._steps):
+            yield needed
+            return
+
+        saved = self._steps, self._ops, self._plan, self._observation_bindings
+        indices = [i for i, step in enumerate(self._steps) if id(step[2]) in needed]
+        steps = tuple(self._steps[i] for i in indices)
+        ops = tuple(self._ops[i] for i in indices) if self._ops is not None else None
+        plan = native.Plan(steps, ops) if native is not None and self._plan is not None else None
+        try:
+            self._steps, self._ops, self._plan = steps, ops, plan
+            self._observation_bindings = [
+                b for b in self._observation_bindings if id(b["processor"]) in needed
+            ]
+            yield needed
+        finally:
+            self._steps, self._ops, self._plan, self._observation_bindings = saved
 
     def step(self, execution_data=None, frame=None):
         """Run one control step; processors with ``uses_frame`` get the frame.

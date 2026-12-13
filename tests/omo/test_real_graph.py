@@ -10,9 +10,7 @@ import yaml
 from omo._cli import main
 from omo.adapter import load_manifest
 from omo.real import describe, inspect_graph, reader
-from tests.omo.conftest import ARM_CONTROLLER, ROOT, write_arm_project
-
-EXAMPLE = ROOT / "adapters" / "example"
+from tests.omo.conftest import ARM_CONTROLLER, EXAMPLE, ROOT, profile_path, write_arm_project
 
 
 def peer(name, kind, reliability="BEST_EFFORT", node_namespace="/bench"):
@@ -65,6 +63,7 @@ class Graph:
 
 def test_graph_matches_topics_services_and_directions():
     report = describe(load_manifest(EXAMPLE))
+    assert report["effort_mode"] == "feedforward"
     inspect_graph(Graph(), report)
     assert report["differences"] == []
     assert all(ep["observed"][0]["node"] == "/bench/driver" for ep in report["endpoints"])
@@ -129,39 +128,47 @@ def test_inspect_without_samples_does_not_create_subscriptions(fake_ros, capsys)
 
 
 def test_cli_samples_only_inputs_and_round_trips_through_replay(fake_ros, capsys, tmp_path):
-    calibration = ["--device-id", "demo", "--calibration", str(EXAMPLE / "calibration.yaml")]
-    args = ["adapter", "inspect", str(EXAMPLE), "--samples", "1", "--json", *calibration]
+    options = ["--device-id", "demo", "--json"]
+    args = ["adapter", "inspect", str(EXAMPLE), "--samples", "1", *options]
     assert main(args) == 0
     assert fake_ros.destroyed
     assert set(fake_ros.callbacks) == {"/bench/joints", "/bench/imu"}
     output = capsys.readouterr().out
     report = json.loads(output)
     assert len(report["states"]) == 1
+    assert report["calibration_version"] == "1"
     assert not report["output_enabled"]
     output_file = tmp_path / "record.json"
     output_file.write_text(output)
-    assert main(["adapter", "replay", str(EXAMPLE), str(output_file), "--json", *calibration]) == 0
+    assert main(["adapter", "replay", str(EXAMPLE), str(output_file), *options]) == 0
     assert json.loads(capsys.readouterr().out)["states"] == report["states"]
 
 
 def test_no_subscription_to_ambiguous_inputs(fake_ros, capsys):
     fake_ros.publishers["/bench/imu"].append(peer("other", "sensor_msgs/msg/Imu"))
-    assert main(["adapter", "inspect", str(EXAMPLE), "--samples", "1", "--device-id", "x"]) == 2
+    assert main(["adapter", "inspect", str(EXAMPLE), "--samples", "1", "--device-id", "demo"]) == 2
     assert "cannot bind reader" in capsys.readouterr().out
     assert fake_ros.destroyed and not fake_ros.callbacks
 
 
 def test_timeout_does_not_report_full_capture(fake_ros, capsys):
-    assert main(["adapter", "inspect", str(EXAMPLE), "--samples", "4", "--device-id", "x"]) == 2
+    assert main(["adapter", "inspect", str(EXAMPLE), "--samples", "4", "--device-id", "demo"]) == 2
     assert "received 2 of 4" in capsys.readouterr().out
 
 
-def test_raw_summary_counts_callbacks_and_measured_positions_without_calibration(fake_ros, capsys):
-    assert main(["adapter", "inspect", str(EXAMPLE), "--device-id", "bench",
-                 "--samples", "1", "--json"]) == 0
+@pytest.mark.parametrize("raw", [False, True])
+def test_raw_summary_for_pending_or_skipped_calibration(fake_ros, capsys, tmp_path, raw):
+    doc = load_manifest(EXAMPLE).document
+    if not raw:
+        doc["calibration"] = None
+    profile_path(tmp_path).write_text(yaml.safe_dump(doc))
+    options = ["--raw"] if raw else []
+    assert main(["adapter", "inspect", str(tmp_path), "--device-id", "demo",
+                 "--samples", "1", "--json", *options]) == 0
     report = json.loads(capsys.readouterr().out)
     summary = report["quality"]
     assert summary["calibrated"] is False and "states" not in report
+    assert "calibration_version" not in report
     assert summary["pairs"] == 1 and summary["issues"] == []
     assert summary["joint_state"]["joint_count"] == 2
     assert summary["imu"]["complete"] is True
@@ -206,7 +213,14 @@ def test_nested_inspection_to_onnx_and_imu_replay_with_no_live_bus(
     spec = doc["io"]["joint_state"]
     spec["type"] = "example_msgs/msg/JointArray"
     spec["fields"].update(items="joints", stamp="header.meas_stamp")
-    profile = tmp_path / "adapter.yaml"
+    source = ARM_CONTROLLER.replace("import Robot", "import Model, concat, Robot").replace(
+        "constant({target!r}).action()",
+        'concat([Model("negate.onnx")(robot.joint_position().at(0)), '
+        'robot.base_angular_velocity().at(1)]).action()',
+    )
+    project = write_arm_project(tmp_path / "project", floating=True, controller=source)
+    (project / "negate.onnx").write_bytes((ROOT / "tests/assets/negate.onnx").read_bytes())
+    profile = profile_path(project)
     profile.write_text(yaml.safe_dump(doc))
     fake_ros.publishers["/bench/joints"][0].topic_type = spec["type"]
     for i, pair in enumerate(fake_ros.pairs):
@@ -220,7 +234,7 @@ def test_nested_inspection_to_onnx_and_imu_replay_with_no_live_bus(
         pair["imu"]["angular_velocity"]["y"] = 0.25 + i / 10
 
     args = ["--json", "--device-id", "demo"]
-    code = main(["adapter", "inspect", str(profile), "--samples", "2", *args])
+    code = main(["adapter", "inspect", str(profile), "--samples", "2", "--raw", *args])
     captured = capsys.readouterr().out
     report = json.loads(captured)
     assert "states" not in report and fake_ros.destroyed
@@ -232,15 +246,7 @@ def test_nested_inspection_to_onnx_and_imu_replay_with_no_live_bus(
     capture.write_text(captured)
     monkeypatch.setattr(reader, "require_ros", lambda: pytest.fail("unexpected live ROS access"))
 
-    source = ARM_CONTROLLER.replace("import Robot", "import Model, concat, Robot").replace(
-        "constant({target!r}).action()",
-        'concat([Model("negate.onnx")(robot.joint_position().at(0)), '
-        'robot.base_angular_velocity().at(1)]).action()',
-    )
-    project = write_arm_project(tmp_path / "project", floating=True, controller=source)
-    (project / "negate.onnx").write_bytes((ROOT / "tests/assets/negate.onnx").read_bytes())
-    replay = ["adapter", "replay", str(profile), str(capture), *args,
-              "--calibration", str(EXAMPLE / "calibration.yaml"), "--project", str(project)]
+    replay = ["adapter", "replay", str(profile), str(capture), *args, "--compute"]
     assert main(replay) == code
     result = json.loads(capsys.readouterr().out)
     assert result["output_enabled"] is False

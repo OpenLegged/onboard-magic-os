@@ -1,0 +1,4 @@
+_label: {en: Simulation, zh: 仿真配置}
+name: OMO arm
+control_hz: 50
+physics_hz: 200

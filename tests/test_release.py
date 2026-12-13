@@ -41,6 +41,27 @@ def test_archive_is_deterministic(project_dir: Path):
         assert {info.date_time for info in archive.infolist()} == {(2000, 1, 1, 0, 0, 0)}
 
 
+def test_project_archive_keeps_sim2real_and_versions_device_calibration(project_dir: Path):
+    from omo.adapter import load_manifest
+    from tests.omo.conftest import EXAMPLE
+
+    before = load_project(project_dir)
+    profile = project_dir / "config/sim2real.yaml"
+    profile.parent.mkdir(exist_ok=True)
+    project_inputs = ("arm.preset.yaml", "config/runtime.yaml", "config/sim2real.yaml")
+    for name in project_inputs:
+        (project_dir / name).write_bytes((EXAMPLE / name).read_bytes())
+    project = load_project(project_dir)
+    archive = unpack_project_archive(create_project_archive(project))
+    for name in ("robot.preset.yaml", *project_inputs):
+        assert name in archive["workspace"]["files"]
+        assert archive["entries"][name] == (project_dir / name).read_bytes()
+    assert project.project_digest != before.project_digest
+    assert load_manifest(project_dir).calibration["device_id"] == "demo"
+    profile.write_text(profile.read_text().replace("device_id: demo", "device_id: other"))
+    assert load_project(project_dir).project_digest != project.project_digest
+
+
 def test_project_archive_is_the_editor_v1_container(project_dir: Path):
     """Manifest field for field what the editor's save writes: format, version,
     the sorted text files, one entry per listed asset, assetBase and

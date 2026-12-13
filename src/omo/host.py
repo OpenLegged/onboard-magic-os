@@ -102,6 +102,8 @@ class ControlHost:
                     self._project.physics.data,
                     target_id=target_id,
                     decimation=self._project.decimation,
+                    torque_speed=self._project.physics.torque_speed,
+                    limit_pd_target_to_joint_range=self._project.physics.limit_pd_target_to_joint_range,
                 )
             )
             self._reason = self._readiness()

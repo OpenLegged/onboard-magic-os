@@ -22,6 +22,7 @@ from dataclasses import dataclass
 from .._errors import AdapterError
 from ..contract import (
     ACTIVE,
+    EFFORT,
     FAULT,
     IDLE,
     MODES,
@@ -45,6 +46,7 @@ from ..contract import (
     check_frame,
     torque,
 )
+from ..torque_speed import TorqueSpeed
 
 
 @dataclass(frozen=True)
@@ -69,6 +71,8 @@ class SimAdapter:
         target_id: str = "sim",
         decimation: int = 1,
         imu: ImuSensors | None = None,
+        torque_speed: Mapping[str, TorqueSpeed] | None = None,
+        limit_pd_target_to_joint_range: bool = True,
         mujoco=None,
     ):
         if mujoco is None:
@@ -86,6 +90,20 @@ class SimAdapter:
         read, self.modes = read_joints(mujoco, model)
         self.actuation: Mapping[str, Actuation] = {name: entry for name, (entry, _) in read.items()}
         self.limits: Mapping[str, JointLimits] = {name: limits for name, (_, limits) in read.items()}
+        if type(limit_pd_target_to_joint_range) is not bool:
+            raise AdapterError("limit_pd_target_to_joint_range must be a boolean")
+        if not limit_pd_target_to_joint_range and self.modes == MODES:
+            # Only the command range changes. MuJoCo still constrains the
+            # physical joint and the drive still enforces the torque bounds.
+            self.limits = {name: dataclasses.replace(limit, position=None)
+                           for name, limit in self.limits.items()}
+        if torque_speed is not None:
+            if self.modes != MODES or len(read) != model.nu:
+                raise AdapterError("torque_speed requires direct joint torque actuators")
+            if (torque_speed.keys() != read.keys()
+                    or any(not isinstance(c, TorqueSpeed) for c in torque_speed.values())):
+                raise AdapterError("torque_speed requires one curve per actuated joint")
+        self._curves = dict(torque_speed) if torque_speed is not None else None
         self._joint_of_actuator = {entry.actuator: name for name, entry in self.actuation.items()}
         self._imu = _read_imu(mujoco, model, imu)
         self._generation = 1
@@ -280,14 +298,23 @@ class SimAdapter:
             if active is None:
                 torques[entry.actuator] = 0.0
                 continue
-            value = torque(
-                active.mode,
-                self._targets[name],
-                float(data.qpos[entry.qpos]),
-                float(data.qvel[entry.dof]),
-            )
-            if not math.isfinite(value):
-                self._end(FAULT, f"joint {name!r}: torque is not finite; motors are off")
+            target = self._targets[name]
+            velocity = float(data.qvel[entry.dof])
+            value = torque(active.mode, target, float(data.qpos[entry.qpos]), velocity)
+            try:
+                if not math.isfinite(value):
+                    raise AdapterError("torque is not finite")
+                if self._curves is not None:
+                    # Re-evaluate on this substep's velocity, never on the previous ctrl.
+                    curve = self._curves[name]
+                    if active.mode == EFFORT:
+                        bounds = self.limits[name].effort
+                        value = (curve.clip(value, velocity) if bounds is None
+                                 else curve.clip(value, velocity, bounds.low, bounds.high))
+                    else:
+                        value = curve.clip(value, velocity, target.tau_min, target.tau_max)
+            except AdapterError as exc:
+                self._end(FAULT, f"joint {name!r}: {exc}; motors are off")
                 torques = {item.actuator: 0.0 for item in self.actuation.values()}
                 break
             torques[entry.actuator] = value

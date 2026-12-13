@@ -1,16 +1,14 @@
 # Fictional two-joint bench, with both read-only topics and a service to inspect.
 adapter: {id: bench, version: 1.0.0, interface_version: 1}
-robot: {model: ExampleArm, hardware_revision: A, model_asset: null}
+robot: {model: ExampleArm, hardware_revision: A, model_asset: null, preset: arm.preset.yaml}
 capabilities: {command_modes: [position_pd, effort], sensors: [joint_state, imu]}
 joints:
-  canonical_order: [joint0, joint1]
   vendor_map: {joint0: A, joint1: B}
   groups: {arm: [joint0, joint1]}
   state_space: joint
   command_space: joint
   transmission_plugin: identity
 limits:
-  position: {joint0: [-2, 2], joint1: [-2, 2]}
   velocity: {joint0: [-5, 5], joint1: [-5, 5]}
   effort: {joint0: [-8, 8], joint1: [-8, 8]}
   gains:
@@ -32,12 +30,16 @@ io:
     fields: {stamp: header.stamp, orientation: orientation, angular_velocity: angular_velocity, linear_acceleration: linear_acceleration}
     units: {angular_velocity: rad/s, linear_acceleration: m/s^2}
   joint_command:
+    # Use effort_mode: zero to suppress the controller's feedforward torque.
+    # Omitting it forwards tau_ff (effort_mode: feedforward).
     node: /bench/driver
     topic: /bench/targets
     type: example_msgs/msg/JointCommand
+    fields: {stamp: header.stamp, sequence: sequence, name: name, position: position, velocity: velocity, effort: effort, kp: stiffness, kd: damping}
+    units: {position: rad, velocity: rad/s, effort: Nm, kp: Nm/rad, kd: Nm/(rad/s)}
   services:
     status: {node: /bench/driver, service: /bench/status, type: std_srvs/srv/Trigger}
-  rates: {control_hz: 50}
+  rates: {command_hz: 200}
   qos:
     joint_state: {reliability: best_effort, durability: volatile, depth: 1}
     imu: {reliability: best_effort, durability: volatile, depth: 1}
@@ -53,4 +55,14 @@ ownership:
   resources: null
 protection: {sender_watchdog: null, hal_or_hardware_watchdog: null, stop_receipt: null}
 selfcheck: null
-calibration_schema: omo.calibration.v1
+calibration:
+  schema: omo.calibration.v1
+  device_id: demo
+  version: '1'
+  joints:
+    joint0: {direction: 1, zero_rad: 0.1}
+    joint1: {direction: -1, zero_rad: 0}
+  imu:
+    sensor_to_body_wxyz: [1, 0, 0, 0]
+    gyro_bias_rad_s: [0, 0, 0]
+    accel_bias_m_s2: [0, 0, 0]

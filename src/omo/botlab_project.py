@@ -8,9 +8,11 @@ from __future__ import annotations
 
 import math
 from collections.abc import Mapping
+from contextlib import ExitStack
 from typing import TYPE_CHECKING
 
 from ._errors import AdapterError, OmoError
+from .gravity_guard import load_gravity_guard, policy_gravity
 from .hil_subscription import simulation_fields
 from .observations import Observations
 from .output import BrowserOutput, OutputLayout
@@ -39,7 +41,9 @@ class CompiledProject:
     def __init__(self, directory):
         from botlab import open_headless
 
+        self._gravity_guard = load_gravity_guard(directory)
         self._run = open_headless(directory)
+        self._measurement_plan = ExitStack()
         self._result = None
         self._step_index = 0
         self._last_action = None
@@ -47,6 +51,14 @@ class CompiledProject:
     @property
     def name(self) -> str:
         return str(self._run.manifest.get("name") or "")
+
+    @property
+    def robot_sources(self) -> tuple[str, ...]:
+        return tuple(item["source"] for item in self.robot_resources)
+
+    @property
+    def robot_resources(self) -> tuple[dict, ...]:
+        return tuple(item for item in self._run.manifest["resources"] if item["kind"] == "robot")
 
     @property
     def physics(self):
@@ -128,6 +140,17 @@ class CompiledProject:
             return {key: values.copy() for key, values in self._last_action.items()}
         return None if self._last_action is None else self._last_action.copy()
 
+    def _prepare_measurements(self, state):
+        """Use one telemetry selection for the recording, restored on reset."""
+        from .real.measurements import unavailable_observations
+
+        bindings = self.observations.bindings
+        unavailable = unavailable_observations(bindings, state)
+        if unavailable:
+            plan = self._measurement_plan
+            plan.callback(setattr, self.observations, "bindings", bindings)
+            self.observations.bindings = plan.enter_context(self._run.session.available_metrics(unavailable))
+
     def compute(self, state, *, simulation: bool, parameters=None, commands=None, dt=None,
                 reset=None) -> ControllerOutput:
         """Evaluate one state and the optional parameter and discrete input changes.
@@ -155,13 +178,22 @@ class CompiledProject:
             else:
                 self._run.set_command(name, value)
 
+        guard = self._gravity_guard
+        deviations = 0
+
         def fill(last_action, read_parameter):
-            return self.observations.fill(state, last_action, read_parameter, simulation=simulation)
+            nonlocal deviations
+            data = self.observations.fill(state, last_action, read_parameter, simulation=simulation)
+            if guard:
+                deviations = guard.check(policy_gravity(self.observations, state, simulation=simulation))
+            return data
 
         def reset_scene(reason, spec):
             nonlocal state
             state = reset(reason, spec)
             check_parameters()
+            if guard:
+                guard.reset(round(state.stamp / period))
             return state.stamp
 
         def check_parameters():
@@ -177,11 +209,18 @@ class CompiledProject:
         check_parameters()
         if state.controls is not None:
             self.observations.validate_controls(state.controls, simulation=simulation)
+        if self._step_index == 0:
+            # A rejected first sample can be retried with different inputs.
+            self._measurement_plan.close()
+            if not simulation and not self.observations.web:
+                self._prepare_measurements(state)
         step = session.compute_control(ControllerInput(
             index=self._step_index, last_action=self._last_action, fill_observations=fill,
             reset=reset_scene if reset is not None else None,
             parameters=state.parameters, commands=state.controls,
         ))
+        if guard:
+            guard.commit(deviations)
         self._step_index += 1
         self._result = step
         self._events_sent = False
@@ -190,14 +229,18 @@ class CompiledProject:
 
     def reset(self, *, reset_physics=True) -> None:
         """Reset the plan. A remote simulator owns its own physics reset."""
+        self._measurement_plan.close()
         if hasattr(self, "observations"):
             self.observations.release_controls()
         self._run.session.reset_for_run(reset_physics=reset_physics)
+        if self._gravity_guard:
+            self._gravity_guard.reset()
         self._result = None
         self._step_index = 0
         self._last_action = None
 
     def close(self) -> None:
+        self._measurement_plan.close()
         if hasattr(self, "observations"):
             self.observations.release_controls()
         self._run.close()

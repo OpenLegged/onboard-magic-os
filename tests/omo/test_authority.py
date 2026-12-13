@@ -10,10 +10,13 @@ from tests.omo.conftest import complete_document
 
 BOTH = ("vendor_controller", "policy_runtime")
 RESTORE = (
+    ("running", "policy_runtime"),
     ("start", "policy_runtime"),
     ("running", "policy_runtime"),
+    ("running", "vendor_controller"),
     ("start", "vendor_controller"),
     ("running", "vendor_controller"),
+    ("running", "policy_runtime"),
 )
 
 
@@ -111,9 +114,11 @@ def test_acquire_stops_the_running_writers_and_waits_until_the_entry_is_clear():
     assert authority.stopped == BOTH
     assert board.calls == [
         ("running", "vendor_controller"),
-        ("stop", "vendor_controller"),
         ("running", "policy_runtime"),
+        ("stop", "vendor_controller"),
+        ("running", "vendor_controller"),
         ("stop", "policy_runtime"),
+        ("running", "policy_runtime"),
         ("count",),
         ("count",),
     ]
@@ -138,7 +143,7 @@ def test_acquire_refuses_while_a_writer_stays_and_restores_what_it_stopped():
         take(board, ownership(*BOTH), clock)
     assert board.running == set(BOTH)
     assert sum(clock.sleeps) == pytest.approx(5.0)
-    assert board.calls[-4:] == list(RESTORE)
+    assert board.calls[-len(RESTORE):] == list(RESTORE)
 
 
 def test_acquire_rolls_back_when_a_stop_fails():
@@ -191,6 +196,7 @@ def test_release_waits_for_a_writer_that_reports_running_late():
     report = give_back(board, ownership(*BOTH), authority, clock)
     assert report.restored == ("policy_runtime",)
     assert board.calls == [
+        ("running", "policy_runtime"),
         ("start", "policy_runtime"),
         ("running", "policy_runtime"),
         ("running", "policy_runtime"),
@@ -247,6 +253,7 @@ def test_unreadable_active_check_prevents_takeover_and_restores_prior_writers(co
         take(board, ownership(*BOTH), Clock())
     assert board.running == set(BOTH)
     assert ("count",) not in board.calls
+    assert not any(call[0] == "stop" for call in board.calls)
 
 
 def test_unknown_state_during_restoration_is_recorded_and_does_not_block_other_writers():
@@ -265,3 +272,130 @@ def test_mismatched_ownership_cannot_restore_other_commands():
     with pytest.raises(AuthorityError, match="different ownership"):
         give_back(board, ownership(), seat, Clock())
     assert not board.running
+
+
+def test_a_successful_stop_that_does_nothing_prevents_takeover():
+    board = Board(running=BOTH)
+    board.fail["stop", BOTH[1]] = 0
+    clock = Clock()
+    with pytest.raises(AuthorityError, match="still running after stop"):
+        take(board, ownership(*BOTH), clock)
+    assert board.running == set(BOTH)
+    assert ("start", BOTH[1]) not in board.calls and ("count",) not in board.calls
+    assert clock.now == pytest.approx(5)
+
+
+def test_stop_timeout_that_did_stop_is_rolled_back():
+    board = Board(running=BOTH)
+
+    def runner(argv, timeout):
+        result = board.runner(argv, timeout)
+        return CommandResult(124) if argv == ("stop", BOTH[1]) else result
+
+    with pytest.raises(AuthorityError, match="exit 124"):
+        acquire(ownership(*BOTH), runner)
+    assert board.running == set(BOTH)
+
+
+def test_stop_and_start_wait_for_in_progress_state():
+    board = Board(running=[BOTH[0]])
+    clock = Clock()
+    transitioning = False
+
+    def runner(argv, timeout):
+        nonlocal transitioning
+        if transitioning and argv[0] == "running":
+            transitioning = False
+            return CommandResult(2)
+        transitioning = argv[0] in ("start", "stop")
+        return board.runner(argv, timeout)
+
+    declared = ownership(*BOTH)
+    seat = acquire(declared, runner, clock=clock, sleep=clock.sleep)
+    assert seat.stopped == BOTH[:1]
+    assert release(seat, declared, runner, clock=clock, sleep=clock.sleep).restored == BOTH[:1]
+    assert clock.sleeps == [0.2, 0.2]
+
+
+def test_recovery_never_starts_a_controller_that_is_back_already():
+    board = Board(running=BOTH)
+    declared = ownership(*BOTH)
+    seat = take(board, declared, Clock())
+    board.running.add(BOTH[0])
+    assert give_back(board, declared, seat, Clock()).restored == BOTH[::-1]
+    assert ("start", BOTH[0]) not in board.calls
+
+
+def test_controller_starting_last_can_displace_an_earlier_writer():
+    board = Board(running=BOTH)
+    declared = ownership(*BOTH)
+    seat = take(board, declared, Clock())
+
+    def runner(argv, timeout):
+        if argv == ("start", BOTH[0]):
+            board.running.discard(BOTH[1])
+        return board.runner(argv, timeout)
+
+    report = release(seat, declared, runner)
+    assert report.restored == BOTH[:1] and report.failed == BOTH[1:]
+    assert board.calls.count(("start", BOTH[1])) == 1
+
+
+def test_interrupt_rolls_back_before_propagating():
+    board = Board(running=BOTH)
+
+    def runner(argv, timeout):
+        if argv == ("count",):
+            raise KeyboardInterrupt
+        return board.runner(argv, timeout)
+
+    with pytest.raises(KeyboardInterrupt):
+        acquire(ownership(*BOTH), runner)
+    assert board.running == set(BOTH)
+
+
+def test_runner_routes_approved_probes_and_keeps_arguments_separate(monkeypatch):
+    import subprocess
+
+    def invoke(argv, **kwargs):
+        assert kwargs["cwd"] == "/" and "BOTLAB_HIL_GATEWAY_TOKEN" not in kwargs["env"]
+        assert argv[-5:] == ["ros-writers", "/topic", "/driver", "pkg/msg/Setpoint", "6"]
+        assert argv[-7] == "/path with spaces/setup.bash" and argv[-6].endswith("ownership_probe.py")
+        assert all("/path with spaces" not in item for item in argv[:-7])
+        return subprocess.CompletedProcess(argv, 0, "0\n")
+
+    assert run_command(["omo-probe", "systemd", "*.service"], 5).returncode == 2
+    assert run_command(["omo-probe", "ros-writers", "relative_path"], 5).returncode != 0
+    monkeypatch.setenv("BOTLAB_HIL_GATEWAY_TOKEN", "test-token")
+    monkeypatch.setattr(subprocess, "run", invoke)
+    assert run_command(["omo-probe", "ros-writers", "/path with spaces/setup.bash",
+                        "/topic", "/driver", "pkg/msg/Setpoint", "6"], 7) == CommandResult(0, "0\n")
+
+
+def test_unknown_state_after_a_stop_requires_manual_verification():
+    board = Board(running=BOTH)
+    clock = Clock()
+
+    def runner(argv, timeout):
+        result = board.runner(argv, timeout)
+        if argv == ("stop", BOTH[1]):
+            board.fail["running", BOTH[1]] = 2
+        return result
+
+    with pytest.raises(AuthorityError, match="not restored: policy_runtime"):
+        acquire(ownership(*BOTH), runner, clock=clock, sleep=clock.sleep)
+    assert board.running == {BOTH[0]} and ("start", BOTH[1]) not in board.calls
+    assert ("count",) not in board.calls
+
+
+def test_cancel_before_second_stop_only_restores_first_writer():
+    board = Board(running=BOTH)
+
+    def still_connected():
+        if BOTH[0] not in board.running:
+            raise AuthorityError("disconnected")
+
+    with pytest.raises(AuthorityError, match="disconnected"):
+        acquire(ownership(*BOTH), board.runner, check=still_connected)
+    assert board.running == set(BOTH)
+    assert ("stop", BOTH[1]) not in board.calls and ("start", BOTH[1]) not in board.calls

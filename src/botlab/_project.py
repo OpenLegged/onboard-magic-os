@@ -1,8 +1,8 @@
 """Load a BotLab project directory and compile it into a release payload.
 
 A project is the two-file contract from BotLab: ``main.py`` + ``controller.py``
-(plus optional flat ``*.preset.yaml`` calibration files and project-relative
-assets). Importing ``controller`` against the static host collects the
+(plus optional ``*.preset.yaml`` robot presets, a ``config/sim2real.yaml`` device
+profile and project-relative assets). Importing ``controller`` against the static host collects the
 resource declarations; executing ``main.py`` registers the compiled
 controller plan. The result is everything ``embed.html`` needs at runtime,
 without the browser ever needing Pyodide for this project again.

@@ -14,11 +14,18 @@ import yaml
 
 from omo import manage
 from omo._cli import build_parser, main
-from tests.omo.conftest import Q1, ROOT, TEMPLATE, complete_document, remove_field
+from tests.omo.conftest import (
+    EXAMPLE,
+    ROOT,
+    TEMPLATE,
+    complete_document,
+    profile_path,
+    remove_field,
+)
 
 
 def write_manifest(directory, document) -> str:
-    (directory / "adapter.yaml").write_text(yaml.safe_dump(document), encoding="utf-8")
+    profile_path(directory).write_text(yaml.safe_dump(document), encoding="utf-8")
     return str(directory)
 
 
@@ -34,12 +41,16 @@ def test_check_passes_a_complete_manifest(tmp_path, capsys):
     assert capsys.readouterr().out == "adapter example 1.0.0 (interface 1)\nready: yes\n"
 
 
-def test_check_json_names_every_pending_field(capsys):
-    assert main(["adapter", "check", str(Q1), "--json"]) == 2
+def test_check_json_names_every_pending_field(tmp_path, capsys):
+    document = complete_document()
+    document["ownership"]["vendor_writers"][1]["active_if"] = None
+    document["calibration"]["imu"]["sensor_to_body_wxyz"] = None
+    assert main(["adapter", "check", write_manifest(tmp_path, document), "--json"]) == 2
     report = json.loads(capsys.readouterr().out)
-    assert report["adapter"] == {"id": "q1", "version": "0.0.0", "interface_version": 1}
+    assert report["adapter"] == document["adapter"]
     assert report["ready"] is False
     assert "ownership.vendor_writers[1].active_if" in report["pending"]
+    assert "calibration.imu.sensor_to_body_wxyz" in report["pending"]
 
 
 def test_check_fails_naming_the_offending_field(tmp_path, capsys):
@@ -65,12 +76,29 @@ def test_remote_host_duration(command):
 def test_module_entry_point_runs_the_cli():
     env = {**os.environ, "PYTHONPATH": str(ROOT / "src")}
     done = subprocess.run(
-        [sys.executable, "-m", "omo", "adapter", "check", str(Q1)],
+        [sys.executable, "-m", "omo", "adapter", "check", str(EXAMPLE)],
         env=env, capture_output=True, text=True,
     )
     assert done.returncode == 2
-    assert done.stdout.startswith("adapter q1 0.0.0 (interface 1)\nready: no\n")
+    assert done.stdout.startswith("adapter bench 1.0.0 (interface 1)\nready: no\n")
     assert done.stderr == ""
+
+
+def test_replay_uses_the_project_containing_the_named_profile(tmp_path, capsys):
+    pytest.importorskip("mujoco")
+    pytest.importorskip("onnxruntime")
+    from shutil import copytree
+
+    project = copytree(EXAMPLE, tmp_path / "project")
+    profile = project / "config" / "sim2real.yaml"
+    (project / "config" / "main.py").write_text("raise AssertionError('wrong project')")
+    for path in (project, profile):
+        args = ["adapter", "replay", str(path), str(project / "recording.json"),
+                "--device-id", "demo", "--json", "--compute"]
+        assert main(args) == 0
+        report = json.loads(capsys.readouterr().out)
+        assert report["calibration_version"] == "1"
+        assert report["proposals"] and not report["output_enabled"]
 
 
 def arm_project(directory, **options) -> str:

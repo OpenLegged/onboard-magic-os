@@ -4,18 +4,43 @@
 
 ## 1. 配置归属
 
-**目标要求**　同一兼容项目可以切换运行场景。每次运行只绑定一个设备后端。
+项目管理机型配置，OMO 提供通用真机后端。每次运行只绑定一个设备后端。以 Q1 工程为例，仿真读取运行参数和机器人预设。真机适配和实测回放还会读取设备清单。
+
+```text
+Q1-Boxing/
+  main.py
+  controller.py
+  q1.preset.yaml
+  config/
+    runtime.yaml
+    sim2real.yaml
+  assets/
+```
 
 | 配置来源 | 负责声明 | 使用场景 |
 | --- | --- | --- |
-| BotLab 项目 | 模型、控制器、策略和动作资源，观测来源、历史初始化、动作语义、规范关节顺序、控制频率 | 全部 |
-| 运行配置 | 项目版本、目标设备、场景、连接、命名空间、时钟与调度方式 | 全部 |
-| 机型适配包 | 原厂接口、关节与传动映射、能力、限位、控制权、保护与自检 | 仅真机 |
-| 设备实例校准 | 设备身份、关节方向和零位、IMU 安装旋转与零偏、校准版本 | 仅真机 |
+| BotLab 项目 | 模型、控制器、策略和动作资源，观测来源、历史初始化、动作语义 | 全部 |
+| [`config/runtime.yaml`](../examples/arm/config/runtime.yaml) | 项目名、策略频率、物理频率及可选的过渡时长、重力偏差检查和 PD 目标角范围开关 | 项目控制器、OMO 仿真与实测回放 |
+| [`*.preset.yaml`](../examples/arm/arm.preset.yaml) | 原生关节名称、策略与电机顺序、默认姿态、动作缩放、增益、位置范围和转速限矩曲线 | 控制器和绑定预设的真机适配 |
+| 项目中的 `config/sim2real.yaml` | 原厂接口、关节与传动映射、能力、硬件限位、控制权、保护与自检。其 `calibration` 段记录单机身份、标定版本、关节方向与零位、IMU 安装旋转与零偏 | 真机、录制回放以及 HIL 的控制权交接 |
+| 本次运行选择 | 项目版本、目标设备、场景、连接、命名空间、时钟与调度方式 | 全部 |
 
-PC 上的 OMO 和板卡 HIL 使用同一通用仿真节点。节点从项目和网页获取观测需求、模型维度、时钟与初始状态，只有 BotLab 网页推进物理仿真。两者都无需机型清单、原厂消息包或实机校准，也不得创建原厂指令发布者。
+**运行参数**　以下为 `config/runtime.yaml` 示例。`_label` 只用于 BotLab 界面显示。`transition_s` 由需要起始过渡的控制器显式使用，单位为秒。
 
-真机模式在机载板卡上完成采样、控制、输出与保护。运行配置引用机型包和校准版本。真机反馈只取自设备传感器或已声明的状态估计器。网页负责部署和调试，断线不能触发后端切换。
+```yaml
+_label: {en: Simulation, zh: 仿真配置}
+name: Q1 Boxing
+control_hz: 50
+physics_hz: 500
+transition_s: 0.4
+gravity_guard: {reference: assets/gravity.csv, threshold_deg: 30.0, count_threshold: 1}
+```
+
+在 `controller.py` 中通过 `read_config("config/runtime.yaml")` 读取运行参数，将 `name`、`control_hz`、`physics_hz` 传给 `project()`，通过 `Robot(..., preset="q1.preset.yaml")` 加载预设。纯网页仿真不读取真机清单。HIL 的管理服务只读取清单的 `ownership`。BotLab 工程树中的「已接入」表示文件被项目代码引用，无法据此判断真机连接或授权状态。
+
+PC 上的 OMO 和板卡 HIL 使用同一通用仿真节点。节点从项目和网页获取观测需求、模型维度、时钟与初始状态，只有 BotLab 网页推进物理仿真。通用仿真节点无需机型清单、原厂消息包或实机校准，也不得创建原厂指令发布者。
+
+**目标要求**　真机模式在机载板卡上完成采样、控制、输出与保护。运行时按实际设备 ID 核对项目内的标定。真机反馈只取自设备传感器或已声明的状态估计器。网页负责部署和调试，断线不能触发后端切换。
 
 **当前实现**　[控制宿主](../src/omo/host.py)与[离线回放](../src/omo/replay.py)共用[项目运行时](../src/omo/botlab_project.py)。[单步控制器](../src/botlab/_control.py)读取同一拍的观测、参数与命令。网页 HIL 支持控制图、自定义 `Controller.step`、动作回调和运行时重置。离线关节后端另行核对静态输出、传感器和设备能力。
 
@@ -25,12 +50,25 @@ PC 上的 OMO 和板卡 HIL 使用同一通用仿真节点。节点从项目和�
 
 ### 2.1 机型配置清单
 
-**当前实现**　每个机型包使用 `adapter.yaml`。从[空白模板](../adapters/_template/adapter.yaml)开始填写，字段和类型以[清单校验器](../src/omo/adapter/manifest.py)为准。保留所有规定的字段，未核实的值填 `null`。已定义结构中的未知字段、缺失字段和重复键会被拒绝。
+**当前实现**　将[空白模板](config/sim2real.yaml)复制到项目的 `config/sim2real.yaml`，在 `robot.model` 中填写型号。传入项目目录时，OMO 在这个固定路径查找真机清单。也可以直接指定该文件。项目根目录的真机清单和旧的按型号命名的文件均不再接受。
+
+**复用项目参数**　在 `robot` 下添加 `preset: q1.preset.yaml`，使用与 `Robot(..., preset=...)` 一致的项目相对路径。加载时，OMO 从指定的预设和 `config/runtime.yaml` 补齐以下字段。未绑定预设的旧清单可保留独立配置，继续用于实测回放。
+
+| 真机清单中可由项目提供的字段 | 来源 |
+| --- | --- |
+| `joints.canonical_order` | 预设中的 `jointNames`，按模型原生顺序排列，名称唯一，数量与 `actionDimension` 相同 |
+| `io.rates.control_hz` | 运行参数中的 `control_hz`。设备发送频率 `io.rates.command_hz` 仍由真机清单声明 |
+| `limits.position` | 预设中的 `jointPositionLimits`。设备侧可单独声明更窄的角度范围 |
+
+绑定预设时，必须从清单中删除 `joints.canonical_order`、`io.rates.control_hz` 以及整个 `conditioning` 和 `simulation` 段，即使值为空也会被拒绝。省略 `limits.position` 时才会继承预设范围，显式写 `null` 表示仍待核实。[实测计算](../src/omo/replay.py)要求项目只含一台机器人，并核对控制器实际使用的预设、模型原生关节顺序、转速限矩曲线和 PD 目标角范围开关。
+
+字段和类型以[清单校验器](../src/omo/adapter/manifest.py)为准。除可从项目补齐的字段外，保留所有必填字段，未核实的值填 `null`。已定义结构中的未知字段、缺失字段和重复键会被拒绝。
 
 | 字段 | 子项与含义 |
 | --- | --- |
-| `adapter` | `id` 为机型包标识，`version` 为包版本，`interface_version` 当前为整数 `1` |
-| `robot` | `model`、`hardware_revision` 标识型号和硬件修订，`model_asset` 描述机型模型、版本和坐标系 |
+| `adapter` | `id` 为项目内的真机配置标识，`version` 为配置版本，`interface_version` 当前为整数 `1` |
+| `robot` | `model`、`hardware_revision` 标识型号和硬件修订。可选 `preset` 绑定项目预设。填写 `model_asset` 时，实测计算会核对 `path` 与工程机器人资源的相对路径，并校验该文件的 `sha256` |
+| `conditioning`（仅未绑定预设的独立清单可选） | 逐关节转速与力矩曲线、目标角处理、实测初态过渡与重力偏差检查，详见 2.3 |
 | `capabilities` | `command_modes` 取 `effort`、`position_pd` 的非空子集，`sensors` 列出可提供的传感器 |
 | `joints` | `canonical_order` 定义规范顺序，`vendor_map` 从规范名映射到原厂名，`groups` 按规范名分组 |
 | `joints` 的传动项 | `state_space`、`command_space` 说明反馈与指令所在空间，`transmission_plugin` 标识转换实现 |
@@ -39,30 +77,76 @@ PC 上的 OMO 和板卡 HIL 使用同一通用仿真节点。节点从项目和�
 | `io` | `joint_state`、`imu`、`joint_command` 描述输入输出，可选 `services` 列出服务，`rates`、`qos`、`clocks`、`freshness` 描述频率、服务质量、时钟和时效 |
 | `ownership` | `command_timeout_s`、`poll_interval_s` 为命令超时与轮询间隔，`resources` 列出设备资源 |
 | `ownership.acquire`、`ownership.release` | 获取时由 `probe` 返回其他写入者数量，`settle_timeout_s` 限制等待时间。释放时按 `timeout_s` 等待每个恢复的写入者 |
-| `ownership.vendor_writers` | 每项含唯一 `id` 和 `active_if`、`stop`、`start` 三组命令参数。命令和探针均为非空字符串列表。`active_if` 返回 0 表示运行，3 表示未运行，其他值一律视为未知 |
+| `ownership.vendor_writers` | 列出会向同一指令入口写入的其他程序。每项含唯一 `id` 和 `active_if`、`stop`、`start` 三组命令参数。命令和探针均为非空字符串列表 |
 | `protection` | `sender_watchdog`、`hal_or_hardware_watchdog`、`stop_receipt` 描述发送端超时处理、底层独立保护和停止确认 |
-| `selfcheck`、`calibration_schema` | 前者是只读检查列表，后者以字符串或映射声明校准格式。单台设备的校准值单独保存 |
+| `selfcheck` | 只读自检列表 |
+| `calibration` | `schema` 为 `omo.calibration.v1`，`device_id` 标识实测设备，`version` 为标定版本字符串。型号和配置版本沿用同一文件的 `robot`、`adapter` |
+| `calibration.joints` | 按规范关节名逐一列出 `direction`（+1 或 −1）和 `zero_rad`（弧度），关节集合须与 `joints.canonical_order` 完全一致 |
+| `calibration.imu` | 传感器到机体系的单位四元数 `sensor_to_body_wxyz`，以及传感器系三轴零偏 `gyro_bias_rad_s`、`accel_bias_m_s2` |
 
-在仓库根目录使用装有 PyYAML 的项目 Python 环境执行只读检查。路径可指向目录或清单文件。
+#### 板端控制权交接
 
-```sh
-PYTHONPATH=src python -m omo adapter check adapters/q1 --json
+**启停原厂控制器可能改变机器人支撑或使能状态。** 运行 HIL 时，OMO 只把策略输出发给网页。板端启停原厂程序与真机共用同一套命令，请先确认允许交接和自动恢复。暂停期间继续持有控制权。纯网页仿真、`omo sim`、部署和版本选择不触发交接。
+
+HIL 项目没有清单、没有 `ownership` 或 `vendor_writers` 为 `null` 或 `[]` 时，按普通仿真流程运行。有控制器条目时，必须完整填写 `ownership`，即使其他实机字段仍待标定。板端首次使用时先在 BotLab 部署当前项目，再以 OMO 服务账户在板端查看指令。将 `PROJECT_ID` 换成已部署项目的 ID。
+
+```bash
+~/.omo/runtime/current/bin/omo adapter ownership PROJECT_ID
 ```
 
-退出码 `0` 表示没有待核实项，`2` 表示仍有 `pending` 字段，`1` 表示清单读取或校验失败。[Q1 清单](../adapters/q1/adapter.yaml)是占位样例，预期返回 `2`。
+查看操作不会执行命令。核对项目、各个参数、ROS 环境脚本和控制器后，仅对可信项目执行提示中的 `--approve SHA256` 命令。批准绑定项目 ID 和完整交接配置，修改交接配置后需要重审。追加 `--revoke` 可撤销后续启动的授权。自定义部署目录需指定同一 `--root`。授权保存在板端，不随项目导出。同一用户执行的 Python 项目仍须可信，摘要检查无法隔离同一用户的程序。
+
+[控制权模块](../src/omo/authority.py)用 `active_if` 判断写入者是否运行。退出码 0 表示运行，3 表示未运行，其他值表示状态未知，无法接管。接管时仅对正在运行的写入者执行 `stop`。释放控制权或接管失败时，仅对本次成功停止的写入者执行 `start`，并核对恢复结果。控制器按清单顺序停止，按相反顺序恢复。只读检查和回放均不执行这些命令。
+
+`omo-probe` 是内置只读探针。所有命令都以参数数组声明，返回状态未知时不得按未运行处理。
+
+| 参数顺序 | 检查内容 |
+| --- | --- |
+| `omo-probe systemd UNIT` | 核对已加载的服务、活动状态和主进程 ID |
+| `omo-probe process STATE_FILE EXECUTABLE MANAGER_UNIT` | 核对管理服务、状态文件第 4 行的启动进程 ID 与实际程序的进程树 |
+| `omo-probe ros-writers SETUP_BASH TOPIC SUBSCRIBER MESSAGE_TYPE WAIT_S` | 在指定 ROS 环境完整等待发现窗口，核对订阅节点、消息类型和最后一秒的稳定性，输出发布者数量 |
+
+HIL 由服务在控制宿主退出后恢复，包括异常退出和强制停止。运行记录的 `ownership.stopped`、`restored` 和 `failed` 分别记录停掉、恢复和恢复失败的程序。若服务被强杀或断电，重启时不重放旧指令，请在板端核实实际状态。真机通过本地 `Supervisor.acquire_and_arm` 在授权和保护核验后接管，再读取现场状态。必须先有匹配的停止回执并确认设备已停，才调用恢复命令。
+
+旧项目迁移时，保留根目录的预设文件，将原真机清单移到 `config/sim2real.yaml`。核对原独立标定中的型号、配置标识和版本与清单一致后，将格式标识移到 `calibration.schema`，把设备 ID、标定版本、关节与 IMU 数据放进同一个 `calibration` 对象，去掉旧的顶层格式字段和重复身份字段。没有实测结果时可写 `calibration: null`，也可逐项保留未知值。不要用默认姿态或策略偏移推算单机标定。
+
+运行参数、预设和真机清单都随项目打包。更改标定会改变项目内容摘要。共享项目时请检查其中的设备标识与标定数据，换机运行时要核对目标设备并更新对应标定。
+
+在仓库根目录使用装有 PyYAML 的项目 Python 环境执行只读检查。路径可指向项目根目录或其中的 `config/sim2real.yaml`。
+
+```sh
+PYTHONPATH=src python -m omo adapter check examples/arm --json
+```
+
+退出码 `0` 表示没有待核实项，`2` 表示仍有 `pending` 字段，`1` 表示清单读取或校验失败。[机械臂示例](../examples/arm/config/sim2real.yaml)包含虚构的标定数据，控制权和保护项尚未填写，预期返回 `2`。
 
 **校验边界**　`ready: true` 仅表示结构检查通过且没有待核实项。机型配置拒绝用空映射代替未核实的接口、限位或保护条目，也拒绝多个规范关节映射到同一原厂名。检查命令不查询 ROS 图，不执行控制权命令，也不授权输出。
 
 ### 2.2 只读发现、采样与回放
 
-**当前实现**　[机型示例](../adapters/example/adapter.yaml)与[命令示例](../adapters/README.md)可直接离线验证。更换同类消息的节点、话题、字段名、关节顺序和单位时只改 YAML。
+**当前实现**　安装 OMO 后，在仓库根目录使用[机械臂项目](../examples/arm)离线验证。前两条命令只读取配置和录制文件。最后一条会执行项目代码，需要运行时依赖，请只对可信项目使用。
+
+```sh
+omo adapter list-io examples/arm
+omo adapter replay examples/arm examples/arm/recording.json --device-id demo --json
+omo adapter replay examples/arm examples/arm/recording.json --device-id demo --compute --json
+```
+
+在已经加载 ROS 2 环境及原厂消息包的设备上，`PROJECT` 指向设备上的 BotLab 工程目录，`DEVICE_ID` 为实际设备标识。下面的命令查询现场图并将十对原始样本保存到本地。
+
+```sh
+omo adapter inspect "$PROJECT" --timeout 6 --json
+omo adapter inspect "$PROJECT" --samples 10 --device-id "$DEVICE_ID" --raw --json > capture.json
+```
 
 | 操作 | 核验范围 |
 | --- | --- |
 | `omo adapter list-io PATH` | 离线列出节点、话题、服务、类型、方向与 QoS。输入端点方向为 `read`，指令端点为 `write`，服务为 `call`，均从 OMO 一侧描述 |
 | `omo adapter inspect PATH` | 查询 ROS 图，比对节点全名、消息类型、可靠性与持久性，报告缺失端点、多个输入发布者和现有指令写入者。服务仅核对名称、类型与提供方 |
-| `inspect --samples N --device-id ID` | 只订阅两路输入，按最新关节状态和 IMU 配对，记录原始数据及接收时间。加 `--calibration FILE` 才会生成校准后的状态。发现和采样分别使用 `--timeout` 指定的秒数 |
-| `omo adapter replay PATH RECORDING` | 按 `--device-id` 和 `--calibration` 核对设备代号、机型和版本。可在离线环境用 `--project` 加载可信项目，按声明的控制频率计算拟输出，核验观测、关节、控制模式与静态限位 |
+| `inspect --samples N --device-id ID` | 只订阅两路输入，按最新关节状态和 IMU 配对，记录原始数据及接收时间。项目内的标定完整时自动映射为状态。使用 `--raw` 或标定尚未完成时仅保留原始样本。发现和采样分别使用 `--timeout` 指定的秒数 |
+| `omo adapter replay PATH RECORDING` | 按 `--device-id`、内嵌标定和录制信息核对设备、机型及版本。标定不完整或身份不符时拒绝映射。可用 `--compute` 执行当前可信项目，或用 `--project` 显式指定同一项目，按控制频率计算拟输出，核验观测、关节、控制模式与静态限位 |
+
+使用 `--reference baseline.json --atol 0.000001` 可逐项比较回放报告中的状态和拟输出，默认绝对容差为零。退出码 `0` 表示本次只读操作没有发现差异，`2` 表示存在差异，`1` 表示操作失败。报告中的 `pending` 独立列出完整配置的待核实项。
 
 话题端点使用 `node`、`topic` 和 `type`，服务使用 `node`、`service` 和 `type`。名称均为绝对路径，类型格式为 `pkg/msg/Type` 或 `pkg/srv/Type`。`io.qos` 按话题角色声明 `reliability`、`durability` 和本地队列深度 `depth`。现场发现的深度可能未知，报告仅展示该值。ROS 图是发现时的快照，不能证明独占控制权。
 
@@ -70,9 +154,70 @@ PYTHONPATH=src python -m omo adapter check adapters/q1 --json
 
 输入的 `fields` 使用点分路径。`joint_state` 支持并列数组，或由 `items` 指定关节列表，再按每项相对路径取值。`stamp` 在消息根部解析，支持秒数或 ROS 的 `sec`、`nanosec`。两路时间均须采用已核实的 ROS 时钟。重复、逆序、过期、未来或跨传感器偏差超过 `max_skew_s` 的样本会被拒绝。
 
-[示例校准](../adapters/example/calibration.yaml)使用 `omo.calibration.v1`。关节角和角速度支持弧度或度，力矩单位为 N·m。角度转为弧度后按 `direction × (q − zero_rad)` 校正，速度和力矩只调整符号。IMU 姿态按 wxyz 读取，角速度与加速度先在传感器系扣除零偏，再按安装旋转转入机体系。当前仅支持关节空间的 `identity` 传动。
+[示例中的内嵌标定](../examples/arm/config/sim2real.yaml)使用 `omo.calibration.v1`。关节角和角速度支持弧度或度，力矩单位为 N·m。角度转为弧度后按 `direction × (q − zero_rad)` 校正，速度和力矩只调整符号。IMU 姿态按 wxyz 读取，角速度与加速度先在传感器系扣除零偏，再按安装旋转转入机体系。当前仅支持关节空间的 `identity` 传动。
 
-**输出边界**　上述操作均保持 `output_enabled: false`。本地[发送端监督状态机](../src/omo/real/supervisor.py)独立判断时效与控制权，分别核对发送、设备停止和控制权恢复。当前只验证了软件状态转换，未连接原厂执行端。Q1 独立脚本不属于此链路。
+**输出边界**　上述操作均保持 `output_enabled: false`。声明了 `io.joint_command.fields` 和 `units` 时，`--compute` 还会生成 `command_preview`。它按采样时的原厂关节名顺序恢复零位、方向和单位，用录制接收时间模拟发送时刻。消息中的 `meas_stamp` 和 `frame_id` 取自原始状态。
+
+**位置 PD 的力矩字段**　在项目的 `config/sim2real.yaml` 中，`io.joint_command.effort_mode` 与 `fields`、`units` 同级。`omo adapter list-io` 显示生效值。两种模式均发送目标位置、目标速度和增益。
+
+| `effort_mode` | `position_pd` 消息中的 `effort`（按关节方向换算前） |
+| --- | --- |
+| `zero` | 固定为 0 |
+| `feedforward`（省略时默认） | 控制器给出的前馈力矩 `tau_ff` |
+
+控制器负责生成 `PositionPd.tau_ff`。当前 BotLab 的 `PolicyController(target=...)` 将它设为 0，因此两种模式的力矩字段相同。`effort_mode` 不影响直接力矩模式 `effort`，也不参与仿真。原生仿真每个物理子步计算一次 PD 加前馈并限矩。
+
+旧项目若配置了 `pd_error`，校验会报错。无需额外力矩时改用 `zero`。需要前馈时改用 `feedforward`，由控制器按所需频率更新前馈值。接入前须核实驱动器如何组合增益和力矩字段，避免重复施加 PD。
+
+### 2.3 转速与力矩限制
+
+在 `*.preset.yaml` 中按模型原生关节顺序填写 `jointNames`，保留已有的 `policyJointOrder`、`motorJointOrder`、增益、默认角及静态力矩上限。按名称填写 `jointPositionLimits` 和 `torqueSpeed`。以下为两关节预设片段，角度单位为 rad，力矩为 N·m，转速为 rad/s。
+
+```yaml
+jointNames: [joint0, joint1]
+policyJointOrder: [0, 1]
+motorJointOrder: [0, 1]
+jointPositionLimits:
+  joint0: [-2.0, 2.0]
+  joint1: [-2.0, 2.0]
+torqueSpeed:
+  joint0: {max_effort: 3.0, rated_speed: 2.0, no_load_speed: 5.0}
+  joint1: {max_effort: 4.0, rated_speed: 2.0, no_load_speed: 6.0}
+```
+
+曲线须覆盖全部受控关节，满足 `0 < rated_speed < no_load_speed`。驱动方向的力矩从额定转速开始线性下降，到空载转速为零。制动方向仍可使用峰值力矩。例如 `joint0` 以 +4 rad/s 运动时，允许区间为 [−3, +1] N·m。反方向以相同速率运动时为 [−1, +3] N·m。
+
+**绑定预设的控制流程**　以 Q1 Boxing 的 `position_pd` 为例，仿真和实测回放共用以下控制图。
+
+1. 每次复位后，控制器用首帧关节角作为过渡起点。仿真取模型初态，设备侧取标定后的实测角。示例中的 `transition_s: 0.4` 在 50 Hz 下对应 20 个策略帧。时长由项目指定，过渡只在控制器中执行一次。
+2. 每个策略帧，Q1 控制器用当前关节角、角速度和增益，把转速与力矩曲线（T-N 曲线）给出的允许力矩区间换算为目标角区间，限制过渡后的目标。其他项目如需这一步，须在自己的控制图中实现。
+3. 设备侧沿用控制图输出的 `q_des`。发送器即使收到更新的速度采样，重发时也保留原帧的 PD 目标、前馈和到期时间。直接力矩模式 `effort` 则按最新转速和预设曲线限矩。
+
+**执行端限矩**　原生 [BotLab](../src/botlab/_runtime/_physics.py) 和 [OMO](../src/omo/sim/mujoco_adapter.py) 在每次 `mj_step` 前根据当前关节速度和[同一条曲线](../src/omo/torque_speed.py)计算力矩范围，并保留模型与 PD 静态约束。配置曲线要求直接力矩驱动。网页 HIL 的物理子步由浏览器处理。即使策略帧的目标角一致，仍需单独核实硬件执行端在两个策略帧之间如何限制实际力矩。
+
+**PD 目标角范围**　OMO 仿真与绑定预设的实测回放共用这一开关。预设的 `limitPdTargetToJointRange` 默认为 `true`，要求目标角落在模型关节范围内。允许参考角超出机械行程时，可设为 `false`。项目也可在 `config/runtime.yaml` 顶层覆盖预设值。
+
+```yaml
+limit_pd_target_to_joint_range: false
+```
+
+设为 `false` 时，模型关节范围和从预设继承的位置范围不再限制 PD 参考角。MuJoCo 的机械限位、力矩上限和转速限矩继续生效。设备清单中显式填写的 `limits.position` 始终有效，有预设范围时只能保持或收紧。设备侧对超限目标[拒绝整帧](../src/omo/real/proposals.py)，不会改写目标角。自行裁剪目标的控制图也需读取这一开关，Q1 Boxing 已按该规则处理。
+
+**重力偏差检查**　[OMO 的 `CompiledProject`](../src/omo/botlab_project.py) 从 `config/runtime.yaml` 读取可选的 [`gravity_guard`](../src/omo/gravity_guard.py)，在仿真与实测回放中按策略帧比较重力投影和参考方向。`reference` 是相对工程根目录的 CSV 路径，表头为 `frame_id,gx,gy,gz`，从第 0 帧连续编号，末尾保持最后一行。夹角连续 `count_threshold` 个策略帧超过 `threshold_deg` 时锁定故障。重发不推进参考帧。独立运行的 BotLab 网页和其他驱动不会自动执行该检查。
+
+**未绑定预设的独立清单**　旧工程仍可显式配置 [`conditioning`](../src/omo/real/conditioning.py)。其中 `torque_speed` 对直接力矩限幅，对 PD 目标按反馈反解允许范围，只有 `feedforward` 将前馈计入反解。`position_policy` 默认为 `reject`，选用 `clamp` 时将目标限制在设备位置和动态力矩允许范围的交集，交集为空则拒绝。已有按默认角淡入的控制器可通过 `transition` 指定 `from: measured`、`duration_s` 和逐关节的 `nominal_positions`，将过渡起点换为实测角。原有 `conditioning.gravity_guard` 仍仅用于设备侧。
+
+**迁移旧项目**　仿真已停止从 `config/sim2real.yaml` 读取 `simulation` 和 `conditioning.torque_speed`。原先依赖它们的项目需要同步更新以下配置。
+
+1. 把 `simulation.limit_pd_target_to_joint_range` 迁到预设的 `limitPdTargetToJointRange` 或运行参数的顶层 `limit_pd_target_to_joint_range`。将原来的关节曲线映射移到预设的 `torqueSpeed`，保留每条曲线的字段名和数值。
+2. 控制器改为读取运行参数和预设，移除对真机清单的 `read_config` 调用。若要共享起始过渡、策略帧限矩和重力偏差检查，在控制图中实现过渡和目标角限制，把 `transition_s` 和 `gravity_guard` 放在 `config/runtime.yaml` 顶层。
+3. 绑定 `robot.preset` 时按 [2.1 节](#21-机型配置清单)删除重复字段及整个 `conditioning` 和 `simulation` 段。保留设备接口、标定、状态校验、控制权、独立保护和停机配置。继续使用独立清单时，避免在控制图和设备侧重复执行同一过渡或检查。
+
+### 2.4 本地策略与发送接口
+
+[DevicePolicy](../src/omo/real/policy.py) 在接管前加载可信项目。调用侧须独立核实授权、设备标定、控制权、保护和现场只读检查，并让 [Supervisor](../src/omo/real/supervisor.py) 进入 `armed`。策略绑定同一配置后，按 `io.rates.control_hz` 接受新一对关节与 IMU 采样。推理耗时计入有效期，丢失控制周期或保护触发会返回停止帧。
+
+[Sender](../src/omo/real/sender.py) 由设备侧独立时钟按 `io.rates.command_hz` 调度，即使策略阻塞也应持续执行。每次复核最新采样和控制权，重发保留原到期时间。调用侧提供有超时的发送回调和独立停机回调，分别核对写入、设备已停和控制权恢复。上述 Python 接口仅用内存端口验证。CLI 和网页仍未开放真机关节指令发送。已获板端批准的 HIL 会在启停时执行交接指令。
 
 ## 3. 统一状态与指令
 
@@ -88,7 +233,7 @@ PYTHONPATH=src python -m omo adapter check adapters/q1 --json
 
 [观测绑定](../src/omo/observations.py)直接读取网页提供的快照。`sim_data` 中的 `ctrl`、`sensordata`、`xquat` 等数组按 MuJoCo 原生顺序展开。项目所需字段缺失、长度不符或含非有限值时，宿主拒绝计算。宿主不调用 `mj_forward` 重建状态。
 
-真机记录回放通过[测量校验](../src/omo/real/measurements.py)核对校准后的关节与 IMU，支持角速度、重力投影和 IMU 向量。未测量的被动关节、基座线速度等会阻止计算。当前不支持需要接触历史快照、相机或高度扫描的控制图。
+真机记录回放通过[测量校验](../src/omo/real/measurements.py)核对校准后的关节与 IMU，支持角速度、重力投影和 IMU 向量。仅用于展示的缺失观测（例如仿真基座高度）会连同相关指标一起移除，缺少控制器需要的观测仍会阻止计算。当前不支持需要接触历史快照、相机或高度扫描的控制图。
 
 ### 网页 HIL 与离线仿真
 
@@ -142,7 +287,7 @@ tau = kp × (q_des − q) + kd × (dq_des − dq) + tau_ff
 
 ### 远端回执与会话
 
-[远端适配器](../src/omo/remote.py)拒绝目标、代次、会话不匹配的状态和逆序帧。重复样本不会刷新有效期。停止帧可复用最后一个控制序号，只有帧类型为 `stop` 且其余标识全部匹配的成功回执才能确认停止。运行结果分别记录 `stop_confirmed` 和 `released`。远端仿真在收到停止帧后保留会话，重置后才解除绑定。
+[远端适配器](../src/omo/remote.py)拒绝目标、代次、会话不匹配的状态和逆序帧。重复样本不会刷新有效期。停止帧可复用最后一个控制序号，只有帧类型为 `stop` 且其余标识全部匹配的成功回执才能确认停止。运行结果的 `stop_confirmed` 和 `released` 分别表示仿真停止确认与会话解绑，原厂程序恢复结果单独记录在 `ownership`。远端仿真在收到停止帧后保留会话，重置后才解除绑定。
 
 **关节后端要求**　双方按规范关节名、单位和正方向解释输入输出。每个执行器更新周期只执行一次相应的 PD 计算。实际执行 PD 的一层落实总力矩限制。必需反馈缺失时拒绝正常输出，禁止用零值或仿真真值补齐。
 

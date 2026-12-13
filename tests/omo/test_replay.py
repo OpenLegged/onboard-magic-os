@@ -89,12 +89,94 @@ def test_measured_imu_is_required_and_supplies_the_graph(tmp_path):
         assert [t.q_des for _, t in frame.targets] == [-0.25, 1.0]
 
 
+def test_measured_gravity_matches_floating_base_at_full_input_precision(tmp_path):
+    source = controller("robot.projected_gravity()[[0, 2]]")
+    path = write_arm_project(tmp_path / "arm", floating=True, controller=source)
+    with ReplayController(path) as replay:
+        physics = replay.project.physics
+        # Rounding this attitude before or after projection differs on both target axes.
+        physics.data.qpos[3:7] = np.arange(1, 5) / np.sqrt(30)
+        sim = SimAdapter(physics.model, physics.data)
+        snapshot = sim.snapshot()
+        imu = ImuSample(snapshot.qpos[3:7], snapshot.qvel[3:6], (0, 0, 9.81))
+        sample = replace(sim.state(), imu=imu, inputs=(*snapshot.inputs, InputStatus("imu", True)))
+        expected = replay.compute(snapshot)
+        inputs = replay.project.observations.values()
+        replay.reset()
+        actual = replay.compute(sample)
+        assert replay.project.observations.values() == inputs
+        assert actual.targets == expected.targets
+
+
 def test_measured_path_does_not_fabricate_base_velocity(tmp_path):
     source = controller("robot.base_linear_velocity()[[0, 1]]")
     path = write_arm_project(tmp_path / "arm", floating=True, controller=source)
     with ReplayController(path) as replay:
         with pytest.raises(AdapterError, match="missing measured observations: obs-base-lin-vel"):
             replay.compute(measured(replay))
+
+
+def test_measured_replay_skips_only_unavailable_metrics_and_restores_simulation(tmp_path):
+    source = controller("q").replace(
+        "    return PolicyController(robot, ",
+        '    q = robot.joint_position()\n'
+        '    z = robot.base_height()\n'
+        '    derived = Model("negate.onnx")(z + q.at(0))\n'
+        '    return PolicyController(robot, metrics={{"altitude": z, "derived": derived, "joint": q.at(0)}}, ',
+    )
+    path = write_arm_project(tmp_path / "arm", floating=True, controller=source)
+    asset = Path(__file__).parents[1] / "assets" / "negate.onnx"
+    (path / asset.name).write_bytes(asset.read_bytes())
+    with ReplayController(path) as replay:
+        project = replay.project
+        sim = SimAdapter(project.physics.model, project.physics.data)
+        sample = sim.snapshot()
+        state = sim.state()
+        height = next(b["nodeId"] for b in project.observations.bindings if b["type"] == "obs-base-height")
+        for _ in range(2):
+            replay.reset()
+            for i, value in enumerate((0.25, 0.5)):
+                joints = (replace(state.joints[0], position=value), state.joints[1])
+                frame = replay.compute(replace(state, sequence=i, stamp=i * 0.02, joints=joints))
+                assert [t.q_des for _, t in frame.targets] == [value, 0.0]
+                assert height not in project.observations.values()
+                assert project.telemetry()["metrics"] == {"joint": value}
+                assert project.telemetry()["calls"] == 0
+
+            replay.reset()
+            replay.compute(sample)
+            assert project.observations.values()[height] == [1.0]
+            assert project.telemetry()["metrics"] == {"altitude": 1.0, "derived": -1.0, "joint": 0.0}
+            assert project.telemetry()["calls"] == 1
+
+
+def test_measured_replay_requires_height_shared_by_policy_and_metrics(tmp_path):
+    source = controller("concat([z, constant([0])])").replace(
+        "    return PolicyController(robot, ",
+        '    z = robot.base_height()\n    return PolicyController(robot, metrics={{"altitude": z}}, ',
+    )
+    path = write_arm_project(tmp_path / "arm", floating=True, controller=source)
+    with ReplayController(path) as replay:
+        with pytest.raises(AdapterError, match="missing measured observations: obs-base-height"):
+            replay.compute(measured(replay))
+
+
+def test_optional_imu_metric_uses_the_first_valid_sample(tmp_path):
+    source = controller("robot.joint_position()").replace(
+        "    return PolicyController(robot, ",
+        '    return PolicyController(robot, metrics={{"gyro": robot.base_angular_velocity().at(1)}}, ',
+    )
+    path = write_arm_project(tmp_path / "arm", floating=True, controller=source)
+    with ReplayController(path) as replay:
+        state = measured(replay)
+        with pytest.raises(AdapterError, match="state timestamp"):
+            replay.compute(replace(state, stamp=-1))
+        imu = ImuSample((1, 0, 0, 0), (0, 0.25, 0), (0, 0, 9.81))
+        replay.compute(replace(state, imu=imu, inputs=(*state.inputs, InputStatus("imu", True))))
+        assert replay.project.telemetry()["metrics"] == {"gyro": 0.25}
+        replay.reset()
+        replay.compute(state)
+        assert replay.project.telemetry()["metrics"] == {}
 
 
 def test_missing_contact_observation_blocks_launch(tmp_path):

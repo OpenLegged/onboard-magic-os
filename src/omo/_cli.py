@@ -1,10 +1,12 @@
 """The ``omo`` command line interface, run as ``python -m omo``.
 
-- ``omo adapter check [PATH]`` — load an adapter manifest and say whether it
-  is complete. Fields the adapter author left ``null`` are listed as pending;
+- ``omo adapter check PROJECT`` — load a BotLab project's Sim2Real profile and
+  check it for completeness. Fields left ``null`` are listed as pending;
   the runtime does not start output with a pending manifest. The exit status
   is 0 when complete, 2 when fields are pending and 1 when the manifest is
   invalid.
+- ``omo adapter ownership PROJECT_ID`` — review, approve or revoke a deployed
+  project's ownership commands on this board, without running them.
 - ``omo sim PROJECT --seconds N`` — run a BotLab project through the whole
   chain in simulation: control graph, typed command, MuJoCo adapter. The exit
   status is 0 when the run ended in standby and 1 when it faulted.
@@ -41,12 +43,13 @@ from . import __version__
 from ._errors import OmoError
 
 _OPEN_FAILURES = (OmoError, RuntimeError, ValueError, FileNotFoundError)
+_PROFILE_HELP = "BotLab project directory or its config/sim2real.yaml file"
 
 
 def _cmd_adapter_check(args: argparse.Namespace) -> int:
     from .adapter.manifest import load_manifest
 
-    manifest = load_manifest(Path(args.path))
+    manifest = load_manifest(args.path)
     if args.json:
         print(
             json.dumps(
@@ -279,27 +282,55 @@ def _host_duration(parser):
 
 
 def _register_adapter_commands(commands):
+    ownership = commands.add_parser(
+        "ownership", help="review controller handover commands locally without running them",
+        allow_abbrev=False,
+    )
+    ownership.add_argument("project_id", metavar="PROJECT_ID", help="deployed BotLab project ID")
+    ownership.add_argument("--root", type=Path, default=Path("~/botlab"),
+                           help="deployment store (default: ~/botlab)")
+    decision = ownership.add_mutually_exclusive_group()
+    decision.add_argument("--approve", metavar="SHA256", help="approve the reviewed fingerprint on this board")
+    decision.add_argument("--revoke", action="store_true", help="remove this project's local approval")
+    ownership.set_defaults(func=_cmd_ownership)
+
     for action, help_text in (
         ("list-io", "list expected endpoints offline"),
         ("inspect", "read the ROS graph and optionally sample inputs; never publish"),
         ("replay", "map a recording and optionally compute proposals offline"),
     ):
         parser = commands.add_parser(action, help=help_text)
-        parser.add_argument("path", help="adapter package directory or YAML manifest")
+        parser.add_argument("path", type=Path, help=_PROFILE_HELP)
         parser.add_argument("--json", action="store_true", help="emit a JSON report")
         if action == "inspect":
             parser.add_argument("--timeout", type=float, default=6.0,
                                 help="discovery duration and separate sample timeout, in seconds")
             parser.add_argument("--samples", type=int, default=0, help="input pairs to capture")
+            parser.add_argument("--raw", action="store_true",
+                                help="record samples without applying the project's calibration")
         if action == "replay":
             parser.add_argument("recording", type=Path, help="JSON report from inspect --samples")
-            parser.add_argument("--project", type=Path, help="trusted local project, offline only")
+            compute = parser.add_mutually_exclusive_group()
+            compute.add_argument("--compute", action="store_true",
+                                 help="also run this trusted project's controller offline")
+            compute.add_argument("--project", type=Path,
+                                 help="explicit path to the same trusted project for offline computation")
             parser.add_argument("--reference", type=Path, help="compare with an earlier replay JSON")
             parser.add_argument("--atol", type=float, default=0, help="absolute comparison tolerance")
         if action != "list-io":
-            parser.add_argument("--device-id", required=action == "replay")
-            parser.add_argument("--calibration", type=Path, required=action == "replay")
+            parser.add_argument("--device-id", required=action == "replay",
+                                help="actual device ID to check against the recording and profile")
         parser.set_defaults(func=_run_adapter, action=action)
+
+
+def _cmd_ownership(args):
+    from .ownership_approval import review
+
+    try:
+        review(args.root, args.project_id, approve=args.approve, revoke=args.revoke)
+    except (OSError, ValueError) as error:
+        return _error(error)
+    return 0
 
 
 def _run_adapter(args):
@@ -313,12 +344,12 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--version", action="version", version=f"omo {__version__}")
     commands = parser.add_subparsers(dest="command", required=True)
 
-    adapter = commands.add_parser("adapter", help="inspect model adapter packages")
+    adapter = commands.add_parser("adapter", help="inspect a BotLab project's Sim2Real profile")
     adapter_commands = adapter.add_subparsers(dest="adapter_command", required=True)
     check = adapter_commands.add_parser(
-        "check", help="load an adapter manifest and list its pending fields"
+        "check", help="check project configuration and list pending fields"
     )
-    check.add_argument("path", help="adapter package directory, or the manifest file")
+    check.add_argument("path", type=Path, help=_PROFILE_HELP)
     check.add_argument("--json", action="store_true", help="print a JSON document")
     check.set_defaults(func=_cmd_adapter_check)
     _register_adapter_commands(adapter_commands)

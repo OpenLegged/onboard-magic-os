@@ -84,6 +84,7 @@ docs = "botlab/docs"
 include = [
   "src",
   "tests",
+  "examples/arm",
   "scripts",
   "docs",
   "README.md",

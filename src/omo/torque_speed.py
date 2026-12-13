@@ -1,0 +1,168 @@
+"""Joint torque limits shared by the simulator and calibrated device replay."""
+
+from __future__ import annotations
+
+import math
+from collections.abc import Mapping
+from dataclasses import dataclass
+from numbers import Real
+from pathlib import Path
+
+from ._errors import AdapterError
+
+
+def _finite(value, name):
+    if type(value) is float and math.isfinite(value):
+        return value
+    if isinstance(value, Real) and not isinstance(value, bool):
+        try:
+            number = float(value)
+        except OverflowError:
+            pass
+        else:
+            if math.isfinite(number):
+                return number
+    raise AdapterError(f"{name}: expected a finite number")
+
+
+@dataclass(frozen=True, slots=True)
+class TorqueSpeed:
+    """Linear derating in the direction of motion, with full braking torque."""
+
+    max_effort: float
+    rated_speed: float
+    no_load_speed: float
+
+    def __post_init__(self):
+        for field in ("max_effort", "rated_speed", "no_load_speed"):
+            value = _finite(getattr(self, field), field)
+            if value <= 0:
+                raise AdapterError(f"{field}: expected a positive number")
+            object.__setattr__(self, field, value)
+        if self.rated_speed >= self.no_load_speed:
+            raise AdapterError("rated_speed must be below no_load_speed")
+
+    def bounds(self, velocity, tau_min=None, tau_max=None) -> tuple[float, float]:
+        """Intersect the signed velocity envelope with the supplied static limits."""
+        speed = _finite(velocity, "velocity")
+        low, high = -self.max_effort, self.max_effort
+        if abs(speed) > self.rated_speed:
+            span = self.no_load_speed - self.rated_speed
+            remaining = max(0.0, self.no_load_speed - abs(speed))
+            motoring = self.max_effort * (remaining / span)
+            if speed > 0:
+                high = motoring
+            else:
+                low = -motoring
+        if tau_min is not None:
+            low = max(low, _finite(tau_min, "tau_min"))
+        if tau_max is not None:
+            high = min(high, _finite(tau_max, "tau_max"))
+        if low > high:
+            raise AdapterError("incompatible torque limits: empty static and speed intersection")
+        return low, high
+
+    def clip(self, effort, velocity, tau_min=None, tau_max=None) -> float:
+        """Limit one joint effort at its measured velocity in joint coordinates."""
+        effort = _finite(effort, "effort")
+        low, high = self.bounds(velocity, tau_min, tau_max)
+        return min(max(effort, low), high)
+
+
+def parse_torque_speed(document: dict) -> dict[str, TorqueSpeed] | None:
+    """Compile optional curves from the normalized device contract."""
+    if not isinstance(document, dict):
+        raise AdapterError("config/sim2real.yaml: expected a mapping")
+    spec = document.get("conditioning")
+    if spec is None:
+        return None
+    if not isinstance(spec, dict):
+        raise AdapterError("conditioning: expected a mapping")
+    if "torque_speed" not in spec:
+        return None
+    layout = document.get("joints")
+    names = layout.get("canonical_order") if isinstance(layout, dict) else None
+    return _curves(names, spec["torque_speed"], "conditioning.torque_speed", "joints.canonical_order")
+
+
+def _curves(names, curves, field, order):
+    """Keep the declared joint order even if mappings are serialized in another order."""
+    if (not isinstance(names, list) or not names
+            or not all(isinstance(name, str) and name.strip() for name in names)
+            or len(set(names)) != len(names)):
+        raise AdapterError(f"{field} requires distinct {order} names")
+    if not isinstance(curves, dict) or curves.keys() != set(names):
+        raise AdapterError(f"{field} must cover exactly the joints in {order}")
+    result = {}
+    for name in names:
+        curve = curves[name]
+        if not isinstance(curve, dict) or curve.keys() != {"max_effort", "rated_speed", "no_load_speed"}:
+            raise AdapterError(
+                f"{field}.{name}: expected max_effort, rated_speed, no_load_speed"
+            )
+        try:
+            result[name] = TorqueSpeed(**curve)
+        except AdapterError as exc:
+            raise AdapterError(f"{field}.{name}: {exc}") from exc
+    return result
+
+
+def runtime_with_field(project: str | Path | None, field: str) -> dict:
+    """Read optional runtime declarations with the project's read_config scalar rules."""
+    if project is None:
+        return {}
+    root = Path(project).resolve()
+    path = root / "config/runtime.yaml"
+    try:
+        if not path.exists() and not path.is_symlink():
+            return {}
+        if not path.resolve(strict=True).is_relative_to(root):
+            raise AdapterError("config/runtime.yaml must be within the project")
+        text = path.read_text(encoding="utf-8")
+        if field not in text:
+            return {}  # Unrelated projects may use a different runtime file format.
+        from botlab.sdk._config import _parse_restricted_yaml
+
+        runtime = _parse_restricted_yaml("config/runtime.yaml", text)
+    except (OSError, ValueError) as exc:
+        raise AdapterError(f"Cannot read config/runtime.yaml: {exc}") from exc
+    return runtime if isinstance(runtime, dict) and field in runtime else {}
+
+
+def _runtime_range_override(project: str | Path | None) -> bool | None:
+    field = "limit_pd_target_to_joint_range"
+    runtime = runtime_with_field(project, field)
+    if not runtime:
+        return None
+    if type(runtime[field]) is not bool:
+        raise AdapterError(f"config/runtime.yaml {field}: expected true or false")
+    return runtime[field]
+
+
+def load_simulation_limits(
+    project: str | Path | None, presets: Mapping[str, dict],
+) -> tuple[dict[str, TorqueSpeed] | None, bool]:
+    """Resolve active robot configs by scene namespace, independent of device files."""
+    if not presets:
+        return None, True
+    check_range = _runtime_range_override(project)
+    defaults = set()
+    curves = {}
+    for prefix, config in presets.items():
+        default = config.get("limitPdTargetToJointRange", True)
+        if type(default) is not bool:
+            raise AdapterError("limitPdTargetToJointRange: expected true or false")
+        defaults.add(default)
+        if "torqueSpeed" in config:
+            local = _curves(config.get("jointNames"), config["torqueSpeed"], "torqueSpeed", "jointNames")
+            if "actionDimension" in config and config["actionDimension"] != len(local):
+                raise AdapterError("jointNames must contain one name per actionDimension")
+            for name, curve in local.items():
+                if prefix + name in curves:
+                    raise AdapterError(f"torqueSpeed: duplicate simulated joint {prefix + name!r}")
+                curves[prefix + name] = curve
+    if check_range is None:
+        if len(defaults) > 1:
+            raise AdapterError("conflicting preset flags: set limit_pd_target_to_joint_range in config/runtime.yaml")
+        check_range = defaults.pop()
+    return curves or None, check_range

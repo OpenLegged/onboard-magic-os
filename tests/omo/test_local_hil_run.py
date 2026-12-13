@@ -3,6 +3,7 @@
 import json
 import os
 import queue
+import sys
 import threading
 from collections import defaultdict, deque
 from contextlib import closing
@@ -11,14 +12,17 @@ from itertools import count
 from pathlib import Path
 
 import pytest
+import yaml
 
 from botlab.hil.wsstream import WebSocketStream
 from omo import transport, wire
+from omo.adapter.manifest import project_ownership
 from omo.bus import COMMAND, INFO, RECEIPT, RESET, STATE
 from omo.contract import ACTIVE, CONTROL, STOP, Receipt
 from omo.manage import EVENT, REPLY, REQUEST
+from omo.ownership_approval import fingerprint, review
 from omo.ros import serve
-from tests.omo.conftest import ARM_CONTROLLER, write_arm_project
+from tests.omo.conftest import ARM_CONTROLLER, complete_document, write_arm_project
 from tests.omo.test_board_gateway import open_pipe
 from tests.omo.test_manage import deploy_as_the_page
 from tests.omo.test_web_sim import BROWSER, INITIAL
@@ -58,7 +62,9 @@ def page(tmp_path, monkeypatch):
         assert not service.is_alive()
 
 
-def test_local_hil_stop_while_paused_and_restart(tmp_path, page):
+@pytest.mark.parametrize("handoff", [False, pytest.param(True, marks=pytest.mark.skipif(
+    os.name != "posix", reason="board ownership requires a POSIX lock"))])
+def test_local_hil_stop_while_paused_and_restart(tmp_path, page, monkeypatch, handoff):
     messages = defaultdict(deque)
     for topic in (RESET, COMMAND, REPLY, EVENT):
         page.subscribe(topic, messages[topic].append)
@@ -102,7 +108,30 @@ def test_local_hil_stop_while_paused_and_restart(tmp_path, page):
 
     folder = write_arm_project(tmp_path / "arm", controller=ARM_CONTROLLER.replace("target=", "control="),
                                target=(1.5, -2.0))
-    project = deploy_as_the_page(ask, [(f.name, f.read_bytes()) for f in sorted(folder.iterdir())])
+    files = [(f.name, f.read_bytes()) for f in sorted(folder.iterdir())]
+    if handoff:
+        # Run the real subprocess runner with an isolated file as the only
+        # controller. No system services, device commands or ROS are involved.
+        monkeypatch.setenv("HOME", str(tmp_path))
+        marker = tmp_path / "controller.active"
+        marker.touch()
+        prefix = [sys.executable, "-I", "-c"]
+        writer = {"id": "external",
+                  "active_if": [*prefix, "import os,sys; sys.exit(0 if os.path.exists(sys.argv[1]) else 3)", str(marker)],
+                  "stop": [*prefix, "import os,sys; os.unlink(sys.argv[1])", str(marker)],
+                  "start": [*prefix, "import pathlib,sys; pathlib.Path(sys.argv[1]).touch()", str(marker)]}
+        ownership = complete_document()["ownership"]
+        ownership["vendor_writers"] = [writer]
+        ownership["acquire"]["probe"] = [*prefix, "import os,sys; print(int(os.path.exists(sys.argv[1])))", str(marker)]
+        config = tmp_path / "sim2real.yaml"
+        config.write_text(yaml.safe_dump({"ownership": ownership}))
+        files.append(("config/sim2real.yaml", config.read_bytes()))
+    project = deploy_as_the_page(ask, files)
+    if handoff:
+        assert marker.exists()
+        digest = fingerprint(project["id"], project_ownership(config))
+        review(tmp_path / "store", project["id"], approve=digest, revoke=False)
+        assert marker.exists()
     state = reset(1)
     sessions = set()
     for run_id in (1, 2):
@@ -121,12 +150,17 @@ def test_local_hil_stop_while_paused_and_restart(tmp_path, page):
         acknowledge(state, CONTROL, 2)
         page.publish(STATE, transport.encode_state(replace(state, paused=True)))
         assert ask("status")["simulation"]["ready"]
+        if handoff:
+            assert not marker.exists()
 
         stop = request("stop")
         acknowledge(state, STOP, 2)
         ended = answer(stop)["run"]
         assert (ended["id"], ended["ended"], ended["by"]) == (run_id, "stopped", "page"), ended
         assert ended["stop_confirmed"]
+        if handoff:
+            assert marker.exists()
+            assert ended["ownership"] == {"stopped": ["external"], "restored": ["external"], "failed": []}
         assert json.loads(take(EVENT)) == {"event": "run.ended", "run": ended}
         if os.name == "posix":
             with pytest.raises(ProcessLookupError):

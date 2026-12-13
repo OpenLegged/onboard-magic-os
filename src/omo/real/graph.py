@@ -8,6 +8,7 @@ from typing import Any
 
 from .._errors import AdapterError
 from ..adapter import Manifest
+from ..contract import POSITION_PD
 
 INPUTS = ("joint_state", "imu")
 TOPICS = (*INPUTS, "joint_command")
@@ -80,8 +81,10 @@ def describe(manifest: Manifest) -> dict[str, Any]:
         if ep.role in INPUTS:
             item.update({k: io[ep.role].get(k) for k in ("fields", "units")})
         endpoint_data.append(item)
+    uses_pd = io["joint_command"] is not None and POSITION_PD in (doc["capabilities"]["command_modes"] or ())
     return {
         "adapter": doc["adapter"], "model": doc["robot"]["model"],
+        "effort_mode": manifest.effort_mode if uses_pd else None,
         "pending": list(manifest.pending),
         "endpoints": endpoint_data,
         "freshness": {key: (io["freshness"] or {}).get(key)

@@ -38,7 +38,7 @@ ssh -t -o ExitOnForwardFailure=yes -o ServerAliveInterval=15 -L 127.0.0.1:50060:
 
 - **用 CLI 控制已打开的网页**　按[CLI 控制指南](docs/control-assistant.md)在电脑上安装 `[serve]` 依赖并单独配对。此流程无需板卡或浏览器运行时归档。
 - **在电脑上运行 OMO**　见[进阶安装、手动连接与回退](docs/install-release.md)。`omo serve` 可单机调试，`omo ros serve` 使用 ROS 2 传输。两者都由网页执行物理仿真。
-- **查看设计与验证范围**　见[目标架构](docs/omo-architecture.md)、[实施计划及验证记录](docs/omo-implementation-plan.md#验证记录)和[配置与运行契约](docs/s1-config-and-lifecycle.md)。真机只读资料见[机型适配包](adapters/README.md)和 [Q1 机载调查](docs/s0-q1-onboard-survey.md)。
+- **查看设计与验证范围**　见[目标架构](docs/omo-architecture.md)、[实施计划及验证记录](docs/omo-implementation-plan.md#验证记录)和[配置与运行契约](docs/s1-config-and-lifecycle.md)。现场记录见 [Q1 机载调查](docs/s0-q1-onboard-survey.md)。
 
 同一个 `onboard-magic-os` wheel 提供 `omo`、`botlab`、`botlab-agent` 和 `botlab-hil-gateway`。已有项目继续使用 `from botlab import ...`。请用独立的 Python 3.10+ 环境安装，避免与旧的 `botlab-python` 同时写入 `botlab/`。
 
@@ -53,6 +53,20 @@ ssh -t -o ExitOnForwardFailure=yes -o ServerAliveInterval=15 -L 127.0.0.1:50060:
 HIL 支持控制图和使用观测快照的自定义 `Controller.step`，也支持动作回调和参数触发的重置。直接操作本机物理引擎的钩子不属于远程控制接口。网页和 OMO 须同时采用[网页 HIL 协议 v3](docs/s1-config-and-lifecycle.md#网页-hil-与离线仿真)。本机 `omo sim` 用于离线验证关节接口，另有执行器要求。
 
 离线检查可信项目可用 `omo sim PROJECT --seconds 1`。它使用本机 MuJoCo，适合验证机型接口。两种仿真的[指令模式和适用条件](docs/s1-config-and-lifecycle.md#网页-hil-与离线仿真)有所不同。
+
+## 仿真与真机配置随 BotLab 项目保存
+
+**HIL 也可能启停板上的原厂程序。** OMO 在启动时读取项目 `config/sim2real.yaml` 的 `ownership`。项目声明了其他控制器时，先在板端[审核交接命令](docs/s1-config-and-lifecycle.md#板端控制权交接)。接管时只停止正在运行的程序，退出时只恢复本次停掉的程序。未声明控制器的项目仍可直接做 HIL。纯网页仿真和离线回放不执行这些命令。
+
+- [`config/runtime.yaml`](examples/arm/config/runtime.yaml) 保存项目名、策略频率和物理频率。控制器可读取 `transition_s` 设置起始过渡。OMO 的 `CompiledProject` 在仿真与实测回放中共用可选的 `gravity_guard`。
+- [`*.preset.yaml`](examples/arm/arm.preset.yaml) 保存关节名称与顺序、默认姿态、增益、位置范围和转速限矩曲线。控制器通过 `Robot(..., preset=...)` 选用预设。
+- [`config/sim2real.yaml`](examples/arm/config/sim2real.yaml) 保存 HIL 与真机共用的交接配置，也供真机适配与实测回放使用。`robot.model` 声明型号，`robot.preset` 可显式引用同一预设。原厂接口、关节映射、设备限制、保护和单机标定保存在这份清单中。`io.joint_command.effort_mode` 只决定位置 PD 指令的真机力矩字段。
+
+绑定 `robot.preset` 后，清单禁止出现 `conditioning` 和 `simulation`。以 Q1 Boxing 为例，仿真和设备回放共用控制器。控制器从复位首帧关节角开始过渡，在每个策略帧按预设的 `torqueSpeed` 限制 PD 目标角。发送器重发时沿用该目标。若目标超出单机显式指定的范围，设备侧会拒绝指令。
+
+本地 `omo sim` 和 BotLab 原生仿真还会在每个物理步按曲线限矩。网页由浏览器推进物理。硬件执行端的限矩行为需另行核实。未绑定预设的旧清单仍支持独立的 `conditioning`，迁移方法见[转速与力矩限制](docs/s1-config-and-lifecycle.md#23-转速与力矩限制)。
+
+用 `omo adapter check PROJECT` 校验真机清单，`omo adapter list-io PROJECT` 离线查看预期端点。也可以传入项目内 `config/sim2real.yaml` 的路径。这些命令不会启动硬件输出。详见[空白模板](docs/config/sim2real.yaml)与[检查和回放说明](docs/s1-config-and-lifecycle.md#22-只读发现采样与回放)。
 
 ## BotLab Python SDK and CLI
 
@@ -170,8 +184,9 @@ legacy workflow. See the [legacy model agent guide](docs/hil.md) for details.
 my-robot-project/
 ├── main.py                 # Fixed four-line entry point
 ├── controller.py           # Project declarations and control expressions
-├── config/                 # Declaration data, referenced via read_config("config/<name>.yaml")
+├── config/                 # Controller settings, presets and optional device profile
 │   ├── runtime.yaml        # name, control_hz, physics_hz
+│   ├── sim2real.yaml       # Optional device profile for OMO and recorded measurements
 │   ├── parameters.yaml     # tunable parameters (label/default/range/step/unit)
 │   ├── keyboard.yaml       # keyboard bindings (gamepad.yaml optional)
 │   ├── watch.yaml          # Watch panel curves    ┐ fed via project(panels={...})
@@ -185,8 +200,10 @@ my-robot-project/
 
 See [docs/project-setup.md](docs/project-setup.md) for the step-by-step scaffold:
 write the skeleton, drop assets, calibrate presets, declare resources, then the
-three-section `create_controller` (observation → policy → output). Root-level
-`*.preset.yaml` files are a legacy form: read-compatible, never created new.
+three-section `create_controller` (observation → policy → output). Existing
+root-level presets such as `q1.preset.yaml` remain supported. Use the same
+project-relative path in `Robot(..., preset=...)` and `robot.preset` when sharing
+a preset with the device profile.
 
 `main.py` must use the standard four-line entry point required by compiled
 controller releases:
@@ -207,7 +224,7 @@ both environments:
 from botlab import Model, PolicyController, Robot, concat, project
 
 project("My Robot", control_hz=50, physics_hz=200)
-robot = Robot("assets/robot/scene.xml", preset="robot.preset.yaml")
+robot = Robot("assets/robot/scene.xml", preset="config/robot.preset.yaml")
 actor = Model("assets/models/policy.onnx")
 
 

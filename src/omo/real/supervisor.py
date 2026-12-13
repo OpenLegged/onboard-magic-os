@@ -1,19 +1,21 @@
-"""Sender-side interlocks. This module models decisions and confirmations only.
+"""Sender-side interlocks and explicit local control handoff for a trusted device profile.
 
-A local adapter would run this on its own clock apart from project code.
-No driver, ROS writer, vendor command, automatic recovery or transport lives here.
+The local adapter owns the clock, live inspection and physical stop confirmation.
+There is no transport or motor command writer here.
 """
 
 from __future__ import annotations
 
 import math
 import time
+from collections.abc import Callable
 from dataclasses import dataclass, replace
 from queue import Empty
 
+from .. import authority
 from .._errors import AuthorityError
-from ..adapter import Manifest
-from ..authority import Authority
+from ..adapter import CALIBRATION_SCHEMA, Manifest
+from ..authority import Authority, Runner
 from ..contract import CONTROL, EFFORT, STOP, CommandFrame, Receipt, check_frame
 from .graph import describe
 from .proposals import output_gate
@@ -71,17 +73,75 @@ class Supervisor:
         self._stop = None
         self._sent_at = None
         self._previous = None
+        self._managed = None
 
-    def arm(self, inspection, calibration, authority: Authority, health: Health,
-            verification: Verification = _UNVERIFIED):
-        if self.phase != "disabled" or not self.manifest.ready:
+    def _preflight(self, verification):
+        calibration = self.manifest.calibration
+        if self.phase != "disabled" or not self.manifest.ready or calibration is None:
             raise AuthorityError("session not disabled or manifest still pending")
+        if calibration["schema"] != CALIBRATION_SCHEMA or calibration["device_id"] != self.target:
+            raise AuthorityError("calibration does not match the target")
         if any(item.get("verified") is not True
                for item in self.manifest.document["protection"].values()):
             raise AuthorityError("machine protection unverified")
         if not isinstance(verification, Verification) or not all(
                 value is True for value in vars(verification).values()):
             raise AuthorityError("local authorization or field verification incomplete")
+        limits = self.manifest.document["limits"]["slew"]
+        if any(type(limits.get(name)) not in (int, float) or not math.isfinite(limits[name])
+               or limits[name] <= 0 for name in self.manifest.document["joints"]["canonical_order"]):
+            raise AuthorityError("missing or invalid per-joint slew limit")
+        return calibration
+
+    def acquire_and_arm(self, inspect_health: Callable[[], tuple[dict, Health]],
+                        verification: Verification = _UNVERIFIED, *,
+                        runner: Runner | None = None, sleep=time.sleep):
+        """Acquire the project's writers locally, then inspect the newly cleared device.
+
+        Authorization must cover this exact trusted profile, including every command.
+        On success the lock stays with the sender through confirmed stop and restoration.
+        An unconfirmed stop or loss of authority requires independent intervention.
+        """
+        self._preflight(verification)
+        ownership = self.manifest.ownership
+        if ownership is None or describe(self.manifest)["differences"]:
+            raise AuthorityError("device handoff profile incomplete")
+        if runner is None:
+            runner = authority.run_command
+        if not callable(inspect_health) or not callable(runner) or not callable(sleep):
+            raise AuthorityError("invalid handoff callbacks")
+        lock = authority.device_lock()
+        seat = None
+        try:
+            seat = authority.acquire(ownership, runner, clock=self.clock, sleep=sleep)
+            acquired = self.clock()
+            inspection, health = inspect_health()
+            captured = inspection.get("captured_at")
+            if (type(captured) not in (int, float) or not isinstance(health, Health)
+                    or type(health.stamp) not in (int, float) or not math.isfinite(acquired)
+                    or captured < acquired or health.stamp < acquired):
+                raise AuthorityError("inspection and health must follow takeover")
+            self._managed = lock, runner, sleep
+            self.arm(inspection, seat, health, verification)
+        except BaseException as error:
+            # Before binding there is no OMO sender. Once bound only a confirmed
+            # physical stop permits restoring the previous controllers.
+            if seat is None or seat.session is None:
+                try:
+                    if seat is not None:
+                        report = authority.release(seat, ownership, runner, clock=self.clock, sleep=sleep)
+                        if report.failed:
+                            self._fault("handoff rollback failed: " + ", ".join(report.failed))
+                            raise AuthorityError(self.reason) from error
+                finally:
+                    self._managed = None
+                    lock.close()
+            raise
+
+    def arm(self, inspection, authority: Authority, health: Health,
+            verification: Verification = _UNVERIFIED):
+        """Bind an externally acquired authority. Its caller also owns restoration."""
+        calibration = self._preflight(verification)
         if (not isinstance(authority, Authority) or authority.report is not None
                 or authority.session is not None or authority.ownership != self.manifest.ownership):
             raise AuthorityError("missing, mismatched or already used authority")
@@ -96,12 +156,9 @@ class Supervisor:
             if (not observed.get("observed") or observed.get("writers")
                     or any(observed.get(k) != value for k, value in ep.items())):
                 raise AuthorityError(f"inspection mismatch: {ep['role']}")
-        measured = map_recording(self.manifest, calibration, self.target, inspection)[-1]
-        gate = output_gate(self.manifest.document, measured)
+        measured = map_recording(self.manifest, self.target, inspection)[-1]
+        gate = output_gate(self.manifest, measured)
         limits = self.manifest.document["limits"]["slew"]
-        if any(type(limits.get(name)) not in (int, float) or not math.isfinite(limits[name])
-               or limits[name] <= 0 for name in gate.joints):
-            raise AuthorityError("missing or invalid per-joint slew limit")
         now = self.clock()
         captured = inspection.get("captured_at")
         if type(captured) not in (int, float) or not 0 <= now - captured < self.health_s:
@@ -252,6 +309,23 @@ class Supervisor:
         self._authority.stop_confirmed = self.stop_confirmed = True
         self._deadline = self._last + self.confirmation_s
         self.phase = "releasing"
+        if self._managed is not None:
+            lock, runner, sleep = self._managed
+            self._managed = None
+            try:
+                # Budget the initial status, start, last poll and final recheck
+                # of controllers that could have been displaced by later ones.
+                ownership = self._authority.ownership
+                count = len(self._authority.stopped)
+                self._deadline += (count * ownership.release.timeout_s
+                                   + (3 * count + max(0, count - 1)) * ownership.command_timeout_s)
+                report = authority.release(self._authority, ownership, runner, clock=self.clock, sleep=sleep)
+                self.confirm_release(ownership_returned=not report.failed)
+            except BaseException:
+                self._fault("ownership restoration failed")
+                raise
+            finally:
+                lock.close()
 
     def confirm_release(self, *, ownership_returned: bool):
         self.tick()

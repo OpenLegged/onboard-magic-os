@@ -15,6 +15,7 @@ import os
 import select
 import time
 from collections.abc import Mapping
+from contextlib import contextmanager
 from copy import deepcopy
 from types import MappingProxyType
 
@@ -380,6 +381,21 @@ class LocalRuntimeSession:
             name: float(processor.output_buffers[slot][0])
             for name, processor, slot in self._metric_bindings
         })
+
+    @contextmanager
+    def available_metrics(self, unavailable):
+        """Restrict one controller's telemetry to signals its input source can supply."""
+        if not self._metric_bindings or self._executor is None:
+            yield self.observation_bindings()
+            return
+        metrics, machines = self._metric_bindings, self._machines
+        with self._executor.available_metrics(unavailable, (m[1] for m in metrics)) as needed:
+            try:
+                self._metric_bindings = [m for m in metrics if id(m[1]) in needed]
+                self._machines = {k: v for k, v in machines.items() if id(v) in needed}
+                yield self.observation_bindings()
+            finally:
+                self._metric_bindings, self._machines = metrics, machines
 
     def compiled_plans(self):
         """Controller order is the order passed to Simulation.run."""

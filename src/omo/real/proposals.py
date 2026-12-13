@@ -6,7 +6,8 @@ import math
 from dataclasses import asdict, replace
 
 from .._errors import AdapterError
-from ..contract import Gate, JointLimits, Range, check_frame
+from ..contract import Gate, JointLimits, Range
+from .commands import encode_command
 
 
 def _limit(values, key, name):
@@ -20,7 +21,9 @@ def _limit(values, key, name):
     return Range(*pair)
 
 
-def output_gate(doc, state):
+def output_gate(manifest, state):
+    doc = manifest.document
+    control = manifest.control
     modes = doc["capabilities"]["command_modes"]
     if not modes or doc["joints"]["command_space"] != "joint":
         raise AdapterError("missing command modes or unsupported command space")
@@ -34,22 +37,25 @@ def output_gate(doc, state):
             **{key: _limit(gains.get(key), f"gains.{key}", sample.name)
                for key in ("kp", "kd") if "position_pd" in modes},
         )
+        # A mechanical stop is not necessarily a bound on a PD reference.
+        # An explicit device constraint is always enforced, even in that case.
+        if control and not control.limit_pd_target_to_joint_range and not control.explicit_position_limits:
+            joints[sample.name] = replace(joints[sample.name], position=None)
     return Gate(state.target_id, state.generation, tuple(modes), joints)
 
 
-def compute_proposals(manifest, states, project):
-    """Validate the proposed frames against this machine's declared static bounds."""
+def compute_proposals(manifest, states, project, *, recording=None):
+    """Compute validated proposals and optionally preview the device field mapping."""
     from ..replay import ReplayController
 
     doc = manifest.document
-    gate = output_gate(doc, states[0])
+    if not states:
+        raise AdapterError("empty device replay")
     hz = (doc["io"]["rates"] or {}).get("control_hz")
     if type(hz) not in (float, int) or not math.isfinite(hz) or hz <= 0:
         raise AdapterError("io.rates.control_hz must be positive and finite")
     proposals = []
-    with ReplayController(project) as controller:
-        if controller.control_hz != hz:
-            raise AdapterError(f"project needs {controller.control_hz} Hz, profile declares {hz} Hz")
+    with ReplayController(project, manifest=manifest) as controller:
         for state in states:
             if state.qpos is not None or state.qvel is not None:
                 raise AdapterError("device replay accepts measured state only, without simulation coordinates")
@@ -61,11 +67,10 @@ def compute_proposals(manifest, states, project):
                 continue
             if state.stamp + epsilon >= deadline + 1 / hz:
                 raise AdapterError(f"sample {state.sequence}: recording missed a control period")
-            frame = controller.compute(state)
-            problem = check_frame(frame, gate, now=state.stamp)
-            if problem:
-                raise AdapterError(f"sample {state.sequence}: {problem}")
-            gate = replace(gate, session=frame.session, last_sequence=frame.sequence)
+            try:
+                frame = controller.compute(state)
+            except AdapterError as exc:
+                raise AdapterError(f"sample {state.sequence}: {exc}") from exc
             # A comparison record, deliberately missing command/session data.
             action = controller.project.action
             proposals.append({
@@ -74,6 +79,15 @@ def compute_proposals(manifest, states, project):
                 "action": None if action is None else action.tolist(),
                 "targets": {name: asdict(target) for name, target in frame.targets},
             })
+            if recording is not None and (doc["io"]["joint_command"] or {}).get("fields"):
+                sample = recording["samples"][state.sequence - 1]
+                # This is an offline preview. The only available clock is the
+                # recorded receive time, never a claim of actual transmission.
+                sec, ns = divmod(round(sample["received_s"] * 1_000_000_000), 1_000_000_000)
+                proposals[-1]["command_preview"] = encode_command(
+                    manifest, frame, joint_state=sample["joint_state"],
+                    stamp={"sec": sec, "nanosec": ns}, sequence=frame.sequence,
+                )
     return proposals
 
 

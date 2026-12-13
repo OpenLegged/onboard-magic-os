@@ -4,32 +4,15 @@ import re
 import pytest
 import yaml
 
-from omo.adapter.manifest import (
-    ADAPTER_INTERFACE_VERSION,
-    SCHEMA,
-    ManifestError,
-    load_manifest,
-    validate_manifest,
+from omo.adapter.manifest import SCHEMA, ManifestError, load_manifest, validate_manifest
+from tests.omo.conftest import (
+    EXAMPLE,
+    TEMPLATE,
+    complete_document,
+    profile_path,
+    remove_field,
+    set_field,
 )
-from tests.omo.conftest import Q1, TEMPLATE, complete_document, remove_field, set_field
-
-# Cleared for the public repository by the user on 2026-12-10: the stop and
-# start commands of the two other writers. Anything else vendor-specific fails
-# the Q1 test below.
-Q1_WRITERS = [
-    {
-        "id": "onboard_runtime",
-        "active_if": ["systemctl", "is-active", "--quiet", "q1-sim2real-runtime.service"],
-        "stop": ["sudo", "systemctl", "stop", "q1-sim2real-runtime.service"],
-        "start": ["sudo", "systemctl", "start", "q1-sim2real-runtime.service"],
-    },
-    {
-        "id": "vendor_motion_control",
-        "active_if": None,
-        "stop": ["aima", "em", "stop-app", "mc"],
-        "start": ["aima", "em", "start-app", "mc"],
-    },
-]
 
 
 def schema_paths(schema, path=""):
@@ -46,6 +29,7 @@ def test_template_lists_every_schema_field_and_no_value():
     assert {path.split(".")[0] for path in manifest.pending} == set(SCHEMA)
     assert not manifest.ready
     assert manifest.ownership is None
+    assert manifest.calibration is None
 
 
 def test_complete_manifest_is_ready_and_types_its_ownership():
@@ -53,6 +37,8 @@ def test_complete_manifest_is_ready_and_types_its_ownership():
     assert manifest.pending == ()
     assert manifest.ready
     assert manifest.id == "example"
+    assert manifest.calibration is manifest.document["calibration"]
+    assert manifest.calibration["version"] == "1"
     ownership = manifest.ownership
     assert ownership.acquire.probe == ("count",)
     assert ownership.acquire.settle_timeout_s == 5.0
@@ -64,7 +50,9 @@ def test_complete_manifest_is_ready_and_types_its_ownership():
 
 @pytest.mark.parametrize("path", [
     "adapter.id", "robot.model_asset", "io.joint_command", "ownership.acquire.probe",
-    "ownership.vendor_writers", "calibration_schema",
+    "ownership.vendor_writers", "calibration", "calibration.schema", "calibration.version",
+    "calibration.device_id", "calibration.joints", "calibration.joints.hip.direction",
+    "calibration.joints.knee.zero_rad", "calibration.imu", "calibration.imu.gyro_bias_rad_s",
 ])
 def test_removed_field_is_an_error_not_pending(path):
     document = complete_document()
@@ -89,6 +77,20 @@ def test_null_inside_a_free_form_value_is_pending(path):
     document = complete_document()
     set_field(document, path, None)
     assert path in validate_manifest(document).pending
+
+
+def test_nested_io_and_selfcheck_nulls_are_all_reported():
+    document = complete_document()
+    document["io"]["qos"] = {"imu": None, "joint_state": {"depth": None}}
+    document["io"]["imu"]["fields"] = {"orientation": None}
+    document["selfcheck"] = [[{"verified": None}]]
+    profile = validate_manifest(document)
+    assert set(profile.pending) == {
+        "io.imu.fields.orientation", "io.qos.imu", "io.qos.joint_state.depth",
+        "selfcheck[0][0].verified",
+    }
+    assert profile.calibration is not None
+    assert not profile.ready
 
 
 def test_a_vendor_name_that_is_not_verified_is_pending():
@@ -151,19 +153,39 @@ def test_a_writer_that_is_partly_unverified_is_pending():
     assert manifest.ownership is None
 
 
-def test_load_accepts_a_directory_or_the_file(tmp_path):
-    (tmp_path / "adapter.yaml").write_text(yaml.safe_dump(complete_document()), encoding="utf-8")
-    assert load_manifest(tmp_path).ready
-    assert load_manifest(tmp_path / "adapter.yaml").ready
+def test_load_accepts_a_project_or_its_config_file(tmp_path):
+    path = profile_path(tmp_path)
+    path.write_text(yaml.safe_dump(complete_document()), encoding="utf-8")
+    (tmp_path / "sim2real.yaml").write_text("broken: []")
+    (tmp_path / "config" / "watch.yaml").write_text("broken: []")
+    profile = load_manifest(tmp_path)
+    assert profile.path == path
+    assert profile.ready
+    assert profile == load_manifest(path)
+
+
+@pytest.mark.parametrize("other", [
+    "sim2real.yaml", "robot_sim2real.yaml", "config/robot_sim2real.yaml",
+    "config/metrics.yaml", "other/sim2real.yaml", "robot.preset.yaml",
+])
+def test_project_profile_has_one_fixed_location(tmp_path, other):
+    old = tmp_path / other
+    old.parent.mkdir(exist_ok=True)
+    old.write_text(yaml.safe_dump(complete_document()), encoding="utf-8")
+    with pytest.raises(ManifestError, match="config.sim2real.yaml"):
+        load_manifest(tmp_path)
+    with pytest.raises(ManifestError, match="config.sim2real.yaml"):
+        load_manifest(old)
 
 
 @pytest.mark.parametrize(("text", "message"), [
+    ("calibration: {version: '1', version: '2'}\n", "duplicate key 'version'"),
     ("adapter: {id: a, id: b}\n", "duplicate key 'id'"),
     ("ownership: {vendor_writers: null}\nownership: {}\n", "duplicate key 'ownership'"),
     ("1: {x: y}\nadapter: {id: a}\n", "keys must be strings"),
 ])
 def test_load_rejects_duplicate_and_non_string_keys(tmp_path, text, message):
-    path = tmp_path / "adapter.yaml"
+    path = profile_path(tmp_path)
     path.write_text(text, encoding="utf-8")
     with pytest.raises(ManifestError, match=message):
         load_manifest(path)
@@ -171,46 +193,74 @@ def test_load_rejects_duplicate_and_non_string_keys(tmp_path, text, message):
 
 def test_load_reports_an_unreadable_or_broken_file(tmp_path):
     with pytest.raises(ManifestError, match="Cannot read adapter manifest"):
-        load_manifest(tmp_path / "missing")
-    broken = tmp_path / "broken.yaml"
+        load_manifest(tmp_path)
+    broken = profile_path(tmp_path)
     broken.write_text("adapter: [unterminated\n", encoding="utf-8")
     with pytest.raises(ManifestError, match="Invalid YAML"):
         load_manifest(broken)
 
 
-def test_q1_placeholder_is_not_ready_and_carries_only_cleared_facts():
-    manifest = load_manifest(Q1)
-    assert manifest.id == "q1"
-    assert manifest.document["adapter"]["interface_version"] == ADAPTER_INTERFACE_VERSION
-    assert manifest.document["robot"]["model"] == "Q1_v2d0"
+def test_arm_example_supplies_calibration_without_an_output_grant():
+    manifest = load_manifest(EXAMPLE)
+    assert manifest.calibration["device_id"] == "demo"
+    assert manifest.calibration["joints"]["joint0"] == {"direction": 1, "zero_rad": 0.1}
     assert not manifest.ready
-    assert manifest.ownership is None
-    filled = {section for section in SCHEMA
-              if any(value is not None for value in _leaves(manifest.document[section]))}
-    assert filled == {"adapter", "robot", "capabilities", "ownership"}
-    filled_keys = {
-        (section, key)
-        for section in ("adapter", "robot", "capabilities")
-        for key, value in manifest.document[section].items()
-        if value is not None
-    }
-    # The command mode waits until it is verified where the device runs the PD.
-    assert filled_keys == {
-        ("adapter", "id"), ("adapter", "version"), ("adapter", "interface_version"),
-        ("robot", "model"), ("capabilities", "sensors"),
-    }
-    ownership = manifest.document["ownership"]
-    assert ownership["vendor_writers"] == Q1_WRITERS
-    rest = {key: value for key, value in ownership.items() if key != "vendor_writers"}
-    assert all(value is None for value in _leaves(rest))
 
 
-def _leaves(value):
-    if isinstance(value, dict):
-        for item in value.values():
-            yield from _leaves(item)
-    elif isinstance(value, list):
-        for item in value:
-            yield from _leaves(item)
+@pytest.mark.parametrize("path", [
+    "calibration", "calibration.schema", "calibration.version", "calibration.device_id",
+    "calibration.joints.hip.zero_rad", "calibration.joints.knee.direction",
+    "calibration.imu.sensor_to_body_wxyz", "calibration.imu.sensor_to_body_wxyz[0]",
+    "calibration.imu.gyro_bias_rad_s[1]", "calibration.imu.accel_bias_m_s2",
+])
+def test_pending_calibration_is_unavailable_but_other_sections_remain_usable(path):
+    document = complete_document()
+    set_field(document, path, None)
+    profile = validate_manifest(document)
+    assert profile.pending == (path,)
+    assert profile.calibration is None
+    assert profile.ownership is not None
+    assert not profile.ready
+
+
+@pytest.mark.parametrize(("path", "value", "problem"), [
+    ("calibration", "separate.yaml", "must be a mapping"),
+    ("calibration.model", "Example X", "unknown field 'model'"),
+    ("calibration.adapter", {"id": "example"}, "unknown field 'adapter'"),
+    ("calibration.schema", "omo.calibration.v2", "expected omo.calibration.v1"),
+    ("calibration.version", 1, "non-empty string"),
+    ("calibration.device_id", " ", "non-empty string"),
+    ("calibration.joints", [], "non-empty mapping"),
+    ("calibration.joints.hip", None, "must be a mapping"),
+    ("calibration.joints.hip.sign", 1, "unknown field 'sign'"),
+    ("calibration.joints.hip.direction", True, "must be +1 or -1"),
+    ("calibration.joints.knee.direction", 0, "must be +1 or -1"),
+    ("calibration.joints.knee.zero_rad", float("inf"), "finite number"),
+    ("calibration.joints.knee.zero_rad", 10**400, "finite number"),
+    ("calibration.imu", [], "must be a mapping"),
+    ("calibration.imu.sensor_to_body_wxyz", [0, 0, 0, 0], "unit quaternion"),
+    ("calibration.imu.sensor_to_body_wxyz", [1, 0, 0], "vector of length 4"),
+    ("calibration.imu.sensor_to_body_wxyz", [None, float("nan"), 0, 0], "finite number"),
+    ("calibration.imu.gyro_bias_rad_s", [0, 0], "vector of length 3"),
+    ("calibration.imu.gyro_bias_rad_s[0]", True, "finite number"),
+    ("calibration.imu.accel_bias_m_s2[2]", float("-inf"), "finite number"),
+    ("calibration.imu.accel_bias_m_s2", "0, 0, 0", "vector of length 3"),
+])
+def test_rejects_invalid_calibration_even_with_other_fields_pending(path, value, problem):
+    document = complete_document()
+    document["protection"]["stop_receipt"] = None
+    set_field(document, path, value)
+    with pytest.raises(ManifestError, match=re.escape(problem)):
+        validate_manifest(document)
+
+
+@pytest.mark.parametrize("extra", [False, True])
+def test_calibration_requires_exact_joint_coverage(extra):
+    document = complete_document()
+    joints = document["calibration"]["joints"]
+    if extra:
+        joints["toe"] = joints["hip"]
     else:
-        yield value
+        del joints["knee"]
+    with pytest.raises(ManifestError, match="calibration.joints: must cover exactly"):
+        validate_manifest(document)

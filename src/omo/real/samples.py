@@ -5,7 +5,7 @@ from __future__ import annotations
 import math
 
 from .._errors import AdapterError
-from ..adapter import Manifest
+from ..adapter import CALIBRATION_SCHEMA, Manifest
 from ..contract import IDLE, ImuSample, InputStatus, JointSample, RobotState
 from .graph import INPUTS
 
@@ -127,12 +127,10 @@ def _imu(msg, spec, calibration):
     )
 
 
-def map_recording(
-    manifest: Manifest, calibration: dict, device_id: str, recording: dict
-) -> list[RobotState]:
-    """One complete sample per row. Both input timestamps must be on the same ROS clock."""
+def map_recording(manifest: Manifest, device_id: str, recording: dict) -> list[RobotState]:
+    """Apply the project's device calibration to paired samples on a common ROS clock."""
     try:
-        return _map(manifest.document, calibration, device_id, recording)
+        return _map(manifest, device_id, recording)
     except (KeyError, IndexError, TypeError, ValueError, OverflowError, AttributeError) as error:
         raise AdapterError(f"invalid or missing recording, calibration or mapping field: {error}") from error
 
@@ -162,23 +160,30 @@ def _check_capture(recording, io):
             raise AdapterError(f"{role}: recorded timestamp source {source} changed")
 
 
-def _map(doc, calibration, device_id, recording):
+def _map(manifest, device_id, recording):
+    doc, calibration = manifest.document, manifest.calibration
     if not isinstance(device_id, str) or not device_id.strip():
         raise AdapterError("device_id is required")
-    if doc["calibration_schema"] != "omo.calibration.v1":
-        raise AdapterError("expected calibration_schema omo.calibration.v1")
+    if calibration is None:
+        raise AdapterError("project calibration is pending")
+    if calibration["schema"] != CALIBRATION_SCHEMA:
+        raise AdapterError(f"calibration.schema: expected {CALIBRATION_SCHEMA}")
+    if calibration["device_id"] != device_id:
+        raise AdapterError("calibration: device_id mismatch")
     if (not doc["robot"]["model"] or not doc["adapter"]["id"]
             or not doc["adapter"]["version"] or not doc["adapter"]["interface_version"]):
         raise AdapterError("missing model or adapter identity")
-    for name, data in (("calibration", calibration), ("recording", recording)):
-        if data["device_id"] != device_id or data["model"] != doc["robot"]["model"]:
-            raise AdapterError(f"{name}: device_id or model mismatch")
-        if any(data["adapter"][k] != doc["adapter"][k] for k in ("id", "version")):
-            raise AdapterError(f"{name}: adapter id or version mismatch")
-    if recording["adapter"].get("interface_version") != doc["adapter"]["interface_version"]:
+    if recording["device_id"] != device_id or recording["model"] != doc["robot"]["model"]:
+        raise AdapterError("recording: device_id or model mismatch")
+    if any(recording["adapter"][k] != doc["adapter"][k] for k in ("id", "version")):
+        raise AdapterError("recording: adapter id or version mismatch")
+    interface = recording["adapter"].get("interface_version")
+    if type(interface) is not int or interface != doc["adapter"]["interface_version"]:
         raise AdapterError("recording: adapter interface version mismatch")
     if not isinstance(calibration["version"], str) or not calibration["version"].strip():
         raise AdapterError("missing calibration version")
+    if "calibration_version" in recording and recording["calibration_version"] != calibration["version"]:
+        raise AdapterError("recording: calibration version mismatch")
     io, layout = doc["io"], doc["joints"]
     _check_capture(recording, io)
     if (layout["state_space"] != "joint" or layout["transmission_plugin"] != "identity"

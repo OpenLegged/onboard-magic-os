@@ -251,6 +251,7 @@ def _build_physics(state, directory, path_resolver):
             data,
             mujoco,
             resources=manifest_resources,
+            project_directory=directory,
             path_resolver=path_resolver,
             initial_qpos=primary_config.get("initialQpos"),
             initial_qvel=primary_config.get("initialQvel"),
@@ -268,6 +269,7 @@ def _build_physics(state, directory, path_resolver):
         data,
         mujoco,
         resources=manifest_resources,
+        project_directory=directory,
         path_resolver=path_resolver,
         robot_states=robot_states,
     )

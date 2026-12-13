@@ -1,21 +1,8 @@
-from botlab import PolicyController, Robot, constant, project
+from botlab import PolicyController, Robot, constant, project, read_config
 
-project("OMO arm", control_hz=50, physics_hz=200)
-robot = Robot(
-    "assets/robot.xml",
-    config={
-        "actionDimension": 2,
-        "jointQposOffset": 0,
-        "jointQvelOffset": 0,
-        "policyJointOrder": [0, 1],
-        "motorJointOrder": [0, 1],
-        "defaultJointPositions": [0, 0],
-        "actionScale": 1,
-        "kp": [10, 20],
-        "kd": [0.5, 0.8],
-        "effortLimit": [5, 7],
-    },
-)
+runtime = read_config("config/runtime.yaml")
+project(runtime["name"], control_hz=runtime["control_hz"], physics_hz=runtime["physics_hz"])
+robot = Robot("assets/robot.xml", preset="arm.preset.yaml")
 
 
 def create_controller(sim):

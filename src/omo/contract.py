@@ -209,10 +209,12 @@ class RobotState:
 
 @dataclass(frozen=True)
 class PositionPd:
-    """A position PD target. The adapter evaluates
-    ``tau = kp * (q_des - q) + kd * (dq_des - dq) + tau_ff`` and holds the
-    result to the controller's own ``[tau_min, tau_max]``; the adapter's
-    effort limit may only narrow that interval."""
+    """Position and velocity targets, gains and controller-supplied feedforward.
+
+    The simulator limits the total PD plus feedforward torque to
+    ``[tau_min, tau_max]`` and any narrower motor limits. The device encoder
+    sends the targets and gains with either zero or ``tau_ff`` as configured.
+    """
 
     q_des: float
     dq_des: float
@@ -318,9 +320,8 @@ class PeriodReport:
 def torque(mode: str, target: Target, position: float, velocity: float) -> float:
     """The joint torque one validated target asks for at one actuator update.
 
-    ``position_pd`` is evaluated here and nowhere else, so it runs exactly
-    once per update on any adapter. Not finite means the state it was read
-    from is not usable; the caller stops instead of writing it.
+    The simulator evaluates PD once per physics step. Hardware message
+    conventions are handled separately by the device encoder.
     """
     if mode == EFFORT:
         return float(target.tau)

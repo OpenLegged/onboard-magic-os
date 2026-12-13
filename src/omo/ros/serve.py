@@ -6,6 +6,7 @@ import json
 import math
 import os
 import re
+import signal
 import sys
 import threading
 from pathlib import Path
@@ -91,8 +92,22 @@ def _run_service(bus, wire, root, *, namespace, timeout, inspection, device, por
                 server.shutdown()
 
     thread = threading.Thread(target=spin, name="omo-simulation", daemon=True) if bus is not None else None
+    previous = None
+    closing = False
+
+    def terminate(*_):
+        nonlocal closing
+        if not closing:
+            closing = True
+            raise KeyboardInterrupt
+
     try:
         keeper.start()
+        # systemd sends TERM to the local service. Follow the Ctrl-C path and
+        # keep a second TERM from interrupting rollback or restoration. ROS
+        # and embedding applications own their own signal handling.
+        if bus is None and threading.current_thread() is threading.main_thread():
+            previous = signal.signal(signal.SIGTERM, terminate)
         print(f"deployments and run records under {root}", flush=True)
         # The simulation can fail and close the listener as soon as it starts.
         if server is not None:
@@ -106,13 +121,18 @@ def _run_service(bus, wire, root, *, namespace, timeout, inspection, device, por
     except KeyboardInterrupt:
         pass
     finally:
-        keeper.close()
-        if bus is not None:
-            bus.close()
-        if thread is not None and thread.ident is not None:
-            thread.join()
-        elif server is not None:
-            server.shutdown()
+        closing = True
+        try:
+            keeper.close()
+            if bus is not None:
+                bus.close()
+            if thread is not None and thread.ident is not None:
+                thread.join()
+            elif server is not None:
+                server.shutdown()
+        finally:
+            if previous is not None:
+                signal.signal(signal.SIGTERM, previous)
     if errors:
         raise errors[0]
     return 0

@@ -78,6 +78,9 @@ def unit_files(root: Path, release: Path, device: str) -> dict[str, str]:
             "[Service]", "Type=exec", "UMask=0077", "Environment=PYTHONNOUSERSITE=1",
             "EnvironmentFile=" + str(root / "board.env").replace("%", "%%"),
             "UnsetEnvironment=PYTHONPATH PYTHONHOME", "UnsetEnvironment=BOTLAB_HIL_TOKEN",
+            # Let the keeper interrupt its host and finish any handoff before
+            # systemd kills remaining processes in the service's cgroup.
+            "KillMode=mixed", "TimeoutStopSec=3min",
             f"ExecStart={start}", "Restart=on-failure", "RestartSec=3", "",
         ]),
     }

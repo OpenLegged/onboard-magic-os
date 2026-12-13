@@ -11,26 +11,18 @@ import yaml
 from omo._cli import main
 from omo._errors import AdapterError, ManifestError
 from omo.adapter import load_manifest, validate_manifest
-from omo.adapter.manifest import read_yaml
 from omo.real import describe, map_recording
 from omo.real.proposals import compute_proposals
-from tests.omo.conftest import Q1, ROOT, write_arm_project
+from tests.omo.conftest import EXAMPLE, TEMPLATE, profile_path, write_arm_project
 
-EXAMPLE = ROOT / "adapters" / "example"
-REPLAY = [
-    "adapter", "replay", str(EXAMPLE), str(EXAMPLE / "recording.json"),
-    "--calibration", str(EXAMPLE / "calibration.yaml"), "--device-id", "demo", "--json",
-]
+
+def replay_args(project=EXAMPLE, recording=EXAMPLE / "recording.json"):
+    return ["adapter", "replay", str(project), str(recording), "--device-id", "demo", "--json"]
 
 
 @pytest.fixture
 def profile():
     return load_manifest(EXAMPLE)
-
-
-@pytest.fixture
-def calibration():
-    return read_yaml(EXAMPLE / "calibration.yaml")
 
 
 @pytest.fixture
@@ -44,11 +36,11 @@ def test_local_listing_has_no_authority_even_with_valid_endpoints(capsys):
     assert not report["output_enabled"]
     assert "protection.sender_watchdog" in report["pending"]
     assert [ep["direction"] for ep in report["endpoints"]] == ["read", "read", "write", "call"]
-    assert main(["adapter", "list-io", str(Q1), "--json"]) == 2
-    q1 = json.loads(capsys.readouterr().out)
-    assert not q1["endpoints"]
-    assert not q1["output_enabled"]
-    assert "io.joint_state: unknown" in q1["differences"]
+    assert main(["adapter", "list-io", str(TEMPLATE), "--json"]) == 2
+    template = json.loads(capsys.readouterr().out)
+    assert not template["endpoints"]
+    assert not template["output_enabled"]
+    assert "io.joint_state: unknown" in template["differences"]
 
 
 @pytest.mark.parametrize(("field", "value"), [
@@ -73,16 +65,16 @@ def test_empty_io_and_duplicate_vendor_names_rejected(profile):
 
 
 def test_bad_yaml_or_missing_input_is_an_error(capsys, tmp_path):
-    path = tmp_path / "bad.yaml"
+    path = profile_path(tmp_path)
     path.write_text("adapter: null\n")
     assert main(["adapter", "list-io", str(path)]) == 1
     assert "must be a mapping" in capsys.readouterr().err
-    for args in (["--samples", "2"], ["--timeout", "nan"], ["--samples", "-1"]):
+    for args in (["--samples", "2"], ["--timeout", "nan"], ["--samples", "-1"], ["--raw"]):
         assert main(["adapter", "inspect", str(EXAMPLE), *args]) == 1
 
 
 def test_replay_sample_only_is_offline(capsys):
-    assert main(REPLAY) == 0
+    assert main(replay_args()) == 0
     report = json.loads(capsys.readouterr().out)
     assert report["output_enabled"] is False
     assert report["calibration_version"] == "1"
@@ -90,11 +82,35 @@ def test_replay_sample_only_is_offline(capsys):
     assert "proposals" not in report
 
 
-def test_joint_order_sign_and_imu_calibration(profile, calibration, recording):
-    imu = calibration["imu"]
+def test_replay_rejects_another_project_before_running_its_code(tmp_path, capsys):
+    other = write_arm_project(tmp_path / "other", main="raise AssertionError('wrong project')")
+    assert main([*replay_args(), "--project", str(other)]) == 2
+    report = json.loads(capsys.readouterr().out)
+    assert "same BotLab project" in " ".join(report["differences"])
+    assert "proposals" not in report and not report["output_enabled"]
+
+
+@pytest.mark.parametrize("partial", [False, True])
+def test_replay_requires_complete_project_calibration(profile, recording, tmp_path, capsys, partial):
+    if partial:
+        profile.document["calibration"]["imu"]["gyro_bias_rad_s"][0] = None
+    else:
+        profile.document["calibration"] = None
+    profile_path(tmp_path).write_text(yaml.safe_dump(profile.document))
+    with pytest.raises(AdapterError, match="calibration"):
+        map_recording(load_manifest(tmp_path), "demo", recording)
+    assert main(replay_args(tmp_path)) == 2
+    report = json.loads(capsys.readouterr().out)
+    assert "calibration" in " ".join(report["differences"])
+    assert "states" not in report and "calibration_version" not in report
+    assert not report["output_enabled"]
+
+
+def test_joint_order_sign_and_imu_calibration(profile, recording):
+    imu = profile.calibration["imu"]
     imu["sensor_to_body_wxyz"] = [math.sqrt(0.5), 0, 0, math.sqrt(0.5)]
     imu["gyro_bias_rad_s"] = [-1, 0, 0]
-    first, second = map_recording(profile, calibration, "demo", recording)
+    first, second = map_recording(profile, "demo", recording)
     assert [j.name for j in first.joints] == ["joint0", "joint1"]
     assert [j.position for j in first.joints] == pytest.approx([0.1, 0.3])
     assert [j.velocity for j in first.joints] == pytest.approx([0.1, 0])
@@ -104,16 +120,16 @@ def test_joint_order_sign_and_imu_calibration(profile, calibration, recording):
     assert first.imu.linear_acceleration == pytest.approx((0, 0, 9.81))
 
 
-def test_another_profile_maps_nested_rows_and_degrees(profile, calibration, recording, tmp_path):
+def test_another_profile_maps_nested_rows_and_degrees(profile, recording, tmp_path):
     doc = profile.document
-    for data in (doc, calibration, recording):
+    for data in (doc, recording):
         data["adapter"]["id"] = "another"
     entry = doc["io"]["joint_state"]
     entry["topic"] = "/other/state"
     entry["type"] = "my_driver/msg/JointArray"
     entry["fields"].update(items="body.joints", name="id", position="angle", velocity="rate")
     entry["units"].update(position="deg", velocity="deg/s")
-    (tmp_path / "adapter.yaml").write_text(yaml.safe_dump(doc))
+    profile_path(tmp_path).write_text(yaml.safe_dump(doc))
     second = load_manifest(tmp_path)
     for pair in recording["samples"]:
         pair["joint_state"] = {
@@ -124,16 +140,22 @@ def test_another_profile_maps_nested_rows_and_degrees(profile, calibration, reco
             ]},
         }
     assert describe(second)["endpoints"][0]["name"] == "/other/state"
-    state = map_recording(second, calibration, "demo", recording)[0]
+    state = map_recording(second, "demo", recording)[0]
     assert state.joints[1].position == pytest.approx(-math.pi / 2)
     assert state.joints[1].velocity == pytest.approx(-math.pi)
     assert state.joints[1].effort == -2.0
 
 
 @pytest.mark.parametrize(("change", "reason"), [
+    (lambda c, r: c.update(schema="unrecognized"), "calibration.schema"),
     (lambda c, r: c.update(device_id="other"), "device_id"),
+    (lambda c, r: c.update(version=""), "calibration version"),
+    (lambda c, r: r.update(device_id="other"), "device_id"),
+    (lambda c, r: r.update(calibration_version="other"), "calibration version mismatch"),
     (lambda c, r: r.update(model="different"), "model mismatch"),
+    (lambda c, r: r["adapter"].update(id="another"), "adapter id"),
     (lambda c, r: r["adapter"].update(version="0"), "version mismatch"),
+    (lambda c, r: r["adapter"].update(interface_version=True), "interface version mismatch"),
     (lambda c, r: c["joints"].pop("joint0"), "cover exactly"),
     (lambda c, r: c["joints"]["joint0"].update(direction=0), "direction"),
     (lambda c, r: r["samples"][0].update(received_s=200), "stale"),
@@ -146,10 +168,10 @@ def test_another_profile_maps_nested_rows_and_degrees(profile, calibration, reco
     (lambda c, r: r["samples"][0]["joint_state"].update(velocity=[0]), "zip"),
     (lambda c, r: r["samples"][0]["joint_state"].update(effort=[1, math.nan]), "finite"),
 ])
-def test_bad_input_never_becomes_valid_feedback(profile, calibration, recording, change, reason):
-    change(calibration, recording)
+def test_bad_input_never_becomes_valid_feedback(profile, recording, change, reason):
+    change(profile.calibration, recording)
     with pytest.raises(AdapterError, match=reason):
-        map_recording(profile, calibration, "demo", recording)
+        map_recording(profile, "demo", recording)
 
 
 def test_replay_records_proposals_and_detects_mode_or_frequency_mismatch(
@@ -158,13 +180,14 @@ def test_replay_records_proposals_and_detects_mode_or_frequency_mismatch(
     pytest.importorskip("mujoco")
     pytest.importorskip("onnxruntime")
     project = write_arm_project(tmp_path / "project")
-    args = [*REPLAY, "--project", str(project)]
+    path = profile_path(project)
+    path.write_text(yaml.safe_dump(profile.document))
+    args = [*replay_args(project), "--project", str(project)]
     assert main(args) == 0
     report = json.loads(capsys.readouterr().out)
     assert len(report["proposals"]) == len(report["states"]) == 2
     assert report["proposals"][0]["mode"] == "position_pd"
     assert report["output_enabled"] is False
-    args[2] = str(tmp_path)
     for section, value, reason in [
         ("rates", 100, "50 Hz"), ("modes", ["effort"], "not supported"),
         ("limit", [-1, 1], "effort range"),
@@ -176,7 +199,7 @@ def test_replay_records_proposals_and_detects_mode_or_frequency_mismatch(
             doc["capabilities"]["command_modes"] = value
         else:
             doc["limits"]["effort"]["joint0"] = value
-        (tmp_path / "adapter.yaml").write_text(yaml.safe_dump(doc))
+        path.write_text(yaml.safe_dump(doc))
         assert main(args) == 2
         report = json.loads(capsys.readouterr().out)
         assert reason in " ".join(report["differences"])
@@ -186,8 +209,7 @@ def test_replay_records_proposals_and_detects_mode_or_frequency_mismatch(
 def test_proposal_reference_is_comparable_despite_new_session_ids(tmp_path, capsys):
     pytest.importorskip("mujoco")
     pytest.importorskip("onnxruntime")
-    project = write_arm_project(tmp_path / "project")
-    args = [*REPLAY, "--project", str(project)]
+    args = [*replay_args(), "--compute"]
     assert main(args) == 0
     report = json.loads(capsys.readouterr().out)
     assert all("session" not in row for row in report["proposals"])
@@ -212,19 +234,18 @@ def test_proposal_reference_is_comparable_despite_new_session_ids(tmp_path, caps
     assert main([*args, "--atol", "0.02"]) == 0
 
 
-def test_device_proposals_reject_simulation_truth(profile, calibration, recording, tmp_path):
+def test_device_proposals_reject_simulation_truth(profile, recording):
     pytest.importorskip("mujoco")
     pytest.importorskip("onnxruntime")
-    states = map_recording(profile, calibration, "demo", recording)
+    states = map_recording(profile, "demo", recording)
     states[0] = replace(states[0], qpos=(0.1, 0.3), qvel=(0.1, 0))
     with pytest.raises(AdapterError, match="without simulation coordinates"):
-        compute_proposals(profile, states, write_arm_project(tmp_path / "project"))
+        compute_proposals(profile, states, EXAMPLE)
 
 
 def test_higher_sampling_rate_does_not_accelerate_controller(tmp_path, capsys, recording):
     pytest.importorskip("mujoco")
     pytest.importorskip("onnxruntime")
-    project = write_arm_project(tmp_path / "project")
     extra = copy.deepcopy(recording["samples"][0])
     extra["received_s"] += 0.01
     for key in ("joint_state", "imu"):
@@ -232,8 +253,7 @@ def test_higher_sampling_rate_does_not_accelerate_controller(tmp_path, capsys, r
     recording["samples"].insert(1, extra)
     filename = tmp_path / "fast.json"
     filename.write_text(json.dumps(recording))
-    args = [*REPLAY, "--project", str(project)]
-    args[3] = str(filename)
+    args = [*replay_args(recording=filename), "--compute"]
     assert main(args) == 0
     report = json.loads(capsys.readouterr().out)
     assert len(report["states"]) == 3

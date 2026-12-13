@@ -50,6 +50,49 @@ def _reset_candidate_offsets():
 RESET_CANDIDATE_OFFSETS = _reset_candidate_offsets()
 
 
+def _load_simulation_limits(project_directory, presets, mujoco, model):
+    """Bind configured curves to actuator and velocity slots once per model."""
+    if not presets:
+        return None, (), True
+
+    from omo.torque_speed import load_simulation_limits
+
+    curves, check_range = load_simulation_limits(project_directory, presets)
+    if curves is None:
+        return None, (), check_range
+
+    # Other projects may have unnamed actuators or arbitrary transmissions.
+    from omo._errors import AdapterError
+    from omo.contract import EFFORT
+    from omo.sim.mujoco_adapter import read_joints
+
+    joints, modes = read_joints(mujoco, model)
+    if EFFORT not in modes or len(joints) != model.nu:
+        raise AdapterError("torqueSpeed requires direct joint torque motors")
+    if list(curves) != sorted(joints, key=lambda name: joints[name][0].qpos):
+        raise AdapterError("torqueSpeed requires jointNames to match the simulated joints in native joint order")
+    drives = [None] * model.nu
+    for name, (entry, limits) in joints.items():
+        curve = curves[name]
+        low, high = curve.bounds(0.0) if limits.effort is None else curve.bounds(
+            0.0, limits.effort.low, limits.effort.high
+        )
+        drives[entry.actuator] = (entry.dof, curve, low, high)
+    return curves, tuple(drives), check_range
+
+
+def _with_pd_bounds(drives, prepared):
+    """Intersect model and command limits in actuator order, including partial PD."""
+    indices = prepared.ctrl_indices
+    if indices is None:
+        indices = range(len(drives))
+    result = list(drives)
+    for index, low, high in zip(indices, prepared.effort_min, prepared.effort_max, strict=True):
+        dof, curve, lower, upper = drives[index]
+        result[index] = (dof, curve, max(lower, float(low)), min(upper, float(high)))
+    return result
+
+
 class MujocoPhysics:
     """Session-facing adapter over a native mujoco.MjModel / MjData pair."""
 
@@ -64,6 +107,7 @@ class MujocoPhysics:
         initial_qpos=None,
         initial_qvel=None,
         robot_states=None,
+        project_directory=None,
     ):
         self.model = model
         self.data = data
@@ -87,6 +131,15 @@ class MujocoPhysics:
             )
         else:
             self._scopes = {}
+        presets = {}
+        for rid, resource in self._robots.items():
+            config = resource.get("config") or {}
+            if "jointNames" in config and "actionDimension" in config:
+                self._check_joint_names(rid, config["jointNames"])
+            presets[self._scopes[rid]["name_prefix"]] = config
+        self.torque_speed, self._drives, self.limit_pd_target_to_joint_range = _load_simulation_limits(
+            project_directory, presets, mujoco_module, model,
+        )
         if robot_states is not None:
             # Composed scene: reset to model defaults, place each robot's
             # initial state at its scope, then snapshot the composed state so
@@ -192,6 +245,22 @@ class MujocoPhysics:
             )
         return resource, dimension, abs_qpos, abs_qvel, scope
 
+    def _check_joint_names(self, robot_id, names):
+        """Names describe sensor slots, which can differ from actuator order."""
+        from omo._errors import AdapterError
+
+        _, dimension, qpos, qvel, scope = self._robot_layout(robot_id)
+        if (not isinstance(names, list) or len(names) != dimension
+                or not all(isinstance(name, str) and name.strip() for name in names)):
+            raise AdapterError(f"{robot_id}.jointNames must contain one joint name per actionDimension")
+        for index, name in enumerate(names):
+            joint = self._mujoco.mj_name2id(
+                self.model, self._mujoco.mjtObj.mjOBJ_JOINT, scope["name_prefix"] + name,
+            )
+            if (joint < 0 or self.model.jnt_qposadr[joint] != qpos + index
+                    or self.model.jnt_dofadr[joint] != qvel + index):
+                raise AdapterError(f"{robot_id}.jointNames[{index}] does not match native joint order")
+
     @classmethod
     def from_xml_string(cls, xml, mujoco_module, **kwargs):
         model = mujoco_module.MjModel.from_xml_string(xml)
@@ -236,13 +305,24 @@ class MujocoPhysics:
             PreparedSubstepPd(substep_pd, data.qpos, data.qvel, data.ctrl)
             if substep_pd is not None else None
         )
+        drives = self._drives
+        if drives and prepared is not None:
+            drives = _with_pd_bounds(drives, prepared)
+        # Hold the requested raw effort separately so a slowing motor can
+        # regain torque during this control period. PD overwrites its own slots.
+        requested = data.ctrl.copy() if drives else data.ctrl
         timestep = float(self.model.opt.timestep)
         # The page's playing drag holds for exactly this control step's
         # substeps (``dragForce`` in the worker); no new drag means release.
         drag, self._drag = self._drag, None
         for _ in range(steps):
             if prepared is not None:
-                prepared.apply(data.qpos, data.qvel, data.ctrl)
+                prepared.apply(data.qpos, data.qvel, requested)
+            if drives:
+                for index, (dof, curve, low, high) in enumerate(drives):
+                    data.ctrl[index] = curve.clip(
+                        float(requested[index]), float(data.qvel[dof]), low, high
+                    )
             data.qfrc_applied[:] = 0
             if drag is not None:
                 body_id, force, point = drag

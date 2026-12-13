@@ -1,7 +1,4 @@
-"""A complete manifest for a fictional robot — no field pending, no vendor
-knowledge — plus the paths of the committed adapter packages and small helpers
-to edit a manifest by dotted path, to build command frames, and to write a
-runnable two-joint BotLab project."""
+"""Sim2Real fixtures and helpers for a fictional two-joint BotLab project."""
 from __future__ import annotations
 
 import re
@@ -10,13 +7,19 @@ from pathlib import Path
 from omo.contract import CONTROL, EFFORT, POSITION_PD, STOP, CommandFrame, Effort, PositionPd
 
 ROOT = Path(__file__).resolve().parents[2]
-TEMPLATE = ROOT / "adapters" / "_template"
-Q1 = ROOT / "adapters" / "q1"
+TEMPLATE = ROOT / "docs" / "config" / "sim2real.yaml"
+EXAMPLE = ROOT / "examples" / "arm"
 
 BEHAVIORS = ("standby", "stop", "hold", "stand")
 IO = ("joint_state", "imu", "joint_command", "rates", "qos", "clocks", "freshness")
 LIMITS = ("position", "velocity", "effort", "gains", "slew")
 PROTECTION = ("sender_watchdog", "hal_or_hardware_watchdog", "stop_receipt")
+
+
+def profile_path(project: Path) -> Path:
+    path = project / "config" / "sim2real.yaml"
+    path.parent.mkdir(exist_ok=True)
+    return path
 
 
 def writer(writer_id: str) -> dict:
@@ -58,7 +61,20 @@ def complete_document() -> dict:
         },
         "protection": {name: {"verified": True} for name in PROTECTION},
         "selfcheck": [{"check": "versions"}],
-        "calibration_schema": "calibration.schema.json",
+        "calibration": {
+            "schema": "omo.calibration.v1",
+            "device_id": "demo",
+            "version": "1",
+            "joints": {
+                "hip": {"direction": 1, "zero_rad": 0.1},
+                "knee": {"direction": -1, "zero_rad": 0},
+            },
+            "imu": {
+                "sensor_to_body_wxyz": [1, 0, 0, 0],
+                "gyro_bias_rad_s": [0, 0, 0],
+                "accel_bias_m_s2": [0, 0, 0],
+            },
+        },
     }
 
 
