@@ -42,9 +42,13 @@ Return to **Add device** and enter the `Device ID` and `Gateway` shown in the te
 
 Open a trusted project and click **Run**. BotLab compiles and deploys the workspace, then starts the current version. The board executes the project's Python code and the browser simulates the physics. After the first physics step, click **Pause** to hold the simulation. Keep the page connected. **Resume** continues the same run if the workspace is unchanged. Choose **Stop** in the run menu to end the session. Under **Deployed projects**, select a version or click **Deploy current project** to compile and deploy edits without starting a run. Wait for **Stop** to finish before switching or deleting versions. The real robot option is disabled. Configured inspection records are read-only.
 
+**Projects that manage vendor controllers**
+
+On the first run or after handoff settings change, BotLab shows **Review controller handoff commands**. Check the device, build and every command. For a trusted project, tick the confirmation box and click **Save approval**. This saves approval on the board across SSH sessions without starting the project. Once it is safe to stop and restore the robot’s controllers, click **Run** again.
+
 **Trust boundary**
 
-Use only a trusted computer and board. The origin check blocks browser requests from other sites. Local processes can forge the `Origin` header. The board generates and retains its internal credentials. Hardware credentials never enter the BotLab project.
+Use only a trusted computer, board and website. Scripts on the paired origin can submit approvals. The origin check blocks browser requests from other sites. Local processes can forge the `Origin` header. The board generates and retains its internal credentials. Hardware credentials never enter the BotLab project.
 
 **For AI assistants**
 

@@ -157,6 +157,32 @@ def test_restoration_failure_overrides_untrusted_stdout(device):
     authority.device_lock().close()
 
 
+def test_natural_completion_reports_restoration_before_ending(device, monkeypatch):
+    held, board = device
+    finish = threading.Event()
+
+    def runner(argv, timeout):
+        if argv[0] == "start":
+            assert finish.wait(5)
+        return board.runner(argv, timeout)
+
+    monkeypatch.setattr(authority, "run_command", runner)
+    args = configured(held)
+    try:
+        run = held.ask("start", **args)["run"]
+        restoring = held.hear("run.restoring")["run"]
+        assert restoring == {**run, "restoring": True}
+        assert held.ask("status")["run"] == restoring
+        assert not held.ask("reset", run_id=run["id"], **args)["ok"]
+        assert not held.ask("start", **args)["ok"]
+        assert not board.running
+    finally:
+        finish.set()
+    ended = held.hear("run.ended")["run"]
+    assert ended["ended"] == "finished" and not ended.get("restoring")
+    assert ended["ownership"]["restored"] == [BOTH[1]]
+
+
 def test_stop_waits_for_actual_restoration_after_host_exit(device, monkeypatch):
     held, board = device
     args = configured(held)

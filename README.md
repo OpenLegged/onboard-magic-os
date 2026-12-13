@@ -56,7 +56,7 @@ HIL 支持控制图和使用观测快照的自定义 `Controller.step`，也支�
 
 ## 仿真与真机配置随 BotLab 项目保存
 
-**HIL 也可能启停板上的原厂程序。** OMO 在启动时读取项目 `config/sim2real.yaml` 的 `ownership`。项目声明了其他控制器时，先在板端[审核交接命令](docs/s1-config-and-lifecycle.md#板端控制权交接)。接管时只停止正在运行的程序，退出时只恢复本次停掉的程序。未声明控制器的项目仍可直接做 HIL。纯网页仿真和离线回放不执行这些命令。
+**HIL 也可能启停板上的原厂程序。** OMO 在启动时读取项目 `config/sim2real.yaml` 的 `ownership`。项目声明了其他控制器时，首次点「运行」会在 BotLab 弹出[交接命令审核](docs/s1-config-and-lifecycle.md#板端控制权交接)。核对后勾选并点「保存授权」，确认现场安全后再点一次「运行」。接管时只停止正在运行的程序，退出时只恢复本次停掉的程序。未声明控制器的项目仍可直接做 HIL。纯网页仿真和离线回放不执行这些命令。
 
 - [`config/runtime.yaml`](examples/arm/config/runtime.yaml) 保存项目名、策略频率和物理频率。控制器可读取 `transition_s` 设置起始过渡。OMO 的 `CompiledProject` 在仿真与实测回放中共用可选的 `gravity_guard`。
 - [`*.preset.yaml`](examples/arm/arm.preset.yaml) 保存关节名称与顺序、默认姿态、增益、位置范围和转速限矩曲线。控制器通过 `Robot(..., preset=...)` 选用预设。

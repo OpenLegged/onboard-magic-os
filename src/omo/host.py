@@ -26,6 +26,7 @@ from .contract import (
     PeriodReport,
     Receipt,
 )
+from .remote import ResetRequested
 from .sim import SimAdapter
 from .timings import TimingReport, Timings
 
@@ -160,6 +161,9 @@ class ControlHost:
             raise HostError("the previous run completed; reset before starting another")
         if self.stop_confirmed is True:
             raise HostError("the previous session ended; reset before starting another")
+        return self._begin_session(record_timings)
+
+    def _begin_session(self, record_timings: bool) -> str:
         self._session = secrets.token_hex(8)
         self.stop_confirmed = None
         self.released = False
@@ -279,7 +283,15 @@ class ControlHost:
         for _ in ticks:
             if self._state != RUNNING:
                 break
-            self.tick()
+            try:
+                self.tick()
+            except ResetRequested as request:
+                # New policy state and simulation generation, same managed
+                # process. The keeper retains control until this run exits.
+                self._reset_all()
+                self.steps = self.accepted = self.rejected = 0
+                self._begin_session(record_timings=seconds is not None)
+                request.confirm()
         if self._state == RUNNING:
             self.stop()
         return self._summary(self._reason)

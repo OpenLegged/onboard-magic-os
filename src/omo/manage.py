@@ -16,6 +16,8 @@ says unasked is a notice: an event, such as a run that ended.
     projects.stage/commit/cancel, blob.put   the shared HIL artifact protocol
     projects.remove         remove one inactive controller build
     start                   run a deployed simulation, optionally for a fixed duration
+    ownership.approve       confirm a pending handoff review, without starting a run
+    reset                   reset the current HIL controller and scene in place
     stop                    end the run: interrupt, then terminate, then kill
     log                     what the run printed, from a line on
 
@@ -45,6 +47,7 @@ import time
 from collections import deque
 from collections.abc import Callable, Iterable
 from contextlib import nullcontext, suppress
+from dataclasses import asdict
 from importlib import metadata
 from pathlib import Path
 
@@ -60,7 +63,7 @@ from botlab.hil.protocol import HilError
 from . import __version__, authority
 from ._errors import OmoError
 from .adapter.manifest import MANIFEST_PATH, project_ownership
-from .ownership_approval import require_approved
+from .ownership_approval import ApprovalRequired, PendingApproval, require_approved
 
 #: The topic a request travels on, and the two the device answers on.
 REQUEST = "omo/manage/request"
@@ -469,6 +472,7 @@ class Keeper:
         self._run: _Run | None = None
         self._last: dict | None = None
         self._connection = None
+        self._approval: PendingApproval | None = None
         self._owner = object()
         self._ops = {
             "status": self._status,
@@ -478,6 +482,8 @@ class Keeper:
             "projects.load": self._load,
             "projects.remove": self._remove,
             "start": self._start,
+            "ownership.approve": self._approve,
+            "reset": self._reset,
             "stop": self._stop,
             "log": self._log,
         }
@@ -544,17 +550,30 @@ class Keeper:
                     continue
                 if self._connection != connection:
                     self._store.cancel_stagings(self._owner)
+                    self._approval = None
                     self._connection, self._owner = connection, object()
                 self._answer(request)
         finally:
             self._store.cancel_stagings(self._owner)
 
     def _answer(self, request: dict) -> None:
+        if request["op"] not in {"ownership.approve", "status", "log", "projects.list", "inspect"}:
+            self._approval = None
         try:
             op = self._ops.get(request["op"])
             if op is None:
                 raise Refused(f"no such request: {request['op']}")
             answer = {"ok": True, **op(request)}
+        except ApprovalRequired as error:
+            if self._bus.paired_browser(self._connection):
+                self._approval = PendingApproval.issue(error, request["build_id"])
+                answer = {
+                    "ok": False, "code": "ownership_required",
+                    "error": "Review the controller handoff in BotLab before running HIL.",
+                    "review": {**asdict(self._approval), "ownership": asdict(error.ownership)},
+                }
+            else:
+                answer = {"ok": False, "error": str(error)}
         except (OmoError, HilError) as error:
             answer = {"ok": False, "error": str(error)}
         except Exception as error:  # the service's own fault, said as whose it is
@@ -625,6 +644,18 @@ class Keeper:
         with self._store.transaction():
             _controller(self._store.manifest(project, build))
             return self._store.remove(project, build)
+
+    def _approve(self, request: dict) -> dict:
+        pending, self._approval = self._approval, None
+
+        def check():
+            if self._thread is None or not self._bus.paired_browser(self._connection):
+                raise Refused("The paired browser disconnected")
+
+        check()
+        if pending is None or self.running:
+            raise Refused("No pending controller review. Click Run again in BotLab.")
+        return pending.confirm(self._store, request, check)
 
     def _start(self, request: dict) -> dict:
         project, build = _build(request)
@@ -747,6 +778,21 @@ class Keeper:
                 numbers.append(self._last["id"])
         return max(numbers) + 1
 
+    def _reset(self, request: dict) -> dict:
+        project, build = _build(request)
+        number = request.get("run_id")
+        with self._lock:
+            run = self._run
+            if (run is None or run.exited.is_set() or run.ended_by is not None
+                    or type(number) is not int or number != run.record["id"]
+                    or project != run.record["project"] or build != run.record["build_id"]):
+                raise Refused("the requested controller is not running")
+        if self._channel is None:
+            raise Refused("in-place reset requires the local HIL service")
+        # The live project keeps its workspace, process and device lock.
+        self._channel.request_reset(self._connection)
+        return {"run_id": number}
+
     def _stop(self, request: dict) -> dict:
         with self._lock:
             run = self._run
@@ -821,6 +867,12 @@ class Keeper:
             # host's "released" field describes the simulation session.
             seat = run.handoff
             try:
+                if seat.stopped:
+                    with self._lock:
+                        run.record = {**run.record, "restoring": True}
+                    # A failed notification must never prevent restoration.
+                    with suppress(Exception):
+                        self._notice("run.restoring", run=run.record)
                 handoff = authority.release(seat, seat.ownership, authority.run_command)
             finally:
                 run.device_lock.close()
@@ -865,7 +917,7 @@ class Keeper:
         ended_at = time.time()
         # A new record, whole: a page reading the old one never sees it half changed.
         record = {
-            **run.record,
+            **{key: value for key, value in run.record.items() if key != "restoring"},
             **result,
             "state": "ended",
             "ended": ended,

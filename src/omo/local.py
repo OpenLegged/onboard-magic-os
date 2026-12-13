@@ -1,7 +1,7 @@
 """Private, per-run link from WebSimulation to an isolated control host.
 
-Only the service writes typed samples. The reverse direction accepts two
-kinds of UTF-8 messages, never Python objects, management or gateway traffic.
+Only the service writes typed samples. The reverse direction accepts command
+and reset JSON and a reset acknowledgement, never Python objects or management.
 Each end has one reader. The simulation lock serializes service writes.
 """
 
@@ -16,6 +16,8 @@ import struct
 import sys
 import threading
 import time
+from concurrent.futures import Future
+from concurrent.futures import TimeoutError as FutureTimeout
 from contextlib import contextmanager, suppress
 from pathlib import Path
 
@@ -161,6 +163,7 @@ class LocalSimulation(WebSimulation):
         self._host = None
         self._owner = None  # No samples until the child has finished importing.
         self._sample = None
+        self._reset_done = None
 
     @contextmanager
     def attach(self, connection):
@@ -189,10 +192,32 @@ class LocalSimulation(WebSimulation):
                         service.close()
                 raise
 
+    def request_reset(self, connection):
+        """Wake the current host even if it is waiting for a paused simulation."""
+        with self._lock:
+            self.check_ready()
+            if (self._host is None or self._owner != connection or self._link != connection
+                    or self._session is None or self._stop or self._reset_done is not None):
+                raise Refused("the current simulation cannot be reset now")
+            self._reset_done = done = Future()
+            try:
+                _send(self._host, b"X")
+            except OSError:
+                self.disconnect()
+        # The page and the host need the simulation lock to finish the reset.
+        # A late acknowledgement still belongs to this request until disconnect.
+        try:
+            done.result(timeout=self.timeout + 1)
+        except FutureTimeout as error:
+            raise Refused("the controller did not confirm the reset in time") from error
+
     def disconnect(self):
         with self._lock:
             sock, self._host, self._owner = self._host, None, None
             self._sample = None
+            if self._reset_done is not None:
+                self._reset_done.set_exception(Refused("the controller disconnected during reset"))
+                self._reset_done = None
             if sock is not None:
                 with suppress(OSError):
                     sock.shutdown(socket.SHUT_RDWR)
@@ -239,6 +264,9 @@ class LocalSimulation(WebSimulation):
                         self._command(packet[1:].decode("utf-8"))
                     elif packet[:1] == b"R":
                         self._reset(packet[1:].decode("utf-8"))
+                    elif packet == b"A" and self._reset_done is not None:
+                        self._reset_done.set_result(None)
+                        self._reset_done = None
                     else:
                         return
         except (EOFError, OSError, ValueError, FrameTooLarge):
@@ -259,6 +287,7 @@ class HostPort:
         self._socket.settimeout(timeout)
         self._inbox = _Inbox(self._socket)
         self._callbacks = {}
+        self.reset_requested = None
         _send(self._socket, b"H")
 
     @property
@@ -279,11 +308,18 @@ class HostPort:
             packet = self._inbox.receive(seconds)
             if packet is None:
                 return
+            if packet == b"X":
+                self.reset_requested = self._confirm_reset
+                return
             sample = _unpack(packet)
             topic = _TYPES[type(sample)]
         except (EOFError, OSError, KeyError, ValueError, pickle.UnpicklingError) as error:
             raise AdapterError("local HIL service disconnected or sent an invalid sample") from error
         self._callbacks[topic](sample)
+
+    def _confirm_reset(self):
+        self.reset_requested = None
+        _send(self._socket, b"A")
 
     def close(self):
         self._socket.close()

@@ -154,6 +154,12 @@ class WireBus:
             return False
         return self._stream is stream
 
+    def paired_browser(self, connection: int) -> bool:
+        """Only the built-in gateway sets a grant on an SSH-paired browser stream."""
+        stream = self._stream
+        return (getattr(stream, "grant", None) is not None and self.is_current(connection)
+                and self._stream is stream)
+
     @property
     def gone(self) -> str | None:
         """Why this bus has no peer and will have none; ``None`` while that

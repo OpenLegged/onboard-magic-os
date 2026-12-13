@@ -1,4 +1,4 @@
-"""Only a local review of the selected deployment can approve its ownership commands."""
+"""Local CLI review and storage of controller handoff approvals."""
 import base64
 import os
 import shlex

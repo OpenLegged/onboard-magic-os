@@ -1,20 +1,59 @@
-"""Board-local approval of an exact project's ownership commands, never a web action."""
+"""Board-local approval of a verified project's exact controller handoff."""
 
 from __future__ import annotations
 
 import hashlib
 import json
 import os
+import secrets
 import shlex
 import stat
 import tempfile
-from dataclasses import asdict
+from collections.abc import Callable
+from dataclasses import asdict, dataclass
 from pathlib import Path
 
 from botlab.hil.artifacts import PROJECT_ID, ProjectStore
 
 from ._errors import AuthorityError
 from .adapter.manifest import MANIFEST_PATH, Ownership, project_ownership
+
+
+class ApprovalRequired(AuthorityError):
+    def __init__(self, root: Path, project_id: str, ownership: Ownership):
+        super().__init__(
+            f"Ownership commands not approved or changed. Review on the board with {_command(root, project_id)}"
+        )
+        self.project_id = project_id
+        self.ownership = ownership
+
+
+@dataclass(frozen=True)
+class PendingApproval:
+    """One review on a specific live browser connection. Never accept commands from its reply."""
+
+    project_id: str
+    build_id: str
+    fingerprint: str
+    challenge: str
+
+    @classmethod
+    def issue(cls, error: ApprovalRequired, build_id: str) -> PendingApproval:
+        return cls(error.project_id, build_id, fingerprint(error.project_id, error.ownership), secrets.token_hex(32))
+
+    def confirm(self, store: ProjectStore, request: dict, check: Callable[[], None]) -> dict:
+        if request != {"op": "ownership.approve", "id": request["id"], **asdict(self)}:
+            raise AuthorityError("Review the current controller handoff again in BotLab")
+        with store.transaction():
+            build, ownership = _selected(store, self.project_id)
+            digest = fingerprint(self.project_id, ownership)
+            if build != self.build_id or digest != self.fingerprint:
+                raise AuthorityError("Controller deployment changed. Review it again in BotLab")
+            path = _path(store.root, self.project_id)
+            _approved(path, digest)  # Check permissions before replacing an earlier approval.
+            check()
+            _save(path, digest)
+        return {"approved": True, "project_id": self.project_id, "build_id": build, "fingerprint": digest}
 
 
 def fingerprint(project_id: str, ownership: Ownership) -> str:
@@ -80,15 +119,25 @@ def require_approved(root: Path, project_id: str, ownership: Ownership) -> None:
             return
     except OSError as error:
         raise AuthorityError(f"Cannot read local ownership approval: {error}") from error
-    raise AuthorityError(
-        f"Ownership commands not approved or changed. Review on the board with {_command(root, project_id)}"
-    )
+    raise ApprovalRequired(root, project_id, ownership)
+
+
+def _selected(store: ProjectStore, project_id: str) -> tuple[str, Ownership]:
+    """Read the selected build inside the caller's transaction, without importing project code."""
+    from .manage import _check_archive, _controller
+
+    manifest = _controller(store.manifest(project_id, verify_files=True))
+    with tempfile.TemporaryDirectory(prefix="omo-review-") as workspace:
+        folder = Path(workspace)
+        _check_archive(store, manifest, folder)
+        ownership = project_ownership(folder / MANIFEST_PATH)
+    if ownership is None:
+        raise AuthorityError("No complete ownership section in config/sim2real.yaml")
+    return manifest["build_id"], ownership
 
 
 def review(root: Path, project_id: str, *, approve: str | None, revoke: bool) -> None:
     """Inspect the selected immutable deployment without importing or executing project code."""
-    from .manage import _check_archive, _controller
-
     store = ProjectStore(root)
     path = _path(store.root, project_id)
     with store.transaction():
@@ -102,17 +151,10 @@ def review(root: Path, project_id: str, *, approve: str | None, revoke: bool) ->
             print(f"No local ownership approval for {project_id}.")
             return
 
-        manifest = _controller(store.manifest(project_id, verify_files=True))
-        with tempfile.TemporaryDirectory(prefix="omo-review-") as workspace:
-            folder = Path(workspace)
-            _check_archive(store, manifest, folder)
-            ownership = project_ownership(folder / MANIFEST_PATH)
-        if ownership is None:
-            raise AuthorityError("No complete ownership section in config/sim2real.yaml")
-
+        build, ownership = _selected(store, project_id)
         digest = fingerprint(project_id, ownership)
         approved = _approved(path, digest)
-        print(f"Project {project_id}  build {manifest['build_id']}")
+        print(f"Project {project_id}  build {build}")
         print("Review every command. Approval lets OMO run these commands on the board, "
               "including stopping and restarting controllers. Only approve trusted projects.")
         print("This review runs no commands. Approval covers this project ID and ownership settings across builds.")

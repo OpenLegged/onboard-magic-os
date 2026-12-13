@@ -38,6 +38,13 @@ from .contract import (
 _STEP = 0.01
 
 
+class ResetRequested(Exception):
+    """A managed HIL host can discard the pending physics step and reset."""
+
+    def __init__(self, confirm: Callable[[], None]):
+        self.confirm = confirm
+
+
 class RemoteAdapter:
     #: The host consumes the received state without advancing its local physics.
     remote = True
@@ -254,6 +261,10 @@ class RemoteAdapter:
         limit = self._bus.now + self._timeout if deadline is None else deadline
         while not done():
             self._checkpoint()
+            # Only interrupt a web physics wait, after the CONTROL receipt.
+            # Never interrupt a STOP, a project reset or a real adapter.
+            if allow_pause and (confirm := getattr(self._bus, "reset_requested", None)):
+                raise ResetRequested(confirm)
             # A pause renews only the pending web physics wait. Receipts, STOP,
             # real devices and the age of the measured state keep their deadlines.
             if allow_pause and self._paused_at is not None and self._paused_at <= limit:

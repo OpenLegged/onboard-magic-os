@@ -15,7 +15,7 @@ import pytest
 import yaml
 
 from botlab.hil.wsstream import WebSocketStream
-from omo import transport, wire
+from omo import AuthorityError, authority, transport, wire
 from omo.adapter.manifest import project_ownership
 from omo.bus import COMMAND, INFO, RECEIPT, RESET, STATE
 from omo.contract import ACTIVE, CONTROL, STOP, Receipt
@@ -118,8 +118,10 @@ def test_local_hil_stop_while_paused_and_restart(tmp_path, page, monkeypatch, ha
         prefix = [sys.executable, "-I", "-c"]
         writer = {"id": "external",
                   "active_if": [*prefix, "import os,sys; sys.exit(0 if os.path.exists(sys.argv[1]) else 3)", str(marker)],
-                  "stop": [*prefix, "import os,sys; os.unlink(sys.argv[1])", str(marker)],
-                  "start": [*prefix, "import pathlib,sys; pathlib.Path(sys.argv[1]).touch()", str(marker)]}
+                  "stop": [*prefix, "import os,sys; os.unlink(sys.argv[1]); open(sys.argv[1]+'.log','a').write('-')",
+                           str(marker)],
+                  "start": [*prefix, "import sys; open(sys.argv[1],'w'); open(sys.argv[1]+'.log','a').write('+')",
+                            str(marker)]}
         ownership = complete_document()["ownership"]
         ownership["vendor_writers"] = [writer]
         ownership["acquire"]["probe"] = [*prefix, "import os,sys; print(int(os.path.exists(sys.argv[1])))", str(marker)]
@@ -153,13 +155,39 @@ def test_local_hil_stop_while_paused_and_restart(tmp_path, page, monkeypatch, ha
         if handoff:
             assert not marker.exists()
 
+        # Reset while paused. The old step never advances. A new policy
+        # session starts at the first control of the next scene generation.
+        selection = dict(project_id=run["project"], build_id=run["build_id"])
+        for stale in ({"run_id": run_id + 1}, {"build_id": "0" * 64}):
+            request("reset", **(selection | {"run_id": run_id} | stale))
+            assert not json.loads(take(REPLY))["ok"]
+        pending = request("reset", run_id=run_id, **selection)
+        assert transport.decode_web_reset(take(RESET))[0] == state.generation
+        assert not messages[REPLY]
+        state = reset(state.generation + 1)
+        assert answer(pending)["run_id"] == run_id
+        session = acknowledge(state, CONTROL, 1)
+        assert session and session not in sessions
+        sessions.add(session)
+        state = replace(state, status=ACTIVE, session=session, paused=True)
+        page.publish(STATE, transport.encode_state(state))
+        assert ask("status")["run"] == run
+        assert not messages[EVENT]
+        if handoff:
+            assert not marker.exists()
+            assert marker.with_suffix(".active.log").read_text() == "-+" * (run_id - 1) + "-"
+            with pytest.raises(AuthorityError):
+                authority.device_lock()
+
         stop = request("stop")
-        acknowledge(state, STOP, 2)
+        acknowledge(state, STOP, 1)
         ended = answer(stop)["run"]
         assert (ended["id"], ended["ended"], ended["by"]) == (run_id, "stopped", "page"), ended
         assert ended["stop_confirmed"]
         if handoff:
             assert marker.exists()
+            assert json.loads(take(EVENT)) == {"event": "run.restoring", "run": {**run, "restoring": True}}
+            assert marker.with_suffix(".active.log").read_text() == "-+" * run_id
             assert ended["ownership"] == {"stopped": ["external"], "restored": ["external"], "failed": []}
         assert json.loads(take(EVENT)) == {"event": "run.ended", "run": ended}
         if os.name == "posix":
