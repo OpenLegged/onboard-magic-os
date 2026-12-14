@@ -11,7 +11,8 @@ import tempfile
 from pathlib import Path
 
 PACKAGE = Path(__file__).resolve().parent
-SOURCES = ("module.cpp", "graph.cpp", "stateful.cpp", "clip.cpp", "math.cpp", "columns.cpp", "wire.cpp", "observations.cpp")
+SOURCES = ("module.cpp", "graph.cpp", "stateful.cpp", "clip.cpp", "math.cpp", "columns.cpp", "wire.cpp",
+           "observations.cpp", "joints.cpp", "joint_state.cpp")
 
 
 def build(*, optional=False):
@@ -49,7 +50,8 @@ def build(*, optional=False):
             return None
         subprocess.run([sys.executable, "-I", "-c",
                         "import sys; sys.path.insert(0, sys.argv[1]); "
-                        "from _native import Plan, fill_observations, decode_envelope, pd_columns",
+                        "from _native import (Plan, fill_observations, decode_envelope, pd_columns, "
+                        "joint_command, joint_state)",
                         stage], check=True)
         os.replace(candidate, target)
     return target

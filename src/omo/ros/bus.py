@@ -13,8 +13,9 @@ from __future__ import annotations
 import time
 from collections.abc import Callable
 
-from .._errors import OmoError
+from .._errors import AdapterError, OmoError
 from ..bus import COMMAND, INFO, RECEIPT, RESET, STATE
+from .endpoints import RosEndpoints
 
 #: topic -> (kept for a late subscriber?, delivered reliably?)
 POLICY = {
@@ -24,6 +25,12 @@ POLICY = {
     RECEIPT: (False, True),
     RESET: (False, True),
 }
+
+# A paired browser cannot generate the next state until the controller
+# answers. Keep its initial state across DDS discovery and lose no steps.
+RESTART = "restart"
+RESTARTED = "restarted"
+_LOCKSTEP = {**POLICY, STATE: (True, True), RESTART: (False, True), RESTARTED: (False, True)}
 
 
 def require_ros():
@@ -69,15 +76,21 @@ class RosBus:
     more than :data:`_SLICE` away, whatever the middleware does or does not
     wake a waiting executor for."""
 
-    def __init__(self, node, namespace: str = "/omo", *, publish: tuple[str, ...] = ()):
-        from rclpy.executors import SingleThreadedExecutor
-        from std_msgs.msg import String
-
+    def __init__(self, node, namespace: str = "/omo", *, publish: tuple[str, ...] = (),
+                 lockstep_timeout: float | None = None):
         self._node = node
-        self._string = String
         self._namespace = namespace
-        self._executor = SingleThreadedExecutor()
-        self._executor.add_node(node)
+        self._io = RosEndpoints(node)
+        if self._io.native:
+            self._string = "std_msgs/msg/String"
+        else:
+            from std_msgs.msg import String
+
+            self._string = String
+        self._executor = self._io.executor
+        self._policy = _LOCKSTEP if lockstep_timeout is not None else POLICY
+        self._timeout = lockstep_timeout
+        self._matched = set()
         self._handled = 0  # callbacks that ran, subscriptions' and timers' alike
         self._closed = False
         self._publishers: dict[str, object] = {topic: self._publisher(topic) for topic in publish}
@@ -95,8 +108,15 @@ class RosBus:
         publisher = self._publishers.get(topic)
         if publisher is None:
             publisher = self._publishers[topic] = self._publisher(topic)
+        if self._timeout is not None and topic not in self._matched and not self._policy[topic][0]:
+            # Discovery is asynchronous. Wait only for the first volatile
+            # write on each run-scoped topic, never query the graph per step.
+            if not self._io.wait_for_receiver(publisher, self._timeout, active=lambda: not self._closed and self._up()):
+                raise AdapterError(f"no ROS subscriber on {self.name(topic)}")
+            self._matched.add(topic)
         try:
-            publisher.publish(self._string(data=text))
+            message = publisher.prepare({"data": text}) if self._io.native else self._string(data=text)
+            self._io.publish(publisher, message)
         except Exception:
             if self._up():
                 raise
@@ -108,8 +128,13 @@ class RosBus:
         owner's to destroy: this shuts nothing down."""
         self._closed = True
 
+    def dispose(self) -> None:
+        """Release executor resources after the spin thread has exited."""
+        self.close()
+        self._io.close()
+
     def _publisher(self, topic: str):
-        return self._node.create_publisher(self._string, self.name(topic), _qos(topic))
+        return self._io.publisher(self._string, self.name(topic), _qos(topic, self._policy))
 
     def subscribe(
         self, topic: str, callback: Callable[[str], None], *, keep: bool = False
@@ -119,9 +144,9 @@ class RosBus:
         def on_message(message) -> None:
             if self._up():
                 self._handled += 1
-                callback(message.data)
+                callback(message["data"] if self._io.native else message.data)
 
-        self._node.create_subscription(self._string, self.name(topic), on_message, _qos(topic))
+        self._io.subscribe(self._string, self.name(topic), on_message, _qos(topic, self._policy))
 
     def every(self, period: float, callback: Callable[[], None]) -> None:
         # The callback gets nothing whatever rclpy hands a timer: on Humble
@@ -175,17 +200,17 @@ class RosBus:
         """Whether the node can still talk. On Humble a Ctrl-C shuts its
         context down under whatever it is doing at that moment, and the next
         publish fails in the middleware (a real board, 2026-12-11)."""
-        return self._node.context.ok()
+        return self._node.handle is not None if self._io.native else self._node.context.ok()
 
     def _require_up(self) -> None:
         if not self._up():
             raise OmoError(_SHUT_DOWN)
 
 
-def _qos(topic: str):
+def _qos(topic: str, policy=POLICY):
     from rclpy.qos import DurabilityPolicy, HistoryPolicy, QoSProfile, ReliabilityPolicy
 
-    keep, reliable = POLICY[topic]
+    keep, reliable = policy[topic]
     return QoSProfile(
         history=HistoryPolicy.KEEP_LAST,
         depth=1,

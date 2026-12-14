@@ -112,15 +112,25 @@ class CompiledProject:
         step = self._result
         if step is None:
             return {"metrics": {}, "readback": {}, "calls": 0, "inference_ms": 0.0}
+        result = self.step_telemetry(step, events=not self._events_sent)
+        self._events_sent = True
+        return result
+
+    @property
+    def last_result(self):
+        """A completed control step. Its telemetry can be encoded after dispatch."""
+        return self._result
+
+    @staticmethod
+    def step_telemetry(step, *, events=True) -> dict:
         result = {
             "metrics": _finite_values(step.metrics),
             "readback": _finite_values(step.readback),
             "calls": step.calls,
             "inference_ms": step.inference_ms,
         }
-        if step.scene_events and not self._events_sent:
+        if step.scene_events and events:
             result["sceneEvents"] = step.scene_events
-            self._events_sent = True
         if step.decisions:
             result["decisions"] = step.decisions
         if step.claimed_keys:

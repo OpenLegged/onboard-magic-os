@@ -1,0 +1,279 @@
+"""Isolated project computation. Fixed numeric control channel, independent display channel."""
+
+from __future__ import annotations
+
+import gc
+import json
+import math
+import queue
+import select
+import socket
+import subprocess
+import sys
+import threading
+import time
+from contextlib import contextmanager
+from dataclasses import asdict, dataclass
+
+from botlab.hil import protocol
+
+from .._errors import AuthorityError
+from ..botlab_project import CompiledProject
+from ..contract import STOP
+from .policy import DevicePolicy
+from .sender import measurement_deadline, measurement_time
+from .step_wire import StepWire
+from .timing import deadline_error
+
+
+@dataclass(frozen=True)
+class _Session:
+    """Read-only addressing. The worker has no supervisor or ROS handles."""
+    target: str
+    generation: int
+    session: str
+    ttl: float
+
+    clock = staticmethod(time.monotonic)
+
+
+def _layout(manifest):
+    return dict(names=list(manifest.document["joints"]["canonical_order"]), roles=list(manifest.input_roles))
+
+
+def _reports(channel, steps):
+    """Only this thread can block on a slow consumer. Each step owns its metric snapshot."""
+    try:
+        while True:
+            sequence, result = steps.get()
+            report = CompiledProject.step_telemetry(result)
+            protocol.send(channel, {"step": sequence, "report": report})
+    except Exception:
+        # Signal EOF even if the display serializer failed. The control channel is independent.
+        channel.close()
+
+
+def compute_worker(folder, fd, display_fd):
+    with socket.socket(fileno=fd) as channel, socket.socket(fileno=display_fd) as display, channel.makefile("rb") as src:
+        def notice(data):
+            channel.sendall(json.dumps(data, allow_nan=False).encode() + b"\n")
+
+        try:
+            session = _Session(**json.loads(src.readline()))
+            with DevicePolicy(folder, live=True) as policy:
+                project = policy.controller.project
+                layout = _layout(policy.controller.manifest)
+                wire = StepWire(layout["names"], layout["roles"], project.output.mode)
+                steps = queue.Queue(maxsize=2)
+                threading.Thread(target=_reports, args=(display, steps), daemon=True).start()
+                gc.collect()  # finish project loading before the first timed step
+                notice({"ready": True, "mode": project.output.mode, **layout})
+                while data := src.read(wire.request_size):
+                    requested, state, stamps, age = wire.unpack_request(data, session)
+                    start = time.monotonic()
+                    cpu = time.thread_time()
+                    frame = policy._propose(session, None, None, requested_at=requested, measured=(state, stamps, age))
+                    stats = dict(_worker_start=start, compute_ms=(time.monotonic() - start) * 1000,
+                                 cpu_ms=(time.thread_time() - cpu) * 1000)
+                    if frame is None:
+                        raise AuthorityError("policy request before its control period")
+                    if frame.kind == STOP:
+                        notice({"end": policy.reason, **stats})
+                        return
+                    if (frame.target_id, frame.generation, frame.session) != (
+                            session.target, session.generation, session.session):
+                        raise AuthorityError("policy session mismatch")
+                    result = project.last_result
+                    stats.update(calls=result.calls, inference_ms=result.inference_ms)
+                    channel.sendall(b"C" + wire.pack_reply(frame, stats))
+                    try:
+                        steps.put_nowait((frame.sequence, result))
+                    except queue.Full:
+                        pass
+        except Exception as exc:
+            notice({"error": str(exc)})
+
+
+@contextmanager
+def open_policy(folder, alive, guard):
+    """Bind the immutable session and compare joint order before taking control."""
+    local, remote = socket.socketpair()
+    with local, remote:
+        reports, output = socket.socketpair()
+        with reports, output, subprocess.Popen(
+            [sys.executable, "-m", "omo.real.live", "compute", str(folder),
+             str(remote.fileno()), str(output.fileno())],
+            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            pass_fds=(remote.fileno(), output.fileno()),
+        ) as process:
+            try:
+                remote.close()
+                output.close()
+                session = _Session(guard.target, guard.generation, guard.session, guard.ttl)
+                local.sendall(json.dumps(asdict(session)).encode() + b"\n")
+                local.settimeout(.05)
+                until = time.monotonic() + 60
+                startup = bytearray()
+                while alive() and time.monotonic() < until:
+                    try:
+                        data = local.recv(65536)
+                    except TimeoutError:
+                        continue
+                    if not data:
+                        break
+                    startup.extend(data)
+                    if len(startup) > protocol.MAX_FRAME_BYTES:
+                        raise AuthorityError("oversized policy handshake")
+                    if not startup.endswith(b"\n"):
+                        continue
+                    reply = json.loads(startup)
+                    if reply.get("ready") is not True:
+                        raise AuthorityError(reply.get("error", "policy unavailable"))
+                    layout = _layout(guard.manifest)
+                    if (any(reply[key] != value for key, value in layout.items())
+                            or reply["mode"] not in guard.manifest.document["capabilities"]["command_modes"]):
+                        raise AuthorityError("policy and sender layouts differ")
+                    wire = StepWire(layout["names"], layout["roles"], reply["mode"])
+                    local.setblocking(False)
+                    reports.settimeout(.05)
+                    yield PolicyLink(local, process, session, wire, reports)
+                    return
+                raise AuthorityError("policy startup failed or cancelled")
+            finally:
+                if process.poll() is None:
+                    process.kill()
+
+
+class PolicyLink:
+    """One outstanding step, independent of the rate at which ROS republishes targets."""
+
+    def __init__(self, channel, process, session, wire, reports):
+        self.channel, self.process = channel, process
+        self.session, self.wire, self.reports = session, wire, reports
+        self.requested_at = self.period_s = self.deadline = None
+        self.due = 0.
+        self.sequence = 0
+        self.waiting = False
+        self.buffer = bytearray()
+        self.telemetry = {}
+        self.end = self.log = self._last = self._report = None
+
+    def report(self, sequence):
+        """Display thread only. Never pair decisions with a different command."""
+        until = time.monotonic() + .02
+        try:
+            while self._report is None or self._report["step"] < sequence:
+                left = until - time.monotonic()
+                if self.reports is None or left <= 0 or not select.select([self.reports], [], [], left)[0]:
+                    return None
+                self._report = protocol.receive(self.reports)
+            if self._report["step"] == sequence:
+                return self._report["report"]
+        except (EOFError, OSError, ValueError, KeyError, TypeError):
+            # A truncated stream cannot be resynchronized. Keep sending basic
+            # timings, joint feedback and restoration notifications.
+            self.reports = self._report = None
+        return None
+
+    def due_at(self, now):
+        return not self.waiting and now + 2 * math.ulp(self.due) >= self.due
+
+    def request(self, guard, measured, now, *, sampled_at=None):
+        if not self.due_at(now):
+            raise AuthorityError("unexpected policy request")
+        if self.period_s is None:
+            self.due = now
+            self.period_s = 1 / guard.manifest.document["io"]["rates"]["control_hz"]
+        state, _, stamps, age = measured
+        self.requested_at = now
+        # The ROS timestamp was read before polling the worker. Carry that
+        # time into the age sent to the worker even if this loop was delayed.
+        if sampled_at is not None and not guard.manifest.receipt_clock:
+            age += now - sampled_at
+        sampled = measurement_time(guard.manifest, stamps, age, now)
+        self.deadline = measurement_deadline(guard.manifest, sampled)
+        if guard.manifest.receipt_clock:
+            age = now - sampled
+        if self.log is not None:
+            budget = self.deadline - now if math.isfinite(self.deadline) else None
+            self.log.request(now, self.due, age, budget)
+        self.channel.sendall(self.wire.pack_request(now, state, stamps, age))
+        self.waiting = True
+        # Preserve the nominal phase under small jitter. After a missed
+        # period, issue one fresh request and skip all accumulated slots.
+        self.due = (now if now >= self.due + self.period_s else self.due) + self.period_s
+
+    def poll(self, guard):
+        if not self.waiting:
+            return None
+        now = guard.clock()
+        if now >= self.deadline:
+            raise AuthorityError(deadline_error("policy measurement expired", self.requested_at, now, self.deadline))
+        reply = self._read_reply()
+        if reply is None:
+            return None
+        self.waiting = False
+        frame, stats = reply
+        start = stats.get("_worker_start")
+        if frame is None:
+            self.end = stats.get("end")
+            if self.log is not None:
+                state = "error" if "error" in stats else "completed" if self.end == "completed" else "stopped"
+                self.log.current.response(guard.clock(), start, stats, state)
+            if not self.end:
+                raise AuthorityError(stats.get("error", "invalid policy response"))
+            return None
+        if frame.sequence != self.sequence + 1 or frame.expires_at > min(self.deadline, guard.clock() + guard.ttl):
+            raise AuthorityError("invalid policy sequence or deadline")
+        self.sequence = frame.sequence
+        if self.log is not None:
+            row = self.log.current
+            row.response(guard.clock(), start, stats, "received")
+            row.budget_ms = (frame.expires_at - self.requested_at) * 1000
+            self.log.ready = row
+        stats.pop("_worker_start")
+        stats.pop("cpu_ms")
+        if self._last is not None and start > self._last:
+            stats["hz"] = 1 / (start - self._last)
+        self._last = start
+        self.telemetry = stats
+        return frame
+
+    def _read_reply(self):
+        try:
+            data = self.channel.recv(65536)
+        except BlockingIOError:
+            if self.process.poll() is not None:
+                raise AuthorityError("policy exited") from None
+            return None
+        if not data:
+            raise AuthorityError("policy disconnected")
+        buf = self.buffer
+        buf.extend(data)
+        if len(buf) > protocol.MAX_FRAME_BYTES:
+            raise AuthorityError("policy response exceeds the gateway frame size")
+        if buf.startswith(b"C"):
+            if len(buf) < 1 + self.wire.reply_size:
+                return None
+            reply = self.wire.unpack_reply(memoryview(buf)[1:], self.session)
+        elif buf.startswith(b"{"):
+            if not buf.endswith(b"\n"):
+                return None
+            reply = None, json.loads(buf)
+        else:
+            raise AuthorityError("unknown policy response")
+        buf.clear()
+        return reply
+
+    def capture_pending(self, clock):
+        """After shutdown only. Never apply the result or count cleanup time as latency."""
+        if self.waiting and self.log is not None:
+            while True:
+                size = len(self.buffer)
+                reply = self._read_reply()
+                if reply is not None:
+                    _, stats = reply
+                    self.log.current.response(clock(), stats.get("_worker_start"), stats, "unconsumed")
+                    return
+                if len(self.buffer) == size:
+                    return

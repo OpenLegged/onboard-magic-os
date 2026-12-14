@@ -1,4 +1,4 @@
-"""The only live ROS boundary in this package. It can create two subscriptions."""
+"""Read-only ROS inspection and QoS shared with live subscriptions."""
 
 from __future__ import annotations
 
@@ -6,32 +6,48 @@ import time
 
 from .._errors import AdapterError, OmoError
 from ..ros.bus import require_ros
+from ..ros.native import NativeNode, open_node
 from .graph import INPUTS, inspect_graph
 from .quality import quality
 
 
-def _sample(node, rclpy, report, count, timeout):
+def ros_qos(qos):
     from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
+
+    return QoSProfile(
+        depth=qos["depth"],
+        reliability=ReliabilityPolicy[qos["reliability"].upper()],
+        durability=DurabilityPolicy[qos["durability"].upper()],
+    )
+
+
+def _sample(node, rclpy, report, count, timeout):
     from rosidl_runtime_py.convert import message_to_ordereddict
     from rosidl_runtime_py.utilities import get_message
 
     pairs = report["samples"] = []
+    native = isinstance(node, NativeNode)
+    subscriptions = {}
     pending = {}
     reception = {role: [0, 0.0, 0.0] for role in INPUTS}
     received = {}
 
     def receive(role):
         def on_message(message):
-            arrival = time.monotonic()
+            if native:
+                arrival, stamp, message, _ = node.latest(subscriptions[role])
+            else:
+                arrival = time.monotonic()
+                stamp = node.get_clock().now().nanoseconds
             count, first, _ = reception[role]
             reception[role] = [count + 1, first if count else arrival, arrival]
-            received[role] = node.get_clock().now().nanoseconds * 1e-9
+            received[role] = stamp * 1e-9
             pending[role] = message
             if len(pending) == len(INPUTS):
                 pairs.append({
                     "received_s": received[role],
                     "received_by_role_s": received.copy(),
-                    **{k: message_to_ordereddict(v) for k, v in pending.items()},
+                    **{k: v if native else message_to_ordereddict(v) for k, v in pending.items()},
                 })
                 pending.clear()
 
@@ -50,14 +66,8 @@ def _sample(node, rclpy, report, count, timeout):
         report["differences"].append("cannot sample without both input endpoints")
         return
     for ep in inputs:
-        qos = ep["qos"]
-        node.create_subscription(
-            get_message(ep["type"]), ep["name"], receive(ep["role"]),
-            QoSProfile(
-                depth=qos["depth"],
-                reliability=ReliabilityPolicy[qos["reliability"].upper()],
-                durability=DurabilityPolicy[qos["durability"].upper()],
-            ),
+        subscriptions[ep["role"]] = node.create_subscription(
+            ep["type"] if native else get_message(ep["type"]), ep["name"], receive(ep["role"]), ros_qos(ep["qos"]),
         )
     deadline = time.monotonic() + timeout
     while len(pairs) < count:
@@ -65,7 +75,10 @@ def _sample(node, rclpy, report, count, timeout):
         if remaining <= 0:
             report["differences"].append(f"sample timeout: received {len(pairs)} of {count} pairs")
             break
-        rclpy.spin_once(node, timeout_sec=min(remaining, 0.1))
+        if native:
+            node.spin_once(timeout_sec=min(remaining, 0.1))
+        else:
+            rclpy.spin_once(node, timeout_sec=min(remaining, 0.1))
     report["quality"] = quality(report, reception, report["freshness"])
     report["differences"].extend(report["quality"]["issues"])
 
@@ -77,14 +90,20 @@ def read_ros(report: dict, *, timeout: float, samples: int) -> None:
     rclpy = require_ros()
     rclpy.init(args=[])
     try:
-        node = rclpy.create_node(
+        node = open_node("omo_read_only") or rclpy.create_node(
             "omo_read_only", enable_rosout=False, start_parameter_services=False,
             use_global_arguments=False,
         )
         try:
+            native = isinstance(node, NativeNode)
+            if native and any(ep["direction"] == "call" for ep in report["endpoints"]):
+                node.enable_services()
             until = time.monotonic() + timeout
             while (remaining := until - time.monotonic()) > 0:
-                rclpy.spin_once(node, timeout_sec=min(0.1, remaining))
+                if native:
+                    time.sleep(min(.1, remaining))
+                else:
+                    rclpy.spin_once(node, timeout_sec=min(0.1, remaining))
             inspect_graph(node, report)
             if samples:
                 _sample(node, rclpy, report, samples, timeout)

@@ -1,4 +1,4 @@
-"""Local CLI review and storage of controller handoff approvals."""
+"""Local CLI review and storage of lifecycle approvals."""
 import base64
 import os
 import shlex
@@ -43,36 +43,35 @@ def deployment(tmp_path):
     root = tmp_path / "board storage"
     doc = complete_document()
     deploy(root, doc)
-    ownership = validate_manifest(doc).ownership
-    return root, ownership, fingerprint(ID, ownership)
+    lifecycle = validate_manifest(doc).lifecycle
+    return root, lifecycle, fingerprint(ID, lifecycle)
 
 
 def test_review_approval_and_revocation_do_not_execute_anything(deployment, capsys, monkeypatch):
-    root, ownership, sha = deployment
+    root, lifecycle, sha = deployment
     monkeypatch.setattr(subprocess, "Popen", lambda *a, **k: pytest.fail("executed a command"))
     with pytest.raises(AuthorityError, match="omo adapter ownership"):
-        require_approved(root, ID, ownership)
+        require_approved(root, ID, lifecycle)
     assert cli(root) == 0
     text = capsys.readouterr().out
     assert "Review every command" in text and sha in text and "not approved" in text
-    for writer in ownership.writers:
-        for command in (writer.active_if, writer.stop, writer.start, ownership.acquire.probe):
-            assert all(arg in text for arg in command)
+    for step in (*lifecycle.on_start, *lifecycle.on_stop):
+        assert all(arg in text for arg in step.command)
     assert not (root / ".ownership-approvals").exists()
 
     assert main(shlex.split(text.splitlines()[-1])[1:]) == 0
-    require_approved(root, ID, ownership)
+    require_approved(root, ID, lifecycle)
     record, = (root / ".ownership-approvals").iterdir()
     assert stat.S_IMODE(record.parent.stat().st_mode) == 0o700
     assert stat.S_IMODE(record.stat().st_mode) == 0o600
     assert record.read_text().strip() == sha
     with pytest.raises(AuthorityError):
-        require_approved(root, "different", ownership)
-    assert sha != fingerprint("different", ownership)
+        require_approved(root, "different", lifecycle)
+    assert sha != fingerprint("different", lifecycle)
     assert cli(root, "--revoke") == 0
     assert not record.exists()
     with pytest.raises(AuthorityError):
-        require_approved(root, ID, ownership)
+        require_approved(root, ID, lifecycle)
 
 
 def test_changed_commands_require_review_of_the_selected_build(deployment, capsys):
@@ -81,8 +80,8 @@ def test_changed_commands_require_review_of_the_selected_build(deployment, capsy
     unchanged = deploy(root, complete_document(), extra=b"# different build")
     require_approved(root, ID, original)
     doc = complete_document()
-    doc["ownership"]["vendor_writers"][1]["start"][-1] = "changed"
-    changed = validate_manifest(doc).ownership
+    doc["lifecycle"]["on_stop"][0]["command"][-1] = "changed"
+    changed = validate_manifest(doc).lifecycle
     deploy(root, doc)
     capsys.readouterr()
     assert cli(root, "--approve", sha) == 1
@@ -100,8 +99,27 @@ def test_changed_commands_require_review_of_the_selected_build(deployment, capsy
     require_approved(root, ID, original)
 
 
+def test_damping_review_shows_output_and_invalidates_on_mapping_change(tmp_path, capsys):
+    doc = complete_document()
+    doc["lifecycle"]["on_stop"].insert(0, {"action": "damping", "kd": 1, "duration_s": 0.1})
+    deploy(tmp_path, doc)
+    plan = validate_manifest(doc).lifecycle
+    digest = fingerprint(ID, plan)
+    assert cli(tmp_path, "--approve", digest) == 0
+    review = capsys.readouterr().out
+    assert '"damping_topic": "/example/joint_command"' in review
+    assert '"damping_joints": 2' in review
+    assert plan.damping_profile_sha256 in review
+    require_approved(tmp_path, ID, plan)
+    doc["joints"]["vendor_map"]["knee"] = "NewKnee"
+    deploy(tmp_path, doc)
+    assert cli(tmp_path, "--approve", digest) == 1
+    with pytest.raises(AuthorityError):
+        require_approved(tmp_path, ID, validate_manifest(doc).lifecycle)
+
+
 def test_corrupt_archive_cannot_be_approved_but_revocation_still_works(deployment, capsys):
-    root, ownership, sha = deployment
+    root, lifecycle, sha = deployment
     assert cli(root, "--approve", sha) == 0
     obj, = (root / "objects").glob("*.bin")
     obj.write_bytes(bytes(obj.stat().st_size))
@@ -109,14 +127,14 @@ def test_corrupt_archive_cannot_be_approved_but_revocation_still_works(deploymen
     assert "SHA-256 verification failed" in capsys.readouterr().err
     assert cli(root, "--revoke") == 0
     with pytest.raises(AuthorityError):
-        require_approved(root, ID, ownership)
+        require_approved(root, ID, lifecycle)
 
 
 @pytest.mark.parametrize("project_id", ["../outside", "a/name", "", "a" * 81])
 def test_invalid_id_is_refused(deployment, project_id):
-    root, ownership, _ = deployment
+    root, lifecycle, _ = deployment
     with pytest.raises(AuthorityError, match="Invalid project ID"):
-        require_approved(root, project_id, ownership)
+        require_approved(root, project_id, lifecycle)
     assert main(["adapter", "ownership", project_id, "--root", str(root), "--revoke"]) == 1
 
 
@@ -129,12 +147,12 @@ def test_no_profile_cannot_be_approved(tmp_path):
 def test_default_store_and_unfinished_profile(tmp_path, monkeypatch, capsys):
     monkeypatch.setenv("HOME", str(tmp_path))
     doc = complete_document()
-    doc["ownership"]["vendor_writers"][0]["active_if"] = None
+    doc["lifecycle"]["on_start"][0]["command"] = None
     deploy(tmp_path / "botlab", doc)
     assert main(["adapter", "ownership", ID]) == 1
-    assert "active_if" in capsys.readouterr().err
+    assert "on_start[0].command" in capsys.readouterr().err
     doc = complete_document()
-    doc["ownership"]["acquire"]["probe"].append("spaces \x1b[0m and\nnewlines")
+    doc["lifecycle"]["on_start"][0]["command"].append("spaces \x1b[0m and\nnewlines")
     deploy(tmp_path / "botlab", doc)
     assert main(["adapter", "ownership", ID]) == 0
     text = capsys.readouterr().out
@@ -146,8 +164,8 @@ def test_failed_atomic_replacement_preserves_the_previous_approval(deployment, m
     root, original, sha = deployment
     assert cli(root, "--approve", sha) == 0
     doc = complete_document()
-    doc["ownership"]["resources"] = ["more"]
-    changed = validate_manifest(doc).ownership
+    doc["lifecycle"]["on_start"].reverse()
+    changed = validate_manifest(doc).lifecycle
     deploy(root, doc)
 
     def interrupt(*args):
@@ -163,7 +181,7 @@ def test_failed_atomic_replacement_preserves_the_previous_approval(deployment, m
 
 @pytest.mark.parametrize("kind", ["file_mode", "dir_mode", "link", "parent_link", "hard_link"])
 def test_unsafe_approval_fails_closed(deployment, kind):
-    root, ownership, sha = deployment
+    root, lifecycle, sha = deployment
     assert cli(root, "--approve", sha) == 0
     record, = (root / ".ownership-approvals").iterdir()
     if kind == "file_mode":
@@ -176,18 +194,18 @@ def test_unsafe_approval_fails_closed(deployment, kind):
         target = record if kind == "link" else record.parent
         target.symlink_to(target.rename(root / "other"))
     with pytest.raises(AuthorityError, match="Unsafe"):
-        require_approved(root, ID, ownership)
+        require_approved(root, ID, lifecycle)
     assert cli(root, "--approve", sha) == 1
 
 
 def test_board_hints_use_the_installed_executable_even_when_not_in_path(deployment, tmp_path, monkeypatch, capsys):
-    root, ownership, sha = deployment
+    root, lifecycle, sha = deployment
     monkeypatch.setenv("HOME", str(tmp_path))
     installed = tmp_path / ".omo/runtime/current/bin/omo"
     installed.parent.mkdir(parents=True)
     installed.touch()
     with pytest.raises(AuthorityError) as error:
-        require_approved(root, ID, ownership)
+        require_approved(root, ID, lifecycle)
     assert str(installed) in str(error.value)
     assert cli(root) == 0
     command = shlex.split(capsys.readouterr().out.splitlines()[-1])

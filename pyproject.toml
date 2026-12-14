@@ -72,6 +72,10 @@ dev = [
 [tool.hatch.version]
 path = "src/omo/_version.py"
 
+[tool.hatch.build]
+# Never package binaries built by a developer's checkout.
+exclude = ["src/omo/*.so"]
+
 [tool.hatch.build.targets.wheel]
 packages = ["src/omo", "src/botlab"]
 # The package ships no UI: the editor/WASM runtime is a separate versioned

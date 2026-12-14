@@ -16,13 +16,13 @@ import yaml
 
 from botlab.hil.wsstream import WebSocketStream
 from omo import AuthorityError, authority, transport, wire
-from omo.adapter.manifest import project_ownership
+from omo.adapter.manifest import project_lifecycle
 from omo.bus import COMMAND, INFO, RECEIPT, RESET, STATE
 from omo.contract import ACTIVE, CONTROL, STOP, Receipt
 from omo.manage import EVENT, REPLY, REQUEST
 from omo.ownership_approval import fingerprint, review
 from omo.ros import serve
-from tests.omo.conftest import ARM_CONTROLLER, complete_document, write_arm_project
+from tests.omo.conftest import ARM_CONTROLLER, write_arm_project
 from tests.omo.test_board_gateway import open_pipe
 from tests.omo.test_manage import deploy_as_the_page
 from tests.omo.test_web_sim import BROWSER, INITIAL
@@ -63,7 +63,7 @@ def page(tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize("handoff", [False, pytest.param(True, marks=pytest.mark.skipif(
-    os.name != "posix", reason="board ownership requires a POSIX lock"))])
+    os.name != "posix", reason="board lifecycle requires a POSIX lock"))])
 def test_local_hil_stop_while_paused_and_restart(tmp_path, page, monkeypatch, handoff):
     messages = defaultdict(deque)
     for topic in (RESET, COMMAND, REPLY, EVENT):
@@ -116,22 +116,19 @@ def test_local_hil_stop_while_paused_and_restart(tmp_path, page, monkeypatch, ha
         marker = tmp_path / "controller.active"
         marker.touch()
         prefix = [sys.executable, "-I", "-c"]
-        writer = {"id": "external",
-                  "active_if": [*prefix, "import os,sys; sys.exit(0 if os.path.exists(sys.argv[1]) else 3)", str(marker)],
-                  "stop": [*prefix, "import os,sys; os.unlink(sys.argv[1]); open(sys.argv[1]+'.log','a').write('-')",
-                           str(marker)],
-                  "start": [*prefix, "import sys; open(sys.argv[1],'w'); open(sys.argv[1]+'.log','a').write('+')",
-                            str(marker)]}
-        ownership = complete_document()["ownership"]
-        ownership["vendor_writers"] = [writer]
-        ownership["acquire"]["probe"] = [*prefix, "import os,sys; print(int(os.path.exists(sys.argv[1])))", str(marker)]
+        down = "import os,sys; os.unlink(sys.argv[1]); open(sys.argv[1]+'.log','a').write('-')"
+        up = "import sys; open(sys.argv[1],'w'); open(sys.argv[1]+'.log','a').write('+')"
+        lifecycle = {
+            "on_start": [{"command": [*prefix, down, str(marker)]}],
+            "on_stop": [{"command": [*prefix, up, str(marker)]}],
+        }
         config = tmp_path / "sim2real.yaml"
-        config.write_text(yaml.safe_dump({"ownership": ownership}))
+        config.write_text(yaml.safe_dump({"lifecycle": lifecycle}))
         files.append(("config/sim2real.yaml", config.read_bytes()))
     project = deploy_as_the_page(ask, files)
     if handoff:
         assert marker.exists()
-        digest = fingerprint(project["id"], project_ownership(config))
+        digest = fingerprint(project["id"], project_lifecycle(config))
         review(tmp_path / "store", project["id"], approve=digest, revoke=False)
         assert marker.exists()
     state = reset(1)
@@ -188,7 +185,7 @@ def test_local_hil_stop_while_paused_and_restart(tmp_path, page, monkeypatch, ha
             assert marker.exists()
             assert json.loads(take(EVENT)) == {"event": "run.restoring", "run": {**run, "restoring": True}}
             assert marker.with_suffix(".active.log").read_text() == "-+" * run_id
-            assert ended["ownership"] == {"stopped": ["external"], "restored": ["external"], "failed": []}
+            assert ended["lifecycle"] == {"on_start": 1, "on_stop": 1, "failed": None}
         assert json.loads(take(EVENT)) == {"event": "run.ended", "run": ended}
         if os.name == "posix":
             with pytest.raises(ProcessLookupError):

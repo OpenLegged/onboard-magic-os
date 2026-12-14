@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import math
+from itertools import chain
+from operator import is_, itemgetter
 
 from .._errors import AdapterError
+from .._kernel import native
 from ..adapter import CALIBRATION_SCHEMA, Manifest
 from ..contract import IDLE, ImuSample, InputStatus, JointSample, RobotState
-from .graph import INPUTS
 
 
 def _number(value) -> float:
@@ -44,7 +46,16 @@ def _scale(unit, expected, alt):
     raise AdapterError(f"unsupported unit {unit!r}, expected {expected} or {alt}")
 
 
-def _joints(msg, spec, layout, calibration):
+def _joints(msg, spec, layout, calibration, *, raw=False):
+    if native is not None and hasattr(native, "joint_state"):
+        joints = native.joint_state(msg, spec, layout, calibration, raw, JointSample)
+        if joints is not NotImplemented:
+            return joints
+    return _python_joints(msg, spec, layout, calibration, raw=raw)
+
+
+def _python_joints(msg, spec, layout, calibration, *, raw=False):
+    """Portable implementation and exact diagnostics for unsupported or invalid input."""
     fields, units = spec["fields"], spec["units"]
     angle = _scale(units["position"], "rad", "deg")
     speed = _scale(units["velocity"], "rad/s", "deg/s")
@@ -64,6 +75,9 @@ def _joints(msg, spec, layout, calibration):
     result = []
     for name in layout["canonical_order"]:
         q, dq, tau = by_name[layout["vendor_map"][name]]
+        if raw:
+            result.append(JointSample(name, _number(q) * angle, _number(dq) * speed, _number(tau)))
+            continue
         correction = calibration[name]
         sign, zero = _number(correction["direction"]), _number(correction["zero_rad"])
         if sign not in (-1, 1):
@@ -98,33 +112,100 @@ def _mul(a, b):
             w*j - x*k + y*s + z*i, w*k + x*j - y*i + z*s)
 
 
-def _imu(msg, spec, calibration):
-    fields, units = spec["fields"], spec["units"]
-    if units["linear_acceleration"] != "m/s^2":
-        raise AdapterError("linear acceleration must be in m/s^2")
-    scale = _scale(units["angular_velocity"], "rad/s", "deg/s")
+def _mount(calibration):
     rotation = _quat(calibration["sensor_to_body_wxyz"])
     w, x, y, z = rotation
-    inverse = (w, -x, -y, -z)
+    return (rotation, (w, -x, -y, -z),
+            _vector(calibration["gyro_bias_rad_s"]), _vector(calibration["accel_bias_m_s2"]))
 
+
+def _imu_values(msg, fields):
     def read(name):
-        # sensor_msgs/Imu marks a missing estimate with covariance[0] = -1.
         covariance = msg.get(f"{name}_covariance")
         if covariance and covariance[0] == -1:
             raise AdapterError(f"IMU {name} is unavailable")
         return _field(msg, fields[name])
 
-    def rotate(name, bias, factor):
-        vector = _vector(read(name))
-        corrected = tuple(factor * v - b for v, b in zip(vector, _vector(calibration[bias]), strict=True))
+    return (_quat(read("orientation")), _vector(read("angular_velocity")), _vector(read("linear_acceleration")))
+
+
+def _imu(msg, spec, calibration, *, raw=False, mount=None, values=None):
+    units = spec["units"]
+    if units["linear_acceleration"] != "m/s^2":
+        raise AdapterError("linear acceleration must be in m/s^2")
+    scale = _scale(units["angular_velocity"], "rad/s", "deg/s")
+    orientation, angular, linear = values or _imu_values(msg, spec["fields"])
+    if raw:
+        return ImuSample(orientation, tuple(v * scale for v in angular), linear)
+    rotation, inverse, gyro, accel = mount or _mount(calibration)
+
+    def rotate(vector, bias, factor):
+        corrected = tuple(factor * v - b for v, b in zip(vector, bias, strict=True))
         body = _mul(_mul(rotation, (0, *corrected)), inverse)
         return tuple(_number(v) for v in body[1:])
 
-    return ImuSample(
-        _mul(_quat(read("orientation")), inverse),
-        rotate("angular_velocity", "gyro_bias_rad_s", scale),
-        rotate("linear_acceleration", "accel_bias_m_s2", 1.0),
-    )
+    return ImuSample(_mul(orientation, inverse), rotate(angular, gyro, scale), rotate(linear, accel, 1.0))
+
+
+class LiveSample(dict):
+    """Port-local sensor generations. Only the raw fields are part of a recording."""
+
+    __slots__ = ("cache", "joint_sequence", "imu_sequence")
+
+    def __init__(self, data, entries, cache):
+        super().__init__(data)
+        self.joint_sequence = entries["joint_state"][3]
+        self.imu_sequence = entries["imu"][3] if "imu" in entries else None
+        self.cache = cache
+
+
+class LiveMapping:
+    """Keep one immutable conversion per subscription. Never cache freshness or health."""
+
+    def __init__(self, manifest):
+        self.manifest = manifest
+        self._joints = self._imu = None
+        self._mount = _mount(manifest.calibration["imu"]) if "imu" in manifest.input_roles else None
+        self.inputs = tuple(InputStatus(role, True) for role in manifest.input_roles)
+        fields = manifest.document["io"]["joint_state"]["fields"]
+        columns = tuple(fields[k] for k in ("name", "position", "velocity", "effort"))
+        self._columns = columns
+        self._row = itemgetter(*columns) if all("." not in k for k in columns) else None
+
+    def _joint_values(self, msg, fields):
+        # ROS dictionaries are mutable. Snapshot only the mapped scalar fields,
+        # never the raw message or a list shared with a previous tick.
+        if "items" in fields:
+            rows = _field(msg, fields["items"])
+            if self._row:
+                return tuple(map(self._row, rows))
+            return tuple(tuple(_field(row, col) for col in self._columns) for row in rows)
+        values = tuple(_field(msg, col) for col in self._columns)
+        if not all(isinstance(value, list) for value in values):
+            raise AdapterError("expected parallel joint arrays")
+        return tuple(map(tuple, values))
+
+    def joints(self, sample, spec, layout, calibration, *, raw):
+        msg = sample["joint_state"]
+        values = self._joint_values(msg, spec["fields"])
+        old = self._joints
+        # Raw fields need exact identity since False == 0 and -0.0 == 0.0.
+        if (old and old[0] == sample.joint_sequence and old[1] == values
+                and all(map(is_, chain.from_iterable(old[1]), chain.from_iterable(values)))):
+            return old[2]
+        result = _joints(msg, spec, layout, calibration, raw=raw)
+        self._joints = sample.joint_sequence, values, result
+        return result
+
+    def imu(self, sample, spec, calibration):
+        msg = sample["imu"]
+        values = _imu_values(msg, spec["fields"])
+        old = self._imu
+        if old and old[0] == sample.imu_sequence and old[1] == values:
+            return old[2]
+        result = _imu(msg, spec, calibration, mount=self._mount, values=values)
+        self._imu = sample.imu_sequence, values, result
+        return result
 
 
 def map_recording(manifest: Manifest, device_id: str, recording: dict) -> list[RobotState]:
@@ -135,14 +216,21 @@ def map_recording(manifest: Manifest, device_id: str, recording: dict) -> list[R
         raise AdapterError(f"invalid or missing recording, calibration or mapping field: {error}") from error
 
 
-def _check_capture(recording, io):
+def sample_times(manifest, sample):
+    io = manifest.document["io"]
+    if manifest.receipt_clock:
+        return tuple(_number(sample["received_by_role_s"][role]) for role in manifest.input_roles)
+    return tuple(_timestamp(sample[role], io[role]["fields"]) for role in manifest.input_roles)
+
+
+def _check_capture(recording, io, roles):
     """An inspect snapshot retains its input source and clock-field identity."""
     if "action" not in recording:
         return  # bare offline fixture with raw data
     if (recording["action"] != "inspect" or recording.get("output_enabled") is not False
             or recording.get("graph_checked") is not True):
         raise AdapterError("expected a read-only inspect recording")
-    for role in INPUTS:
+    for role in roles:
         expected = io[role]
         matches = [ep for ep in recording["endpoints"] if ep["role"] == role]
         if len(matches) != 1 or len(matches[0].get("observed", [])) != 1:
@@ -164,11 +252,13 @@ def _map(manifest, device_id, recording):
     doc, calibration = manifest.document, manifest.calibration
     if not isinstance(device_id, str) or not device_id.strip():
         raise AdapterError("device_id is required")
-    if calibration is None:
+    raw = manifest.permits_sensor_coordinates(device_id)
+    roles = manifest.input_roles
+    if calibration is None and not raw:
         raise AdapterError("project calibration is pending")
-    if calibration["schema"] != CALIBRATION_SCHEMA:
+    if not raw and calibration["schema"] != CALIBRATION_SCHEMA:
         raise AdapterError(f"calibration.schema: expected {CALIBRATION_SCHEMA}")
-    if calibration["device_id"] != device_id:
+    if not raw and calibration["device_id"] != device_id:
         raise AdapterError("calibration: device_id mismatch")
     if (not doc["robot"]["model"] or not doc["adapter"]["id"]
             or not doc["adapter"]["version"] or not doc["adapter"]["interface_version"]):
@@ -180,34 +270,35 @@ def _map(manifest, device_id, recording):
     interface = recording["adapter"].get("interface_version")
     if type(interface) is not int or interface != doc["adapter"]["interface_version"]:
         raise AdapterError("recording: adapter interface version mismatch")
-    if not isinstance(calibration["version"], str) or not calibration["version"].strip():
+    version = (calibration or {}).get("version")
+    if not raw and (not isinstance(version, str) or not version.strip()):
         raise AdapterError("missing calibration version")
-    if "calibration_version" in recording and recording["calibration_version"] != calibration["version"]:
+    if "calibration_version" in recording and recording["calibration_version"] != version:
         raise AdapterError("recording: calibration version mismatch")
     io, layout = doc["io"], doc["joints"]
-    _check_capture(recording, io)
+    _check_capture(recording, io, roles)
     if (layout["state_space"] != "joint" or layout["transmission_plugin"] != "identity"
             or not layout["canonical_order"] or not layout["vendor_map"]):
         raise AdapterError("only explicit joint-space identity transmission is supported")
-    if set(layout["canonical_order"]) != set(calibration["joints"]):
+    if not raw and set(layout["canonical_order"]) != set(calibration["joints"]):
         raise AdapterError("calibration must cover exactly the canonical joints")
-    if not set(INPUTS).issubset(doc["capabilities"]["sensors"] or ()):
+    if not set(roles).issubset(doc["capabilities"]["sensors"] or ()):
         raise AdapterError("missing required joint_state or imu capability")
-    if any(io["clocks"][role] != "ros" for role in INPUTS):
+    if not manifest.receipt_clock and any(io["clocks"][role] != "ros" for role in roles):
         raise AdapterError("both inputs require a verified common ROS clock")
     age = _number(io["freshness"]["max_age_s"])
     skew = _number(io["freshness"]["max_skew_s"])
-    if age <= 0 or skew < 0:
-        raise AdapterError("max_age_s must be positive and max_skew_s nonnegative")
+    if age < 0 or skew < 0:
+        raise AdapterError("max_age_s and max_skew_s must be nonnegative")
     if not isinstance(recording["samples"], list) or not recording["samples"]:
         raise AdapterError("empty or invalid recording")
     states, previous = [], None
     for index, sample in enumerate(recording["samples"], 1):
         received = _number(sample["received_s"])
-        stamps = [_timestamp(sample[role], io[role]["fields"]) for role in INPUTS]
-        for role, stamp in zip(INPUTS, stamps, strict=True):
+        stamps = sample_times(manifest, sample)
+        for role, stamp in zip(roles, stamps, strict=True):
             arrival = _number(sample["received_by_role_s"][role]) if "received_by_role_s" in sample else received
-            if stamp <= 0 or not stamp <= arrival <= received or received - stamp > age:
+            if stamp <= 0 or not stamp <= arrival <= received or (age > 0 and received - stamp > age):
                 field = io[role]["fields"]["stamp"]
                 raise AdapterError(f"sample {index} {role}.{field}: stale, unset or future stamp")
         current = (*stamps, received)
@@ -216,10 +307,17 @@ def _map(manifest, device_id, recording):
         if max(stamps) - min(stamps) > skew:
             raise AdapterError(f"sample {index}: excessive sensor skew")
         previous = current
+        corrections = None if raw else calibration["joints"]
+        if isinstance(sample, LiveSample) and sample.cache.manifest is manifest:
+            inputs = sample.cache.inputs
+            joints = sample.cache.joints(sample, io["joint_state"], layout, corrections, raw=raw)
+            imu = sample.cache.imu(sample, io["imu"], calibration["imu"]) if "imu" in roles else None
+        else:
+            inputs = tuple(InputStatus(role, True) for role in roles)
+            joints = _joints(sample["joint_state"], io["joint_state"], layout, corrections, raw=raw)
+            imu = _imu(sample["imu"], io["imu"], calibration["imu"]) if "imu" in roles else None
         states.append(RobotState(
             target_id=device_id, generation=1, sequence=index, stamp=stamps[0], status=IDLE,
-            joints=_joints(sample["joint_state"], io["joint_state"], layout, calibration["joints"]),
-            inputs=tuple(InputStatus(role, True) for role in INPUTS),
-            imu=_imu(sample["imu"], io["imu"], calibration["imu"]),
+            joints=joints, imu=imu, inputs=inputs,
         ))
     return states

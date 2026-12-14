@@ -86,6 +86,7 @@ def test_reports_node_type_qos_service_conflicts_and_ambiguous_input():
 
 @pytest.fixture
 def fake_ros(monkeypatch):
+    monkeypatch.setattr(reader, "open_node", lambda *_: None)
     graph = Graph()
     graph.pairs = json.loads((EXAMPLE / "recording.json").read_text())["samples"]
     clock = SimpleNamespace(now=0.0)
@@ -177,7 +178,8 @@ def test_raw_summary_for_pending_or_skipped_calibration(fake_ros, capsys, tmp_pa
     assert summary["joint_state"]["max_age_ms"] == pytest.approx(4.0)
 
 
-def test_raw_nested_joint_health_and_imu_issues_are_aggregated_without_raw_names():
+@pytest.mark.parametrize("max_age", [0, .1])
+def test_raw_nested_joint_health_and_imu_issues_are_aggregated_without_raw_names(max_age):
     from omo.real.quality import quality
 
     pairs = json.loads((EXAMPLE / "recording.json").read_text())["samples"]
@@ -192,14 +194,25 @@ def test_raw_nested_joint_health_and_imu_issues_are_aggregated_without_raw_names
     pairs[1]["joint_state"]["header"]["meas_stamp"]["sec"] += 1
     report = {"samples": pairs, "endpoints": []}
     summary = quality(report, {"joint_state": (4, 0., 0.03), "imu": (2, 0., 0.02)},
-                      {"max_age_s": 0.1})
+                      {"max_age_s": max_age})
     assert summary["joint_state"]["joint_count"] == 22
     assert summary["joint_state"]["hz"] == pytest.approx(100)
     assert summary["imu"]["hz"] == pytest.approx(50)
     assert summary["imu"]["complete"] is False
     issues = " ".join(summary["issues"])
-    assert "future timestamp" in issues and "exceeds max_age_s" in issues
+    assert "future timestamp" in issues
+    assert ("exceeds max_age_s" in issues) == (max_age > 0)
+    assert summary["imu"]["max_age_ms"] > 100
     assert "private_joint" not in json.dumps(summary)
+
+
+@pytest.mark.parametrize("invalid", [False, -1, float("nan"), float("inf")])
+def test_invalid_observation_age_is_not_a_disabled_limit(invalid):
+    from omo.real.quality import quality
+
+    reception = dict.fromkeys(("imu", "joint_state"), (0, 0., 0.))
+    report = quality({"samples": [], "endpoints": []}, reception, {"max_age_s": invalid})
+    assert "max_age_s" in report["issues"][0]
 
 
 @pytest.mark.parametrize("missing_measurement_stamp", [False, True])

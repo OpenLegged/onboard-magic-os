@@ -6,6 +6,18 @@ browser runs physics. Enter the device ID and gateway URL in **Hardware → Add
 device**, save and click **Connect**. The SSH session authorizes the web
 origin. See [browser access](#browser-access-over-ssh) for the protocol.
 
+`omo serve --device ID` uses ROS 2 when available. On a PC without ROS it
+uses a local process connection. Each paired ROS run gets a separate
+namespace for the generic simulation node and controller. The browser waits
+for one command per control period. Pause and in-place reset keep the same
+controller process and do not repeat project startup or shutdown steps.
+
+**HIL can affect a physical robot.** Review the project's [startup and shutdown
+steps](hil-assistant.en.md) before running. A configured damping step requires
+the vendor ROS interfaces and physical output checks. It can send joint
+commands to the robot after a confirmed simulation stop. The simulation
+node itself needs no vendor message packages.
+
 ## Compatibility with model-service targets
 
 BotLab can run a project's ONNX models on a Linux target while the browser runs

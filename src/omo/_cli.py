@@ -6,7 +6,7 @@
   is 0 when complete, 2 when fields are pending and 1 when the manifest is
   invalid.
 - ``omo adapter ownership PROJECT_ID`` — review, approve or revoke a deployed
-  project's ownership commands on this board, without running them.
+  project's lifecycle steps on this board, without running them.
 - ``omo sim PROJECT --seconds N`` — run a BotLab project through the whole
   chain in simulation: control graph, typed command, MuJoCo adapter. The exit
   status is 0 when the run ended in standby and 1 when it faulted.
@@ -18,7 +18,8 @@
   simulated robot behind ``omo wire sim``, or ``--listen`` to wait for it.
   Needs ROS 2.
 - ``omo serve --device ID`` — one loopback gateway and web simulation
-  service, with each project running in its own controller process.
+  service, with each project running in its own controller process. Uses
+  ROS 2 when available and a local connection on PCs without ROS.
 - ``omo ros serve --listen HOST:PORT`` — the device's service for the
   full-controller HIL: that relay's stream, and on it the management of the
   control host's runs (``omo.manage``) — the page deploys a project, starts
@@ -163,7 +164,9 @@ def _cmd_ros_host(args: argparse.Namespace) -> int:
     from .host import ControlHost
     from .remote import RemoteAdapter
     from .ros.bus import RosBus, require_ros
+    from .ros.runtime import include_system_packages
 
+    include_system_packages()
     rclpy = require_ros()
     from rclpy.node import Node
     from rclpy.signals import SignalHandlerOptions
@@ -171,11 +174,21 @@ def _cmd_ros_host(args: argparse.Namespace) -> int:
     # The interrupt is taken here, not by rclpy: its handler shuts the context
     # down under the node, and the host's stop frame cannot be sent from a bus
     # that is gone — the adapter would end the last command by expiry instead.
-    rclpy.init(signal_handler_options=SignalHandlerOptions.NO)
-    node = Node("omo_host")
-    host = None
+    if args.managed:
+        from .ros.native import simulation_node
+
+        rclpy.init(args=[], signal_handler_options=SignalHandlerOptions.NO)
+        node = simulation_node("omo_host", args.namespace)
+    else:
+        rclpy.init(signal_handler_options=SignalHandlerOptions.NO)
+        node = Node("omo_host")
+    host = bus = None
     try:
-        bus = RosBus(node, args.namespace, publish=(COMMAND, RESET))
+        if args.managed:
+            from .ros.managed import controller_bus
+            bus = controller_bus(node, args.namespace, args.timeout)
+        else:
+            bus = RosBus(node, args.namespace, publish=(COMMAND, RESET))
         adapter = RemoteAdapter(bus, timeout_s=args.timeout)
         with ControlHost(args.project, adapter=adapter) as host:
             _describe(host)
@@ -186,11 +199,14 @@ def _cmd_ros_host(args: argparse.Namespace) -> int:
     except _OPEN_FAILURES as error:
         return _error(error)
     finally:
+        if bus is not None:
+            bus.dispose()
         node.destroy_node()
         rclpy.try_shutdown()
 
 
 def _cmd_ros_serve(args: argparse.Namespace) -> int:
+    from .ros.runtime import use_ros_for_service
     from .ros.serve import run
 
     try:
@@ -198,7 +214,7 @@ def _cmd_ros_serve(args: argparse.Namespace) -> int:
         return run(
             _address(args.listen if args.listen is not None else default), args.root,
             namespace=args.namespace, timeout=args.timeout, device=args.device,
-            local=args.command == "serve", inspection=args.inspection,
+            local=not use_ros_for_service(args), inspection=args.inspection,
         )
     except _OPEN_FAILURES as error:
         return _error(error)
@@ -283,7 +299,7 @@ def _host_duration(parser):
 
 def _register_adapter_commands(commands):
     ownership = commands.add_parser(
-        "ownership", help="review controller handover commands locally without running them",
+        "ownership", help="review project start and stop steps locally without running them",
         allow_abbrev=False,
     )
     ownership.add_argument("project_id", metavar="PROJECT_ID", help="deployed BotLab project ID")
@@ -374,6 +390,7 @@ def build_parser() -> argparse.ArgumentParser:
     ros_host.add_argument("project", help="BotLab project directory, the same one")
     _host_duration(ros_host)
     ros_host.add_argument("--namespace", default="/omo", help="topic namespace (default: /omo)")
+    ros_host.add_argument("--managed", action="store_true", help=argparse.SUPPRESS)
     ros_host.add_argument(
         "--timeout",
         type=float,
@@ -390,10 +407,10 @@ def build_parser() -> argparse.ArgumentParser:
     ros_relay.add_argument("--namespace", default="/omo", help="topic namespace (default: /omo)")
     ros_relay.set_defaults(func=_cmd_ros_relay)
     for group, description in (
-        (commands, "serve BotLab projects and web simulation on this PC without ROS"),
-        (nodes, "serve BotLab projects and web simulation on the ROS 2 graph"),
+        (commands, "serve BotLab locally. Paired devices use ROS 2 when available"),
+        (nodes, "serve BotLab projects and web simulation on the ROS 2 graph (requires ROS 2)"),
     ):
-        service = group.add_parser("serve", help=description)
+        service = group.add_parser("serve", help=description, description=description)
         service.add_argument("--device", help="serve this device directly on the authorized BotLab gateway")
         service.add_argument("--listen", help="loopback address (gateway: 127.0.0.1:50060, agent pipe: 127.0.0.1:8766)")
         service.add_argument("--root", type=Path, help="HIL project and run records (default: ~/botlab)")

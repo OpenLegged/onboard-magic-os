@@ -1,9 +1,10 @@
-"""Every schema field is required, an unverified value is explicit, and nothing is defaulted."""
+"""Device schema and ordered lifecycle validation for HIL and real sessions."""
 import re
 
 import pytest
 import yaml
 
+from omo.adapter import CommandStep, DampingStep, Lifecycle, project_lifecycle
 from omo.adapter.manifest import SCHEMA, ManifestError, load_manifest, validate_manifest
 from tests.omo.conftest import (
     EXAMPLE,
@@ -23,34 +24,34 @@ def schema_paths(schema, path=""):
     return {path}
 
 
-def test_template_lists_every_schema_field_and_no_value():
+def test_template_lists_every_schema_field_and_no_steps():
     manifest = load_manifest(TEMPLATE)
     assert set(manifest.pending) == schema_paths(SCHEMA)
     assert {path.split(".")[0] for path in manifest.pending} == set(SCHEMA)
     assert not manifest.ready
-    assert manifest.ownership is None
+    assert manifest.lifecycle == Lifecycle(25, (), ())
+    assert project_lifecycle(TEMPLATE) is None
     assert manifest.calibration is None
 
 
-def test_complete_manifest_is_ready_and_types_its_ownership():
+def test_complete_manifest_is_ready_and_types_its_lifecycle():
     manifest = validate_manifest(complete_document())
     assert manifest.pending == ()
     assert manifest.ready
     assert manifest.id == "example"
     assert manifest.calibration is manifest.document["calibration"]
     assert manifest.calibration["version"] == "1"
-    ownership = manifest.ownership
-    assert ownership.acquire.probe == ("count",)
-    assert ownership.acquire.settle_timeout_s == 5.0
-    assert ownership.release.timeout_s == 10.0
-    assert [item.id for item in ownership.writers] == ["vendor_controller", "policy_runtime"]
-    assert ownership.writers[0].stop == ("stop", "vendor_controller")
-    assert ownership.writers[1].start == ("start", "policy_runtime")
+    assert manifest.lifecycle == Lifecycle(
+        2.0, (CommandStep(("down", "mc")), CommandStep(("down", "policy_runtime"))),
+        (CommandStep(("up", "policy_runtime")), CommandStep(("up", "mc"))),
+    )
+    assert manifest.lifecycle.damping is None
+    assert manifest.uses_stop_service
 
 
 @pytest.mark.parametrize("path", [
-    "adapter.id", "robot.model_asset", "io.joint_command", "ownership.acquire.probe",
-    "ownership.vendor_writers", "calibration", "calibration.schema", "calibration.version",
+    "adapter.id", "robot.model_asset", "io.joint_command", "lifecycle.on_start",
+    "lifecycle.on_stop", "calibration.schema",
     "calibration.device_id", "calibration.joints", "calibration.joints.hip.direction",
     "calibration.joints.knee.zero_rad", "calibration.imu", "calibration.imu.gyro_bias_rad_s",
 ])
@@ -61,13 +62,47 @@ def test_removed_field_is_an_error_not_pending(path):
         validate_manifest(document)
 
 
-def test_null_is_pending_and_withholds_the_typed_ownership():
+def test_no_steps_need_no_approval(tmp_path):
     document = complete_document()
-    set_field(document, "ownership.command_timeout_s", None)
-    manifest = validate_manifest(document)
-    assert manifest.pending == ("ownership.command_timeout_s",)
-    assert not manifest.ready
-    assert manifest.ownership is None
+    path = profile_path(tmp_path)
+    assert project_lifecycle(path) is None
+    document.pop("lifecycle")
+    path.write_text(yaml.safe_dump(document))
+    assert load_manifest(path).lifecycle is None
+    assert project_lifecycle(path) is None
+    document["lifecycle"] = None
+    path.write_text(yaml.safe_dump(document))
+    assert load_manifest(path).lifecycle is None
+    assert project_lifecycle(path) is None
+    document["lifecycle"] = {"on_start": [], "on_stop": []}
+    path.write_text(yaml.safe_dump(document))
+    assert load_manifest(path).lifecycle == Lifecycle(25, (), ())
+    assert load_manifest(path).uses_stop_service
+    assert project_lifecycle(path) is None
+
+
+def test_command_only_hil_uses_the_same_frozen_argv_without_a_device(tmp_path):
+    path = profile_path(tmp_path)
+    doc = complete_document()
+    doc["lifecycle"] = {"on_start": [{"command": ["app", "arg with spaces", "$HOME"]}], "on_stop": []}
+    path.write_text(yaml.safe_dump({"lifecycle": doc["lifecycle"]}))
+    plan = validate_manifest(doc).lifecycle
+    doc["lifecycle"]["on_start"][0]["command"].clear()
+    assert plan == project_lifecycle(path) == Lifecycle(25, (CommandStep(("app", "arg with spaces", "$HOME")),), ())
+
+
+@pytest.mark.parametrize("extra", [
+    {"ownership": None}, {"ownership": {"vendor_writers": []}},
+    {"behaviors": {"stop": {"mode": "hold_last_target"}}},
+])
+def test_obsolete_lifecycle_options_cannot_silently_skip_steps(tmp_path, extra):
+    doc = {**complete_document(), **extra}
+    path = profile_path(tmp_path)
+    path.write_text(yaml.safe_dump(doc))
+    with pytest.raises(ManifestError, match="no longer supported"):
+        project_lifecycle(path)
+    with pytest.raises(ManifestError, match="no longer supported"):
+        validate_manifest(doc)
 
 
 @pytest.mark.parametrize("path", [
@@ -105,11 +140,11 @@ def test_a_vendor_name_that_is_not_verified_is_pending():
     ("adapter.interface_version", True, "must be an integer"),
     ("capabilities.command_modes", "position_pd", "must be a list of non-empty strings"),
     ("limits.position", [1, 2], "must be a mapping"),
-    ("ownership.command_timeout_s", 0, "must be a positive number"),
-    ("ownership.command_timeout_s", float("inf"), "must be a positive number"),
-    ("ownership.acquire.probe", [], "must be a non-empty command"),
-    ("ownership.vendor_writers", {"id": "x"}, "must be a list"),
-    ("ownership.vendor_writers[0].stop", [], "must be a non-empty command"),
+    ("lifecycle.command_timeout_s", 0, "must be a positive number"),
+    ("lifecycle.command_timeout_s", float("inf"), "must be a positive number"),
+    ("lifecycle.on_start[0].command", [], "must be a non-empty command"),
+    ("lifecycle.on_start", {"id": "x"}, "must be a list"),
+    ("lifecycle.on_stop[0].command", [], "must be a non-empty command"),
     ("selfcheck", "versions", "must be a list"),
 ])
 def test_wrong_shape_is_an_error(path, value, problem):
@@ -135,8 +170,6 @@ def test_unknown_field_is_an_error():
     (lambda d: set_field(d, "joints.vendor_map", {"hip": "Hip", "knee": "Knee", "toe": "Toe"}),
      "vendor name of an unknown joint 'toe'"),
     (lambda d: set_field(d, "joints.groups", {"legs": ["hip", "toe"]}), "unknown joint 'toe'"),
-    (lambda d: set_field(d, "ownership.vendor_writers", [d["ownership"]["vendor_writers"][0]] * 2),
-     "must not repeat a writer id"),
 ])
 def test_rules_across_fields(change, message):
     document = complete_document()
@@ -145,12 +178,87 @@ def test_rules_across_fields(change, message):
         validate_manifest(document)
 
 
-def test_a_writer_that_is_partly_unverified_is_pending():
-    document = complete_document()
-    set_field(document, "ownership.vendor_writers[1].start", None)
-    manifest = validate_manifest(document)
-    assert manifest.pending == ("ownership.vendor_writers[1].start",)
-    assert manifest.ownership is None
+DAMPING = {"action": "damping", "kd": 1.25, "duration_s": 0.2}
+
+
+@pytest.mark.parametrize("change", [
+    {"command_timeout_s": None}, {"command_timeout_s": True}, {"on_start": None},
+    {"on_start": [{"command": None}]}, {"on_start": [{"command": "run a command"}]},
+    {"on_start": [{"command": ["run", "a\0b"]}]}, {"on_start": [DAMPING]},
+    {"on_stop": [DAMPING, DAMPING]}, {"on_stop": [{"command": ["up"]}, DAMPING]},
+    {"on_stop": [{**DAMPING, "kd": False}]}, {"on_stop": [{**DAMPING, "kd": float("inf")}]},
+    {"on_stop": [{**DAMPING, "kd": 0}]}, {"on_stop": [{**DAMPING, "duration_s": -0.1}]},
+    {"on_stop": [{**DAMPING, "duration_s": 2.1}]}, {"on_stop": [{**DAMPING, "unknown": 0}]},
+    {"on_stop": [{**DAMPING, "command": ["up"]}]}, {"on_stop": [{"action": "damping"}]},
+    {"on_stop": [{"action": "unknown"}]}, {"on_stop": [{"command": ["up"], "shell": True}]},
+    {"poll_interval_s": 1.0},
+])
+def test_invalid_plans_fail_closed_in_hil_and_real(tmp_path, change):
+    doc = complete_document()
+    doc["lifecycle"].update(change)
+    path = profile_path(tmp_path)
+    path.write_text(yaml.safe_dump({"lifecycle": doc["lifecycle"]}))
+    with pytest.raises(ManifestError, match="lifecycle"):
+        project_lifecycle(path)
+    with pytest.raises(ManifestError, match="lifecycle"):
+        validate_manifest(doc)
+
+
+def test_damping_requires_matching_real_position_pd_profile_even_for_hil(tmp_path):
+    doc = complete_document()
+    doc["lifecycle"]["on_stop"].insert(0, DAMPING)
+    path = profile_path(tmp_path)
+    path.write_text(yaml.safe_dump({"lifecycle": doc["lifecycle"]}))
+    with pytest.raises(ManifestError, match="missing"):
+        project_lifecycle(path)
+    for modes in (["effort"], ["position_pd", "effort"], None):
+        doc["capabilities"]["command_modes"] = modes
+        path.write_text(yaml.safe_dump(doc))
+        with pytest.raises(ManifestError, match="position_pd"):
+            project_lifecycle(path)
+
+
+def test_damping_has_same_bound_profile_and_receipt_rules_in_hil_and_real(tmp_path):
+    doc = complete_document()
+    doc["lifecycle"]["on_stop"].insert(0, DAMPING)
+    doc["protection"]["stop_receipt"] = None
+    path = profile_path(tmp_path)
+    path.write_text(yaml.safe_dump(doc))
+    manifest = validate_manifest(doc)
+    plan = manifest.lifecycle
+    assert plan == project_lifecycle(path)
+    assert plan.damping == DampingStep("damping", 1.25, 0.2)
+    assert plan.damping_topic == "/example/joint_command"
+    assert plan.damping_joints == 2
+    assert len(plan.damping_profile_sha256) == 64
+    assert not manifest.uses_stop_service
+    assert "stop_receipt" not in manifest.required_protection
+    assert manifest.output_pending == ()
+    doc["io"]["services"] = {"stop": {"service": "/stop"}}
+    manifest = validate_manifest(doc)
+    assert manifest.uses_stop_service and "stop_receipt" in manifest.required_protection
+    assert manifest.output_pending == ("protection.stop_receipt",)
+    assert manifest.lifecycle.damping_profile_sha256 != plan.damping_profile_sha256
+
+
+def test_damping_approval_covers_inherited_joint_order(tmp_path):
+    path = profile_path(tmp_path)
+    doc = yaml.safe_load((EXAMPLE / "config/sim2real.yaml").read_text())
+    doc["capabilities"]["command_modes"] = ["position_pd"]
+    doc["lifecycle"]["on_stop"] = [DAMPING]
+    path.write_text(yaml.safe_dump(doc))
+    (tmp_path / "config/runtime.yaml").write_text((EXAMPLE / "config/runtime.yaml").read_text())
+    preset = tmp_path / "arm.preset.yaml"
+    preset.write_text((EXAMPLE / "arm.preset.yaml").read_text())
+    original = load_manifest(path).lifecycle
+    assert original == project_lifecycle(path)
+    assert original.damping_joints == 2
+    cfg = yaml.safe_load(preset.read_text())
+    cfg["jointNames"].reverse()
+    preset.write_text(yaml.safe_dump(cfg))
+    revised = load_manifest(path).lifecycle
+    assert revised == project_lifecycle(path)
+    assert revised.damping_profile_sha256 != original.damping_profile_sha256
 
 
 def test_load_accepts_a_project_or_its_config_file(tmp_path):
@@ -181,7 +289,7 @@ def test_project_profile_has_one_fixed_location(tmp_path, other):
 @pytest.mark.parametrize(("text", "message"), [
     ("calibration: {version: '1', version: '2'}\n", "duplicate key 'version'"),
     ("adapter: {id: a, id: b}\n", "duplicate key 'id'"),
-    ("ownership: {vendor_writers: null}\nownership: {}\n", "duplicate key 'ownership'"),
+    ("lifecycle: {on_start: []}\nlifecycle: {}\n", "duplicate key 'lifecycle'"),
     ("1: {x: y}\nadapter: {id: a}\n", "keys must be strings"),
 ])
 def test_load_rejects_duplicate_and_non_string_keys(tmp_path, text, message):
@@ -207,6 +315,25 @@ def test_arm_example_supplies_calibration_without_an_output_grant():
     assert not manifest.ready
 
 
+def test_calibration_version_integer_implicit_hash_and_provisional_null():
+    doc = complete_document()
+    item = doc["calibration"]
+    item["version"] = 1
+    assert validate_manifest(doc).calibration["version"] == "1"
+    assert item["version"] == 1
+    del item["version"]
+    version = validate_manifest(doc).calibration["version"]
+    assert len(version) == 64 and "version" not in item
+    item["version"] = "auto"
+    assert validate_manifest(doc).calibration["version"] == version
+    item["joints"]["hip"]["zero_rad"] += .01
+    assert validate_manifest(doc).calibration["version"] != version
+    item["version"] = None
+    assert validate_manifest(doc).calibration is None
+    del doc["calibration"]
+    assert validate_manifest(doc).calibration is None
+
+
 @pytest.mark.parametrize("path", [
     "calibration", "calibration.schema", "calibration.version", "calibration.device_id",
     "calibration.joints.hip.zero_rad", "calibration.joints.knee.direction",
@@ -219,7 +346,7 @@ def test_pending_calibration_is_unavailable_but_other_sections_remain_usable(pat
     profile = validate_manifest(document)
     assert profile.pending == (path,)
     assert profile.calibration is None
-    assert profile.ownership is not None
+    assert profile.lifecycle is not None
     assert not profile.ready
 
 
@@ -228,7 +355,7 @@ def test_pending_calibration_is_unavailable_but_other_sections_remain_usable(pat
     ("calibration.model", "Example X", "unknown field 'model'"),
     ("calibration.adapter", {"id": "example"}, "unknown field 'adapter'"),
     ("calibration.schema", "omo.calibration.v2", "expected omo.calibration.v1"),
-    ("calibration.version", 1, "non-empty string"),
+    ("calibration.version", True, "non-empty string"),
     ("calibration.device_id", " ", "non-empty string"),
     ("calibration.joints", [], "non-empty mapping"),
     ("calibration.joints.hip", None, "must be a mapping"),

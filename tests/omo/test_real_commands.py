@@ -12,7 +12,7 @@ from omo._errors import AdapterError
 from omo.adapter import load_manifest, validate_manifest
 from omo.adapter.manifest import ManifestError
 from omo.contract import EFFORT, Effort
-from omo.real.commands import encode_command, fill_command
+from omo.real.commands import CommandEncoder, encode_command, fill_command
 from tests.omo.conftest import EXAMPLE, control, pd, set_field, stop
 
 
@@ -136,6 +136,50 @@ def test_parallel_state_to_item_command_uses_current_order_on_each_call(arm):
     second = encode(arm)
     assert first["joints"] == second["joints"][::-1]
     assert second["header"]["sequence"] == 1
+
+
+def test_prepared_encoder_reuses_mapping_but_reads_each_frame_and_vendor_order(arm, monkeypatch):
+    arm.spec["units"].update(position="deg", kp="Nm/deg")
+    encoder = CommandEncoder(validate_manifest(arm.doc))
+    encoder.prepare(arm.frame.target_id, arm.frame.mode)
+    monkeypatch.setattr("omo.real.commands._mapping", lambda *_: pytest.fail("mapping rebuilt during send"))
+    first = encoder(arm.frame, **arm.args)
+    saved = copy.deepcopy(first)
+    assert first["joints"][0]["position"] == pytest.approx(math.degrees(-.375))
+    assert first["joints"][0]["stiffness"] == pytest.approx(math.radians(20))
+
+    frame = replace(arm.frame, targets=(("joint1", pd(.5)), ("joint0", pd(.3))))
+    arm.args["stamp"]["nanosec"] = 900
+    arm.args["sequence"] = 1
+    arm.state["header"]["meas_stamp"]["nanosec"] = 600
+    second = encoder(frame, **arm.args)
+    assert second["header"]["stamp"]["nanosec"] == 900
+    assert second["header"]["meas_stamp"]["nanosec"] == 600
+    assert second["header"]["sequence"] == 1
+    assert [j["position"] for j in second["joints"]] == pytest.approx(
+        [math.degrees(-.625), math.degrees(.4)])
+    arm.state["joints"].reverse()
+    assert encoder(frame, **arm.args)["joints"] == second["joints"][::-1]
+    assert first == saved
+
+
+@pytest.mark.parametrize("bad", ["duplicate", "target", "stamp", "device"])
+def test_cached_layout_rejects_invalid_input_and_recovers(arm, bad):
+    encoder = CommandEncoder(validate_manifest(arm.doc))
+    first = encoder(arm.frame, **arm.args)
+    args = copy.deepcopy(arm.args)
+    frame = arm.frame
+    if bad == "duplicate":
+        args["joint_state"]["joints"][0]["name"] = "A"
+    elif bad == "target":
+        frame = replace(frame, targets=frame.targets[:1])
+    elif bad == "stamp":
+        args["joint_state"]["header"]["meas_stamp"]["nanosec"] = 10**9
+    else:
+        frame = replace(frame, target_id="other")
+    with pytest.raises(AdapterError):
+        encoder(frame, **args)
+    assert encoder(arm.frame, **arm.args) == first
 
 
 @pytest.mark.parametrize(("field", "value", "error"), [

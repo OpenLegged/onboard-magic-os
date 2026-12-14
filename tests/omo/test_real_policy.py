@@ -128,7 +128,7 @@ def test_replay_preview_matches_command_port_and_requires_confirmed_release(proj
         halt.assert_called_once_with(stop)
         assert guard.stop_sent and not guard.stop_confirmed
         guard.confirm_stop(replace(rig.receipt, stamp=rig.clock(), sequence=stop.sequence), device_stopped=True)
-        give_back(rig.board, profile.ownership, rig.seat, rig.clock)
+        give_back(rig.board, profile.lifecycle, rig.seat, rig.clock)
         guard.confirm_release(ownership_returned=True)
         assert guard.released
 
@@ -145,7 +145,97 @@ def test_inference_cannot_extend_the_lifetime_of_a_measurement(project, rig):
         policy.controller.compute = slow
         # Oldest sample is at 100.020. At 100.110 only 10 ms of lifetime remain.
         assert policy.tick(rig.report, stamp=stamp(110)).kind == STOP
-        assert "lifetime" in policy.reason
+        assert "measurement lifetime (elapsed 15.000 ms, limit 10.000 ms, overdue 5.000 ms)" in policy.reason
+
+
+@pytest.mark.parametrize("receipt_clock", [True, False])
+@pytest.mark.parametrize("delivery_ms", [6, 10])
+def test_first_policy_preserves_absolute_sensor_deadline_through_mapping_and_delivery(
+    project, rig, monkeypatch, receipt_clock, delivery_ms,
+):
+    from omo.real import sender
+
+    guard = arm(rig)
+    send, halt = Mock(return_value=True), Mock(return_value=True)
+    with DevicePolicy(project, live=True) as policy:
+        guard.manifest = policy.controller.manifest
+        io = guard.manifest.document["io"]
+        io["freshness"]["max_age_s"] = .04
+        recording = {**rig.report, "samples": rig.report["samples"][:1]}
+        if receipt_clock:
+            io["clocks"] = None
+            recording["samples"][0].update(received_s=.010, received_by_role_s={"joint_state": .010, "imu": .009})
+            monkeypatch.setattr(sender, "time", Mock(monotonic=rig.clock))
+        port = Sender(guard, send=send, stop=halt)
+        compute = policy.controller.compute
+
+        def map_inputs(*args):
+            rig.clock.sleep(.004)
+            return map_recording(*args)
+
+        def infer(state):
+            rig.clock.sleep(.016)
+            return compute(state)
+
+        # At 20 ms on the sender clock, the older measurement is already 11 ms old.
+        rig.clock.now = requested = .020
+        with monkeypatch.context() as patch:
+            patch.setattr(sender, "map_recording", map_inputs)
+            patch.setattr(policy.controller, "compute", infer)
+            frame = policy._propose(guard, recording, stamp(11), requested_at=requested)
+        assert frame.kind == CONTROL
+        assert frame.expires_at == pytest.approx(.049)
+        rig.clock.sleep(delivery_ms / 1000)
+        if delivery_ms == 10:
+            # At 41 ms even a new sender sample cannot refresh the policy's input.
+            with pytest.raises(AuthorityError, match="elapsed 30.000 ms, limit 29.000 ms, overdue 1.000 ms"):
+                port.tick(frame=frame, requested_at=requested)
+            send.assert_not_called()
+            halt.assert_called_once()
+            return
+        # Age = 11 + 4 + 16 + 6 = 37 ms. There are still 3 ms to send.
+        assert frame.expires_at - rig.clock() == pytest.approx(.003)
+        sent = port.tick(recording=recording, stamp=stamp(37), frame=frame, requested_at=requested)
+        assert sent.expires_at == frame.expires_at
+        send.assert_called_once()
+        halt.assert_not_called()
+
+
+def test_live_delivery_ttl_starts_after_slow_compute_and_next_request_can_skip_slots(project, rig):
+    with DevicePolicy(project, live=True) as policy:
+        guard = rig.guard
+        guard.manifest = policy.controller.manifest
+        guard.ttl = .04
+        guard.manifest.document["io"]["freshness"]["max_age_s"] = 0
+        guard.manifest.document["protection"]["sender_watchdog"]["target_timeout_s"] = 0
+        sender = Sender(arm(rig), send_checked=lambda _: True, stop=lambda _: True)
+        first = {**rig.report, "samples": rig.report["samples"][:1]}
+        compute = policy.controller.compute
+
+        def delayed(state):
+            rig.clock.sleep(.068)
+            return compute(state)
+
+        policy.controller.compute = delayed
+        frame = policy._propose(guard, first, stamp(210), requested_at=0.)
+        assert frame.kind == CONTROL and frame.expires_at == pytest.approx(.108)
+        rig.clock.sleep(.003)
+        sent = sender.tick(recording=first, stamp=stamp(281), frame=frame, requested_at=0.)
+        assert sent.sequence == 1 and guard.output_deadline is None
+        next_frame = policy._propose(guard, rig.report, stamp(281), requested_at=rig.clock())
+        assert next_frame.kind == CONTROL and next_frame.sequence == 2
+
+
+def test_offline_policy_cadence_and_lifetime_start_at_request_not_worker_arrival(project, rig):
+    guard = arm(rig)
+    with DevicePolicy(project) as policy:
+        first = {**rig.report, "samples": rig.report["samples"][:1]}
+        rig.clock.now = .013
+        initial = policy._propose(guard, first, stamp(4), requested_at=.005)
+        assert initial.expires_at == pytest.approx(.045)
+        rig.clock.now = .026
+        second = policy._propose(guard, rig.report, stamp(24), requested_at=.025)
+        assert second.sequence == 2 and second.expires_at == pytest.approx(.065)
 
 
 def test_policy_guard_has_its_own_clock_and_requires_a_matching_profile(project, rig):

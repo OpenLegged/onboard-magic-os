@@ -120,6 +120,29 @@ def test_joint_order_sign_and_imu_calibration(profile, recording):
     assert first.imu.linear_acceleration == pytest.approx((0, 0, 9.81))
 
 
+@pytest.mark.parametrize("receipt", [False, True])
+def test_zero_max_age_still_checks_time_order_and_skew(profile, recording, receipt):
+    if receipt:
+        profile.document["io"]["clocks"] = None
+        profile = profile.for_live("demo")
+    profile.document["io"]["freshness"]["max_age_s"] = 0
+    first, second = recording["samples"]
+    for pair in (first, second):
+        pair["received_by_role_s"] = dict.fromkeys(("imu", "joint_state"), pair["received_s"])
+        pair["received_s"] += 1
+    assert len(map_recording(profile, "demo", recording)) == 2
+    with pytest.raises(AdapterError, match="out-of-order"):
+        map_recording(profile, "demo", dict(recording, samples=[second, first]))
+    second["received_by_role_s"]["imu"] = 100.09
+    if not receipt:
+        second["imu"]["header"]["stamp"] = 100.09
+    with pytest.raises(AdapterError, match="sensor skew"):
+        map_recording(profile, "demo", recording)
+    second["received_by_role_s"]["imu"] = second["received_s"] + .001
+    with pytest.raises(AdapterError, match="future stamp"):
+        map_recording(profile, "demo", recording)
+
+
 def test_another_profile_maps_nested_rows_and_degrees(profile, recording, tmp_path):
     doc = profile.document
     for data in (doc, recording):

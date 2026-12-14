@@ -9,14 +9,19 @@ from __future__ import annotations
 import re
 
 from .._errors import AdapterError
+from .._kernel import native
 from ..adapter import CALIBRATION_SCHEMA, Manifest
-from ..contract import CONTROL, EFFORT, POSITION_PD, CommandFrame, Effort, _malformed
+from ..contract import CONTROL, EFFORT, POSITION_PD, TARGET_TYPES, CommandFrame, Effort, _malformed
 from .samples import _field, _number, _scale
 
 _PATH = re.compile(r"[a-z][a-z0-9_]*(?:\.[a-z][a-z0-9_]*)*")
 _HEADER = ("stamp", "sequence", "frame_id", "meas_stamp")
 _EFFORT = ("name", "effort")
 _PD = (*_EFFORT, "position", "velocity", "kp", "kd")
+_TARGET_FIELDS = {
+    POSITION_PD: ("q_des", "dq_des", "kp", "kd", "tau_ff", "tau_min", "tau_max"),
+    EFFORT: ("tau",),
+}
 
 
 def _put(data, path, value):
@@ -45,8 +50,9 @@ def _time(value, name):
     return {"sec": value["sec"], "nanosec": value["nanosec"]}
 
 
-def _header(fields, source, state, stamp, sequence):
-    result = {}
+def _header(fields, source, state, stamp, sequence, *, result=None):
+    if result is None:
+        result = {}
     if "stamp" in fields:
         _put(result, fields["stamp"], _time(stamp, "stamp"))
     if "sequence" in fields:
@@ -57,7 +63,7 @@ def _header(fields, source, state, stamp, sequence):
         if key not in fields:
             continue
         # Echo the measured metadata, never generate a measurement time from
-        # the command clock. A zero stamp remains zero for the freshness gate.
+        # the command clock. Even in receipt-time mode a zero remains zero.
         value = _field(state, source.get(key, fields[key]))
         if key == "meas_stamp":
             value = _time(value, key)
@@ -105,88 +111,144 @@ def _mapping(spec, mode):
     return fields, columns, factors
 
 
-def _row(name, target, correction, factors, effort_mode):
-    sign = _number(correction["direction"])
-    zero = _number(correction["zero_rad"])
-    if sign not in (-1, 1):
-        raise AdapterError(f"{name}: direction must be +1 or -1")
+def _row(name, target, sign, zero, factors, effort_mode, keys):
     if isinstance(target, Effort):
-        return {"name": name, "effort": sign * target.tau}
+        return {keys[0]: name, keys[1]: sign * target.tau}
     if target.kp < 0 or target.kd < 0 or target.tau_min > target.tau_max:
         raise AdapterError(f"{name}: invalid PD gains or torque bounds")
     # q_body = sign * (q_sensor_rad - zero). Angular units scale gains
     # inversely to angles. The direction sign applies to velocity and torque.
+    label, effort, position, velocity, kp, kd = keys
     return {
-        "name": name,
-        "position": _number((sign * target.q_des + zero) / factors["position"]),
-        "velocity": _number(sign * target.dq_des / factors["velocity"]),
-        "effort": sign * target.tau_ff if effort_mode == "feedforward" else 0.0,
-        "kp": _number(target.kp * factors["kp"]),
-        "kd": _number(target.kd * factors["kd"]),
+        label: name,
+        position: _number((sign * target.q_des + zero) / factors["position"]),
+        velocity: _number(sign * target.dq_des / factors["velocity"]),
+        effort: sign * target.tau_ff if effort_mode == "feedforward" else 0.0,
+        kp: _number(target.kp * factors["kp"]),
+        kd: _number(target.kd * factors["kd"]),
     }
+
+
+def _pack_rows(fields, columns, result, rows):
+    if "items" in fields:
+        items = []
+        for row in rows:
+            item = {}
+            for key in columns:
+                _put(item, fields[key], row[key])
+            items.append(item)
+        _put(result, fields["items"], items)
+    else:
+        for key in columns:
+            _put(result, fields[key], [row[key] for row in rows])
+    return result
+
+
+class CommandEncoder:
+    """One sender's layout. Only the latest measured order is retained."""
+
+    def __init__(self, manifest: Manifest):
+        self._manifest = manifest
+        self._binding = None
+
+    def prepare(self, target_id, mode):
+        """Resolve fixed project fields once, before the first timed write."""
+        manifest = self._manifest
+        doc, calibration = manifest.document, manifest.calibration
+        raw = manifest.permits_sensor_coordinates(target_id) and mode == POSITION_PD
+        if not raw and (calibration is None or calibration["schema"] != CALIBRATION_SCHEMA):
+            raise AdapterError("missing or unsupported device calibration")
+        if not raw and calibration["device_id"] != target_id:
+            raise AdapterError("command target does not match calibration device_id")
+        if mode not in (POSITION_PD, EFFORT) or mode not in (doc["capabilities"]["command_modes"] or ()):
+            raise AdapterError(f"unsupported joint command mode {mode!r}")
+        layout = doc["joints"]
+        if (layout["state_space"] != "joint" or layout["command_space"] != "joint"
+                or layout["transmission_plugin"] != "identity"):
+            raise AdapterError("only explicit joint-space identity transmission is supported")
+        fields, columns, factors = _mapping(doc["io"]["joint_command"], mode)
+        canonical = set(layout["canonical_order"])
+        vendor = layout["vendor_map"]
+        if set(vendor) != canonical or (not raw and set(calibration["joints"]) != canonical):
+            raise AdapterError("targets, calibration and mapping must cover each canonical joint once")
+        by_name = {}
+        for key, name in vendor.items():
+            correction = None if raw else calibration["joints"][key]
+            sign = _number(correction["direction"]) if correction is not None else 1
+            zero = _number(correction["zero_rad"]) if correction is not None else 0
+            if sign not in (-1, 1):
+                raise AdapterError(f"{name}: direction must be +1 or -1")
+            by_name[name] = (name, key, sign, zero)
+        if len(by_name) != len(vendor):
+            raise AdapterError("missing, extra or duplicate vendor joints")
+
+        # Flat rows can be written with their final ROS keys in one pass.
+        # Parallel arrays and nested row fields use the generic packer.
+        self._binding = None
+        self._flat = "items" in fields and all("." not in fields[k] for k in columns)
+        self._keys = tuple(fields[k] for k in columns) if self._flat else columns
+        self._fields, self._columns, self._factors = dict(fields), columns, factors
+        self._source = dict(doc["io"]["joint_state"]["fields"])
+        self._effort_mode = manifest.effort_mode
+        self._canonical, self._by_name = canonical, by_name
+        self._names, self._ordered = None, ()
+        self._plan = None
+        paths = ("name", "items") if "items" in self._source else ("name",)
+        if (getattr(native, "joint_command", None) is not None
+                and all(type(name) is str and name.strip() for name in by_name)
+                and all(type(self._source.get(k)) is str and self._source[k] for k in paths)):
+            # Split dotted paths once. The native loop reads the current vendor
+            # order, then writes final item dictionaries or parallel arrays.
+            self._plan = (
+                tuple(self._source["items"].split(".")) if "items" in self._source else None,
+                tuple(self._source["name"].split(".")),
+                tuple(fields["items"].split(".")) if "items" in fields else None,
+                tuple(tuple(fields[k].split(".")) for k in columns),
+                tuple(factors[k] for k in columns[2:]),
+                self._effort_mode == "feedforward", TARGET_TYPES[mode], _TARGET_FIELDS[mode],
+            )
+        self._binding = (target_id, mode)
+
+    def __call__(self, frame: CommandFrame, *, joint_state: dict, stamp: dict, sequence: int) -> dict:
+        problem = _malformed(frame)
+        if problem:
+            raise AdapterError(problem)
+        if frame.kind != CONTROL:
+            raise AdapterError("STOP requires a verified driver stop operation")
+        try:
+            if self._binding != (frame.target_id, frame.mode):
+                self.prepare(frame.target_id, frame.mode)
+            targets = dict(frame.targets)
+            complete = len(targets) == len(frame.targets) and targets.keys() == self._canonical
+            if self._plan is not None and complete:
+                result = native.joint_command(self._plan, self._by_name, targets, joint_state)
+                if result is not NotImplemented:
+                    return _header(self._fields, self._source, joint_state, stamp, sequence, result=result)
+            # Portable path also supplies the exact diagnostic for rejected input.
+            names = tuple(_names(self._source, joint_state))
+            if names != self._names:
+                if len(names) != len(self._by_name) or set(names) != self._by_name.keys():
+                    raise AdapterError("missing, extra or duplicate vendor joints")
+                self._ordered = tuple(self._by_name[name] for name in names)
+                self._names = names
+            if not complete:
+                raise AdapterError("targets, calibration and mapping must cover each canonical joint once")
+            result = _header(self._fields, self._source, joint_state, stamp, sequence)
+            rows = [_row(name, targets[key], sign, zero, self._factors, self._effort_mode, self._keys)
+                    for name, key, sign, zero in self._ordered]
+            if self._flat:
+                _put(result, self._fields["items"], rows)
+                return result
+            return _pack_rows(self._fields, self._columns, result, rows)
+        except (KeyError, TypeError, ValueError, OverflowError, AttributeError) as error:
+            raise AdapterError(f"invalid or missing joint command mapping: {error}") from error
 
 
 def encode_command(
     manifest: Manifest, frame: CommandFrame, *, joint_state: dict, stamp: dict, sequence: int,
 ) -> dict:
-    """Return nested ROS values in the last measured vendor order.
-
-    The caller supplies a separate ROS send time and message sequence. Neither
-    changes the controller frame's expiry or sequence. Position PD sends
-    either zero or the controller's feedforward term alongside the gains.
-    Direct effort commands always carry their own torque. STOP has no generic
-    encoding and must be handled by the independently verified stop path.
-    """
-    problem = _malformed(frame)
-    if problem:
-        raise AdapterError(problem)
-    if frame.kind != CONTROL:
-        raise AdapterError("STOP requires a verified driver stop operation")
-    try:
-        doc, calibration = manifest.document, manifest.calibration
-        if calibration is None or calibration["schema"] != CALIBRATION_SCHEMA:
-            raise AdapterError("missing or unsupported device calibration")
-        if calibration["device_id"] != frame.target_id:
-            raise AdapterError("command target does not match calibration device_id")
-        if (frame.mode not in (POSITION_PD, EFFORT)
-                or frame.mode not in (doc["capabilities"]["command_modes"] or ())):
-            raise AdapterError(f"unsupported joint command mode {frame.mode!r}")
-        layout = doc["joints"]
-        if (layout["state_space"] != "joint" or layout["command_space"] != "joint"
-                or layout["transmission_plugin"] != "identity"):
-            raise AdapterError("only explicit joint-space identity transmission is supported")
-        source = doc["io"]["joint_state"]["fields"]
-        fields, columns, factors = _mapping(doc["io"]["joint_command"], frame.mode)
-        names = _names(source, joint_state)
-        vendor = layout["vendor_map"]
-        canonical = set(layout["canonical_order"])
-        targets = dict(frame.targets)
-        if (len(targets) != len(frame.targets) or set(targets) != canonical
-                or set(vendor) != canonical or set(calibration["joints"]) != canonical):
-            raise AdapterError("targets, calibration and mapping must cover each canonical joint once")
-        by_name = {value: key for key, value in vendor.items()}
-        if len(by_name) != len(vendor) or len(names) != len(vendor) or set(names) != set(by_name):
-            raise AdapterError("missing, extra or duplicate vendor joints")
-        result = _header(fields, source, joint_state, stamp, sequence)
-        effort_mode = manifest.effort_mode
-        rows = []
-        for name in names:
-            key = by_name[name]
-            rows.append(_row(name, targets[key], calibration["joints"][key], factors, effort_mode))
-        if "items" in fields:
-            items = []
-            for row in rows:
-                item = {}
-                for key in columns:
-                    _put(item, fields[key], row[key])
-                items.append(item)
-            _put(result, fields["items"], items)
-        else:
-            for key in columns:
-                _put(result, fields[key], [row[key] for row in rows])
-        return result
-    except (KeyError, TypeError, ValueError, OverflowError, AttributeError) as error:
-        raise AdapterError(f"invalid or missing joint command mapping: {error}") from error
+    """One-shot equivalent of the live encoder for offline inspection and replay."""
+    return CommandEncoder(manifest)(frame, joint_state=joint_state, stamp=stamp, sequence=sequence)
 
 
 def fill_command(message, values: dict, *, set_message_fields=None):

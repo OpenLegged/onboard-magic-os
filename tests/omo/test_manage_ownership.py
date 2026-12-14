@@ -7,8 +7,7 @@ import pytest
 import yaml
 
 from omo import authority, manage
-from omo.adapter.manifest import validate_manifest
-from omo.ownership_approval import fingerprint, review
+from omo.ownership_approval import _selected, fingerprint, review
 from tests.omo.conftest import complete_document
 from tests.omo.test_authority import BOTH, Board
 from tests.omo.test_manage import ARM, CRASHES, PROJECT, SAYS_IT_ALL, Managed, a_host
@@ -31,14 +30,15 @@ def deploy(held, doc, approve=False):
     files = [*ARM, ("config/sim2real.yaml", yaml.safe_dump(doc).encode())]
     ref = held.deploy(files)
     if approve:
-        # No real output, calibration or joint endpoints are required for HIL.
-        sha = fingerprint(PROJECT["id"], validate_manifest(complete_document()).ownership)
+        with held.keeper._store.transaction():
+            _, plan = _selected(held.keeper._store, PROJECT["id"])
+        sha = fingerprint(PROJECT["id"], plan)
         review(held.keeper._store.root, PROJECT["id"], approve=sha, revoke=False)
     return dict(project_id=PROJECT["id"], build_id=ref["current_build_id"], seconds=0.1)
 
 
 def configured(held):
-    return deploy(held, {"ownership": complete_document()["ownership"], "calibration": None}, True)
+    return deploy(held, {"lifecycle": complete_document()["lifecycle"], "calibration": None}, True)
 
 
 def test_deploy_review_and_unapproved_start_never_run_commands(device):
@@ -50,8 +50,8 @@ def test_deploy_review_and_unapproved_start_never_run_commands(device):
     configured(held)
     assert not board.calls
     changed = complete_document()
-    changed["ownership"]["vendor_writers"][0]["stop"].append("extra")
-    assert "not approved" in held.ask("start", **deploy(held, changed))["error"]
+    changed["lifecycle"]["on_start"][0]["command"].append("extra")
+    assert "BotLab" in held.ask("start", **deploy(held, changed))["error"]
     assert not board.calls
 
 
@@ -59,23 +59,22 @@ def test_deploy_review_and_unapproved_start_never_run_commands(device):
 def test_partial_command_configuration_is_refused_before_takeover(device, value):
     held, board = device
     doc = complete_document()
-    doc["ownership"]["vendor_writers"][0]["active_if"] = value
+    doc["lifecycle"]["on_start"][0]["command"] = value
     reply = held.ask("start", **deploy(held, doc))
-    assert not reply["ok"] and "active_if" in reply["error"]
+    assert not reply["ok"] and "on_start[0]" in reply["error"]
     assert not board.calls
 
 
-@pytest.mark.parametrize("doc", [{}, {"ownership": {"vendor_writers": []}},
-                                   {"ownership": {"vendor_writers": None}}])
+@pytest.mark.parametrize("doc", [{}, {"lifecycle": {"on_start": [], "on_stop": []}}, {"lifecycle": None}])
 def test_hil_without_writers_needs_no_board_approval_or_probes(device, doc):
     held, board = device
     assert held.ask("start", **deploy(held, doc))["ok"]
     run = held.hear("run.ended")["run"]
-    assert run["ended"] == "finished" and "ownership" not in run and not board.calls
+    assert run["ended"] == "finished" and "lifecycle" not in run and not board.calls
 
 
 @pytest.mark.parametrize("end", ["finished", "crashed", "stop", "close"])
-def test_handoff_restores_only_the_active_writer_on_each_exit(device, end):
+def test_lifecycle_runs_even_for_inactive_controllers_on_each_exit(device, end):
     held, board = device
     args = configured(held)
     if end == "crashed":
@@ -83,9 +82,8 @@ def test_handoff_restores_only_the_active_writer_on_each_exit(device, end):
     if end in ("stop", "close"):
         args["seconds"] = 30
     reply = held.ask("start", **args)
-    assert reply["run"]["ownership"]["stopped"] == [BOTH[1]]
-    assert ("stop", BOTH[0]) not in board.calls
-    assert ("count",) in board.calls
+    assert reply["run"]["lifecycle"] == {"on_start": 2}
+    assert board.calls[:2] == [("down", name) for name in BOTH]
     if end == "stop":
         assert not board.running
         run = held.ask("stop")["run"]
@@ -96,8 +94,8 @@ def test_handoff_restores_only_the_active_writer_on_each_exit(device, end):
         run = held.hear("run.ended")["run"]
         assert run["ended"] == end
     assert run["released"] is None
-    assert run["ownership"] == dict(stopped=[BOTH[1]], restored=[BOTH[1]], failed=[])
-    assert board.running == {BOTH[1]} and board.calls.count(("start", BOTH[1])) == 1
+    assert run["lifecycle"] == dict(on_start=2, on_stop=2, failed=None)
+    assert board.running == set(BOTH) and board.calls.count(("up", BOTH[1])) == 1
     authority.device_lock().close()
 
 
@@ -114,18 +112,18 @@ def test_failed_host_launch_rolls_back_before_reply(device):
     held.keeper._command = lambda *args: ["/no/such/controller"]
     reply = held.ask("start", **configured(held))
     assert not reply["ok"] and "cannot start" in reply["error"]
-    assert board.running == {BOTH[1]} and board.calls.count(("start", BOTH[1])) == 1
+    assert board.running == set(BOTH) and board.calls.count(("up", BOTH[1])) == 1
     assert not held.keeper.running
     authority.device_lock().close()
 
 
-def test_rollback_if_connection_is_lost_before_launch(device, monkeypatch):
+def test_cancel_between_steps_never_launches_or_restarts(device, monkeypatch):
     held, board = device
     ready = threading.Event()
     args = configured(held)
 
     def runner(argv, timeout):
-        if argv[0] == "count":
+        if argv[0] == "down":
             held.disconnect()
             ready.set()
             assert lost.wait(3)
@@ -143,17 +141,17 @@ def test_rollback_if_connection_is_lost_before_launch(device, monkeypatch):
         lost.set()
     held.connect()
     assert held.ask("status")["run"] is None
-    assert board.running == {BOTH[1]} and board.calls.count(("start", BOTH[1])) == 1
+    assert board.calls == [("down", BOTH[0])]
 
 
 def test_restoration_failure_overrides_untrusted_stdout(device):
     held, board = device
-    board.fail[("start", BOTH[1])] = 1
+    board.fail[("up", BOTH[1])] = 1
     held.keeper._command = a_host("""print('omo-result: {"released":true,"stop_confirmed":true}')""")
     assert held.ask("start", **configured(held))["ok"]
     run = held.hear("run.ended")["run"]
     assert run["ended"] == "failed" and run["released"] is True and run["stop_confirmed"] is True
-    assert run["ownership"]["failed"] == [BOTH[1]] and BOTH[1] in run["reason"]
+    assert "on_stop[0]" in run["lifecycle"]["failed"] and "on_stop[0]" in run["reason"]
     authority.device_lock().close()
 
 
@@ -162,7 +160,7 @@ def test_natural_completion_reports_restoration_before_ending(device, monkeypatc
     finish = threading.Event()
 
     def runner(argv, timeout):
-        if argv[0] == "start":
+        if argv[0] == "up":
             assert finish.wait(5)
         return board.runner(argv, timeout)
 
@@ -180,7 +178,7 @@ def test_natural_completion_reports_restoration_before_ending(device, monkeypatc
         finish.set()
     ended = held.hear("run.ended")["run"]
     assert ended["ended"] == "finished" and not ended.get("restoring")
-    assert ended["ownership"]["restored"] == [BOTH[1]]
+    assert ended["lifecycle"]["on_stop"] == 2
 
 
 def test_stop_waits_for_actual_restoration_after_host_exit(device, monkeypatch):
@@ -190,7 +188,7 @@ def test_stop_waits_for_actual_restoration_after_host_exit(device, monkeypatch):
     monkeypatch.setattr(manage, "KILL_S", 0.01)
 
     def runner(argv, timeout):
-        if argv[0] == "start":
+        if argv[0] == "up":
             # Use a deliberately slower restore than the process kill timeout.
             assert held.keeper._run.exited.is_set() and held.keeper._run.process.poll() is not None
             sleep(1.2)
@@ -199,14 +197,14 @@ def test_stop_waits_for_actual_restoration_after_host_exit(device, monkeypatch):
     monkeypatch.setattr(authority, "run_command", runner)
     assert held.ask("start", **(args | {"seconds": 30}))["ok"]
     run = held.ask("stop")["run"]
-    assert run["state"] == "ended" and run["ownership"]["restored"] == [BOTH[1]]
+    assert run["state"] == "ended" and run["lifecycle"]["on_stop"] == 2
 
 
-def test_start_is_refused_if_control_is_contested(device, monkeypatch):
+def test_start_is_refused_if_a_step_fails(device, monkeypatch):
     held, board = device
-    board.probe = authority.CommandResult(2)
+    board.fail[("down", BOTH[0])] = 2
     reply = held.ask("start", **configured(held))
-    assert not reply["ok"] and "Writer probe failed" in reply["error"]
+    assert not reply["ok"] and "on_start[0]" in reply["error"]
     assert board.running == {BOTH[1]} and not held.keeper.running
     assert not list((held.keeper._store.root / "runs").glob("controller-*"))
 
@@ -217,4 +215,4 @@ def test_host_can_fail_after_controller_activation_and_remain_bound(device):
     assert held.ask("start", **configured(held))["ok"]
     run = held.hear("run.ended")["run"]
     assert run["ended"] == "failed" and run["released"] is False
-    assert run["ownership"]["restored"] == [BOTH[1]] and board.running == {BOTH[1]}
+    assert run["lifecycle"]["on_stop"] == 2 and board.running == set(BOTH)

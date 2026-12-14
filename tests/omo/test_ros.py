@@ -124,6 +124,8 @@ def stand_in(monkeypatch) -> type[Node]:
     the shapes the bus uses, with names the tests can read back. It makes
     nodes."""
 
+    monkeypatch.setattr(importlib.import_module("omo.ros.native"), "open_node", lambda *args, **kwargs: None)
+
     class Executor:
         """What ``rclpy`` hands a bus: ``ready`` holds what waits on the wire,
         one callback per visit; ``waits`` is how long each visit was allowed.

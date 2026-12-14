@@ -65,13 +65,13 @@ def ask(ws, op, **params):
 
 def review(ws, root):
     doc = complete_document()
-    doc["ownership"]["acquire"]["probe"].append("a single argument with spaces")
+    doc["lifecycle"]["on_start"][0]["command"].append("a single argument with spaces")
     target = {"project_id": ID, "build_id": deploy(root, doc)["build_id"]}
-    ownership = validate_manifest(doc).ownership
+    ownership = validate_manifest(doc).lifecycle
     response = ask(ws, "start", **target, approve=True)
     assert not response["ok"] and response["code"] == "ownership_required"
     fields = response["review"]
-    assert fields.pop("ownership") == json.loads(json.dumps(asdict(ownership)))
+    assert fields.pop("lifecycle") == json.loads(json.dumps(asdict(ownership)))
     assert re.fullmatch("[0-9a-f]{64}", fields["challenge"])
     assert fields == {**target, "fingerprint": fingerprint(ID, ownership), "challenge": fields["challenge"]}
     assert not (root / ".ownership-approvals").exists()
@@ -86,14 +86,14 @@ def test_paired_review_confirms_only_the_handoff_and_cannot_be_replayed(page, tm
         "ok": True, "id": 1, "approved": True, "project_id": ID,
         "build_id": fields["build_id"], "fingerprint": fields["fingerprint"],
     }
-    require_approved(tmp_path, ID, validate_manifest(doc).ownership)
+    require_approved(tmp_path, ID, validate_manifest(doc).lifecycle)
     assert ask(page, "status")["run"] is None
     assert not ask(page, "ownership.approve", **fields)["ok"]
 
 
 @pytest.mark.parametrize("forged", [
     {"project_id": "different"}, {"build_id": "0" * 64}, {"fingerprint": "0" * 64},
-    {"challenge": "0" * 64}, {"ownership": {"writers": []}},
+    {"challenge": "0" * 64}, {"lifecycle": {"on_start": []}},
 ])
 def test_mismatched_confirmation_consumes_review(page, tmp_path, forged):
     fields, _ = review(page, tmp_path)
@@ -187,6 +187,6 @@ def test_native_bearer_connection_cannot_issue_or_confirm_browser_review(board, 
         response = ask(ws, "start", **target)
         assert not response["ok"] and "review" not in response
         assert "omo adapter ownership" in response["error"]
-        digest = fingerprint(ID, validate_manifest(doc).ownership)
+        digest = fingerprint(ID, validate_manifest(doc).lifecycle)
         assert not ask(ws, "ownership.approve", **target, fingerprint=digest, challenge="0" * 64)["ok"]
         assert not (tmp_path / ".ownership-approvals").exists()

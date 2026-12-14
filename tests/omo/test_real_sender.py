@@ -1,6 +1,7 @@
 """Two independent clocks and in-memory ports on the fictional arm."""
 
 from dataclasses import replace
+from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
@@ -62,6 +63,91 @@ def test_latest_sample_reports_the_older_sensor_age_on_the_ros_clock(bench):
     assert state.stamp == stamps[0] and age == pytest.approx(0.030)
 
 
+def test_checked_port_maps_once_and_only_confirms_a_successful_write(bench, monkeypatch):
+    from omo.real import sender
+
+    mapped = Mock(wraps=sender.map_recording)
+    monkeypatch.setattr(sender, "map_recording", mapped)
+    monkeypatch.setattr(sender, "encode_command", lambda *a, **kw: pytest.fail("port owns encoding"))
+    checked = Mock(side_effect=[True, False])
+    guard = arm(bench)
+    with pytest.raises(AdapterError, match="port"):
+        Sender(guard, send=bench.send, send_checked=checked, stop=bench.halt)
+    sender = Sender(guard, send_checked=checked, stop=bench.halt)
+    sample = sender.read_sample(bench.report, stamp(24))
+    first = sender.tick(recording=bench.report, stamp=stamp(24), frame=bench.frame, sample=sample)
+    mapped.assert_called_once()
+    checked.assert_called_once_with(first)
+    assert guard.sent_sequence == 1 and guard.pending is None
+    bench.clock.sleep(sender.period_s)
+    sample = sender.read_sample(bench.report, stamp(34))
+    with pytest.raises(AuthorityError, match="write not confirmed"):
+        sender.tick(recording=bench.report, stamp=stamp(34), sample=sample)
+    assert mapped.call_count == checked.call_count == 2 and guard.sent_sequence == 1
+    bench.halt.assert_called_once()
+
+
+@pytest.mark.parametrize("bad", ["reuse", "replacement", "recording", "stamp", "joint", "imu", "parsed", "stale"])
+def test_prepared_sample_is_for_one_read_and_one_tick(bench, bad):
+    sender = start(bench)
+    when = stamp(115 if bad == "stale" else 24)
+    recording = bench.report
+    sample = sender.read_sample(recording, when)
+    latest = recording["samples"][-1]
+    if bad == "reuse":
+        assert sender.tick() is None  # even a tick without a frame consumes the read
+    elif bad == "replacement":
+        sender.read_sample(recording, when)
+    elif bad == "recording":
+        recording = bench.first
+    elif bad == "stamp":
+        when.update(stamp(25))
+    elif bad == "joint":
+        latest["joint_state"] = latest["joint_state"].copy()
+    elif bad == "imu":
+        latest["imu"]["header"]["stamp"] = stamp(17)
+    elif bad == "parsed":
+        sample = (replace(sample[0], stamp=0.), *sample[1:])
+    else:
+        bench.clock.sleep(.01)  # age at read 95 ms + 10 ms computing > 100 ms
+    with pytest.raises(AdapterError, match="sender|expired"):
+        sender.tick(recording=recording, stamp=when, frame=bench.frame, sample=sample)
+    bench.send.assert_not_called()
+    bench.halt.assert_called_once()
+
+
+@pytest.mark.parametrize("prepared", [False, True])
+def test_receipt_age_counts_mapping_once_but_includes_the_time_to_write(bench, monkeypatch, prepared):
+    from omo.real import sender
+
+    port = start(bench)
+    doc = bench.guard.manifest.document
+    doc["io"]["clocks"] = None
+    doc["io"]["freshness"]["max_age_s"] = .04
+    bench.guard.manifest = bench.guard.manifest.for_live("demo", calibration=True)
+    bench.clock.now = .024
+    recording = {**bench.first, "samples": [dict(bench.first["samples"][0], received_s=.001,
+                                                 received_by_role_s={"joint_state": .001})]}
+    original = sender.map_recording
+
+    def delayed(*args):
+        bench.clock.sleep(.010)
+        return original(*args)
+
+    monkeypatch.setattr(sender, "time", SimpleNamespace(monotonic=bench.clock))
+    monkeypatch.setattr(sender, "map_recording", delayed)
+    sample = port.read_sample(recording, stamp(24)) if prepared else None
+    sent = port.tick(recording=recording, stamp=stamp(24), frame=bench.frame, sample=sample)
+    assert sent and bench.clock() == pytest.approx(.034)  # 33 ms old, not 43 ms
+    monkeypatch.setattr(sender, "map_recording", original)
+    sample = port.read_sample(recording, stamp(34))
+    bench.clock.sleep(.012)
+    with pytest.raises(AdapterError, match="expired before send"):
+        port.tick(recording=recording, stamp=stamp(34), sample=sample)
+    bench.send.assert_called_once()
+    bench.halt.assert_called_once()
+
+
 def test_held_frame_uses_current_vendor_order_and_independent_send_sequence(bench):
     sender = start(bench)
     bench.frame = control(target_id="demo", expires_at=0.08, mode=EFFORT)
@@ -88,12 +174,70 @@ def test_held_frame_uses_current_vendor_order_and_independent_send_sequence(benc
 
 def test_command_ticks_tolerate_jitter_without_catching_up_missed_writes(bench):
     sender = start(bench)
+    assert sender.next_due is None
     sender.tick(recording=bench.report, stamp=stamp(24), frame=bench.frame)
+    assert sender.next_due == pytest.approx(.010)
     for tick, ms in enumerate((11, 20, 65), 2):
         bench.clock.now = ms / 1000
         assert sender.tick(recording=bench.report, stamp=stamp(24 + ms)).sequence == tick
         assert sender.tick() is None
+    assert sender.next_due == pytest.approx(.075)
     assert bench.send.call_count == 4
+
+
+@pytest.mark.parametrize(("mode", "field"), [(POSITION_PD, "q_des"), (EFFORT, "tau")])
+def test_held_command_ticks_leave_the_policy_slew_interval_intact(bench, mode, field):
+    bench.doc["io"]["rates"]["command_hz"] = 500
+    sender = start(bench)
+    frame = control(target_id="demo", expires_at=0.08, mode=mode)
+    sender.tick(recording=bench.first, stamp=stamp(4), frame=frame)
+    for ms in range(2, 20, 2):
+        bench.clock.now = ms / 1000
+        assert sender.tick(recording=bench.first, stamp=stamp(4 + ms)).targets == frame.targets
+
+    # 0.01 over a 20 ms policy interval fits 1 unit/s, but not over one 2 ms send tick.
+    targets = tuple((name, replace(value, **{field: getattr(value, field) + 0.01}))
+                    for name, value in frame.targets)
+    update = replace(frame, sequence=2, targets=targets)
+    bench.clock.now = 0.019
+    assert sender.tick(frame=update) is None
+    bench.clock.now = 0.020
+    sent = sender.tick(recording=bench.report, stamp=stamp(24))
+    assert sent == replace(update, sequence=11)
+
+    # A new proposal counts even if it repeats the same target and deadline.
+    bench.clock.now = 0.040
+    sender.tick(recording=bench.report, stamp=stamp(44), frame=replace(update, sequence=3))
+    bench.clock.now = 0.042
+    with pytest.raises(AuthorityError, match="slew limit"):
+        sender.tick(recording=bench.report, stamp=stamp(46), frame=replace(frame, sequence=4))
+    assert bench.send.call_count == 12
+    bench.halt.assert_called_once()
+
+
+@pytest.mark.parametrize("rate", [None, 50])
+def test_drive_effort_is_rechecked_at_each_send_even_without_policy_updates(bench, rate):
+    joints = bench.doc["joints"]["canonical_order"]
+    bench.doc["limits"]["slew"] = dict.fromkeys(joints, rate) if rate else None
+    bench.doc["conditioning"] = {
+        "torque_speed": {j: {"max_effort": 5, "rated_speed": 2, "no_load_speed": 4} for j in joints},
+    }
+    sender = start(bench)
+    frame = control(target_id="demo", expires_at=0.08, mode=EFFORT)
+    sender.tick(recording=bench.first, stamp=stamp(4), frame=frame)
+    bench.clock.sleep(sender.period_s)
+    sender.tick(recording=bench.first, stamp=stamp(14))
+    bench.clock.sleep(sender.period_s)
+    bench.report["samples"][-1]["joint_state"]["velocity"][0] = 4
+    if rate is None:
+        held = sender.tick(recording=bench.report, stamp=stamp(24))
+        assert dict(held.targets)["joint0"].tau == 0
+    else:
+        # Dropping from 0.7 Nm to zero in one 10 ms send exceeds 50 Nm/s.
+        with pytest.raises(AuthorityError, match="slew limit"):
+            sender.tick(recording=bench.report, stamp=stamp(24))
+        assert bench.send.call_count == 2
+        bench.halt.assert_called_once()
 
 
 def test_recheck_current_torque_and_position_without_advancing_policy(bench):
@@ -160,6 +304,35 @@ def test_invalid_policy_never_rebound_or_written(bench, change):
     bench.send.assert_not_called()
     bench.halt.assert_called_once()
     assert bench.guard.phase == "stopping"
+
+
+@pytest.mark.parametrize(("expires", "reason"), [
+    (.025, "policy expired before send (elapsed 21.000 ms, limit 20.000 ms, overdue 1.000 ms)"),
+    (.026, "policy expired before send (elapsed 21.000 ms, limit 21.000 ms, overdue 0.000 ms)"),
+    (.115, "policy lifetime too long (110.000 ms, limit 100.000 ms, excess 10.000 ms)"),
+])
+def test_sender_distinguishes_late_result_from_overlong_lifetime(bench, expires, reason):
+    sender = start(bench)
+    bench.clock.now = .026
+    with pytest.raises(AuthorityError) as error:
+        sender.tick(frame=replace(bench.frame, expires_at=expires), requested_at=.005)
+    assert str(error.value) == reason
+    bench.send.assert_not_called()
+    bench.halt.assert_called_once()
+
+
+def test_deferred_and_held_result_retains_original_request_time(bench):
+    sender = start(bench)
+    sender.tick(recording=bench.first, stamp=stamp(4), frame=bench.frame, requested_at=0.)
+    bench.clock.now = .006
+    assert sender.tick(frame=replace(bench.frame, sequence=2, expires_at=.033), requested_at=.003) is None
+    for ms in (10, 20):
+        bench.clock.now = ms / 1000
+        assert sender.tick(recording=bench.first, stamp=stamp(ms + 4)).expires_at == .033
+    bench.clock.now = .034
+    assert sender.tick().kind == STOP
+    assert bench.guard.reason == "command expired (elapsed 31.000 ms, limit 30.000 ms, overdue 1.000 ms)"
+    bench.halt.assert_called_once()
 
 
 @pytest.mark.parametrize("change", [{"target_id": "wrong"}, {"session": "other"}, {"generation": 2}])
@@ -267,6 +440,16 @@ def test_stop_port_failure_ends_the_session_without_retry(bench):
     assert sender.tick(frame=bench.frame) is None
     bench.send.assert_not_called()
     bench.halt.assert_called_once_with(bench.stop)
+
+
+def test_stop_port_failure_reports_the_original_health_reason(bench):
+    sender = start(bench)
+    bench.halt.side_effect = OSError("stop unavailable")
+    with pytest.raises(AuthorityError, match="stale input.*stop unavailable"):
+        sender.tick(replace(bench.health, inputs_fresh=False))
+    assert bench.guard.phase == "fault" and not bench.guard.stop_sent
+    bench.halt.assert_called_once()
+    bench.send.assert_not_called()
 
 
 @pytest.mark.parametrize(("mode", "first_effort", "next_effort"), [

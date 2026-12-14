@@ -1,4 +1,4 @@
-"""Board-local approval of a verified project's exact controller handoff."""
+"""Board-local approval of a verified project's exact lifecycle plan."""
 
 from __future__ import annotations
 
@@ -16,16 +16,16 @@ from pathlib import Path
 from botlab.hil.artifacts import PROJECT_ID, ProjectStore
 
 from ._errors import AuthorityError
-from .adapter.manifest import MANIFEST_PATH, Ownership, project_ownership
+from .adapter.manifest import MANIFEST_PATH, Lifecycle, project_lifecycle
 
 
 class ApprovalRequired(AuthorityError):
-    def __init__(self, root: Path, project_id: str, ownership: Ownership):
+    def __init__(self, root: Path, project_id: str, lifecycle: Lifecycle):
         super().__init__(
-            f"Ownership commands not approved or changed. Review on the board with {_command(root, project_id)}"
+            f"Review the new or changed lifecycle steps in BotLab or on this board with {_command(root, project_id)}"
         )
         self.project_id = project_id
-        self.ownership = ownership
+        self.lifecycle = lifecycle
 
 
 @dataclass(frozen=True)
@@ -39,16 +39,16 @@ class PendingApproval:
 
     @classmethod
     def issue(cls, error: ApprovalRequired, build_id: str) -> PendingApproval:
-        return cls(error.project_id, build_id, fingerprint(error.project_id, error.ownership), secrets.token_hex(32))
+        return cls(error.project_id, build_id, fingerprint(error.project_id, error.lifecycle), secrets.token_hex(32))
 
     def confirm(self, store: ProjectStore, request: dict, check: Callable[[], None]) -> dict:
         if request != {"op": "ownership.approve", "id": request["id"], **asdict(self)}:
-            raise AuthorityError("Review the current controller handoff again in BotLab")
+            raise AuthorityError("Review the current lifecycle plan again in BotLab")
         with store.transaction():
-            build, ownership = _selected(store, self.project_id)
-            digest = fingerprint(self.project_id, ownership)
+            build, lifecycle = _selected(store, self.project_id)
+            digest = fingerprint(self.project_id, lifecycle)
             if build != self.build_id or digest != self.fingerprint:
-                raise AuthorityError("Controller deployment changed. Review it again in BotLab")
+                raise AuthorityError("Project deployment changed. Review it again in BotLab")
             path = _path(store.root, self.project_id)
             _approved(path, digest)  # Check permissions before replacing an earlier approval.
             check()
@@ -56,9 +56,9 @@ class PendingApproval:
         return {"approved": True, "project_id": self.project_id, "build_id": build, "fingerprint": digest}
 
 
-def fingerprint(project_id: str, ownership: Ownership) -> str:
-    """Bind approval to the project ID and every effective ownership setting."""
-    data = {"project_id": project_id, "ownership": asdict(ownership)}
+def fingerprint(project_id: str, lifecycle: Lifecycle) -> str:
+    """Bind approval to the project ID and every effective lifecycle setting."""
+    data = {"project_id": project_id, "lifecycle": asdict(lifecycle)}
     encoded = json.dumps(data, sort_keys=True, separators=(",", ":"), allow_nan=False)
     return hashlib.sha256(encoded.encode()).hexdigest()
 
@@ -73,7 +73,7 @@ def _private(path: Path, *, directory: bool) -> None:
     info = path.lstat()
     expected = stat.S_IFDIR | 0o700 if directory else stat.S_IFREG | 0o600
     if info.st_mode != expected or info.st_uid != os.getuid() or (not directory and info.st_nlink != 1):
-        raise AuthorityError(f"Unsafe ownership approval path {path}")
+        raise AuthorityError(f"Unsafe lifecycle approval path {path}")
 
 
 def _approved(path: Path, digest: str) -> bool:
@@ -111,18 +111,18 @@ def _command(root: Path, project_id: str, *options: str) -> str:
     return shlex.join([*argv, project_id, *options])
 
 
-def require_approved(root: Path, project_id: str, ownership: Ownership) -> None:
+def require_approved(root: Path, project_id: str, lifecycle: Lifecycle) -> None:
     """Check the exact parsed profile that will be used, with no commands or I/O to ROS."""
     path = _path(root, project_id)
     try:
-        if _approved(path, fingerprint(project_id, ownership)):
+        if _approved(path, fingerprint(project_id, lifecycle)):
             return
     except OSError as error:
-        raise AuthorityError(f"Cannot read local ownership approval: {error}") from error
-    raise ApprovalRequired(root, project_id, ownership)
+        raise AuthorityError(f"Cannot read local lifecycle approval: {error}") from error
+    raise ApprovalRequired(root, project_id, lifecycle)
 
 
-def _selected(store: ProjectStore, project_id: str) -> tuple[str, Ownership]:
+def _selected(store: ProjectStore, project_id: str) -> tuple[str, Lifecycle]:
     """Read the selected build inside the caller's transaction, without importing project code."""
     from .manage import _check_archive, _controller
 
@@ -130,10 +130,10 @@ def _selected(store: ProjectStore, project_id: str) -> tuple[str, Ownership]:
     with tempfile.TemporaryDirectory(prefix="omo-review-") as workspace:
         folder = Path(workspace)
         _check_archive(store, manifest, folder)
-        ownership = project_ownership(folder / MANIFEST_PATH)
-    if ownership is None:
-        raise AuthorityError("No complete ownership section in config/sim2real.yaml")
-    return manifest["build_id"], ownership
+        lifecycle = project_lifecycle(folder / MANIFEST_PATH)
+    if lifecycle is None:
+        raise AuthorityError("No lifecycle steps in config/sim2real.yaml")
+    return manifest["build_id"], lifecycle
 
 
 def review(root: Path, project_id: str, *, approve: str | None, revoke: bool) -> None:
@@ -148,18 +148,18 @@ def review(root: Path, project_id: str, *, approve: str | None, revoke: bool) ->
                 path.unlink(missing_ok=True)
             except FileNotFoundError:
                 pass
-            print(f"No local ownership approval for {project_id}.")
+            print(f"No local lifecycle approval for {project_id}.")
             return
 
-        build, ownership = _selected(store, project_id)
-        digest = fingerprint(project_id, ownership)
+        build, lifecycle = _selected(store, project_id)
+        digest = fingerprint(project_id, lifecycle)
         approved = _approved(path, digest)
         print(f"Project {project_id}  build {build}")
-        print("Review every command. Approval lets OMO run these commands on the board, "
-              "including stopping and restarting controllers. Only approve trusted projects.")
-        print("This review runs no commands. Approval covers this project ID and ownership settings across builds.")
+        print("Review every command and action. Approval covers HIL and real sessions, "
+              "including any real motor damping step. Only approve trusted projects.")
+        print("This review runs no commands. Approval covers this project ID and lifecycle settings across builds.")
         # Preserve argument boundaries and escape terminal control characters in untrusted text.
-        print(json.dumps(asdict(ownership), indent=2, ensure_ascii=True))
+        print(json.dumps(asdict(lifecycle), indent=2, ensure_ascii=True))
         print(f"SHA256 {digest}")
         if approve is not None:
             if approve != digest:

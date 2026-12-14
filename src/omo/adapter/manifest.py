@@ -4,21 +4,21 @@ A manifest is the contract between a project's robot adapter and the core. It
 follows the section list in ``docs/s1-config-and-lifecycle.md`` 2.1. All
 required fields must be present. Omitting the optional joint_command
 effort_mode preserves the original feedforward convention. An unverified
-required value is written ``null``;
-such a field is *pending*. A manifest with pending fields still loads, so it
-can be inspected, but it is not ``ready`` and the core must not start output
-with it.
+required value is written ``null``. Pending fields are retained for inspection.
+Live sessions reject missing inputs to their own operation.
 
-The ownership code uses :class:`Ownership`. Read-only discovery and state
+Board sessions share one ordered :class:`Lifecycle`. Read-only discovery and state
 mapping in ``omo.real`` validate their own endpoint and mapping requirements.
 Passing this structural check is never permission to write to a robot.
 """
 from __future__ import annotations
 
+import hashlib
+import json
 import math
 import re
 from copy import deepcopy
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
@@ -37,8 +37,7 @@ _ID = re.compile(r"[a-z0-9][a-z0-9_-]{0,63}")
 _MISSING = "missing; give a value, or null while it is unverified"
 
 # A dict lists the fields an object must have; a string is the kind of a leaf.
-# "map" takes any mapping, "str[]" a list of strings, "argv" a non-empty
-# command, "writers" the writer list.
+# Optional lifecycle steps have their own strict parser, shared with HIL.
 SCHEMA: dict[str, Any] = {
     "adapter": {"id": "str", "version": "str", "interface_version": "int"},
     "robot": {"model": "str", "hardware_revision": "str", "model_asset": "map"},
@@ -57,14 +56,6 @@ SCHEMA: dict[str, Any] = {
         name: "map"
         for name in ("joint_state", "imu", "joint_command", "rates", "qos", "clocks", "freshness")
     },
-    "ownership": {
-        "command_timeout_s": "num",
-        "poll_interval_s": "num",
-        "acquire": {"probe": "argv", "settle_timeout_s": "num"},
-        "release": {"timeout_s": "num"},
-        "vendor_writers": "writers",
-        "resources": "str[]",
-    },
     "protection": {
         name: "map" for name in ("sender_watchdog", "hal_or_hardware_watchdog", "stop_receipt")
     },
@@ -72,7 +63,6 @@ SCHEMA: dict[str, Any] = {
     "calibration": "calibration",
 }
 
-_WRITER = {"id": "str", "active_if": "argv", "stop": "argv", "start": "argv"}
 _CALIBRATION = {
     "schema": "str",
     "device_id": "str",
@@ -88,39 +78,31 @@ _JOINT_CALIBRATION = {"direction": "direction", "zero_rad": "finite"}
 
 
 @dataclass(frozen=True)
-class Writer:
-    """Another writer of the command entry, with the commands that own it.
-
-    ``active_if`` exits 0 while the writer is running; ``stop`` and ``start``
-    hand it to and from the adapter. Each is an argument list, run without a
-    shell.
-    """
-
-    id: str
-    active_if: tuple[str, ...]
-    stop: tuple[str, ...]
-    start: tuple[str, ...]
+class CommandStep:
+    command: tuple[str, ...]
 
 
 @dataclass(frozen=True)
-class Acquire:
-    probe: tuple[str, ...]
-    settle_timeout_s: float
+class DampingStep:
+    action: str
+    kd: float
+    duration_s: float
 
 
 @dataclass(frozen=True)
-class Release:
-    timeout_s: float
+class Lifecycle:
+    """The approved plan is immutable from the first command through cleanup."""
 
-
-@dataclass(frozen=True)
-class Ownership:
     command_timeout_s: float
-    poll_interval_s: float
-    acquire: Acquire
-    release: Release
-    writers: tuple[Writer, ...]
-    resources: tuple[str, ...]
+    on_start: tuple[CommandStep, ...]
+    on_stop: tuple[CommandStep | DampingStep, ...]
+    damping_profile_sha256: str | None = None
+    damping_topic: str | None = None
+    damping_joints: int = 0
+
+    @property
+    def damping(self) -> DampingStep | None:
+        return self.on_stop[0] if self.on_stop and isinstance(self.on_stop[0], DampingStep) else None
 
 
 @dataclass(frozen=True)
@@ -131,6 +113,7 @@ class ProjectControl:
     torque_speed: dict[str, TorqueSpeed] | None
     limit_pd_target_to_joint_range: bool
     explicit_position_limits: bool
+    preset_gains: dict[str, dict[str, float]] | None = None
 
 
 @dataclass(frozen=True)
@@ -139,6 +122,46 @@ class Manifest:
     document: dict[str, Any]
     pending: tuple[str, ...]
     control: ProjectControl | None = None
+    lifecycle: Lifecycle | None = None
+    live_mode: str | None = None
+    live_device: str | None = None
+
+    def for_live(self, device: str, *, calibration=False) -> Manifest:
+        """Derive timing once per session, leaving unconfigured hardware facts unknown."""
+        mode = "calibration" if calibration else "policy"
+        if self.live_mode:
+            if self.live_mode != mode or self.live_device != device:
+                raise AdapterError("live profile belongs to another device or operation")
+            return self
+        doc = deepcopy(self.document)
+        io = doc["io"]
+        hz = (io["rates"] or {}).get("control_hz")
+        if _finite(hz) and hz > 0:
+            period = 1 / hz
+            if io["freshness"] is None:
+                io["freshness"] = {"max_age_s": 2 * period, "max_skew_s": period}
+            watchdog = doc["protection"]["sender_watchdog"]
+            if watchdog is None or set(watchdog) == {"target_timeout_s"}:
+                doc["protection"]["sender_watchdog"] = {
+                    "ttl_s": 2 * period, "health_s": 2 * period, **(watchdog or {}),
+                }
+        return replace(self, document=doc, live_mode=mode, live_device=device)
+
+    @property
+    def sensor_coordinates(self) -> bool:
+        return self.live_mode == "calibration" and self.calibration is None
+
+    @property
+    def input_roles(self) -> tuple[str, ...]:
+        return ("joint_state",) if self.live_mode == "calibration" else ("joint_state", "imu")
+
+    @property
+    def receipt_clock(self) -> bool:
+        return self.live_mode is not None and self.document["io"]["clocks"] is None
+
+    def permits_sensor_coordinates(self, target: str) -> bool:
+        return bool(target and self.sensor_coordinates and self.live_device == target
+                    and (self.document["calibration"] or {}).get("device_id") in (None, target))
 
     @property
     def preset(self) -> str | None:
@@ -154,8 +177,47 @@ class Manifest:
 
     @property
     def ready(self) -> bool:
-        """True when no field is pending; only a ready manifest may start output."""
+        """True when the entire profile has no pending fields."""
         return not self.pending
+
+    @property
+    def uses_stop_service(self) -> bool:
+        """A configured independent stop path remains available on faults."""
+        return (self.lifecycle is None or self.lifecycle.damping is None
+                or "stop" in (self.document["io"].get("services") or {}))
+
+    @property
+    def required_protection(self) -> dict:
+        protection = self.document["protection"]
+        return {key: value for key, value in protection.items()
+                if (key != "stop_receipt" or self.uses_stop_service)
+                and (key != "hal_or_hardware_watchdog" or value is not None)}
+
+    @property
+    def unverified_protection(self) -> tuple[str, ...]:
+        return tuple(key for key, value in self.required_protection.items()
+                     if not value or value.get("verified", key == "sender_watchdog") is not True)
+
+    @property
+    def output_pending(self) -> tuple[str, ...]:
+        """The live sender never runs named poses or a project selfcheck script.
+
+        Sine validates the hold behaviour separately before any acquisition.
+        Only a damping profile without a stop service omits the service receipt.
+        """
+        unused = {"behaviors.standby", "behaviors.stand", "behaviors.stop", "behaviors.hold", "selfcheck"}
+        unused.update(("limits.slew", "protection.hal_or_hardware_watchdog"))
+        if self.live_mode:
+            unused.update(("io.clocks", "io.freshness", "protection.sender_watchdog"))
+            for role in self.input_roles:
+                unused.add(f"io.qos.{role}")
+        if self.live_mode == "calibration":
+            unused.update(key for key in self.pending if key.split(".")[0] == "calibration"
+                          or key.startswith(("io.imu.", "io.qos.imu.")))
+            unused.update(("io.imu", "io.qos.imu"))
+        if not self.uses_stop_service:
+            unused.add("protection.stop_receipt")
+        return tuple(key for key in self.pending if key not in unused)
 
     @property
     def effort_mode(self) -> str:
@@ -169,55 +231,93 @@ class Manifest:
             return None
         return self.document["calibration"]
 
-    @property
-    def ownership(self) -> Ownership | None:
-        """The typed ownership section, or None while any of it is pending."""
-        if any(item == "ownership" or item.startswith("ownership.") for item in self.pending):
-            return None
-        return _ownership(self.document["ownership"])
+
+def _positive(value: Any, path: str) -> float:
+    _require(_finite(value) and value > 0, path, "must be a positive number")
+    return float(value)
 
 
-def _ownership(raw: dict[str, Any]) -> Ownership:
-    """Freeze the validated commands so release uses the same plan as acquire."""
-    return Ownership(
-        command_timeout_s=raw["command_timeout_s"],
-        poll_interval_s=raw["poll_interval_s"],
-        acquire=Acquire(
-            probe=tuple(raw["acquire"]["probe"]),
-            settle_timeout_s=raw["acquire"]["settle_timeout_s"],
-        ),
-        release=Release(timeout_s=raw["release"]["timeout_s"]),
-        writers=tuple(
-            Writer(
-                id=writer["id"],
-                active_if=tuple(writer["active_if"]),
-                stop=tuple(writer["stop"]),
-                start=tuple(writer["start"]),
-            )
-            for writer in raw["vendor_writers"]
-        ),
-        resources=tuple(raw["resources"]),
-    )
+def _command(step: Any, path: str) -> CommandStep:
+    _require(isinstance(step, dict) and step.keys() == {"command"}, path,
+             "expected a single command argument list")
+    argv = step["command"]
+    _require(isinstance(argv, list) and argv and all(_text(arg) and "\0" not in arg for arg in argv),
+             f"{path}.command", "must be a non-empty command argument list")
+    return CommandStep(tuple(argv))
 
 
-def project_ownership(path: Path) -> Ownership | None:
-    """Read only the handoff contract. HIL needs no real output or calibration."""
+def _parse_lifecycle(document: dict[str, Any]) -> Lifecycle | None:
+    _require("ownership" not in document, "ownership", "no longer supported, use lifecycle.on_start and on_stop")
+    behaviors = document.get("behaviors")
+    stop = behaviors.get("stop") if isinstance(behaviors, dict) else None
+    if isinstance(stop, dict) and stop.get("mode") == "hold_last_target":
+        raise _fail("behaviors.stop.mode", "hold_last_target is no longer supported")
+
+    raw = document.get("lifecycle")
+    if raw is None:
+        return None
+    _require(isinstance(raw, dict), "lifecycle", "must be a mapping")
+    for key in raw:
+        _require(key in ("on_start", "on_stop", "command_timeout_s"), "lifecycle", f"unknown field {key!r}")
+    for key in ("on_start", "on_stop"):
+        _require(key in raw, f"lifecycle.{key}", "missing, use [] for no steps")
+        _require(isinstance(raw[key], list), f"lifecycle.{key}", "must be a list")
+    timeout = _positive(raw.get("command_timeout_s", 25), "lifecycle.command_timeout_s")
+    start = tuple(_command(step, f"lifecycle.on_start[{i}]") for i, step in enumerate(raw["on_start"]))
+    end: list[CommandStep | DampingStep] = []
+    for i, step in enumerate(raw["on_stop"]):
+        path = f"lifecycle.on_stop[{i}]"
+        if isinstance(step, dict) and "action" in step:
+            _require(step["action"] == "damping", f"{path}.action", "expected damping")
+            _require(i == 0, path, "damping is only allowed as the first on_stop step")
+            _require(step.keys() == {"action", "kd", "duration_s"}, path, "expected action, kd and duration_s")
+            kd = _positive(step["kd"], f"{path}.kd")
+            duration = _positive(step["duration_s"], f"{path}.duration_s")
+            _require(duration <= timeout, f"{path}.duration_s", "must not exceed command_timeout_s")
+            end.append(DampingStep("damping", kd, duration))
+        else:
+            end.append(_command(step, path))
+    # An explicit empty plan is a valid device contract when the driver
+    # supplies its own stop service. Keep it distinct from a missing section.
+    return Lifecycle(timeout, start, tuple(end))
+
+
+def _bind_damping(plan: Lifecycle, source: dict, profile: dict, control: ProjectControl | None) -> Lifecycle:
+    """Bind approval to the physical output, including any inherited joint layout."""
+    _require(profile["capabilities"]["command_modes"] == ["position_pd"], "capabilities.command_modes",
+             "damping requires position_pd only")
+    topic = (profile["io"]["joint_command"] or {}).get("topic")
+    _require(_text(topic), "io.joint_command.topic", "required for damping")
+    names = profile["joints"]["canonical_order"]
+    _require(names, "joints.canonical_order", "required for damping")
+    data = {"sim2real": source, "resolved": profile}
+    if control and control.preset_gains and profile["behaviors"]["hold"] is None:
+        data["hold_gains"] = control.preset_gains
+    try:
+        canonical = json.dumps(data, sort_keys=True, separators=(",", ":"), allow_nan=False)
+    except (TypeError, ValueError, RecursionError) as exc:
+        raise _fail("lifecycle", f"cannot fingerprint damping profile: {exc}") from exc
+    return replace(plan, damping_profile_sha256=hashlib.sha256(canonical.encode()).hexdigest(),
+                   damping_topic=topic, damping_joints=len(names))
+
+
+def project_lifecycle(path: Path) -> Lifecycle | None:
+    """Return only steps needing execution and approval, skipping empty plans.
+
+    Command-only HIL needs no device profile. Damping requires the full manifest.
+    """
     if not path.exists():
         return None
     document = read_yaml(path)
     if document is None:
         return None
     _require(isinstance(document, dict), "sim2real", "must be a mapping")
-    raw = document.get("ownership")
-    if raw is None:
+    plan = _parse_lifecycle(document)
+    if plan is None or not (plan.on_start or plan.on_stop):
         return None
-    _require(isinstance(raw, dict), "ownership", "must be a mapping")
-    if "vendor_writers" in raw and raw["vendor_writers"] in (None, []):
-        return None
-    pending: list[str] = []
-    _check(raw, SCHEMA["ownership"], "ownership", pending)
-    _require(not pending, "ownership", f"incomplete handoff: {', '.join(pending)}")
-    return _ownership(raw)
+    if plan.damping is not None:
+        return validate_manifest(document, path=path).lifecycle
+    return plan
 
 
 def load_manifest(path: Path | str) -> Manifest:
@@ -327,22 +427,57 @@ def _bind_project(document: dict, path: Path | None) -> tuple[dict, ProjectContr
         curves, check_range = load_simulation_limits(root, {"": preset})
     except AdapterError as exc:
         raise ManifestError(str(exc)) from exc
-    return doc, ProjectControl(ref, curves, check_range, explicit_position)
+    gains = {}
+    for key in ("kp", "kd"):
+        values = preset.get(key)
+        if _finite(values):
+            values = [values] * len(names)
+        if isinstance(values, list) and len(values) == len(names) and all(map(_finite, values)):
+            gains[key] = dict(zip(names, values, strict=True))
+    return doc, ProjectControl(ref, curves, check_range, explicit_position, gains if len(gains) == 2 else None)
+
+
+def _normalize_defaults(document: dict) -> None:
+    document.setdefault("calibration", None)
+    document.setdefault("protection", {})
+    for section, keys in (("limits", ("slew",)), ("behaviors", ("hold",)),
+                          ("io", ("clocks", "freshness", "imu")),
+                          ("protection", ("sender_watchdog", "hal_or_hardware_watchdog", "stop_receipt"))):
+        if isinstance(document.get(section), dict):
+            for key in keys:
+                document[section].setdefault(key, None)
+    calibration = document.get("calibration")
+    if isinstance(calibration, dict):
+        version = calibration.get("version", "auto")
+        if type(version) is int and version >= 0:
+            calibration["version"] = str(version)
+        elif version == "auto":
+            # Explicit null marks provisional data. Never promote it to calibrated.
+            payload = {k: v for k, v in calibration.items() if k != "version"}
+            try:
+                canonical = json.dumps(payload, sort_keys=True, separators=(",", ":"))
+            except (TypeError, ValueError, RecursionError) as exc:
+                raise _fail("calibration", f"cannot fingerprint calibration: {exc}") from exc
+            calibration["version"] = hashlib.sha256(canonical.encode()).hexdigest()
 
 
 def validate_manifest(document: Any, *, path: Path | None = None) -> Manifest:
     """Check a loaded manifest against the schema and collect its pending fields."""
+    _require(isinstance(document, dict), "sim2real", "must be a mapping")
+    source = document
+    lifecycle = _parse_lifecycle(document)
     control = None
-    if (isinstance(document, dict) and isinstance(document.get("robot"), dict)
-            and "preset" in document["robot"]):
+    if isinstance(document.get("robot"), dict) and "preset" in document["robot"]:
         document, control = _bind_project(document, path)
+    else:
+        document = deepcopy(document)
+    _normalize_defaults(document)
     pending: list[str] = []
     schema = SCHEMA.copy()
-    if isinstance(document, dict):
-        for section in ("conditioning", "simulation"):
-            if section in document:
-                schema[section] = "map"
-    _check(document, schema, "", pending)
+    for section in ("conditioning", "simulation"):
+        if section in document:
+            schema[section] = "map"
+    _check_object({key: value for key, value in document.items() if key != "lifecycle"}, schema, "", pending)
     _validate_legacy_simulation(document)
     _cross_check(document)
     if document.get("conditioning") is not None:
@@ -352,7 +487,9 @@ def validate_manifest(document: Any, *, path: Path | None = None) -> Manifest:
             validate_conditioning(document, path)
         except AdapterError as exc:
             raise ManifestError(str(exc)) from exc
-    return Manifest(path=path, document=document, pending=tuple(pending), control=control)
+    if lifecycle is not None and lifecycle.damping is not None:
+        lifecycle = _bind_damping(lifecycle, source, document, control)
+    return Manifest(path=path, document=document, pending=tuple(pending), control=control, lifecycle=lifecycle)
 
 
 def _check(value: Any, schema: Any, path: str, pending: list[str]) -> None:
@@ -364,14 +501,9 @@ def _check(value: Any, schema: Any, path: str, pending: list[str]) -> None:
         _require(_text(value), path, "must be a non-empty string")
     elif schema == "int":
         _require(type(value) is int, path, "must be an integer")
-    elif schema == "num":
-        _require(_finite(value) and value > 0, path, "must be a positive number")
     elif schema == "str[]":
         _require(isinstance(value, list) and all(_text(item) for item in value), path,
                  "must be a list of non-empty strings")
-    elif schema == "argv":
-        _require(isinstance(value, list) and value and all(_text(item) and "\0" not in item for item in value), path,
-                 "must be a non-empty command")
     elif schema == "map":
         _require(isinstance(value, dict), path, "must be a mapping")
         _require(value, path, "empty mapping; use null while unverified")
@@ -405,12 +537,6 @@ def _check(value: Any, schema: Any, path: str, pending: list[str]) -> None:
     elif schema == "list":
         _require(isinstance(value, list), path, "must be a list")
         _collect_nulls(value, path, pending)
-    elif schema == "writers":
-        _require(isinstance(value, list), path, "must be a list")
-        for index, writer in enumerate(value):
-            _check(writer, _WRITER, f"{path}[{index}]", pending)
-        ids = [writer["id"] for writer in value if writer["id"] is not None]
-        _require(len(set(ids)) == len(ids), path, "must not repeat a writer id")
 
 
 def _check_object(value: Any, schema: dict[str, Any], path: str, pending: list[str]) -> None:

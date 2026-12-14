@@ -46,13 +46,9 @@ io:
     joint_command: {reliability: reliable, durability: volatile, depth: 1}
   clocks: {joint_state: ros, imu: ros}
   freshness: {max_age_s: 0.1, max_skew_s: 0.01}
-ownership:
-  command_timeout_s: null
-  poll_interval_s: null
-  acquire: {probe: null, settle_timeout_s: null}
-  release: {timeout_s: null}
-  vendor_writers: null
-  resources: null
+lifecycle:
+  on_start: []
+  on_stop: []
 protection: {sender_watchdog: null, hal_or_hardware_watchdog: null, stop_receipt: null}
 selfcheck: null
 calibration:

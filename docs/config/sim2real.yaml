@@ -1,125 +1,119 @@
-# Copy to config/sim2real.yaml in a BotLab project. Set the model in robot.model.
-# This profile is for device integration and measured replay. Simulations use
-# config/runtime.yaml and the robot preset selected by the project controller.
-# Leave unverified values null. Run `omo adapter check <project>` to see pending fields.
-# A complete profile does not authorize hardware output.
-# See docs/s1-config-and-lifecycle.md and the fictional examples/arm project.
+# 将本模板复制到 BotLab 项目的 config/sim2real.yaml，在 robot.model 填写机型。
+# 用 omo adapter check <项目目录> 查看整份清单的待填项。
+# BotLab 按操作判断可用性。填完清单不会自动授权或启用输出。
+# 参见 docs/real-ros-port.md、docs/s1-config-and-lifecycle.md 和虚构示例 examples/arm。
 
 adapter:
-  id: null # lower-case letters, digits, "-" and "_"; stable identifier for this profile
-  version: null # version of this profile
-  interface_version: null # OMO adapter interface version (currently 1)
+  id: null # 稳定的配置标识，使用小写字母、数字、连字符或下划线
+  version: null # 适配配置的版本字符串
+  interface_version: null # 当前为整数 1
 
 robot:
-  model: null # model name as the vendor prints it
-  # Optional. Use the same project-relative path as Robot(..., preset=...).
+  model: null # 原厂型号
+  # 可选，填写与 Robot(..., preset=...) 一致的项目相对路径。
   # preset: q1.preset.yaml
-  # With a preset, remove joints.canonical_order and io.rates.control_hz.
-  # OMO uses jointNames and the control_hz from config/runtime.yaml.
-  # Bound profiles forbid both conditioning and simulation. The shared
-  # controller owns the PD reference, including transitions and any shaping
-  # from the preset's torqueSpeed. Put optional transition_s and gravity_guard
-  # in config/runtime.yaml. OMO's CompiledProject checks gravity on policy frames.
+  # 绑定预设后删除 joints.canonical_order 和 io.rates.control_hz。
+  # 关节顺序取自预设的 jointNames，策略频率取自 config/runtime.yaml。
+  # 此时禁止填写 conditioning 和 simulation。控制器按预设 torqueSpeed 处理 PD 目标，
+  # 可选的 transition_s 和 gravity_guard 放在 config/runtime.yaml 中。
   hardware_revision: null
-  model_asset: null # project robot source: {path: assets/robot.xml, sha256: ...}
+  model_asset: null # 项目模型资源，如 {path: assets/robot.xml, sha256: ...}
 
 capabilities:
-  command_modes: null # a non-empty subset of [effort, position_pd], only what the device supports
-  sensors: null # for example [joint_state, imu]
+  command_modes: null # 填写设备支持的模式，可选 effort、position_pd。正弦标定需要 position_pd
+  sensors: null # 策略运行需要 [joint_state, imu]，关节标定只需要 [joint_state]
 
 joints:
-  canonical_order: null # canonical joint names, in the order commands are framed
-  vendor_map: null # canonical name -> vendor name, one entry per canonical joint
-  groups: null # for example {legs: [...], waist: [...], arms: [...]}
-  state_space: null # space the reported joint state is in
-  command_space: null # space the command entry expects
-  transmission_plugin: null # what converts between the two; "identity" when they are the same
+  canonical_order: null # 规范关节名列表，按指令顺序排列
+  vendor_map: null # 逐关节填写规范名到原厂名的映射
+  groups: null # 例如 {legs: [...], waist: [...], arms: [...]}
+  state_space: null # 反馈所在空间
+  command_space: null # 指令所在空间
+  transmission_plugin: null # 两者均为 joint 时使用 identity
 
 limits:
-  # Omit position to inherit jointPositionLimits from a bound preset.
-  # Bound profiles reject targets outside explicit limits without clipping,
-  # even if limitPdTargetToJointRange is false. Explicit null remains pending.
-  position: null # canonical joint name -> [min, max] for offline proposals
+  # 绑定预设后可省略 position。策略沿用预设规则，真机关节标定忽略模型角度范围。
+  # 角度使用弧度。标定只检查此处显式填写的范围，保留 null 表示待填。
+  # 显式声明的设备限位始终有效，越界会被拒绝，即使 limitPdTargetToJointRange 为 false。
+  position: null # 逐关节填写 [最小值, 最大值]，velocity 和 effort 同理
   velocity: null
   effort: null
-  gains: null # kp and kd, each mapping canonical joint name -> [min, max]
-  slew: null # maximum change of the command per second
+  gains: null # kp 和 kd 分别按规范关节名填写 [最小值, 最大值]
+  slew: null # 可选。逐关节指定每秒最大指令变化量。原样重发不会重置计时间隔
 
-# Optional legacy settings for standalone profiles WITHOUT robot.preset only.
-# They do not configure simulation. Supply curves for every controlled joint.
+# 仅未绑定 robot.preset 的独立清单可用以下设置。控制曲线须覆盖所有受控关节。
+# 这些配置不参与网页仿真。
 # conditioning:
-#   position_policy: reject # or clamp, for position_pd only
+#   position_policy: reject # position_pd 也可选 clamp
 #   transition: {from: measured, duration_s: 0.4, nominal_positions: {joint0: 0, joint1: 0}}
 #   torque_speed:
 #     joint0: {max_effort: 3.0, rated_speed: 2.0, no_load_speed: 5.0}
 #     joint1: {max_effort: 4.0, rated_speed: 2.0, no_load_speed: 6.0}
 
 behaviors:
-  standby: null # what the motors do once control is held and no task runs: mode, gains, pose
-  stop: null # the stop behavior verified on the device
+  standby: null
+  stop: null
+  # 关节标定默认读取预设的 kp、kd。覆盖时需同时填写 mode: position_pd 和所有关节的 kp、kd。
   hold: null
   stand: null
 
 io:
-  # Topic entries: {node: /ns/name, topic: /name, type: pkg/msg/Type}.
-  # Inputs also declare fields and units. Add fields.items for nested joint arrays.
-  # Optional services: {status: {node: /ns/name, service: /status, type: pkg/srv/Type}}
+  # 话题格式为 {node: /ns/name, topic: /name, type: pkg/msg/Type}。
+  # 在 fields 和 units 中声明字段路径和单位。嵌套关节数组通过 fields.items 指定。
+  # 可选服务示例 services: {status: {node: /ns/name, service: /status, type: pkg/srv/Type}}
+  # fields.device_ok 和 fields.manual_takeover 可选。声明后每帧都要提供有效布尔值。
   joint_state: null
-  imu: null
-  # Command fields map name, position, velocity, effort, kp, kd to their output names.
-  # Optional header fields: stamp, sequence, meas_stamp, frame_id. See examples/arm.
-  # In joint_command, set effort_mode alongside fields and units for position_pd.
-  # Use zero to send 0, or feedforward (default) to pass the controller's tau_ff.
-  # Direct effort commands and simulation are independent of this setting.
+  imu: null # 只做关节标定可留空
+  # 指令映射 name、position、velocity、effort、kp、kd。可选 stamp、sequence、meas_stamp、frame_id。
+  # position_pd 的 effort_mode 与 fields 同级，zero 固定发 0，默认 feedforward 透传 tau_ff。
+  # 这个选项不影响直接力矩指令和仿真。
   joint_command: null
-  # When robot.preset supplies control_hz via runtime.yaml, the device still
-  # needs its own command_hz. Example for a 500 Hz sender: rates: {command_hz: 500}
-  rates: null # control_hz for policy replay and command_hz for the independent sender
-  qos: null # by topic role: {reliability: best_effort, durability: volatile, depth: 1}
-  clocks: null # {joint_state: ros, imu: ros} only with a shared, verified clock
-  freshness: null # max_age_s and max_skew_s
+  # command_hz 是设备发送频率。已绑定预设时仅需填写此项，例如 {command_hz: 500}。
+  rates: null # 未绑定预设时还需填写 control_hz
+  # 以话题角色为键。网页真机调试可自动发现输入 QoS，但输出需要明确的 joint_command。
+  # 例如 {joint_command: {reliability: reliable, durability: volatile, depth: 1}}
+  qos: null
+  # 以下真机默认值在整项省略或为 null 时生效。T = 1 / control_hz，单位为秒。
+  # 默认按板端单调时钟的接收时间判断时效，不能确认采样到接收的延迟。
+  clocks: null # 共用已同步的 ROS 时钟时可设为 {joint_state: ros, imu: ros}
+  # max_age_s 为 0 时关闭关节和 IMU 的年龄上限，仍检查时序和双路偏差。
+  freshness: null # 默认 max_age_s 为 2T、max_skew_s 为 T
 
-# Both board HIL and real operation use these commands. With a non-empty
-# writer list HIL requires the complete section and local approval before start.
-# "omo adapter ownership PROJECT_ID" reviews a deployed project without running it.
-ownership:
-  command_timeout_s: null # timeout of every command below
-  poll_interval_s: null # how often acquire and release ask again
-  acquire:
-    probe: null # command that prints the number of other writers on the command entry
-    settle_timeout_s: null # how long acquire waits for that count to reach zero
-  release:
-    timeout_s: null # how long release waits for each started writer to report running
-  # Every other writer of the command entry, with the commands that own it.
-  # active_if exits 0 if running, 3 if inactive. All other exits are unknown.
-  # Use argument lists without a shell. Example for a verified service:
-  #   - id: vendor_controller
-  #     active_if: [omo-probe, systemd, vendor-controller.service]
-  #     stop: [/usr/bin/sudo, -n, /usr/bin/systemctl, stop, vendor-controller.service]
-  #     start: [/usr/bin/sudo, -n, /usr/bin/systemctl, start, vendor-controller.service]
-  vendor_writers: null # [] only when the entry has no other writer at all
-  resources: null # what else the adapter needs on the device
+# 板端 HIL、真机关节标定与策略运行共用以下有序步骤。首次使用或更改后在 BotLab 授权。
+# command 为程序名和参数列表，不经过 shell。OMO 不判断原厂控制器之前是否在运行。
+# 命令应可重复执行，已处于预期状态时也应返回 0。
+# 两个空列表表示没有交接步骤，HIL 无需授权。真机输出须显式声明 lifecycle。
+# 真机未配置阻尼时，需要独立停机服务、停机回执配置和关节反馈中的 stopped 字段。
+lifecycle:
+  command_timeout_s: 25 # 可选，每条命令的超时秒数
+  on_start: []
+  on_stop: []
+# 仅支持 position_pd 的设备可参考以下结构替换上面的列表，参数为虚构示例。
+#   on_start:
+#     - command: [/path/to/service-tool, stop, example-controller]
+#   on_stop:
+#     - {action: damping, kd: 1.0, duration_s: 0.25}
+#     - command: [/path/to/service-tool, start, example-controller]
+# 阻尼只能放在 on_stop 首项，即使在 HIL 中也会控制全部真机关节。
+# 可用 limits.gains.safe_damping 指定仅供阻尼使用的固定 kd，否则按各关节 kd 范围校验。
+# 真机异常中断且未确认停机时，不执行恢复命令。发送进程或板卡失效时无法保证阻尼送达。
 
 protection:
-  # Required of every adapter, and verified on the device before any output:
-  # the sender ends the command itself once its frame expires on the adapter
-  # clock, and goes to the declared stop behavior. It cannot wait for a stop
-  # frame — a host that is interrupted cannot send one (ROS 2 Humble, a real
-  # board, 2026-12-11).
-  sender_watchdog: null # what the sender does when commands stop arriving
-  # This and both other protection entries must include verified: true,
-  # backed by explicit independent local evidence before any authorization.
-  hal_or_hardware_watchdog: null # the device's own protection, once verified
-  stop_receipt: null # how a stop is confirmed
+  # 真机策略的 target_timeout_s 默认等于 ttl_s，从每个新目标首次确认发布起算，重发不续期。
+  # 单写 {target_timeout_s: 0} 关闭换帧超时。计算停顿时可能持续重发最后的目标。
+  sender_watchdog: null # 计算完成后的发送时限 ttl_s 和关节反馈健康时限 health_s 默认均为 2T
+  hal_or_hardware_watchdog: null # 可选。留空表示底层保护未知。显式声明时需要实测依据和 verified: true
+  stop_receipt: null # 声明独立停机服务时必需，含 verified、accepted 和 timeout_s
 
-selfcheck: null # read-only checks run before any output
+selfcheck: null # 只读自检列表，网页真机标定与策略运行不执行
 
-# Replace null with the verified data for this device. Use one entry per canonical joint.
+# 真机策略需要完整的本机标定。关节标定可在标定不完整时使用当前设备的传感器坐标。
+# 如指定 device_id，必须与输出设备一致。每个规范关节都需要一条方向和零位记录。
 calibration: null
 # calibration:
 #   schema: omo.calibration.v1
 #   device_id: null
-#   version: null
+#   version: auto # 省略或 auto 时按标定内容计算 SHA-256。也接受非负整数、非空字符串。null 表示待填
 #   joints:
 #     <canonical_name>: {direction: null, zero_rad: null}
 #   imu:

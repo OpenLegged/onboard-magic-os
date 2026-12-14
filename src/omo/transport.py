@@ -448,7 +448,7 @@ def encode_reset(generation: int, *, project=None) -> str:
 def decode_frame(text: str):
     """One command frame, built as far as the text allows. What is missing or
     wrong stays missing or wrong in the object, and the gate names it."""
-    return _command(_object(text), text)
+    return frame_from_document(_object(text), text)
 
 
 def decode_web_command(text: str):
@@ -499,7 +499,7 @@ _DISPLAY_FIELDS = frozenset(_DISPLAY_KEYS)
 
 
 def _web_command(document, text):
-    frame = _command(document, text)
+    frame = frame_from_document(document, text)
     telemetry = document.get("telemetry")
     if not isinstance(telemetry, dict) or document.get("kind") != CONTROL:
         return frame, None
@@ -542,9 +542,10 @@ def _web_command(document, text):
     return frame, display
 
 
-def _command(document, text):
+def frame_from_document(document, fallback=None):
+    """Build a frame from a decoded message without parsing its JSON a second time."""
     if not document:
-        return text
+        return fallback
     kind = document.get("kind")
     expires_at = document.get("expires_at")
     if expires_at is None and kind == STOP:

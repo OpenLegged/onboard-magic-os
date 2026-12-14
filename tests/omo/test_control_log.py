@@ -1,0 +1,67 @@
+"""Board timing without an attached device or a browser."""
+
+import csv
+from types import SimpleNamespace
+
+import pytest
+
+from omo.manage import KEPT_RUNS, Keeper
+from omo.real.control_log import ControlLog
+
+
+def test_steps_are_bounded_and_separate_the_previous_command_from_new_calculation(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    log = ControlLog(capacity=2)
+    assert log.save(7) is None
+    log.request(0., 0., .002, .038)
+    row = log.request(.020, .020, .005, .035)
+    row.response(.035, .023, dict(compute_ms=10., inference_ms=2., calls=1, private="secret"), "received")
+    log.active = row
+    row.wrote(10, .036, .037, .077)
+    following = log.request(.041, .040, .003, .037)
+    row.wrote(11, .042, .044, .077)
+    assert row.to_worker_ms == pytest.approx(3)
+    assert row.from_worker_ms == pytest.approx(2)
+    assert row.wait_send_ms == pytest.approx(1)
+    assert row.first_output_ms == pytest.approx(17)
+    assert row.margin_ms == pytest.approx(18)
+    assert row.max_send_ms == pytest.approx(2)
+    assert row.output_deadline_ms == pytest.approx(77)
+    assert following.previous_left_ms == pytest.approx(36)
+    assert following.late_ms == pytest.approx(1)
+    assert not list(tmp_path.iterdir())
+    summary = log.save(7)
+    assert summary["last_sent"] == 2 and summary["last_step"] == 3 and summary["state"] == "waiting"
+    path = tmp_path / "7.timing.csv"
+    assert path.stat().st_mode & 0o077 == 0
+    assert "secret" not in path.read_text()
+    rows = list(csv.DictReader(path.read_text().splitlines()))
+    assert [r["step"] for r in rows] == ["2", "3"]
+    assert rows[0]["writes"] == "2" and rows[1]["compute_ms"] == ""
+    with pytest.raises(FileExistsError):
+        log.save(7)
+
+
+def test_no_held_target_deadline_or_false_zero_budget_when_disabled(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    log = ControlLog()
+    row = log.request(10., 10., .07, None)
+    row.response(10.092, 10.012, dict(compute_ms=70., cpu_ms=48.), "received")
+    row.budget_ms = 122.
+    row.wrote(1, 10.093, 10.094, None)
+    log.active = row
+    following = log.request(10.095, 10.020, .01, None)
+    assert row.margin_ms == pytest.approx(28)
+    assert following.previous_left_ms is None
+    log.save(2)
+    a, b = csv.DictReader((tmp_path / "2.timing.csv").read_text().splitlines())
+    assert a["output_deadline_ms"] == b["previous_left_ms"] == b["budget_ms"] == ""
+    assert float(a["cpu_ms"]) == 48
+
+
+def test_record_retention_covers_timing_files(tmp_path):
+    for name in ("1.log", "1.timing.csv", "2.timing.csv", "extra.timing.csv"):
+        (tmp_path / name).touch()
+    Keeper._keep(SimpleNamespace(_runs=tmp_path), {"id": KEPT_RUNS + 1})
+    assert not (tmp_path / "1.log").exists() and not (tmp_path / "1.timing.csv").exists()
+    assert (tmp_path / "2.timing.csv").exists() and (tmp_path / "extra.timing.csv").exists()

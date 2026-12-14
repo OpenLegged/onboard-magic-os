@@ -10,8 +10,9 @@ from ..adapter import load_manifest
 from ..contract import STOP, CommandFrame
 from ..replay import ReplayController
 from .commands import _mapping
-from .sender import latest_sample
+from .sender import latest_sample, measurement_deadline, measurement_time
 from .supervisor import Supervisor
+from .timing import deadline_error
 
 
 class DevicePolicy:
@@ -22,10 +23,13 @@ class DevicePolicy:
     even when policy inference stalls. No code here acquires a device.
     """
 
-    def __init__(self, project):
+    def __init__(self, project, *, live=False):
         manifest = load_manifest(project)
-        if not manifest.ready:
-            raise AdapterError("device profile still pending: " + ", ".join(manifest.pending))
+        if live:
+            # The computation worker consumes measurements only. The sender owns ROS.
+            manifest = manifest.for_live((manifest.calibration or {}).get("device_id"))
+        if manifest.output_pending:
+            raise AdapterError("device profile still pending: " + ", ".join(manifest.output_pending))
         io = manifest.document["io"]
         if not io["rates"].get("command_hz"):
             raise AdapterError("missing io.rates.command_hz")
@@ -56,8 +60,10 @@ class DevicePolicy:
     def stop(self, reason="requested"):
         if self._guard is None:
             raise AuthorityError("unbound device policy")
+        return self._stop(self._guard, reason)
+
+    def _stop(self, guard, reason):
         self.reason = reason
-        guard = self._guard
         return CommandFrame(guard.target, guard.generation, guard.session, "omo", "policy",
                             self._count, math.inf, STOP, "", ())
 
@@ -66,35 +72,59 @@ class DevicePolicy:
         guard = self._guard
         if guard is None or guard.phase not in ("armed", "active") or self.reason is not None:
             raise AuthorityError("inactive device policy")
+        return self._propose(guard, recording, stamp)
+
+    def _propose(self, guard, recording, stamp, *, requested_at=None, measured=None):
+        """The live sender already checked and mapped this snapshot before dispatch."""
         now = guard.clock()
-        if self._start is None:
-            self._start = now
-        due = self._start + self._count * self.period_s
-        if not math.isfinite(now) or now < self._start:
-            return self.stop("invalid policy clock")
-        if now + 2 * math.ulp(due) < due:
-            return None
-        if now >= due + self.period_s:
-            return self.stop("missed a policy period")
+        if requested_at is None:
+            requested_at = now
+        if not math.isfinite(now) or not math.isfinite(requested_at) or requested_at > now:
+            return self._stop(guard, "invalid policy clock")
+        profile = self.controller.manifest
+        live = profile.live_mode == "policy"
+        # PolicyLink is the sole scheduler of live requests. A delayed step
+        # must not be rejected by a second clock in the worker.
+        if not live:
+            if self._start is None:
+                self._start = requested_at
+            due = self._start + self._count * self.period_s
+            if requested_at < self._start:
+                return self._stop(guard, "invalid policy clock")
+            if requested_at + 2 * math.ulp(due) < due:
+                return None
+            if requested_at >= due + self.period_s:
+                return self._stop(guard, deadline_error("missed a policy period", due, requested_at, due + self.period_s))
         if self.controller.project.completed:
-            return self.stop("completed")
+            return self._stop(guard, "completed")
         try:
-            profile = self.controller.manifest
-            state, _, stamps, age = latest_sample(profile, guard.target, recording, stamp)
-            if self._stamps and any(t <= prev for t, prev in zip(stamps, self._stamps, strict=True)):
-                return self.stop("policy requires new joint and IMU samples")
-            remaining = profile.document["io"]["freshness"]["max_age_s"] - age
-            expires = now + min(guard.ttl, 2 * self.period_s, remaining)
+            if measured is None:
+                state, _, stamps, age = latest_sample(profile, guard.target, recording, stamp)
+            else:
+                state, stamps, age = measured
+            if self._stamps and any(t < prev or (t == prev and not (profile.receipt_clock and i == 1))
+                                    for i, (t, prev) in enumerate(zip(stamps, self._stamps, strict=True))):
+                return self._stop(guard, "policy requires new joint and IMU samples")
+            # Local receipt times and policy requests already share a clock.
+            # Mapping the inputs consumes time but cannot move either deadline.
+            measured = measurement_time(profile, stamps, age, requested_at)
+            fresh_until = measurement_deadline(profile, measured)
             state = replace(state, generation=guard.generation, sequence=self._count + 1)
             proposal = self.controller.compute(state)
             end = guard.clock()
-            if not now <= end < expires:
-                return self.stop("inference exceeded the measurement or command lifetime")
+            if not math.isfinite(end) or end < now:
+                return self._stop(guard, "invalid policy clock")
+            # There is no live command to deliver until compute() returns.
+            delivery = end + guard.ttl if live else requested_at + min(guard.ttl, 2 * self.period_s)
+            expires = min(fresh_until, delivery)
+            if end >= expires:
+                source = "measurement" if expires == fresh_until else "command"
+                return self._stop(guard, deadline_error(f"policy exceeded {source} lifetime", requested_at, end, expires))
             self._stamps = stamps
             self._count += 1
             return replace(proposal, session=guard.session, expires_at=expires)
         except Exception as exc:
-            return self.stop(f"policy failed: {exc}")
+            return self._stop(guard, f"policy failed: {exc}")
 
     def __enter__(self):
         return self

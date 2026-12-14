@@ -26,7 +26,7 @@ class Endpoint:
     qos: dict | None
 
 
-def _endpoint(role, spec, qos, differences):
+def _endpoint(role, spec, qos, differences, *, discover_qos=False):
     service = role.startswith("services.")
     name_key, kind = ("service", "srv") if service else ("topic", "msg")
     direction = "call" if service else "read" if role in INPUTS else "write"
@@ -49,7 +49,8 @@ def _endpoint(role, spec, qos, differences):
         raise AdapterError(f"{path}.direction: expected {direction}")
     if not service:
         if qos is None:
-            differences.append(f"io.qos.{role}: unknown")
+            if not discover_qos:
+                differences.append(f"io.qos.{role}: unknown")
         elif (not isinstance(qos, dict)
               or qos.get("reliability") not in ("best_effort", "reliable")
               or qos.get("durability") not in ("volatile", "transient_local")
@@ -59,19 +60,22 @@ def _endpoint(role, spec, qos, differences):
     return Endpoint(role, direction, name, type_name, node, qos)
 
 
-def describe(manifest: Manifest) -> dict[str, Any]:
+def describe(manifest: Manifest, *, joints_only=False) -> dict[str, Any]:
     """Offline view. Unknown fields stay visible, including on a partial profile."""
     doc = manifest.document
     io = doc["io"]
     differences = []
     endpoints = []
-    for role in TOPICS:
+    roles = ("joint_state", "joint_command") if joints_only else (*manifest.input_roles, "joint_command")
+    for role in roles:
         if io[role] is None:
             differences.append(f"io.{role}: unknown")
             continue
         qos = (io["qos"] or {}).get(role)
-        endpoints.append(_endpoint(role, io[role], qos, differences))
-    for key, spec in (io.get("services") or {}).items():
+        endpoints.append(_endpoint(role, io[role], qos, differences,
+                                   discover_qos=bool(manifest.live_mode and role in INPUTS)))
+    services = {} if joints_only else io.get("services") or {}
+    for key, spec in services.items():
         endpoints.append(_endpoint(f"services.{key}", spec, None, differences))
     if len({ep.name for ep in endpoints}) != len(endpoints):
         raise AdapterError("io: two roles name the same endpoint")

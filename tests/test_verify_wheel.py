@@ -21,6 +21,10 @@ def _wheel(tmp_path: Path, *, missing_doc: bool = False, missing_omo: bool = Fal
         "omo/_kernel.py", "omo/_build_native.py", "omo/native/module.cpp", "omo/native/graph.cpp",
         "omo/native/clip.cpp", "omo/native/stateful.cpp", "botlab/_runtime/_static_plan.py",
         "omo/native/math.cpp", "omo/native/columns.cpp", "omo/native/wire.cpp", "omo/native/observations.cpp",
+        "omo/native/joints.cpp", "omo/native/joint_state.cpp", "omo/_build_ros.py",
+        "omo/native/ros.cpp", "omo/native/ros_fields.hpp", "omo/ros/native.py",
+        "omo/native/periodic.hpp", "omo/native/ros_stream.hpp", "omo/native/ros_command_header.hpp",
+        "omo/native/ros_feedback.hpp", "omo/real/stream.py", "omo/real/step_wire.py",
     ]
     if missing_omo:
         names = [name for name in names if not name.startswith("omo/")]
@@ -48,6 +52,10 @@ def test_gate_requires_omo_runtime_as_well_as_the_sdk(tmp_path):
 @pytest.mark.parametrize("name", [
     "botlab/_runtime/_static_plan.py", "omo/native/graph.cpp",
     "omo/native/clip.cpp", "omo/native/stateful.cpp",
+    "omo/native/joints.cpp", "omo/native/joint_state.cpp", "omo/_build_ros.py",
+    "omo/native/ros.cpp", "omo/native/ros_fields.hpp", "omo/ros/native.py",
+    "omo/native/periodic.hpp", "omo/native/ros_stream.hpp", "omo/native/ros_command_header.hpp",
+    "omo/native/ros_feedback.hpp", "omo/real/stream.py", "omo/real/step_wire.py",
 ])
 def test_gate_requires_the_plan_compiler_and_its_kernels(tmp_path, name):
     with pytest.raises(ValueError, match=name):

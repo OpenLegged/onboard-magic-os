@@ -66,8 +66,13 @@ def _gateway(device, port, root, wire):
         raise OmoError(f"cannot listen on 127.0.0.1:{port}: {error}") from error
 
 
-def _run_service(bus, wire, root, *, namespace, timeout, inspection, device, port, **options):
-    if bus is None:
+def _run_service(bus, wire, root, *, namespace, timeout, inspection, device, port, managed_ros=False, **options):
+    if managed_ros:
+        from .managed import RosSimulation
+
+        simulation = RosSimulation(wire, namespace, timeout)
+        options["channel"] = simulation
+    elif bus is None:
         from ..local import LocalSimulation
 
         simulation = LocalSimulation(wire, timeout=timeout)
@@ -76,6 +81,7 @@ def _run_service(bus, wire, root, *, namespace, timeout, inspection, device, por
         simulation = WebSimulation(bus, wire, timeout=timeout)
     keeper = Keeper(
         wire, root, namespace=namespace, timeout=timeout, simulation=simulation,
+        device=device,
         inspection=(lambda: _inspection(inspection)) if inspection else None, **options,
     )
     server = _gateway(device, port, root, wire) if device is not None else None
@@ -157,6 +163,8 @@ def run(
         raise OmoError("timeout must be positive and finite")
     root = Path(root or DEFAULT_ROOT).expanduser().resolve()
     if not local:
+        from .runtime import include_system_packages
+        include_system_packages()
         rclpy = require_ros()
     wire = WireBus()
     if device is None:
@@ -177,6 +185,27 @@ def run(
 
             with hil_cpus():
                 return _run_service(None, wire, root, command=command, **options)
+        if device is not None:
+            from rclpy.signals import SignalHandlerOptions
+
+            from ..local import hil_cpus
+
+            # Restrict the simulation context to this computer. Device ROS
+            # processes retain the board's own network and discovery settings.
+            with hil_cpus():
+                previous = os.environ.get("ROS_LOCALHOST_ONLY")
+                os.environ["ROS_LOCALHOST_ONLY"] = "1"
+                try:
+                    rclpy.init(args=[], signal_handler_options=SignalHandlerOptions.NO)
+                finally:
+                    if previous is None:
+                        os.environ.pop("ROS_LOCALHOST_ONLY")
+                    else:
+                        os.environ["ROS_LOCALHOST_ONLY"] = previous
+                try:
+                    return _run_service(None, wire, root, managed_ros=True, ros=os.environ.get("ROS_DISTRO"), **options)
+                finally:
+                    rclpy.try_shutdown()
         from rclpy.node import Node
 
         rclpy.init()

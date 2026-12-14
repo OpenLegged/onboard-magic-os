@@ -1,0 +1,570 @@
+"""Real RosPort and Sender against a two-joint in-memory ROS graph only."""
+from __future__ import annotations
+
+import json
+import sys
+import time
+from types import SimpleNamespace
+
+import pytest
+
+from omo._errors import AdapterError, AuthorityError
+from omo.adapter import load_manifest, validate_manifest
+from omo.real import ros_port
+from omo.real.ros_port import RosPort, require_output, ros_command
+from omo.real.sender import Sender
+from omo.real.supervisor import MotionConsent, Supervisor
+from tests.omo.conftest import EXAMPLE, complete_document, control, stop
+from tests.omo.test_authority import BOTH, Board, Clock, take
+from tests.omo.test_real_graph import Graph, peer
+
+
+def _profile():
+    doc = load_manifest(EXAMPLE).document
+    demo = complete_document()
+    for section in ("lifecycle", "protection", "selfcheck", "behaviors"):
+        doc[section] = demo[section]
+    doc["robot"]["model_asset"] = demo["robot"]["model_asset"]
+    doc["limits"]["slew"] = {"joint0": 1, "joint1": 1}
+    doc["io"]["joint_state"]["fields"].update(
+        manual_takeover="manual", stopped="is_stopped", device_ok="healthy",
+    )
+    doc["io"]["services"]["stop"] = {
+        "node": "/bench/driver", "service": "/bench/stop", "type": "std_srvs/srv/Trigger",
+    }
+    doc["protection"]["sender_watchdog"].update(ttl_s=0.3, health_s=0.3)
+    doc["protection"]["stop_receipt"].update(accepted="success", timeout_s=0.1)
+    return validate_manifest(doc)
+
+
+class Bench(Graph):
+    def __init__(self):
+        super().__init__()
+        self.services.append(("/bench/stop", ["std_srvs/srv/Trigger"]))
+        self.calls = []
+        self.manual = self.stopped = self.acknowledge = False
+        self.accept = self.confirm = True
+        self.imu_valid = True
+        self.ros = True
+        self.pause = False
+        self.pair = json.loads((EXAMPLE / "recording.json").read_text())["samples"][0]
+
+    def get_clock(self):
+        return SimpleNamespace(now=lambda: SimpleNamespace(nanoseconds=time.monotonic_ns()))
+
+    def get_fully_qualified_name(self):
+        return "/bench/reader"
+
+    def create_node(self, name, **options):
+        assert name.startswith("omo_live_") and not any(options.values())
+        return self
+
+    def create_publisher(self, message, topic, qos):
+        self.calls.append("publisher")
+        self.publishers[topic].append(peer("reader", "example_msgs/msg/JointCommand", "RELIABLE"))
+        return SimpleNamespace(publish=self.calls.append, get_subscription_count=lambda: len(self.subscribers))
+
+    def destroy_publisher(self, _):
+        self.calls.append("destroy")
+        self.publishers["/bench/targets"].clear()
+        return True
+
+    def create_client(self, service, name):
+        self.calls.append("client")
+        assert name == "/bench/stop"
+        return SimpleNamespace(wait_for_service=lambda **kw: True,
+                               service_is_ready=lambda: True, call_async=self.halt)
+
+    def halt(self, request):
+        self.calls.append("stop")
+        self.acknowledge = True
+        return SimpleNamespace(done=lambda: True, result=lambda: {"success": self.accept})
+
+    def emit(self):
+        sec, nanosec = divmod(time.monotonic_ns(), 10**9)
+        header = {"stamp": {"sec": sec, "nanosec": nanosec}}
+        self.callbacks["/bench/joints"]({
+            **self.pair["joint_state"], "header": header, "healthy": True, "manual": self.manual,
+            "is_stopped": self.acknowledge and self.confirm,
+        })
+        if "/bench/imu" in self.callbacks:
+            self.callbacks["/bench/imu"]({
+                **self.pair["imu"], "header": header, "orientation_covariance": [0 if self.imu_valid else -1],
+            })
+
+    def spin_once(self, timeout_sec):
+        time.sleep(0.002)
+        if not self.pause:
+            self.emit()
+
+
+@pytest.fixture
+def ros(monkeypatch):
+    monkeypatch.setattr(ros_port, "open_node", lambda *_: None)
+    graph = Bench()
+    middleware = SimpleNamespace(
+        init=lambda **kw: None, create_node=graph.create_node, ok=lambda: True,
+        shutdown=lambda: setattr(graph, "ros", False),
+    )
+    monkeypatch.setattr(ros_port, "require_ros", lambda: middleware)
+    monkeypatch.setitem(sys.modules, "rclpy.executors", SimpleNamespace(
+        SingleThreadedExecutor=lambda: SimpleNamespace(
+            add_node=lambda n: None, spin_once=graph.spin_once, shutdown=lambda: None,
+        ),
+    ))
+    monkeypatch.setitem(sys.modules, "rclpy.signals", SimpleNamespace(SignalHandlerOptions=SimpleNamespace(NO=0)))
+    monkeypatch.setitem(sys.modules, "rclpy.qos", SimpleNamespace(
+        DurabilityPolicy={"VOLATILE": 0, "TRANSIENT_LOCAL": 1}, QoSProfile=SimpleNamespace,
+        ReliabilityPolicy={"BEST_EFFORT": 0, "RELIABLE": 1},
+    ))
+    monkeypatch.setitem(sys.modules, "rosidl_runtime_py.convert",
+                        SimpleNamespace(message_to_ordereddict=lambda m: m))
+    monkeypatch.setitem(sys.modules, "rosidl_runtime_py.utilities",
+                        SimpleNamespace(get_message=lambda t: dict, get_service=lambda t: SimpleNamespace(Request=dict)))
+    monkeypatch.setitem(sys.modules, "rosidl_runtime_py.set_message",
+                        SimpleNamespace(set_message_fields=lambda dst, data: dst.update(data)))
+    return graph
+
+
+def _arm(port):
+    guard = Supervisor(port.manifest, "demo", 1, "s1", ttl_s=0.3, health_s=0.3, confirmation_s=0.1)
+    consent = MotionConsent("demo", 1)
+    seat = take(Board(running=BOTH), port.manifest.lifecycle, Clock())
+    inspection, health = port.inspect_health()
+    guard.arm(inspection, seat, health, consent)
+    port.enable(guard)
+    return Sender(guard, send=port.send, stop=port.stop)
+
+
+def test_monitor_uses_latest_calibrated_sample_and_no_writer(ros):
+    with RosPort(load_manifest(EXAMPLE), "demo") as port:
+        first = port.read()
+        assert first.calibrated and not first.warnings
+        assert [s.position for s in first.state.joints] == pytest.approx([0.1, 0.3])
+        assert first.state.imu.orientation == (1, 0, 0, 0)
+        time.sleep(0.035)
+        assert port.read().state.sequence > first.state.sequence + 1
+        with pytest.raises(AuthorityError):
+            port.inspect_health()
+        with pytest.raises(AuthorityError):
+            port.send(control(), {})
+        with pytest.raises(AuthorityError):
+            port.stop(stop())
+    assert not ros.calls and ros.destroyed and not ros.ros
+
+
+def test_zero_age_monitor_does_not_substitute_discovery_timeout(ros):
+    profile = load_manifest(EXAMPLE)
+    profile.document["io"]["freshness"]["max_age_s"] = 0
+    with RosPort(profile, "demo") as port:
+        ros.emit()
+        entries, raw = port._snapshot()
+        for role, entry in entries.items():
+            entries[role] = (entry[0] - port.timeout - 1, *entry[1:])
+        port._snapshot = lambda after: (entries, raw)
+        reading = port.read()
+        assert reading.state.imu and not reading.warnings
+        port._now_ns = lambda: 0
+        with pytest.raises(AdapterError, match="future joint_state"):
+            port.read()
+    assert not ros.calls
+
+
+@pytest.mark.parametrize("topic", ["/bench/joints", "/bench/imu"])
+def test_startup_waits_for_ros_to_name_the_publisher(ros, monkeypatch, topic):
+    driver = ros.publishers[topic][0]
+    unknown = peer("_NODE_NAME_UNKNOWN_", driver.topic_type, node_namespace="_NODE_NAMESPACE_UNKNOWN_")
+    samples = iter([[], [unknown], [peer("driver", driver.topic_type, node_namespace="_NODE_NAMESPACE_UNKNOWN_")]])
+
+    def discover(name):
+        if name == topic and name not in ros.callbacks:
+            return next(samples, ros.publishers[name])
+        return ros.publishers[name]
+
+    monkeypatch.setattr(ros, "get_publishers_info_by_topic", discover)
+    with RosPort(load_manifest(EXAMPLE), "demo") as port:
+        assert port.read().state.imu is not None
+        assert topic in ros.callbacks
+    assert not ros.calls
+
+
+def test_publisher_identity_times_out_within_shared_discovery_budget(ros, monkeypatch):
+    clock = Clock()
+    monkeypatch.setattr(ros_port, "time", SimpleNamespace(monotonic=clock, sleep=clock.sleep))
+    ros.publishers["/bench/imu"][0].node_name = "_NODE_NAME_UNKNOWN_"
+    get = ros.get_publishers_info_by_topic
+    monkeypatch.setattr(ros, "get_publishers_info_by_topic", lambda name: [] if clock() < .08 else get(name))
+    with RosPort(load_manifest(EXAMPLE), "demo", timeout=.15) as port:
+        assert "/bench/imu: timed out" in " ".join(port.warnings)
+        assert "/bench/imu" not in ros.callbacks
+    assert clock() == pytest.approx(.15)
+    assert list(ros.callbacks) == ["/bench/joints"]
+    assert ros.destroyed and not ros.calls
+
+
+def test_resolved_identity_still_has_to_match_the_manifest(ros, monkeypatch):
+    clock = Clock()
+    monkeypatch.setattr(ros_port, "time", SimpleNamespace(monotonic=clock, sleep=clock.sleep))
+    kind = ros.publishers["/bench/joints"][0].topic_type
+    samples = iter([[peer("_NODE_NAME_UNKNOWN_", kind)], [peer("driver", kind, node_namespace="/")]])
+    monkeypatch.setattr(ros, "get_publishers_info_by_topic", lambda name: next(samples))
+    with pytest.raises(AdapterError, match=r"expected /bench/driver, observed /driver"):
+        with RosPort(load_manifest(EXAMPLE), "demo"):
+            pytest.fail("wrong namespace accepted")
+    assert clock.sleeps == [.04] and not ros.callbacks
+
+
+@pytest.mark.parametrize("multiple", [False, True])
+def test_startup_immediately_refuses_wrong_or_ambiguous_publisher(ros, monkeypatch, multiple):
+    clock = Clock()
+    monkeypatch.setattr(ros_port, "time", SimpleNamespace(monotonic=clock, sleep=clock.sleep))
+    peers = ros.publishers["/bench/joints"]
+    if multiple:
+        peers.append(peer("_NODE_NAME_UNKNOWN_", peers[0].topic_type))
+    else:
+        peers[0].node_name = "wrong"
+    reason = "exactly one ROS peer" if multiple else r"node differs.*/bench/driver.*/bench/wrong"
+    with pytest.raises(AdapterError, match=reason):
+        with RosPort(load_manifest(EXAMPLE), "demo"):
+            pytest.fail("unexpected publisher accepted")
+    assert not clock.sleeps and not ros.callbacks and not ros.calls
+
+
+def test_pending_profile_only_exposes_raw_values_and_reports_missing_imu(ros):
+    profile = load_manifest(EXAMPLE)
+    profile.document["io"]["qos"]["imu"] = None
+    profile.document["calibration"] = None
+    profile.document["io"]["clocks"] = profile.document["io"]["freshness"] = None
+    ros.imu_valid = False
+    with RosPort(validate_manifest(profile.document), "another") as port:
+        reading = port.read()
+        assert not reading.calibrated and reading.state.imu is None
+        assert [s.position for s in reading.state.joints] == pytest.approx([0.2, -0.3])
+        assert "Uncalibrated" in " ".join(reading.warnings)
+        assert "io.qos.imu" in " ".join(reading.warnings)
+        assert "unavailable" in " ".join(reading.warnings)
+    assert not ros.calls
+
+
+def test_monitor_reorders_nested_joint_messages_without_waiting_for_imu(ros):
+    doc = load_manifest(EXAMPLE).document
+    doc["calibration"] = None
+    doc["io"]["qos"]["joint_state"]["durability"] = "transient_local"
+    doc["io"]["qos"]["imu"] = None
+    spec = doc["io"]["joint_state"]
+    spec["fields"].update(stamp="header.meas_stamp", items="joints")
+    spec["type"] = "example_msgs/msg/JointStateArray"
+    driver = ros.publishers["/bench/joints"][0]
+    driver.topic_type = spec["type"]
+    driver.qos_profile.durability.name = "TRANSIENT_LOCAL"
+
+    def emit():
+        sec, ns = divmod(time.monotonic_ns(), 10**9)
+        ros.callbacks["/bench/joints"]({
+            "header": {"meas_stamp": {"sec": sec, "nanosec": ns}},
+            "joints": [{"name": n, "position": v, "velocity": .5, "effort": -.2}
+                       for n, v in (("B", .2), ("A", -.3))],
+        })
+
+    ros.emit = emit
+    with RosPort(validate_manifest(doc), "demo") as port:
+        reading = port.read()
+        assert [joint.position for joint in reading.state.joints] == pytest.approx([-.3, .2])
+        assert not reading.calibrated and not reading.state.imu
+        assert "waiting" in " ".join(reading.warnings)
+    assert not ros.calls
+
+
+@pytest.mark.parametrize("defect", ["node", "unknown", "type", "qos", "multiple"])
+def test_refuses_ambiguous_inputs_and_endpoint_drift(ros, monkeypatch, defect):
+    with RosPort(load_manifest(EXAMPLE), "demo") as port:
+        port.read()
+        lookups = []
+        get = ros.get_publishers_info_by_topic
+
+        def lookup(name):
+            lookups.append(name)
+            return get(name)
+
+        monkeypatch.setattr(ros, "get_publishers_info_by_topic", lookup)
+        peers = ros.publishers["/bench/joints"]
+        if defect == "node":
+            peers[0].node_name = "different"
+        elif defect == "unknown":
+            peers[0].node_name = "_NODE_NAME_UNKNOWN_"
+        elif defect == "type":
+            peers[0].topic_type = "foo/msg/Other"
+        elif defect == "qos":
+            peers[0].qos_profile.reliability.name = "RELIABLE"
+        else:
+            peers.append(peers[0])
+        with pytest.raises(AdapterError):
+            port.read()
+        assert lookups == ["/bench/joints"]
+    assert not ros.calls
+
+
+@pytest.mark.parametrize("path", [
+    "protection.sender_watchdog.ttl_s", "protection.sender_watchdog.health_s",
+    "protection.stop_receipt.timeout_s", "protection.stop_receipt.accepted",
+    "io.services.stop", "io.joint_state.fields.stopped",
+])
+def test_write_config_required_before_opening_ros(path):
+    profile = _profile()
+    current = profile.document
+    *parents, last = path.split(".")
+    for part in parents:
+        current = current[part]
+    del current[last]
+    with pytest.raises(AdapterError, match=path):
+        require_output(profile, "demo")
+
+
+@pytest.mark.parametrize("field", ["max_age_s", "target_timeout_s"])
+@pytest.mark.parametrize("bad", [-.1, False, True, float("nan"), float("inf"), None])
+def test_timeout_opt_out_requires_explicit_numeric_zero(field, bad):
+    profile = _profile()
+    doc = profile.document
+    config = doc["io"]["freshness"] if field == "max_age_s" else doc["protection"]["sender_watchdog"]
+    config[field] = bad
+    with pytest.raises(AdapterError, match=field):
+        require_output(profile, "demo")
+
+
+def test_target_timeout_override_preserves_other_defaults():
+    profile = _profile()
+    doc = profile.document
+    doc["protection"]["sender_watchdog"] = {"target_timeout_s": 0}
+    doc["io"]["freshness"] = None
+    live = require_output(profile, "demo").document
+    assert live["protection"]["sender_watchdog"] == {"target_timeout_s": 0, "ttl_s": .04, "health_s": .04}
+    assert live["io"]["freshness"] == {"max_age_s": .04, "max_skew_s": .02}
+    assert doc["protection"]["sender_watchdog"] == {"target_timeout_s": 0}
+
+
+def test_zero_age_accepts_old_updating_ros_samples_through_first_publish(ros):
+    profile = _profile()
+    profile.document["io"]["freshness"]["max_age_s"] = 0
+    # Keep receiving aligned, progressing joint and IMU samples with a one-second delay.
+    ros.get_clock = lambda: SimpleNamespace(now=lambda: SimpleNamespace(nanoseconds=time.monotonic_ns() + 10**9))
+    with RosPort(profile, "demo", output=True) as port:
+        sender = _arm(port)
+        health, recording, stamp = port.sample()
+        assert health.inputs_fresh
+        assert time.monotonic() - port._oldest < .3
+        assert port._now_ns() * 1e-9 - port._oldest >= 1
+        frame = control(target_id="demo", expires_at=time.monotonic() + .2)
+        sent = sender.tick(health, recording=recording, stamp=stamp, frame=frame)
+        assert sent.sequence == 1 and port.publish_attempted
+        assert ros.calls[-1]["name"] == ["B", "A"]
+
+
+def test_zero_age_preserves_skew_and_joint_health_on_receipt_clock(ros):
+    profile = _profile()
+    profile.document["io"].update(clocks=None, freshness={"max_age_s": 0, "max_skew_s": 2})
+    with RosPort(profile, "demo", output=True) as port:
+        guard = _arm(port).guard
+        entries, raw = port._snapshot()
+        joint_rx = entries["joint_state"][0]
+        entries["imu"] = (joint_rx - 1, *entries["imu"][1:])
+        raw["received_by_role_s"]["imu"] = joint_rx - 1
+        raw["received_s"] = joint_rx
+        port._snapshot = lambda after: (entries, raw)
+        health, _, _ = port.sample()
+        assert health.inputs_fresh and health.stamp == joint_rx
+        assert port._oldest == joint_rx - 1
+        port.io["freshness"]["max_skew_s"] = .02
+        skewed, _, _ = port.sample()
+        assert not skewed.inputs_fresh and "sensor skew" in skewed.input_issue
+        guard.clock = lambda: joint_rx + guard.health_s + .001
+        guard.tick(health)
+        assert guard.phase == "fault" and "sender health stale" in guard.reason
+        assert not port.publish_attempted
+
+
+def test_republished_imu_reuses_original_sample_and_receipt_until_stamp_advances(ros):
+    profile = _profile()
+    profile.document["io"]["clocks"] = None
+    with RosPort(profile, "demo", output=True) as port:
+        sender = _arm(port)
+        ros.pause = True
+        ros.emit()
+        _, recording, stamp = port.sample()
+        first = recording["samples"][0]
+        imu = sender.read_sample(recording, stamp)[0].imu
+        received = first["received_by_role_s"]["imu"]
+        for _ in range(2):
+            ros.callbacks["/bench/imu"](dict(first["imu"]))
+            assert port._latest["imu"][0] > received
+            health, recording, stamp = port.sample()
+            assert health.inputs_fresh
+            sample = recording["samples"][0]
+            assert sample["received_by_role_s"]["imu"] == received
+            assert sample["received_s"] == first["received_s"]
+            assert sender.read_sample(recording, stamp)[0].imu is imu
+
+        ros.emit()
+        _, recording, stamp = port.sample()
+        assert recording["samples"][0]["received_by_role_s"]["imu"] > received
+        assert sender.read_sample(recording, stamp)[0].imu is not imu
+        ros.callbacks["/bench/imu"](first["imu"])
+        with pytest.raises(AdapterError, match="imu: .*out-of-order"):
+            port.sample()
+
+
+def test_zero_age_never_accepts_future_measurements(ros):
+    profile = _profile()
+    profile.document["io"]["freshness"]["max_age_s"] = 0
+    with RosPort(profile, "demo", output=True) as port:
+        guard = _arm(port).guard
+        port.sample()
+        frame = control(target_id="demo", expires_at=time.monotonic() + .2)
+        guard.submit(frame)
+        port._now_ns = lambda: round((port._oldest - 1) * 1e9)
+        with pytest.raises(AuthorityError, match="future measurement before publish"):
+            port.send(frame)
+        health, _, _ = port.sample()
+        assert not health.inputs_fresh and "future measurement" in health.input_issue
+        assert not port.publish_attempted
+
+
+def test_output_rejects_pending_or_wrong_device_before_ros():
+    profile = load_manifest(EXAMPLE)
+    with pytest.raises(AdapterError, match="pending") as error:
+        RosPort(profile, "demo", output=True)
+    missing = str(error.value).split(": ", 1)[1].split(", ")
+    assert set(profile.for_live("demo").output_pending).issubset(missing)
+    assert "protection.sender_watchdog" not in missing
+    assert not {"behaviors.standby", "behaviors.stop", "behaviors.stand", "selfcheck"}.intersection(missing)
+    assert {"io.services.stop", "io.joint_state.fields.stopped"}.issubset(missing)
+    assert not {"io.joint_state.fields.device_ok", "io.joint_state.fields.manual_takeover"}.intersection(missing)
+    assert len(set(missing)) == len(missing)
+    with pytest.raises(AdapterError, match="device_id"):
+        RosPort(_profile(), "not-demo", output=True)
+
+
+def test_only_matching_supervised_writes_and_independent_stop_confirmation(ros):
+    with RosPort(_profile(), "demo", output=True) as port:
+        assert ros.calls == ["client"]
+        sender = _arm(port)
+        health, recording, stamp = port.sample()
+        frame = control(target_id="demo", expires_at=time.monotonic() + 0.2)
+        sent = sender.tick(health, recording=recording, stamp=stamp, frame=frame)
+        assert sent.sequence == 1
+        assert ros.calls[-1]["name"] == ["B", "A"]
+        assert ros.calls[-1]["position"] == pytest.approx([0.0, 0.1])
+        with pytest.raises(AuthorityError):
+            port.send(sent, ros.calls[-1])
+        sender.tick(frame=stop(target_id="demo"))
+        assert sender.guard.stop_sent and not sender.guard.stop_confirmed
+        receipt, stopped = port.confirm_stop()
+        sender.guard.confirm_stop(receipt, device_stopped=stopped)
+        assert sender.guard.stop_confirmed and sender.guard.phase == "releasing"
+    assert ros.calls[-2:] == ["stop", "destroy"]
+
+
+@pytest.mark.parametrize("expired", ["command", "measurement"])
+def test_expiry_during_encoding_reports_the_original_deadline_and_never_publishes(ros, expired):
+    with RosPort(_profile(), "demo", output=True) as port:
+        guard = _arm(port).guard
+        port.sample()
+        clock = Clock()
+        guard.clock = clock
+        clock.now = time.monotonic()
+        start = clock()
+        frame = control(target_id="demo", expires_at=start + .040)
+        guard.submit(frame, requested_at=start)
+        build = port._build_command
+
+        def encode(values):
+            output = build(values)
+            clock.sleep(.045 if expired == "command" else .010)
+            return output
+
+        port._build_command = encode
+        port._now_ns = lambda: round((port._oldest + .107) * 1e9)
+        with pytest.raises(AuthorityError) as error:
+            port.send(frame)
+        if expired == "command":
+            assert "command expired (elapsed 45.000 ms, limit 40.000 ms, overdue 5.000 ms)" in str(error.value)
+        else:
+            assert "measurement expired before publish (elapsed 107.000 ms, limit 100.000 ms, overdue 7.000 ms)" in str(error.value)
+        assert not port.publish_attempted and not any(isinstance(item, dict) for item in ros.calls)
+
+
+@pytest.mark.parametrize("failure", ["refused", "no measurement"])
+def test_stop_rpc_is_not_a_physical_stop_receipt(ros, failure):
+    ros.accept = failure != "refused"
+    ros.confirm = failure != "no measurement"
+    with RosPort(_profile(), "demo", output=True) as port:
+        sender = _arm(port)
+        sender.tick(frame=stop(target_id="demo"))
+        with pytest.raises(AuthorityError, match="stop"):
+            port.confirm_stop()
+        assert not sender.guard.stop_confirmed
+
+
+def test_lost_exclusivity_blocks_writes(ros):
+    with RosPort(_profile(), "demo", output=True) as port:
+        sender = _arm(port)
+        health, recording, stamp = port.sample()
+        ros.publishers["/bench/targets"].append(peer("other", "example_msgs/msg/JointCommand"))
+        with pytest.raises(AuthorityError, match="exclusive"):
+            sender.tick(health, recording=recording, stamp=stamp,
+                        frame=control(target_id="demo", expires_at=time.monotonic() + .1))
+        assert not sender.guard.stop_confirmed
+    assert ros.calls == ["client", "publisher"]
+
+
+def test_ros_environment_uses_board_setting_as_one_literal_argument(tmp_path, monkeypatch):
+    argv = ["python", "-m", "omo.real.live", "project"]
+    setup = tmp_path / "custom workspace; touch file"
+    setup.touch()
+    monkeypatch.setenv("OMO_ROS_SETUP", str(setup))
+    command = ros_command(argv)
+    assert command[-len(argv):] == argv
+    assert command[-len(argv)-1] == str(setup) and str(setup) not in command[3]
+    monkeypatch.setenv("OMO_ROS_SETUP", "relative/path")
+    with pytest.raises(AdapterError):
+        ros_command(argv)
+
+
+@pytest.mark.parametrize("max_age", [0, .1])
+def test_local_time_does_not_refresh_a_republished_packet(ros, max_age):
+    doc = _profile().document
+    doc["io"]["freshness"]["max_age_s"] = max_age
+    doc["io"]["joint_state"]["fields"].update(publish_stamp="publication")
+    doc["io"]["clocks"] = None
+    ros.pair["joint_state"]["publication"] = {"sec": 123, "nanosec": 0}
+    with RosPort(validate_manifest(doc), "demo", output=True) as port:
+        with pytest.raises(AdapterError, match="joint_state.*repeated"):
+            port.inspect_health()
+    assert not any(isinstance(action, dict) for action in ros.calls)
+
+
+def test_receipt_time_never_substitutes_a_ros_measurement_stamp(ros):
+    doc = _profile().document
+    doc["io"]["joint_state"]["fields"].update(stamp="measured", publish_stamp="header.stamp")
+    ros.pair["joint_state"]["measured"] = {"sec": 0, "nanosec": 0}
+    with RosPort(validate_manifest(doc), "demo", output=True) as port:
+        _, health = port.inspect_health()
+        assert not health.inputs_fresh
+    assert not any(isinstance(action, dict) for action in ros.calls)
+
+
+def test_discovered_imu_qos_then_lost_imu_leaves_joint_readings_intact(ros):
+    doc = _profile().document
+    doc["io"]["qos"]["imu"] = None
+    doc["io"]["clocks"] = None
+    profile = validate_manifest(doc)
+    assert not require_output(profile, "demo").output_pending
+    with RosPort(profile, "demo") as port:
+        ros.emit()
+        assert port.read().state.imu
+        ros.publishers["/bench/imu"].clear()
+        reading = port.read()
+        assert reading.available and reading.state.joints and reading.state.imu is None
+        ros.manual = True
+        ros.emit()
+        assert not port.read().available
+    assert not ros.calls

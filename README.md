@@ -1,6 +1,6 @@
 # Onboard Magic OS (OMO)
 
-OMO 在开发板上部署、运行和调试 BotLab 项目。当前默认运行目标是 **HIL**。板卡执行完整控制器，BotLab 网页推进物理仿真。通用仿真节点不依赖原厂 ROS 接口、机型 YAML 或实体机器人。「真机」选项置灰，当前仅支持查看已配置的只读检查记录。
+OMO 在开发板上部署、运行和调试 BotLab 项目。当前默认运行目标是 **HIL**。板卡执行完整控制器，BotLab 网页推进物理仿真。通用仿真节点不依赖原厂 ROS 接口、机型 YAML 或实体机器人。在配套 BotLab 中选择[真机调试](docs/real-ros-port.md)，可分别启动只读采集、关节标定或项目运行。机型接口和保护条件由项目的 `config/sim2real.yaml` 提供。实机输出仍需现场验证。
 
 ## 两步连接 BotLab 网页与板卡
 
@@ -24,9 +24,11 @@ ssh -t -o ExitOnForwardFailure=yes -o ServerAliveInterval=15 -L 127.0.0.1:50060:
 
 这条命令建立 SSH 转发，检查并按需启动 OMO 服务，确认网关就绪后授权当前网页。它不会重启已有服务或运行项目。若服务已停止，下次连接只需重做第 2 步。
 
-回到「添加设备」，只填终端显示的设备 ID 和网关地址（默认 `ws://127.0.0.1:50060`），保存后点「连接」。SSH 会话保持期间，刷新同一网站后也能重连。按 Ctrl+C 结束转发并撤销授权，不主动停止服务。
+回到「添加设备」，只填终端显示的设备 ID 和网关地址（默认 `ws://127.0.0.1:50060`），保存后点「连接」。SSH 会话保持期间，刷新同一网站后也能重连。按 Ctrl+C 结束转发并撤销本次网页连接授权，不主动停止服务。
 
 硬件凭据不会写入项目。网页来源校验会拦截其他网站的浏览器请求，但本地进程可以伪造 `Origin`，请只在可信电脑和板卡上使用。
+
+**HIL 也可能使真机运动。** 项目启停命令在板上执行。若配置了阻尼，OMO 会在启动前检查真机输出配置，在正常结束并确认仿真停止后向真机关节发布阻尼指令。
 
 连接后打开可信项目，点击顶部「运行」。BotLab 会自动编译、部署，再在板卡运行标有「当前版本」的控制器。板卡会执行项目 Python 代码。在「已部署项目」中可以切换版本，也可以点「部署当前项目」直接编译并部署工作区修改。单独部署不会启动控制器。详见[部署与切换版本](docs/install-release.md#部署与切换版本)。
 
@@ -37,7 +39,7 @@ ssh -t -o ExitOnForwardFailure=yes -o ServerAliveInterval=15 -L 127.0.0.1:50060:
 ## 其他使用场景
 
 - **用 CLI 控制已打开的网页**　按[CLI 控制指南](docs/control-assistant.md)在电脑上安装 `[serve]` 依赖并单独配对。此流程无需板卡或浏览器运行时归档。
-- **在电脑上运行 OMO**　见[进阶安装、手动连接与回退](docs/install-release.md)。`omo serve` 可单机调试，`omo ros serve` 使用 ROS 2 传输。两者都由网页执行物理仿真。
+- **运行环境**　`omo serve --device ID` 自动选用 ROS 2，未配置 ROS 的电脑使用本地进程通道。`omo serve` 不带设备 ID 时使用本地通道，`omo ros serve` 要求 ROS 2。见[进阶安装、手动连接与回退](docs/install-release.md)。
 - **查看设计与验证范围**　见[目标架构](docs/omo-architecture.md)、[实施计划及验证记录](docs/omo-implementation-plan.md#验证记录)和[配置与运行契约](docs/s1-config-and-lifecycle.md)。现场记录见 [Q1 机载调查](docs/s0-q1-onboard-survey.md)。
 
 同一个 `onboard-magic-os` wheel 提供 `omo`、`botlab`、`botlab-agent` 和 `botlab-hil-gateway`。已有项目继续使用 `from botlab import ...`。请用独立的 Python 3.10+ 环境安装，避免与旧的 `botlab-python` 同时写入 `botlab/`。
@@ -45,6 +47,8 @@ ssh -t -o ExitOnForwardFailure=yes -o ServerAliveInterval=15 -L 127.0.0.1:50060:
 ## 网页 HIL 与离线仿真
 
 网页仿真和 HIL 共用 BotLab 的[单步控制器输入输出](src/botlab/_control.py)。网页把同一拍的观测和输入交给本地控制器或 OMO，拿到 `ctrl`、`substepPd` 或两者的组合后，用同一段代码推进物理。项目定义的动态增益随目标一起传递。OMO 不另算力矩或重建仿真状态。
+
+在 ROS 2 上，HIL 和真机调试共用[话题收发代码](src/omo/ros/endpoints.py)。每次 HIL 运行由[通用仿真节点](src/omo/ros/managed.py)与板端控制器通过独立命名空间通信。真机调试按项目 YAML 收发原厂消息，无需额外的机型适配节点。
 
 启动时，OMO 从控制图自动收集观测依赖。网页保留完整场景，按控制周期回传机器人状态、已声明的项目参数和观测节点需要的结果。相机、地形扫描、接触和场景物体都由网页采样。修改参数面板后，控制器从后续状态帧读取新值，无需重新部署。
 
@@ -56,17 +60,21 @@ HIL 支持控制图和使用观测快照的自定义 `Controller.step`，也支�
 
 ## 仿真与真机配置随 BotLab 项目保存
 
-**HIL 也可能启停板上的原厂程序。** OMO 在启动时读取项目 `config/sim2real.yaml` 的 `ownership`。项目声明了其他控制器时，首次点「运行」会在 BotLab 弹出[交接命令审核](docs/s1-config-and-lifecycle.md#板端控制权交接)。核对后勾选并点「保存授权」，确认现场安全后再点一次「运行」。接管时只停止正在运行的程序，退出时只恢复本次停掉的程序。未声明控制器的项目仍可直接做 HIL。纯网页仿真和离线回放不执行这些命令。
+项目在 `config/sim2real.yaml` 的 `lifecycle.on_start` 和 `lifecycle.on_stop` 中分别声明启动和停止步骤。HIL、真机标定和真机项目按清单顺序执行。OMO 不推断原厂程序之前是否运行。普通 HIL 可省略 `lifecycle`，纯网页仿真和离线回放不执行这些步骤。
+
+首次使用或配置变更时，在 BotLab 核对可信项目的[启停步骤](docs/s1-config-and-lifecycle.md#板端控制权交接)，勾选并点「保存授权」。保存不会启动项目。确认现场允许这些动作后再点一次「运行」。
 
 - [`config/runtime.yaml`](examples/arm/config/runtime.yaml) 保存项目名、策略频率和物理频率。控制器可读取 `transition_s` 设置起始过渡。OMO 的 `CompiledProject` 在仿真与实测回放中共用可选的 `gravity_guard`。
 - [`*.preset.yaml`](examples/arm/arm.preset.yaml) 保存关节名称与顺序、默认姿态、增益、位置范围和转速限矩曲线。控制器通过 `Robot(..., preset=...)` 选用预设。
-- [`config/sim2real.yaml`](examples/arm/config/sim2real.yaml) 保存 HIL 与真机共用的交接配置，也供真机适配与实测回放使用。`robot.model` 声明型号，`robot.preset` 可显式引用同一预设。原厂接口、关节映射、设备限制、保护和单机标定保存在这份清单中。`io.joint_command.effort_mode` 只决定位置 PD 指令的真机力矩字段。
+- [`config/sim2real.yaml`](examples/arm/config/sim2real.yaml) 保存 HIL 与真机共用的启停步骤，也供真机适配与实测回放使用。`robot.model` 声明型号，`robot.preset` 可显式引用同一预设。原厂接口、关节映射、设备限制、保护和单机标定保存在这份清单中。`io.joint_command.effort_mode` 只决定位置 PD 指令的真机力矩字段。
 
 绑定 `robot.preset` 后，清单禁止出现 `conditioning` 和 `simulation`。以 Q1 Boxing 为例，仿真和设备回放共用控制器。控制器从复位首帧关节角开始过渡，在每个策略帧按预设的 `torqueSpeed` 限制 PD 目标角。发送器重发时沿用该目标。若目标超出单机显式指定的范围，设备侧会拒绝指令。
 
 本地 `omo sim` 和 BotLab 原生仿真还会在每个物理步按曲线限矩。网页由浏览器推进物理。硬件执行端的限矩行为需另行核实。未绑定预设的旧清单仍支持独立的 `conditioning`，迁移方法见[转速与力矩限制](docs/s1-config-and-lifecycle.md#23-转速与力矩限制)。
 
-用 `omo adapter check PROJECT` 校验真机清单，`omo adapter list-io PROJECT` 离线查看预期端点。也可以传入项目内 `config/sim2real.yaml` 的路径。这些命令不会启动硬件输出。详见[空白模板](docs/config/sim2real.yaml)与[检查和回放说明](docs/s1-config-and-lifecycle.md#22-只读发现采样与回放)。
+**真机调试按操作检查配置。** 在工具箱中开始「数据采集」只读设备。做「关节标定」时，传感器只需提供关节反馈，没有完整标定也能在当前设备的传感器坐标下测试。保持增益默认取预设的 `kp` 和 `kd`。顶栏「运行」执行真机策略，需要关节与 IMU 数据，以及匹配当前设备的完整标定。两种输出都要检查指令接口、关节限制、控制权和启停配置。详见[真机调试与停止流程](docs/real-ros-port.md)。
+
+用 `omo adapter check PROJECT` 校验整份真机清单，`omo adapter list-io PROJECT` 离线查看预期端点。也可以传入项目内 `config/sim2real.yaml` 的路径。这些命令不会启动硬件输出。整份清单有 `pending` 字段时，BotLab 仍会分别判断哪些操作可用。详见[空白模板](docs/config/sim2real.yaml)与[检查和回放说明](docs/s1-config-and-lifecycle.md#22-只读发现采样与回放)。
 
 ## BotLab Python SDK and CLI
 
@@ -167,7 +175,13 @@ deploys the workspace, then starts the current version. Under **Deployed
 projects**, select an older controller or use **Deploy current project**
 to compile edits and make that build current without starting a run.
 Wait for **Stop** to finish before switching or deleting versions on the board.
-Physical robot output is disabled.
+
+`omo serve --device ID` selects ROS 2 when available. A PC without ROS uses
+a local process connection. The simulation node uses generic messages and
+needs no vendor packages. **HIL can affect a physical robot.** Project
+startup and shutdown steps run on the board. A configured damping step uses
+the vendor ROS interfaces to send physical joint commands after a confirmed
+simulation stop.
 
 ### Compatibility with older model agents
 

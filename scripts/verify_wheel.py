@@ -124,6 +124,10 @@ def verify_archive(wheel: Path) -> None:
             "omo/_kernel.py", "omo/_build_native.py", "omo/native/module.cpp", "omo/native/graph.cpp",
             "omo/native/clip.cpp", "omo/native/stateful.cpp", "botlab/_runtime/_static_plan.py",
             "omo/native/math.cpp", "omo/native/columns.cpp", "omo/native/wire.cpp", "omo/native/observations.cpp",
+            "omo/native/joints.cpp", "omo/native/joint_state.cpp", "omo/_build_ros.py",
+            "omo/native/ros.cpp", "omo/native/ros_fields.hpp", "omo/ros/native.py",
+            "omo/native/periodic.hpp", "omo/native/ros_stream.hpp", "omo/native/ros_command_header.hpp",
+            "omo/native/ros_feedback.hpp", "omo/real/stream.py", "omo/real/step_wire.py",
         })
         if any(name.endswith((".so", ".pyd", ".dylib")) for name in names):
             raise ValueError("portable wheel must not contain host binaries")

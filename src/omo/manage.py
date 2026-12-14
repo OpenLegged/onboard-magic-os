@@ -15,15 +15,16 @@ says unasked is a notice: an event, such as a run that ended.
     projects.list/load      HIL project inventory and explicit build selection
     projects.stage/commit/cancel, blob.put   the shared HIL artifact protocol
     projects.remove         remove one inactive controller build
-    start                   run a deployed simulation, optionally for a fixed duration
+    robot.observe/close     attach/detach a read-only ROS monitor on a paired device
+    robot.alive             renew this browser's live session
+    start                   simulation by default, real only from a verified live session
     ownership.approve       confirm a pending handoff review, without starting a run
     reset                   reset the current HIL controller and scene in place
     stop                    end the run: interrupt, then terminate, then kill
     log                     what the run printed, from a line on
 
-A run outlives the link: it is the device's process, and its record — on
-disk — is what a page that comes back reads. Nothing is replayed: a request
-the link dropped on the way is lost, and the page asks again.
+The on-disk run record outlives the link. A real session requires continuing
+heartbeats from its original paired browser. Reconnecting cannot resume it.
 
 Nothing here knows about a specific robot, and nothing here needs ROS 2: the
 keeper sits on the stream's side of any bus.
@@ -61,8 +62,8 @@ from botlab.hil.artifacts import (
 from botlab.hil.protocol import HilError
 
 from . import __version__, authority
-from ._errors import OmoError
-from .adapter.manifest import MANIFEST_PATH, project_ownership
+from ._errors import AuthorityError, OmoError
+from .adapter.manifest import MANIFEST_PATH, project_lifecycle
 from .ownership_approval import ApprovalRequired, PendingApproval, require_approved
 
 #: The topic a request travels on, and the two the device answers on.
@@ -301,6 +302,7 @@ class _Run:
 
     def __init__(self, record: dict, process: subprocess.Popen, log, workspace, idle_marker=None) -> None:
         self.idle_marker = idle_marker
+        self.connection = None
         self.workspace = workspace
         self.record = record
         self.process = process
@@ -446,6 +448,7 @@ class Keeper:
         command: Callable[[Path, float | None, float], list[str]] | None = None,
         simulation=None,
         channel=None,
+        device: str | None = None,
         inspection: Callable[[], dict] | None = None,
         ros: str | None = None,
         namespace: str = "/omo",
@@ -460,6 +463,8 @@ class Keeper:
         )
         self._simulation = simulation
         self._channel = channel
+        self._device = device if channel is not None else None
+        self._monitor = None
         self._runtime = _runtime_record()
         self._inspection = inspection
         self._ros = ros
@@ -482,6 +487,9 @@ class Keeper:
             "projects.load": self._load,
             "projects.remove": self._remove,
             "start": self._start,
+            "robot.observe": self._observe,
+            "robot.close": self._detach,
+            "robot.alive": self._alive,
             "ownership.approve": self._approve,
             "reset": self._reset,
             "stop": self._stop,
@@ -503,7 +511,7 @@ class Keeper:
             return
         self._thread = None
         self._queue.put(None)
-        # A pending takeover must finish rolling back before service exit.
+        # Finish any in-flight start step before service exit.
         thread.join()
         with self._lock:
             run = self._run
@@ -531,7 +539,7 @@ class Keeper:
             or not isinstance(request.get("op"), str)
         ):
             return
-        self._queue.put((self._bus.connection, request))
+        self._queue.put((self._bus.connection, request, time.monotonic()))
 
     def _work(self) -> None:
         try:
@@ -540,24 +548,32 @@ class Keeper:
                     asked = self._queue.get(timeout=0.5)
                 except queue.Empty:
                     if self._connection is not None and not self._bus.is_current(self._connection):
+                        self._drop_link()
                         self._store.cancel_stagings(self._owner)
                         self._connection = None
                     continue
                 if asked is None or self._thread is None:
                     break
-                connection, request = asked
+                connection, request, arrived = asked
                 if not self._bus.is_current(connection):
                     continue
+                # Backlogged messages cannot renew a lease or initiate a delayed handoff.
+                if (request["op"] == "robot.alive" or request.get("mode") == "real") and time.monotonic() - arrived >= 1:
+                    self._bus.publish(REPLY, json.dumps({"id": request["id"], "ok": False,
+                                       "error": "Expired real session request"}), expected_connection=connection)
+                    continue
                 if self._connection != connection:
+                    self._drop_link()
                     self._store.cancel_stagings(self._owner)
                     self._approval = None
                     self._connection, self._owner = connection, object()
                 self._answer(request)
         finally:
+            self._close_monitor()
             self._store.cancel_stagings(self._owner)
 
     def _answer(self, request: dict) -> None:
-        if request["op"] not in {"ownership.approve", "status", "log", "projects.list", "inspect"}:
+        if request["op"] not in {"ownership.approve", "status", "log", "projects.list", "inspect", "robot.alive"}:
             self._approval = None
         try:
             op = self._ops.get(request["op"])
@@ -569,8 +585,8 @@ class Keeper:
                 self._approval = PendingApproval.issue(error, request["build_id"])
                 answer = {
                     "ok": False, "code": "ownership_required",
-                    "error": "Review the controller handoff in BotLab before running HIL.",
-                    "review": {**asdict(self._approval), "ownership": asdict(error.ownership)},
+                    "error": "Review the project startup and shutdown steps in BotLab before running.",
+                    "review": {**asdict(self._approval), "lifecycle": asdict(error.lifecycle)},
                 }
             else:
                 answer = {"ok": False, "error": str(error)}
@@ -604,6 +620,7 @@ class Keeper:
                 "pause": self._simulation is not None,
                 "inspect": self._inspection is not None,
                 "hardware_output": False,
+                **({"robot_debug": 1} if self._device else {}),
                 "projects": 1, "deploymentVersions": 1, "stagedDeploy": 1,
             },
             "simulation": self._simulation.status() if self._simulation is not None else None,
@@ -657,16 +674,131 @@ class Keeper:
             raise Refused("No pending controller review. Click Run again in BotLab.")
         return pending.confirm(self._store, request, check)
 
+    def _paired(self):
+        if not self._device or self._thread is None or not self._bus.paired_browser(self._connection):
+            raise Refused("Real debugging requires a paired browser on the board gateway")
+
+    def _stream_event(self, connection, event, **payload):
+        self._bus.publish(EVENT, json.dumps({"event": event, **payload}, allow_nan=False),
+                          expected_connection=connection)
+
+    def _close_monitor(self):
+        monitor, self._monitor = self._monitor, None
+        if monitor:
+            monitor.close()
+
+    def _drop_link(self):
+        self._close_monitor()
+        with self._lock:
+            run = self._run
+        if run and run.record["mode"] == "real" and run.connection == self._connection:
+            # EOF cancels even if the sender is still preparing a handoff.
+            # The sender remains responsible for stop, receipt and restoration.
+            run.process.stdin.close()
+
+    def _detach(self, request):
+        stream = request.get("stream")
+        if self._monitor and self._monitor.stream == stream:
+            self._close_monitor()
+        with self._lock:
+            run = self._run
+        if run and stream and run.connection == self._connection and run.record.get("stream") == stream:
+            self._end(run, "page")
+        return {}
+
+    def _alive(self, request):
+        from .real.monitor import heartbeat
+        self._paired()
+        stream = request.get("stream")
+        with self._lock:
+            run = self._run
+        if (run and stream and run.record.get("stream") == stream
+                and run.connection == self._connection and not run.ended_by):
+            heartbeat(run.process)
+        elif self._monitor and self._monitor.stream == stream:
+            heartbeat(self._monitor.process)
+        return {}
+
+    def _unpack(self, project, build, workspace, *, current=False):
+        with self._store.transaction():
+            if current and self._store.summary(project)["current_build_id"] != build:
+                raise Refused("Select the current deployed build before using real hardware")
+            deployed = _controller(self._store.manifest(project, build, verify_files=True))
+            _check_archive(self._store, deployed, Path(workspace.name))
+            return deployed
+
+    def _observe(self, request):
+        from .real.monitor import Monitor, heartbeat
+        self._paired()
+        if self.running:
+            raise Refused("Stop the active controller first")
+        selection = _build(request)
+        stream = _text(request, "stream", re.compile(r"[A-Za-z0-9_-]{16,64}"), "stream")
+        self._close_monitor()
+        workspace = tempfile.TemporaryDirectory(prefix="observe-", dir=self._runs, ignore_cleanup_errors=True)
+        try:
+            self._unpack(*selection, workspace, current=True)
+            self._paired()
+            self._monitor = Monitor(workspace, self._device, selection, stream, self._connection,
+                                    self._stream_event, _host_environment())
+            heartbeat(self._monitor.process)
+            return {"stream": stream, "blocked": self._monitor.blocked, "motion": self._monitor.motion,
+                    "calibration_motion": self._monitor.calibration_motion,
+                    "calibration_blocked": self._monitor.calibration_blocked,
+                    "calibration_coordinates": self._monitor.calibration_coordinates,
+                    "calibration_version": self._monitor.calibration_version,
+                    "stop_mode": self._monitor.stop_mode}
+        except BaseException:
+            workspace.cleanup()
+            raise
+
+    def _physical(self, request, project, build):
+        self._paired()
+        monitor = self._monitor
+        if (not monitor or monitor.connection != self._connection or monitor.selection != (project, build)
+                or request.get("stream") != monitor.stream or request.get("device") != self._device
+                or "seconds" in request or "timeout" in request):
+            raise Refused("Select the observed device and build for a new real session")
+        calibrating = "calibration" in request
+        blocked = monitor.calibration_blocked if calibrating else monitor.blocked
+        if blocked:
+            raise Refused(blocked)
+        if calibrating:
+            last, positions = monitor.last_joint or (None, None)
+        else:
+            last = monitor.last
+        if last is None or time.monotonic() - last > 1:
+            raise Refused("Fresh joint measurements required" if calibrating else "Fresh calibrated measurements required")
+        if request.get("confirm_motion") is not True or "checks" in request:
+            raise Refused("Motion was not confirmed for this session")
+        options = {"confirm_motion": request["confirm_motion"], "stream": monitor.stream,
+                   "stop_mode": monitor.stop_mode}
+        if calibrating:
+            from .adapter import load_manifest
+            from .real.ros_port import require_output
+            from .real.sine import Sine
+            manifest = load_manifest(Path(monitor.workspace.name))
+            # Refuse an impossible pose while observation is still running, before
+            # on_start. The sender rechecks the actual origin after takeover.
+            sine = Sine(require_output(manifest, self._device, calibration=True), request["calibration"])
+            sine.check_origin(positions)
+            options["calibration"] = request["calibration"]
+        return options
+
     def _start(self, request: dict) -> dict:
         project, build = _build(request)
         seconds = _number(request, "seconds", 1e-3, MAX_SECONDS) if "seconds" in request else None
         timeout = _number(request, "timeout", 0.1, 60.0) if "timeout" in request else self._timeout
-        if request.get("mode", "simulation") != "simulation":
+        physical = None
+        if request.get("mode") == "real" and self._device:
+            physical = self._physical(request, project, build)
+        elif (request.get("mode", "simulation") != "simulation"
+              or any(k in request for k in ("checks", "confirm_motion", "calibration", "stream"))):
             raise Refused("the web service only starts simulations")
         with self._lock:
             if self._run is not None:
                 raise Refused(f"a run is going (run {self._run.record['id']})")
-        if self._simulation is not None:
+        if self._simulation is not None and not physical:
             self._simulation.check_ready()
         number = self._next_run_number()
         workspace = tempfile.TemporaryDirectory(prefix="controller-", dir=self._runs, ignore_cleanup_errors=True)
@@ -674,29 +806,40 @@ class Keeper:
         try:
             # The release remains immutable. A running project never writes
             # back to the store, including Python's generated bytecode.
-            with self._store.transaction():
-                deployed = _controller(self._store.manifest(project, build, verify_files=True))
-                _check_archive(self._store, deployed, Path(workspace.name))
-            ownership = project_ownership(Path(workspace.name) / MANIFEST_PATH)
-            if ownership is not None:
-                require_approved(self._store.root, project, ownership)
+            deployed = self._unpack(project, build, workspace, current=bool(physical))
+            lifecycle = project_lifecycle(Path(workspace.name) / MANIFEST_PATH)
+            if lifecycle is not None:
+                require_approved(self._store.root, project, lifecycle)
+            if physical:
+                self._physical(request, project, build)
+            self._close_monitor()
+            if lifecycle is not None and not physical:
+                if lifecycle.damping:
+                    from .adapter import load_manifest
+                    from .real.damping import require_damping
+                    self._paired()
+                    manifest = load_manifest(Path(workspace.name))
+                    if manifest.lifecycle != lifecycle:
+                        raise Refused("Damping profile changed since approval")
+                    require_damping(manifest, self._device)
                 lock = authority.device_lock()
                 self._check_connection()
-                seat = authority.acquire(ownership, authority.run_command, check=self._check_connection)
+                seat = authority.acquire(lifecycle, authority.run_command, check=self._check_connection)
                 self._check_connection()
             with self._lock:
-                run = self._launch(deployed, workspace, seconds, timeout, number)
+                run = self._launch(deployed, workspace, seconds, timeout, number, physical)
+                run.connection = self._connection
                 if seat is not None:
                     run.handoff, run.device_lock = seat, lock
-                    run.record["ownership"] = {"stopped": list(seat.stopped)}
+                    run.record["lifecycle"] = seat.summary()
                 self._run = run
                 self._keep(run.record)
         except BaseException as exc:
             try:
                 if seat is not None:
-                    report = authority.release(seat, seat.ownership, authority.run_command)
+                    report = authority.release(seat, seat.lifecycle, authority.run_command)
                     if report.failed:
-                        raise Refused(f"{exc}. Could not restore: {', '.join(report.failed)}") from exc
+                        raise Refused(f"{exc}. {report.failed}") from exc
             finally:
                 if lock is not None:
                     lock.close()
@@ -706,8 +849,11 @@ class Keeper:
             threading.Thread(target=self._watch, args=(run,), daemon=True).start()
         except RuntimeError:
             # Thread creation failed after Popen. Reap this host and finish
-            # restoration synchronously before accepting another request.
-            run.process.kill()
+            # cleanup synchronously before accepting another request.
+            if physical:
+                run.process.stdin.close()
+            else:
+                run.process.kill()
             self._watch(run)
             raise
         return {"run": dict(run.record)}
@@ -719,30 +865,47 @@ class Keeper:
             self._simulation.check_ready()
 
     def _launch(
-        self, deployed: dict, workspace: tempfile.TemporaryDirectory, seconds: float | None, timeout: float, number: int
+        self, deployed: dict, workspace: tempfile.TemporaryDirectory, seconds: float | None, timeout: float, number: int,
+        physical=None,
     ) -> _Run:
         folder = Path(workspace.name)
         idle_marker = self._simulation.idle_marker() if self._simulation is not None else None
         simulation = self._simulation.status() if self._simulation is not None else None
+        namespace = self._namespace
         log = open(self._runs / f"{number}.log", "w", encoding="utf-8")
         try:
-            command = self._command(folder, seconds, timeout)
-            with (self._channel.attach(self._connection) if self._channel else nullcontext()) as fd:
-                if fd is not None:
-                    command = [*command, "--local-fd", str(fd)]
+            if physical:
+                from .real.monitor import command as live_command
+                from .real.monitor import heartbeat
+                self._paired()
+                command = live_command(folder, self._device, {**physical, "generation": number})
+            with (self._channel.attach(self._connection) if self._channel and not physical else nullcontext()) as link:
+                env = _host_environment()
+                fd = None
+                if isinstance(link, str):
+                    namespace = link
+                    command = [*host_command(folder, seconds, timeout, namespace), "--managed"]
+                    env["ROS_LOCALHOST_ONLY"] = "1"
+                elif not physical:
+                    command = self._command(folder, seconds, timeout)
+                    if link is not None:
+                        fd = link
+                        command = [*command, "--local-fd", str(fd)]
                 process = subprocess.Popen(
                     command,
                     pass_fds=() if fd is None else (fd,),
                     cwd=str(self._runs),  # Resolve the installed host before importing any project code.
-                    stdin=subprocess.DEVNULL,
+                    stdin=subprocess.PIPE if physical else subprocess.DEVNULL,
                     stdout=subprocess.PIPE,
                     stderr=subprocess.STDOUT,
                     text=True,
                     encoding="utf-8",
                     errors="replace",
                     bufsize=1,
-                    env=_host_environment(),
+                    env=env,
                 )
+                if physical:
+                    heartbeat(process)
         except OSError as error:
             log.close()
             raise Refused(f"cannot start the control host: {error}") from error
@@ -757,8 +920,10 @@ class Keeper:
             "project_digest": deployed["project_digest"],
             "seconds": seconds,
             "state": "running",
-            "mode": "simulation",
-            "namespace": self._namespace,
+            "mode": "real" if physical else "simulation",
+            **({"stream": physical["stream"], "calibration": physical.get("calibration"),
+                "stop_mode": physical["stop_mode"]} if physical else {}),
+            "namespace": namespace,
             "version": __version__,
             "runtime": self._runtime,
             "ros": self._ros,
@@ -787,8 +952,10 @@ class Keeper:
                     or type(number) is not int or number != run.record["id"]
                     or project != run.record["project"] or build != run.record["build_id"]):
                 raise Refused("the requested controller is not running")
+        if run.record["mode"] == "real":
+            raise Refused("Stop the real controller before resetting")
         if self._channel is None:
-            raise Refused("in-place reset requires the local HIL service")
+            raise Refused("in-place reset requires a managed HIL service")
         # The live project keeps its workspace, process and device lock.
         self._channel.request_reset(self._connection)
         return {"run_id": number}
@@ -798,13 +965,28 @@ class Keeper:
             run = self._run
         if run is None:
             return {"run": self._last}
-        return {"run": self._end(run, "page")}
+        explicit = request.get("user_stop") is True
+        if explicit:
+            self._paired()
+            if (run.record["mode"] != "real" or run.connection != self._connection
+                    or type(request.get("run_id")) is not int or request["run_id"] != run.record["id"]
+                    or request.get("stream") != run.record["stream"]):
+                raise Refused("Stop does not match the current device session")
+        return {"run": self._end(run, "page", user_stop=explicit)}
 
-    def _end(self, run: _Run, by: str) -> dict:
+    def _end(self, run: _Run, by: str, *, user_stop=False) -> dict:
         """End a run: its process is interrupted — as Ctrl-C would — and
         given time to end by that; terminated, then killed, if it does not."""
         if not run.exited.is_set():
             run.ended_by = by
+        if run.record["mode"] == "real":
+            # Never kill the only sender while waiting for the physical stop receipt.
+            if user_stop and run.record.get("stop_mode") == "damping":
+                from .real.monitor import heartbeat
+                heartbeat(run.process, user_stop=True)
+            run.process.stdin.close()
+            run.done.wait()
+            return run.record
         try:
             run.process.send_signal(signal.SIGINT)
             if not run.exited.wait(INTERRUPT_S):
@@ -841,6 +1023,30 @@ class Keeper:
 
     # -- the run, watched ------------------------------------------------------
 
+    def _finish_hil(self, run, ended, result):
+        """Only the keeper owns on_stop. A host result is about simulation only."""
+        seat = run.handoff
+        try:
+            if seat.lifecycle.on_stop:
+                with self._lock:
+                    run.record = {**run.record, "restoring": True}
+                with suppress(Exception):
+                    self._notice("run.restoring", run=run.record)
+
+            def damping(step):
+                from .real.damping import run_hil_damping
+                # Remote HIL confirms STOP now and releases the simulator on
+                # the next reset. Its released flag says nothing about this lock.
+                if (ended not in ("finished", "stopped") or run.ended_by not in (None, "page")
+                        or run.forced or result["stop_confirmed"] is not True
+                        or self._thread is None or not self._bus.paired_browser(run.connection)):
+                    raise AuthorityError("no confirmed HIL end on the paired connection, damping not sent")
+                return run_hil_damping(Path(run.workspace.name), self._device, seat.lifecycle, _host_environment())
+
+            return authority.release(seat, seat.lifecycle, authority.run_command, damping=damping)
+        finally:
+            run.device_lock.close()
+
     def _watch(self, run: _Run) -> None:
         """Record output and completion for every run. For a timed run the
         watchdog expires independently of the host's output or startup."""
@@ -854,34 +1060,24 @@ class Keeper:
             except RuntimeError:
                 run.process.kill()
         assert run.process.stdout is not None
+        physical = run.record["mode"] == "real"
         with suppress(OSError):
             for line in run.process.stdout:
+                if physical and line.startswith("omo-live: "):
+                    with suppress(Exception):
+                        self._stream_event(run.connection, "robot.sample", stream=run.record["stream"],
+                                           sample=json.loads(line[10:]))
+                    continue
+                if physical and line.strip() == "omo-restoring":
+                    run.record = {**run.record, "restoring": True}
+                    with suppress(Exception):
+                        self._notice("run.restoring", run=run.record)
+                    continue
                 run.feed(line.rstrip("\n"))
         code = run.process.wait()
         run.exited.set()
         if overdue is not None:
             overdue.cancel()
-        handoff = None
-        if run.handoff is not None:
-            # Only the keeper can attest to controller restoration. The
-            # host's "released" field describes the simulation session.
-            seat = run.handoff
-            try:
-                if seat.stopped:
-                    with self._lock:
-                        run.record = {**run.record, "restoring": True}
-                    # A failed notification must never prevent restoration.
-                    with suppress(Exception):
-                        self._notice("run.restoring", run=run.record)
-                handoff = authority.release(seat, seat.ownership, authority.run_command)
-            finally:
-                run.device_lock.close()
-        if self._channel is not None:
-            with suppress(OSError):
-                self._channel.disconnect()
-        with suppress(OSError):
-            run.log.close()
-            run.workspace.cleanup()
         ended = _how_it_ended(run, code)
         result = {"stop_confirmed": None, "released": None}
         for _, line in reversed(run.tail()):
@@ -894,8 +1090,22 @@ class Keeper:
                     for key in result:
                         if isinstance(report.get(key), bool):
                             result[key] = report[key]
+                    if physical and isinstance(report.get("lifecycle"), dict):
+                        result["lifecycle"] = report["lifecycle"]
+                    if physical and result["stop_confirmed"] is False and result["released"] is False:
+                        if report.get("damping_sent") is True:
+                            if run.record.get("stop_mode") == "damping":
+                                result["damping_sent"] = True
+                        elif report.get("control_output") in ("not_attempted", "unconfirmed"):
+                            result["control_output"] = report["control_output"]
+                    if (physical and code == 0 and run.record.get("stop_mode") == "damping"
+                            and result["stop_confirmed"] is False and result["released"] is True):
+                        damped = report.get("damping_sent") is True
+                        cancelled = report.get("cancelled_before_control") is True
+                        if damped != cancelled:
+                            result["damping_sent" if damped else "cancelled_before_control"] = True
                     break
-        if (self._simulation is not None and ended in ("finished", "stopped")
+        if (not physical and self._simulation is not None and ended in ("finished", "stopped")
                 and result["stop_confirmed"] is None):
             # During startup the process may exit before issuing anything.
             # This is cancellation, never a fabricated STOP acknowledgement.
@@ -904,16 +1114,36 @@ class Keeper:
                 result["cancelled_before_control"] = True
             else:
                 result["stop_confirmed"] = False
-        if result["stop_confirmed"] is False:
+        reason = _why(run, ended, code)
+        if not physical and result["stop_confirmed"] is False:
             ended = "failed"
-        reason = ("simulation stop unconfirmed" if result["stop_confirmed"] is False
-                  else _why(run, ended, code))
-        if handoff is not None:
-            result["ownership"] = {**run.record["ownership"], "restored": list(handoff.restored),
-                                   "failed": list(handoff.failed)}
+            reason = "simulation stop unconfirmed"
+        elif physical:
+            if (not result["released"] or not (result["stop_confirmed"] or result.get("damping_sent")
+                                                or result.get("cancelled_before_control"))):
+                ended = "failed"
+                if result.get("control_output") == "not_attempted":
+                    reason = reason or "Run failed before the first control publication."
+                elif result.get("control_output") == "unconfirmed":
+                    reason = ((reason + " ") if reason else "") + "First control publication and device stop unconfirmed."
+                else:
+                    reason = (reason or "") + " Device stop or on_stop not confirmed."
+            elif ended == "finished" and run.ended_by:
+                ended = "stopped"
+        if run.handoff is not None:
+            handoff = self._finish_hil(run, ended, result)
+            result["lifecycle"] = run.handoff.summary()
+            if run.handoff.damping_sent:
+                result["damping_sent"] = True
             if handoff.failed:
                 ended = "failed"
-                reason = (f"{reason}. " if reason else "") + "Could not restore: " + ", ".join(handoff.failed)
+                reason = (f"{reason}. " if reason else "") + handoff.failed
+        if self._channel is not None and not physical:
+            with suppress(OSError):
+                self._channel.disconnect()
+        with suppress(OSError):
+            run.log.close()
+            run.workspace.cleanup()
         ended_at = time.time()
         # A new record, whole: a page reading the old one never sees it half changed.
         record = {
@@ -954,7 +1184,8 @@ class Keeper:
             half.write_text(json.dumps(record), encoding="utf-8")
             os.replace(half, path)
             for old in self._runs.glob("*"):
-                if old.stem.isdigit() and int(old.stem) <= record["id"] - KEPT_RUNS:
+                number = old.name.removesuffix(".timing.csv") if old.name.endswith(".timing.csv") else old.stem
+                if number.isdigit() and int(number) <= record["id"] - KEPT_RUNS:
                     old.unlink(missing_ok=True)
         except OSError:
             pass  # the record is told over the stream all the same
@@ -988,6 +1219,6 @@ class Keeper:
                 reason="the service was restarted under it; it did not run on",
                 lines=record.get("lines", []),
             )
-            if "ownership" in record:
+            if "lifecycle" in record:
                 record.update(reason="Service interrupted. Verify controller state on the board.")
             meta.write_text(json.dumps(record), encoding="utf-8")

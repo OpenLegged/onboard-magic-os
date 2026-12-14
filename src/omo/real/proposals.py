@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import math
-from dataclasses import asdict, replace
+from dataclasses import asdict
 
 from .._errors import AdapterError
 from ..contract import Gate, JointLimits, Range
@@ -21,9 +21,16 @@ def _limit(values, key, name):
     return Range(*pair)
 
 
+def _position_limit(manifest, name, *, calibration):
+    """A preset's angle range assumes a known zero. Device limits remain binding."""
+    control = manifest.control
+    if control and not control.explicit_position_limits and (calibration or not control.limit_pd_target_to_joint_range):
+        return None
+    return _limit(manifest.document["limits"]["position"], "position", name)
+
+
 def output_gate(manifest, state):
     doc = manifest.document
-    control = manifest.control
     modes = doc["capabilities"]["command_modes"]
     if not modes or doc["joints"]["command_space"] != "joint":
         raise AdapterError("missing command modes or unsupported command space")
@@ -32,15 +39,12 @@ def output_gate(manifest, state):
     joints = {}
     for sample in state.joints:
         joints[sample.name] = JointLimits(
-            **{key: _limit(limits[key], key, sample.name)
-               for key in ("position", "velocity", "effort")},
+            position=_position_limit(manifest, sample.name, calibration=manifest.live_mode == "calibration"),
+            velocity=_limit(limits["velocity"], "velocity", sample.name),
+            effort=_limit(limits["effort"], "effort", sample.name),
             **{key: _limit(gains.get(key), f"gains.{key}", sample.name)
                for key in ("kp", "kd") if "position_pd" in modes},
         )
-        # A mechanical stop is not necessarily a bound on a PD reference.
-        # An explicit device constraint is always enforced, even in that case.
-        if control and not control.limit_pd_target_to_joint_range and not control.explicit_position_limits:
-            joints[sample.name] = replace(joints[sample.name], position=None)
     return Gate(state.target_id, state.generation, tuple(modes), joints)
 
 

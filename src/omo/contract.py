@@ -501,39 +501,37 @@ def _check_targets(frame: CommandFrame, gate: Gate) -> str | None:
 
 
 def _check_target(name: str, target: Target, limits: JointLimits) -> str | None:
-    where = f"joint {name!r}"
     if isinstance(target, MujocoCtrl):
         # The gate checked that ctrl is finite. MuJoCo applies ctrlrange and
         # forcerange at different stages, neither is the joint position range.
         return None
     if isinstance(target, Effort):
-        return _outside(where, "tau", target.tau, limits.effort)
-    for field, limit in (
-        ("q_des", limits.position),
-        ("dq_des", limits.velocity),
-        ("kp", limits.kp),
-        ("kd", limits.kd),
-    ):
-        problem = _outside(where, field, getattr(target, field), limit)
-        if problem is not None:
-            return problem
+        return _outside(name, "tau", target.tau, limits.effort)
+    # This check runs for every joint at the device write rate. Avoid constructing
+    # field tables and formatting diagnostic strings on the success path.
+    problem = (_outside(name, "q_des", target.q_des, limits.position)
+               or _outside(name, "dq_des", target.dq_des, limits.velocity)
+               or _outside(name, "kp", target.kp, limits.kp)
+               or _outside(name, "kd", target.kd, limits.kd))
+    if problem:
+        return problem
     if target.kp < 0 or target.kd < 0:
-        return f"{where}: kp and kd must not be negative"
+        return f"joint {name!r}: kp and kd must not be negative"
     if target.tau_min > target.tau_max:
-        return f"{where}: tau_min {target.tau_min:g} is above tau_max {target.tau_max:g}"
+        return f"joint {name!r}: tau_min {target.tau_min:g} is above tau_max {target.tau_max:g}"
     if limits.effort is not None and (
         target.tau_min < limits.effort.low or target.tau_max > limits.effort.high
     ):
         return (
-            f"{where}: the torque range [{target.tau_min:g}, {target.tau_max:g}] "
+            f"joint {name!r}: the torque range [{target.tau_min:g}, {target.tau_max:g}] "
             f"is wider than the effort range {_span(limits.effort)}"
         )
     return None
 
 
-def _outside(where: str, field: str, value, limit: Range | None) -> str | None:
+def _outside(name: str, field: str, value, limit: Range | None) -> str | None:
     if limit is not None and not limit.low <= value <= limit.high:
-        return f"{where}: {field} {value:g} is outside {_span(limit)}"
+        return f"joint {name!r}: {field} {value:g} is outside {_span(limit)}"
     return None
 
 
@@ -585,6 +583,10 @@ def _malformed_target(mode: str, name: str, target) -> str | None:
     expected = TARGET_TYPES[mode]
     if not isinstance(target, expected):
         return f"joint {name!r}: {mode} frames carry {expected.__name__} targets"
+    if type(target) is PositionPd and all(map(_number, (
+        target.q_des, target.dq_des, target.kp, target.kd, target.tau_ff, target.tau_min, target.tau_max,
+    ))):
+        return None
     for field in expected.__dataclass_fields__:
         if not _number(getattr(target, field)):
             return f"joint {name!r}: {field} must be a finite number"

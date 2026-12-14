@@ -1,0 +1,446 @@
+"""Board-only live sessions. Observation never opens a command port.
+
+The browser chooses an immutable deployment, never supplies actuator targets.
+Only the sender owns the ROS port. Policy inference has its own process and
+the bounded telemetry queue can lose display frames without blocking control.
+"""
+
+from __future__ import annotations
+
+import gc
+import json
+import os
+import queue
+import secrets
+import select
+import signal
+import sys
+import threading
+import time
+from contextlib import suppress
+from dataclasses import asdict, dataclass
+from pathlib import Path
+
+from .._errors import AuthorityError
+from ..adapter import load_manifest
+from ..contract import CONTROL, EFFORT, CommandFrame, RobotState
+from .control_log import ControlLog
+from .monitor import PULSE, USER_STOP
+from .ros_port import RosPort, require_output
+from .sender import Sender
+from .supervisor import MotionConsent, Supervisor
+from .worker import compute_worker, open_policy
+
+
+def packet(state, calibrated=True, warnings=(), available=True):
+    return {
+        "time": state.stamp, "calibrated": calibrated, "warnings": warnings, "available": available,
+        "joints": {j.name: {"position": j.position, "velocity": j.velocity, "effort": j.effort}
+                   for j in state.joints},
+        "imu": asdict(state.imu) if state.imu is not None else None,
+    }
+
+
+def shadow(frame, manifest, elapsed, period):
+    targets = {}
+    for name, value in frame.targets:
+        if frame.mode == EFFORT:
+            targets[name] = {"effort": value.tau}
+        else:
+            targets[name] = {
+                "position": value.q_des, "velocity": value.dq_des, "kp": value.kp, "kd": value.kd,
+                "effort": 0 if manifest.effort_mode == "zero" else value.tau_ff,
+                "min": value.tau_min, "max": value.tau_max,
+            }
+    return {"mode": frame.mode, "time": elapsed, "period": period, "targets": targets}
+
+
+def _encode(obj):
+    return json.dumps(obj, allow_nan=False, separators=(",", ":"))
+
+
+class Lease:
+    """A closed parent pipe cancels immediately, a frozen web page expires."""
+
+    def __init__(self, fd=0):
+        self.cancelled = False
+        self.user_stop = False
+        self.deadline = time.monotonic() + 1.5
+        self._last = None
+        self.fd = fd
+        os.set_blocking(fd, False)
+
+    def cancel(self, *_):
+        self.cancelled = True
+
+    def __call__(self):
+        # Handoff may outlast a lease. Drain to EOF or EAGAIN; never refresh
+        # the deadline from the time at which a queued pulse was read.
+        while not self.cancelled:
+            try:
+                data = os.read(self.fd, 4096)
+            except BlockingIOError:
+                break
+            if not data or len(data) % PULSE.size:
+                self.cancelled = True
+                break
+            now = time.monotonic()
+            for index, (stamp,) in enumerate(PULSE.iter_unpack(data)):
+                if stamp == USER_STOP:
+                    self.user_stop = (self._last is not None and now < self.deadline
+                                      and (index + 1) * PULSE.size == len(data))
+                    self.cancelled = True
+                    break
+                if not (0 <= stamp <= now and stamp < self.deadline
+                        and (self._last is None or stamp >= self._last)):
+                    self.cancelled = True
+                    break
+                self._last = stamp
+                self.deadline = stamp + 1.5
+        if time.monotonic() >= self.deadline:
+            self.cancelled = True
+        return not self.cancelled
+
+    def check(self):
+        if not self() or self._last is None:
+            raise AuthorityError("start cancelled during handoff")
+
+
+@dataclass(frozen=True, slots=True)
+class _Display:
+    """Immutable references only. Building browser dictionaries belongs to the display thread."""
+
+    state: RobotState
+    sent: CommandFrame
+    elapsed: float
+    period_s: float
+    reference: CommandFrame | None
+    sequence: int
+    stats: dict | None
+    first: bool
+
+    def render(self, manifest, report):
+        sample = packet(self.state, calibrated=not manifest.sensor_coordinates)
+        sample["command"] = shadow(self.sent, manifest, self.elapsed, self.period_s)
+        if self.reference is not None:
+            for name, value in self.reference.targets:
+                sample["command"]["targets"][name]["reference"] = value.q_des
+        if report is not None:
+            telemetry = {**report, **self.stats}
+            if not self.first:
+                telemetry.pop("sceneEvents", None)
+            sample["telemetry"] = telemetry
+        return sample
+
+
+_RESTORING = object()
+
+
+def _send_loop(guard, port, alive, display, policy=None, sine=None, log=None):
+    port.enable(guard)
+    if policy is not None:
+        policy.log = log
+
+    def publish(frame):
+        nonlocal before, after
+        before = guard.clock()
+        ok = port.send(frame)
+        after = guard.clock()
+        return ok
+
+    def read(recording, stamp):
+        if log is not None:
+            start = guard.clock()
+        measured = sender.read_sample(recording, stamp, sampled_at=started)
+        if log is not None and log.current is not None:
+            log.current.max_map_ms = max(log.current.max_map_ms or 0., (guard.clock() - start) * 1000)
+        return measured
+
+    before = after = None
+    stream = None
+    requested_sample = None
+    sender = Sender(guard, send_checked=publish if log is not None else port.send, stop=port.stop)
+    failure = None
+    last_view = None
+    last_step = 0
+    last_view_time = 0.
+
+    def wait(wake):
+        if stream is not None:
+            wake = min(wake, guard.clock() + guard.health_s * .5, alive.deadline)
+        deadline = guard.output_deadline
+        if deadline is not None:
+            wake = min(wake, deadline)
+        if policy is not None and policy.waiting:
+            # A reply can arrive between writes. Decode it promptly without
+            # advancing the ROS slot or renewing the currently active deadline.
+            delay = min(wake, policy.deadline) - guard.clock()
+            if delay > 0:
+                select.select([policy.channel], [], [], delay)
+        else:
+            delay = wake - guard.clock()
+            if delay > 0:
+                time.sleep(delay)
+
+    def finish(reason, *, normal):
+        if stream is not None and (issue := stream.close()):
+            raise AuthorityError(issue)
+        if normal and guard.manifest.lifecycle.damping:
+            # Check again after computation and immediately before damping.
+            guard.tick(port.sample()[0])
+            if guard.phase in ("armed", "active"):
+                with suppress(Exception):
+                    display(_RESTORING)
+                guard.finish_damping(reason, port.damp, port.detach_writer)
+        else:
+            guard._request_stop(reason)
+
+    def settle():
+        if stream is not None:
+            stream.close()
+        if guard.phase in ("armed", "active"):
+            guard.tick()
+            if guard.phase in ("armed", "active"):
+                guard._request_stop(str(failure) if failure is not None else "sender interrupted")
+        if guard.phase == "stopping" and not guard.stop_sent:
+            sender.tick()
+        if guard.phase == "stopping" and guard.stop_sent:
+            receipt, stopped = port.confirm_stop()
+            # A broken or back-pressured pipe cannot delay restoration.
+            with suppress(Exception):
+                display(_RESTORING)
+            guard.confirm_stop(receipt, device_stopped=stopped)
+
+    try:
+        if policy is not None:
+            stream = sender.delegate(port, policy.wire.mode, alive, log)
+        while guard.phase in ("armed", "active"):
+            # Observe physical takeover even on the final tick. Neither a
+            # page cancellation nor a policy exception may use older health.
+            started = guard.clock()
+            health, recording, stamp = port.sample()
+            if log is not None:
+                log.sample(started, guard.clock())
+            guard.tick(health)
+            if guard.phase not in ("armed", "active"):
+                break
+            if not alive():
+                finish("requested", normal=getattr(alive, "user_stop", False) is True)
+                break
+            if stream is not None:
+                stream.heartbeat()
+            measured = None
+            if sine is not None:
+                measured = read(recording, stamp)
+                frame = sine.tick(guard, measured[0])
+                if frame is not None and log is not None:
+                    log.sine_result(sine.requested_at, guard.clock(), sender.next_due, measured[-1], frame.expires_at)
+                end = "completed" if frame is None else None
+            else:
+                frame = policy.poll(guard)
+                now = guard.clock()
+                if (frame is None and not policy.end and last_step == policy.sequence
+                        and policy.due_at(now)):
+                    # The same mapped snapshot goes to both the worker and this write.
+                    measured = read(recording, stamp)
+                    policy.request(guard, measured, now, sampled_at=started)
+                    if stream is not None:
+                        # A static target and its display refer to this request.
+                        # The native receiver tracks live health and header fields.
+                        requested_sample = measured, recording, stamp
+                end = policy.end
+            if end and end != "completed":
+                guard._request_stop(end)
+                break
+            if not alive():
+                finish("requested", normal=getattr(alive, "user_stop", False) is True)
+                break
+            if end == "completed":
+                finish("completed", normal=True)
+                break
+            if policy is not None:
+                if stream is not None and frame is None:
+                    # C++ owns every ROS slot. Python wakes on the policy
+                    # socket, lease checks and the next observation request.
+                    wait(policy.deadline if policy.waiting else policy.due)
+                    continue
+                if frame is None and policy.waiting and (
+                    guard.sent_sequence is None or sender.period_s == policy.period_s
+                ):
+                    # At equal rates the only slot belongs to the new control.
+                    # Recheck the lease and read fresh sensors on wakeup.
+                    wait(guard.clock() + sender.period_s)
+                    continue
+                if stream is not None:
+                    measured, recording, stamp = requested_sample
+                    requested_sample = None
+                elif measured is None:
+                    measured = read(recording, stamp)
+            source = sine if sine is not None else policy
+            if log is not None:
+                prepare = guard.clock()
+            sent = sender.tick(health, recording=recording, stamp=stamp, frame=frame, sample=measured,
+                               requested_at=source.requested_at if frame is not None else None)
+            if log is not None and sent and sent.kind == CONTROL:
+                log.active = row = log.ready
+                if stream is not None:
+                    before, after = stream.before, stream.after
+                row.wrote(stream.first if stream else sent.sequence, before, after, guard.output_deadline)
+                row.max_prepare_ms = max(row.max_prepare_ms or 0., (before - prepare) * 1000)
+            if guard.phase not in ("armed", "active"):
+                break
+            if sent and sent.kind == CONTROL:
+                elapsed = sine.elapsed if sine is not None else guard.clock() - guard.first_control_at
+                # A retransmission can have a different drive envelope. Keep actual changes,
+                # every new decision, and regular measurements even on slow policies.
+                if (policy is None or last_step != policy.sequence or elapsed - last_view_time >= 1 / 30
+                        or sent.targets != last_view):
+                    first = policy is not None and last_step != policy.sequence
+                    last_step = policy.sequence if policy else 0
+                    last_view, last_view_time = sent.targets, elapsed
+                    display(_Display(measured[0], sent, elapsed, sender.period_s,
+                                     frame if sine else None, last_step,
+                                     policy.telemetry if policy else None, first))
+            wake = policy.due if stream is not None else sender.next_due
+            if stream is None and policy is not None and not policy.waiting and last_step == policy.sequence:
+                wake = min(wake, policy.due)
+            wait(wake)
+    except Exception as exc:
+        failure = exc
+    finally:
+        try:
+            settle()
+        except Exception as cleanup:
+            if failure is not None and not str(cleanup).startswith(str(failure)):
+                raise AuthorityError(f"{failure}. Stop failed: {cleanup}") from cleanup
+            raise
+        finally:
+            if policy is not None and log is not None:
+                with suppress(Exception):
+                    policy.capture_pending(guard.clock)
+    if failure is not None:
+        raise failure
+    if not guard.released or guard.reason not in ("completed", "requested"):
+        raise AuthorityError(guard.reason or "stop or on_stop unconfirmed")
+
+
+def _drive(folder, manifest, device, options, alive, log=None):
+    from contextlib import nullcontext
+
+    from .sine import Sine
+    manifest = require_output(manifest, device, calibration="calibration" in options)
+    if options.get("confirm_motion") is not True or "checks" in options:
+        raise AuthorityError("motion confirmation required")
+    consent = MotionConsent(device, options["generation"])
+    protection = manifest.document["protection"]
+    watchdog = protection["sender_watchdog"]
+    guard = Supervisor(manifest, device, options["generation"], secrets.token_hex(16),
+                       ttl_s=watchdog["ttl_s"], health_s=watchdog["health_s"],
+                       confirmation_s=(protection["stop_receipt"]["timeout_s"] if manifest.uses_stop_service
+                                       else watchdog["health_s"]))
+    sine = Sine(manifest, options["calibration"]) if "calibration" in options else None
+    updates = queue.Queue(maxsize=2)
+
+    def show():
+        while True:
+            entry = updates.get()
+            if entry is None:
+                return
+            item, row = entry
+            try:
+                if item is _RESTORING:
+                    print("omo-restoring", flush=True)
+                    continue
+                report = None
+                if item.sequence:
+                    report = policy.report(item.sequence)
+                    if report is None:
+                        if row is not None:
+                            row.display_drops += 1
+                        report = {"metrics": {}, "readback": {}}
+                pack = time.monotonic()
+                sample = item.render(manifest, report)
+                start = time.monotonic()
+                if row is not None:
+                    row.max_pack_ms = max(row.max_pack_ms or 0., (start - pack) * 1000)
+                line = "omo-live: " + _encode(sample)
+                encoded = time.monotonic()
+                print(line, flush=True)
+                if row is not None:
+                    row.max_pipe_ms = max(row.max_pipe_ms or 0., (time.monotonic() - encoded) * 1000)
+                    row.max_json_ms = max(row.max_json_ms or 0., (encoded - start) * 1000)
+            except (EOFError, OSError):
+                return
+
+    def display(item):
+        row = log.active if log is not None and item is not _RESTORING else None
+        if item is _RESTORING and updates.full():
+            with suppress(queue.Empty):
+                updates.get_nowait()
+        try:
+            updates.put_nowait((item, row))
+        except queue.Full:
+            if row is not None:
+                row.display_drops += 1
+
+    monitor = threading.Thread(target=show, daemon=True)
+    monitor.start()
+    port = None
+    try:
+        with nullcontext() if sine else open_policy(folder, alive, guard) as policy, RosPort(manifest, device, output=True) as port:
+            # Collect the import and discovery object graph before takeover.
+            gc.collect()
+            guard.acquire_and_arm(port.inspect_health, consent, check=alive.check)
+            _send_loop(guard, port, alive, display, policy, sine, log)
+    finally:
+        if monitor.is_alive():
+            try:
+                updates.put(None, timeout=.1)
+                monitor.join(.2)
+            except queue.Full:
+                pass
+        if log is not None:
+            try:
+                summary = log.save(guard.generation)
+            except Exception as error:
+                summary = {"save_error": type(error).__name__}
+            if summary:
+                print("omo-timing: " + _encode(summary), flush=True)
+        result = {"stop_confirmed": guard.stop_confirmed, "released": guard.released,
+                  "lifecycle": guard.lifecycle_report()}
+        if port is not None and not guard.released and guard.sent_sequence is None:
+            result["control_output"] = "unconfirmed" if port.publish_attempted else "not_attempted"
+        if guard.damping_sent:
+            result["damping_sent"] = True
+        if guard.cancelled_before_control:
+            result["cancelled_before_control"] = True
+        print("omo-result: " + _encode(result), flush=True)
+
+
+def main(args):
+    if args[0] == "compute":
+        compute_worker(Path(args[1]), int(args[2]), int(args[3]))
+        return
+    folder, device = Path(args[1]), args[2]
+    alive = Lease()
+    for sig in (signal.SIGINT, signal.SIGTERM):
+        signal.signal(sig, alive.cancel)
+    manifest = load_manifest(folder)
+    if args[0] == "observe":
+        with RosPort(manifest, device) as port:
+            while alive():
+                read = port.read()
+                sample = packet(read.state, read.calibrated, read.warnings, read.available)
+                sample["_observed"] = time.monotonic()
+                print("omo-live: " + _encode(sample), flush=True)
+                time.sleep(1 / 30)
+    elif args[0] == "drive":
+        _drive(folder, manifest, device, json.loads(args[3]), alive, log=ControlLog())
+
+
+if __name__ == "__main__":
+    try:
+        main(sys.argv[1:])
+    except Exception as exc:
+        print("host: " + " ".join(str(exc).splitlines()), flush=True)
+        sys.exit(1)

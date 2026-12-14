@@ -16,26 +16,19 @@ from .. import authority
 from .._errors import AuthorityError
 from ..adapter import CALIBRATION_SCHEMA, Manifest
 from ..authority import Authority, Runner
-from ..contract import CONTROL, EFFORT, STOP, CommandFrame, Receipt, check_frame
+from ..contract import CONTROL, EFFORT, STOP, CommandFrame, Receipt, _number, check_frame
 from .graph import describe
 from .proposals import output_gate
 from .samples import map_recording
+from .timing import deadline_error
 
 
 @dataclass(frozen=True)
-class Verification:
-    """Explicit local evidence, never inferred from YAML or a clear graph alone."""
+class MotionConsent:
+    """Operator intent for this device and run. Hardware checks are independent."""
 
-    authorized: bool = False
-    takeover_tested: bool = False
-    expiry_tested: bool = False
-    independent_stop_tested: bool = False
-    stop_receipt_tested: bool = False
-    restoration_tested: bool = False
-    project_compatible: bool = False
-
-
-_UNVERIFIED = Verification()
+    target: str
+    generation: int
 
 
 @dataclass(frozen=True)
@@ -48,6 +41,7 @@ class Health:
     device_ok: bool | None = None
     inputs_fresh: bool | None = None
     control_connected: bool | None = None
+    input_issue: str | None = None
 
 
 class Supervisor:
@@ -66,72 +60,109 @@ class Supervisor:
         self.clock = clock
         self.phase, self.reason = "disabled", None
         self.pending: CommandFrame | None = None
+        self.pending_requested_at = self._requested_at = None
         self.sent_sequence: int | None = None
+        self.first_control_at: float | None = None
         self.stop_sent = self.stop_confirmed = self.released = False
+        self.damping_sent = self.cancelled_before_control = False
         self._deadline = math.inf
         self._last = -math.inf
         self._stop = None
         self._sent_at = None
+        self._applied_at = None
         self._previous = None
         self._managed = None
+        self._authority = None
 
-    def _preflight(self, verification):
+    def lifecycle_report(self) -> dict | None:
+        return self._authority.summary() if self._authority is not None else None
+
+    @property
+    def target_timeout(self):
+        return self._target_timeout
+
+    @property
+    def output_deadline(self) -> float | None:
+        """The currently published target's fixed end, independent of any pending proposal."""
+        return self._deadline if self.phase == "active" and math.isfinite(self._deadline) else None
+
+    def _preflight(self, consent):
         calibration = self.manifest.calibration
-        if self.phase != "disabled" or not self.manifest.ready or calibration is None:
+        raw = self.manifest.permits_sensor_coordinates(self.target)
+        if self.phase != "disabled" or self.manifest.output_pending or (not calibration and not raw):
             raise AuthorityError("session not disabled or manifest still pending")
-        if calibration["schema"] != CALIBRATION_SCHEMA or calibration["device_id"] != self.target:
+        if not raw and (calibration["schema"] != CALIBRATION_SCHEMA or calibration["device_id"] != self.target):
             raise AuthorityError("calibration does not match the target")
-        if any(item.get("verified") is not True
-               for item in self.manifest.document["protection"].values()):
+        if self.manifest.unverified_protection:
             raise AuthorityError("machine protection unverified")
-        if not isinstance(verification, Verification) or not all(
-                value is True for value in vars(verification).values()):
-            raise AuthorityError("local authorization or field verification incomplete")
-        limits = self.manifest.document["limits"]["slew"]
-        if any(type(limits.get(name)) not in (int, float) or not math.isfinite(limits[name])
-               or limits[name] <= 0 for name in self.manifest.document["joints"]["canonical_order"]):
-            raise AuthorityError("missing or invalid per-joint slew limit")
+        if (not isinstance(consent, MotionConsent) or type(consent.generation) is not int
+                or consent.target != self.target or consent.generation != self.generation):
+            raise AuthorityError("motion confirmation missing or belongs to another run")
+        slew = self.manifest.document["limits"].get("slew")
+        if slew is not None and (not isinstance(slew, dict)
+                                 or set(slew) != set(self.manifest.document["joints"]["canonical_order"])
+                                 or any(not _number(rate) or rate <= 0 for rate in slew.values())):
+            raise AuthorityError("limits.slew: expected a positive finite rate for every joint")
+        timeout = self.ttl
+        if self.manifest.live_mode == "policy":
+            watchdog = self.manifest.document["protection"]["sender_watchdog"]
+            timeout = watchdog.get("target_timeout_s", self.ttl)
+            if not _number(timeout) or timeout < 0:
+                raise AuthorityError("invalid policy target timeout")
+        self._target_timeout = timeout
         return calibration
 
     def acquire_and_arm(self, inspect_health: Callable[[], tuple[dict, Health]],
-                        verification: Verification = _UNVERIFIED, *,
-                        runner: Runner | None = None, sleep=time.sleep):
-        """Acquire the project's writers locally, then inspect the newly cleared device.
+                        consent: MotionConsent | None = None, *,
+                        runner: Runner | None = None, sleep=time.sleep,
+                        check: Callable[[], None] | None = None):
+        """Run on_start under the device lock, then inspect the live command path.
 
         Authorization must cover this exact trusted profile, including every command.
-        On success the lock stays with the sender through confirmed stop and restoration.
+        On success the lock stays with the sender through confirmed stop and on_stop.
         An unconfirmed stop or loss of authority requires independent intervention.
         """
-        self._preflight(verification)
-        ownership = self.manifest.ownership
-        if ownership is None or describe(self.manifest)["differences"]:
+        self._preflight(consent)
+        lifecycle = self.manifest.lifecycle
+        if lifecycle is None or describe(self.manifest)["differences"]:
             raise AuthorityError("device handoff profile incomplete")
         if runner is None:
             runner = authority.run_command
-        if not callable(inspect_health) or not callable(runner) or not callable(sleep):
+        if (not callable(inspect_health) or not callable(runner) or not callable(sleep)
+                or (check is not None and not callable(check))):
             raise AuthorityError("invalid handoff callbacks")
         lock = authority.device_lock()
         seat = None
         try:
-            seat = authority.acquire(ownership, runner, clock=self.clock, sleep=sleep)
+            if check:
+                check()
+            seat = authority.acquire(lifecycle, runner, clock=self.clock, sleep=sleep, check=check)
             acquired = self.clock()
+            if check:
+                check()
             inspection, health = inspect_health()
+            if check:
+                check()
             captured = inspection.get("captured_at")
             if (type(captured) not in (int, float) or not isinstance(health, Health)
                     or type(health.stamp) not in (int, float) or not math.isfinite(acquired)
                     or captured < acquired or health.stamp < acquired):
                 raise AuthorityError("inspection and health must follow takeover")
             self._managed = lock, runner, sleep
-            self.arm(inspection, seat, health, verification)
+            self.arm(inspection, seat, health, consent)
         except BaseException as error:
-            # Before binding there is no OMO sender. Once bound only a confirmed
-            # physical stop permits restoring the previous controllers.
+            # A failed inspection never established control. In a damping
+            # plan neither the passive step nor a later restart is eligible.
             if seat is None or seat.session is None:
                 try:
-                    if seat is not None:
-                        report = authority.release(seat, ownership, runner, clock=self.clock, sleep=sleep)
+                    if seat is not None and lifecycle.damping:
+                        self._authority = seat
+                        self._fault(str(error) or type(error).__name__)
+                        seat.report = authority.ReleaseReport(0, self.reason)
+                    elif seat is not None:
+                        report = authority.release(seat, lifecycle, runner, clock=self.clock, sleep=sleep)
                         if report.failed:
-                            self._fault("handoff rollback failed: " + ", ".join(report.failed))
+                            self._fault(f"{error}. {report.failed}")
                             raise AuthorityError(self.reason) from error
                 finally:
                     self._managed = None
@@ -139,17 +170,17 @@ class Supervisor:
             raise
 
     def arm(self, inspection, authority: Authority, health: Health,
-            verification: Verification = _UNVERIFIED):
-        """Bind an externally acquired authority. Its caller also owns restoration."""
-        calibration = self._preflight(verification)
+            consent: MotionConsent | None = None):
+        """Bind an externally acquired authority. Its caller also owns on_stop."""
+        calibration = self._preflight(consent)
         if (not isinstance(authority, Authority) or authority.report is not None
-                or authority.session is not None or authority.ownership != self.manifest.ownership):
+                or authority.session is not None or authority.lifecycle != self.manifest.lifecycle):
             raise AuthorityError("missing, mismatched or already used authority")
         expected = describe(self.manifest)
         if (inspection.get("action") != "inspect" or inspection.get("graph_checked") is not True
                 or inspection.get("differences") != [] or expected["differences"]
                 or inspection.get("adapter") != self.manifest.document["adapter"]
-                or inspection.get("calibration_version") != calibration.get("version")
+                or inspection.get("calibration_version") != (calibration or {}).get("version")
                 or len(inspection.get("endpoints", [])) != len(expected["endpoints"])):
             raise AuthorityError("live graph inspection did not pass")
         for ep, observed in zip(expected["endpoints"], inspection["endpoints"], strict=True):
@@ -158,33 +189,39 @@ class Supervisor:
                 raise AuthorityError(f"inspection mismatch: {ep['role']}")
         measured = map_recording(self.manifest, self.target, inspection)[-1]
         gate = output_gate(self.manifest, measured)
-        limits = self.manifest.document["limits"]["slew"]
+        slew = self.manifest.document["limits"].get("slew")
         now = self.clock()
         captured = inspection.get("captured_at")
         if type(captured) not in (int, float) or not 0 <= now - captured < self.health_s:
             raise AuthorityError("stale or undated inspection")
         problem = self._problem(health, now)
         if problem or health.inputs_fresh is not True or health.control_connected is not True:
-            raise AuthorityError(problem or "input state or controller unavailable")
+            raise AuthorityError(problem or health.input_issue or "input state or controller unavailable")
         self._gate = replace(gate, generation=self.generation, session=self.session)
-        self._slew = dict(limits)
+        self._slew = dict(slew) if slew is not None else None
         self._authority = authority
         authority.session = self.session
         self._last, self._health = now, health
-        self._deadline = now + self.ttl
+        # There is no held command during live setup. The first request has
+        # its own timeout and every pending write still has an absolute expiry.
+        self._deadline = math.inf if self.manifest.live_mode else now + self.ttl
         self.phase = "armed"
 
     def _problem(self, health, now):
         if not math.isfinite(now) or now < self._last:
             return "invalid sender clock"
-        if (not isinstance(health, Health) or type(health.stamp) not in (float, int)
-                or not 0 <= now - health.stamp < self.health_s):
+        if (not isinstance(health, Health) or not _number(health.stamp) or now < health.stamp):
             return "sender health unknown or stale"
+        if now >= health.stamp + self.health_s:
+            return deadline_error("sender health stale", health.stamp, now, health.stamp + self.health_s)
         if type(health.other_writers) is not int or health.other_writers != 0:
             return "single writer not confirmed"
-        if health.takeover is not False:
-            return "manual takeover or unknown owner"
-        if health.device_ok is not True:
+        # Unsupported feedback stays unknown. A declared signal must still
+        # be present and valid; explicit faults are never ignored.
+        fields = self.manifest.document["io"]["joint_state"]["fields"]
+        if health.takeover is not False and (health.takeover is not None or "manual_takeover" in fields):
+            return "manual takeover or invalid takeover status"
+        if health.device_ok is not True and (health.device_ok is not None or "device_ok" in fields):
             return "device unavailable"
         return None
 
@@ -215,18 +252,33 @@ class Supervisor:
             if now >= self._deadline:
                 self._fault("stop not confirmed")
         elif self._health.inputs_fresh is not True:
-            self._request_stop("stale input")
+            self._request_stop(self._health.input_issue or "stale input")
         elif self._health.control_connected is not True:
             self._request_stop("control link lost")
         elif now >= self._deadline or (self.pending and now >= self.pending.expires_at):
-            self._request_stop("command expired")
+            started, deadline = self._requested_at, self._deadline
+            if self.pending and self.pending.expires_at < deadline:
+                started, deadline = self.pending_requested_at, self.pending.expires_at
+            reason = "command expired"
+            if started is not None:
+                if self.manifest.live_mode and self.phase == "active" and deadline == self._deadline:
+                    reason = "command expired since first publish"
+                reason = deadline_error(reason, started, now, deadline)
+            self._request_stop(reason)
 
-    def submit(self, frame: CommandFrame):
+    def submit(self, frame: CommandFrame, *, retransmission: bool = False,
+               requested_at: float | None = None):
+        phase = self.phase
         self.tick()
         if self.phase not in ("armed", "active"):
+            if phase in ("armed", "active") and self.reason:
+                raise AuthorityError(self.reason)
             raise AuthorityError(f"cannot submit while {self.phase}")
         problem = check_frame(frame, self._gate, now=self._last)
         if problem:
+            if (requested_at is not None and frame.kind == CONTROL and _number(frame.expires_at)
+                    and self._last >= frame.expires_at):
+                problem = deadline_error("command expired before submit", requested_at, self._last, frame.expires_at)
             raise AuthorityError(problem)
         if frame.kind == STOP:
             self._request_stop("requested", frame)
@@ -235,16 +287,26 @@ class Supervisor:
             raise AuthorityError("previous send still unconfirmed")
         if not math.isfinite(frame.expires_at) or frame.expires_at > self._last + self.ttl:
             raise AuthorityError("command exceeds sender lifetime")
-        if self._previous is not None:
-            if frame.mode != self._previous.mode:
-                raise AuthorityError("mode change requires a new session")
+        if self._previous is not None and frame.mode != self._previous.mode:
+            raise AuthorityError("mode change requires a new session")
+        if retransmission and (self._previous is None or frame.expires_at > self._deadline
+                               or (not self.manifest.live_mode and frame.expires_at != self._deadline)):
+            raise AuthorityError("retransmission requires the original command deadline")
+        advance_slew = not retransmission or frame.targets != self._previous.targets
+        if advance_slew and self._previous is not None and self._slew is not None:
             previous = dict(self._previous.targets)
             field = "tau" if frame.mode == EFFORT else "q_des"
-            elapsed = self._last - self._sent_at
+            # A held target doesn't consume the next policy step's time budget.
+            # A change from reapplying a drive limit still has one send interval.
+            elapsed = self._last - (self._sent_at if retransmission else self._applied_at)
             for name, value in frame.targets:
                 change = abs(getattr(value, field) - getattr(previous[name], field))
                 if change > self._slew[name] * elapsed:
                     raise AuthorityError(f"joint {name}: exceeds slew limit")
+        self._advance_slew = advance_slew
+        self._retransmission = retransmission
+        self.pending_requested_at = (self._requested_at if retransmission and frame.expires_at == self._deadline
+                                     else requested_at)
         self.pending = frame
 
     def wait_for_request(self, mailbox):
@@ -279,20 +341,98 @@ class Supervisor:
             self.sent_sequence or 0, math.inf, STOP, "", (),
         )
 
-    def confirm_sent(self, frame: CommandFrame):
+    def confirm_sent(self, frame: CommandFrame, *, published_at=None):
         """Record a positive transport confirmation, never a mere proposal."""
-        self.tick()
+        phase = self.phase
+        if published_at is None:
+            self.tick()
+        else:
+            # The native writer has already checked deadlines and completed
+            # rcl_publish. Reacquiring the GIL does not change its receipt.
+            if (frame is not self.pending or frame.kind != CONTROL or not _number(published_at)
+                    or not self._last <= published_at <= self.clock()):
+                raise AuthorityError("invalid periodic write receipt")
+            self._last = published_at
         if self.pending is None or frame != self.pending:
+            if self.phase != phase and self.reason:
+                raise AuthorityError(self.reason)
             raise AuthorityError("no matching send pending")
         self.pending = None
         self._sent_at = self._last
         if frame.kind == CONTROL:
+            if not self._retransmission:
+                self._requested_at = self.pending_requested_at
+            if self.first_control_at is None:
+                self.first_control_at = self._sent_at
+            if self._advance_slew:
+                self._applied_at = self._last
             self._previous = frame
             self._gate = replace(self._gate, last_sequence=frame.sequence)
             self.phase, self.sent_sequence = "active", frame.sequence
-            self._deadline = frame.expires_at
+            if self.manifest.live_mode:
+                # A proposal must reach this point inside its original measurement
+                # and compute budget. Only the first confirmed write of each new
+                # target starts the separate interval for replacing that target.
+                if not self._retransmission:
+                    if self.pending_requested_at is not None:
+                        self._requested_at = self._sent_at
+                    self._deadline = self._sent_at + self._target_timeout if self._target_timeout else math.inf
+            else:
+                self._deadline = frame.expires_at
         else:
             self.stop_sent = True
+
+    def finish_damping(self, reason, damp, detach_writer):
+        """Finish a healthy run without treating ROS publication as a stop receipt."""
+        self.tick()
+        step = self._authority.lifecycle.damping if self._authority else None
+        if (self.phase not in ("armed", "active") or not step or self.pending is not None
+                or reason not in ("completed", "requested") or self._managed is None):
+            raise AuthorityError("cannot start damping in the current state")
+        self.reason = reason
+        self._damp(step, damp, detach_writer)
+        self._release()
+
+    def abort_output(self, frame, damp, detach_writer):
+        """Withdraw a failed writer. Damping requires a confirmed control write."""
+        self.tick()
+        if (self.phase != "stopping" or self.pending is not frame or self._managed is None
+                or self.manifest.uses_stop_service or self._authority.report is not None):
+            raise AuthorityError("no matching output session for fault cleanup")
+        self.pending = None
+        try:
+            if self._previous is None:
+                # A first publish may have failed in transit. The port reports
+                # whether it was attempted. Neither case proves a physical stop.
+                self._fault(self.reason)
+                detach_writer()
+                return
+            self._damp(self._authority.lifecycle.damping, damp, detach_writer)
+            self._fault(f"{self.reason}; damping sent, physical stop unconfirmed")
+        finally:
+            self._authority.report = authority.ReleaseReport(int(self.damping_sent), self.reason)
+            lock, _, _ = self._managed
+            self._managed = None
+            lock.close()
+
+    def _damp(self, step, damp, detach_writer):
+        self.phase = "damping"
+        # The policy no longer owns the target or refreshes its TTL. The port
+        # checks new hardware samples and writer exclusivity on every tick.
+        self._deadline = self._last + step.duration_s + self.health_s
+        try:
+            if self._previous is not None and damp(step) is not True:
+                raise AuthorityError("damping publication failed")
+            detach_writer()
+            now = self.clock()
+            if not self._last <= now < self._deadline:
+                raise AuthorityError("damping timed out")
+            self._last = now
+        except BaseException as exc:
+            self._fault(f"on_stop[0]: {exc}")
+            raise
+        self._authority.damping_sent = self.damping_sent = self._previous is not None
+        self._authority.cancelled_before_control = self.cancelled_before_control = self._previous is None
 
     def confirm_stop(self, receipt: Receipt, *, device_stopped: bool):
         self.tick()
@@ -307,22 +447,21 @@ class Supervisor:
             self._fault("device stop not confirmed")
             return
         self._authority.stop_confirmed = self.stop_confirmed = True
+        self._release()
+
+    def _release(self):
         self._deadline = self._last + self.confirmation_s
         self.phase = "releasing"
         if self._managed is not None:
             lock, runner, sleep = self._managed
             self._managed = None
             try:
-                # Budget the initial status, start, last poll and final recheck
-                # of controllers that could have been displaced by later ones.
-                ownership = self._authority.ownership
-                count = len(self._authority.stopped)
-                self._deadline += (count * ownership.release.timeout_s
-                                   + (3 * count + max(0, count - 1)) * ownership.command_timeout_s)
-                report = authority.release(self._authority, ownership, runner, clock=self.clock, sleep=sleep)
+                lifecycle = self._authority.lifecycle
+                self._deadline += len(lifecycle.on_stop) * lifecycle.command_timeout_s
+                report = authority.release(self._authority, lifecycle, runner, clock=self.clock, sleep=sleep)
                 self.confirm_release(ownership_returned=not report.failed)
             except BaseException:
-                self._fault("ownership restoration failed")
+                self._fault("on_stop failed")
                 raise
             finally:
                 lock.close()
@@ -332,8 +471,7 @@ class Supervisor:
         if self.phase != "releasing":
             raise AuthorityError("no release awaiting confirmation")
         report = self._authority.report
-        if (ownership_returned is not True or report is None or report.failed
-                or report.restored != self._authority.stopped[::-1]):
-            self._fault("ownership restoration not confirmed")
+        if ownership_returned is not True or report is None or report.failed:
+            self._fault((report and report.failed) or "on_stop not confirmed")
             return
         self.phase, self.released = "released", True

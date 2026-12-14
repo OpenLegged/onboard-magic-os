@@ -33,7 +33,7 @@ def test_check_lists_the_pending_fields_of_a_template(capsys):
     assert main(["adapter", "check", str(TEMPLATE)]) == 2
     out = capsys.readouterr().out
     assert out.startswith("adapter (pending) (pending) (interface (pending))\nready: no\n")
-    assert "pending: ownership.acquire.probe\n" in out
+    assert "pending: protection.sender_watchdog\n" in out
 
 
 def test_check_passes_a_complete_manifest(tmp_path, capsys):
@@ -43,24 +43,24 @@ def test_check_passes_a_complete_manifest(tmp_path, capsys):
 
 def test_check_json_names_every_pending_field(tmp_path, capsys):
     document = complete_document()
-    document["ownership"]["vendor_writers"][1]["active_if"] = None
+    document["io"]["joint_command"]["topic"] = None
     document["calibration"]["imu"]["sensor_to_body_wxyz"] = None
     assert main(["adapter", "check", write_manifest(tmp_path, document), "--json"]) == 2
     report = json.loads(capsys.readouterr().out)
     assert report["adapter"] == document["adapter"]
     assert report["ready"] is False
-    assert "ownership.vendor_writers[1].active_if" in report["pending"]
+    assert "io.joint_command.topic" in report["pending"]
     assert "calibration.imu.sensor_to_body_wxyz" in report["pending"]
 
 
 def test_check_fails_naming_the_offending_field(tmp_path, capsys):
     document = complete_document()
-    remove_field(document, "ownership.acquire.probe")
+    remove_field(document, "lifecycle.on_start")
     assert main(["adapter", "check", write_manifest(tmp_path, document)]) == 1
     captured = capsys.readouterr()
     assert captured.out == ""
     assert captured.err == (
-        "omo: error: ownership.acquire.probe: missing; give a value, or null while it is unverified\n"
+        "omo: error: lifecycle.on_start: missing, use [] for no steps\n"
     )
 
 

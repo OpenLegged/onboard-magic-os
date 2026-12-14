@@ -1,7 +1,7 @@
 """Install one verified OMO wheel offline, or switch back to the previous environment.
 
 Run with the target Python on Linux or macOS. This tool manages only its own
-runtime directories and symlinks. It never starts services or accesses ROS.
+runtime directories and symlinks. It never starts services or opens ROS nodes.
 """
 from __future__ import annotations
 
@@ -26,30 +26,39 @@ for file in d.files or ():
         digest = hashlib.sha256(file.locate().read_bytes()).digest()
         if base64.urlsafe_b64encode(digest).rstrip(b"=").decode() != file.hash.value:
             raise RuntimeError(f"Installed file differs from RECORD: {file}")
-# The target-specific extension is built after pip, outside the wheel's RECORD.
-# Verify its identity before importing it on a subsequent install or rollback.
+# The target-specific extensions are built after pip, outside the wheel's RECORD.
+# Check both before importing the kernel. ROS is loaded only in its own environment.
 extra = {}
-if util.find_spec("omo._build_native") is not None:
-    spec = util.find_spec("omo._native")
+files = {str(file) for file in d.files or ()}
+record = pathlib.Path(sys.prefix) / "release.json"
+previous = json.loads(record.read_text())["runtime"] if record.exists() else None
+for builder, module in (("_build_native", "_native"), ("_build_ros", "_ros_native")):
+    if f"omo/{builder}.py" not in files:
+        continue  # Keep the original manifest shape for older releases.
+    spec = util.find_spec(f"omo.{module}")
     digest = None
     if spec is not None:
         path = pathlib.Path(spec.origin)
         if path.is_symlink() or path.parent != d.locate_file("omo"):
-            raise RuntimeError("Unexpected OMO kernel location")
+            raise RuntimeError(f"Unexpected OMO extension location: {module}")
         digest = hashlib.sha256(path.read_bytes()).hexdigest()
-    extra["native_sha256"] = digest
-    record = pathlib.Path(sys.prefix) / "release.json"
-    if record.exists() and json.loads(record.read_text())["runtime"]["native_sha256"] != digest:
-        raise RuntimeError("Installed OMO kernel changed")
+    key = module[1:] + "_sha256"
+    extra[key] = digest
+    if previous is not None and previous[key] != digest:
+        raise RuntimeError(f"Installed OMO extension changed: {module}")
+if "native_sha256" in extra:
     from omo._kernel import native
     # Rollback checks the ABI of the selected release, not the newest wheel.
-    files = {str(file) for file in d.files or ()}
     methods = ("run_graph", "affine", "vector_math", "clamp", "finite_column", "float_column",
                "valid_indices", "encode_json", "decode_json")
     if "omo/native/observations.cpp" in files:
         methods += ("mux", "position_pd", "observation_unchanged", "finite_coordinates")
     if "botlab/_runtime/_static_plan.py" in files:
         methods += ("Plan",)
+    if "omo/native/joints.cpp" in files:
+        methods += ("joint_command",)
+    if "omo/native/joint_state.cpp" in files:
+        methods += ("joint_state",)
     if native is not None and not all(callable(getattr(native, name, None)) for name in methods):
         raise RuntimeError("Missing OMO kernel methods")
 import botlab, omo, mujoco, numpy, onnxruntime, websockets, yaml
@@ -146,10 +155,14 @@ def populate(release: Path, wheel: Path, links: Path, args: argparse.Namespace) 
         env=env, cwd=release, check=True, stdout=sys.stderr,
     )
     # Old wheels also remain installable for migration and rollback tests.
-    build = ("from importlib.util import find_spec\n"
-             "if find_spec('omo._build_native') is not None:\n"
-             "    from omo._build_native import build\n"
-             "    if build(optional=True): print('Built OMO C++ kernel')")
+    build = """
+from importlib import import_module, util
+for name in ("omo._build_native", "omo._build_ros"):
+    if util.find_spec(name) is not None:
+        output = import_module(name).build(optional=True)
+        if output:
+            print(f"Built {output}")
+"""
     subprocess.run([python, "-I", "-c", build], env=env, cwd=release,
                    check=True, stdout=sys.stderr)
 

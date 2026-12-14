@@ -22,15 +22,6 @@ def profile_path(project: Path) -> Path:
     return path
 
 
-def writer(writer_id: str) -> dict:
-    return {
-        "id": writer_id,
-        "active_if": ["running", writer_id],
-        "stop": ["stop", writer_id],
-        "start": ["start", writer_id],
-    }
-
-
 def complete_document() -> dict:
     return {
         "adapter": {"id": "example", "version": "1.0.0", "interface_version": 1},
@@ -51,13 +42,10 @@ def complete_document() -> dict:
         "limits": {name: {"hip": [-1.0, 1.0]} for name in LIMITS},
         "behaviors": {name: {"mode": "position_pd"} for name in BEHAVIORS},
         "io": {name: {"topic": f"/example/{name}"} for name in IO},
-        "ownership": {
-            "command_timeout_s": 10.0,
-            "poll_interval_s": 0.2,
-            "acquire": {"probe": ["count"], "settle_timeout_s": 5.0},
-            "release": {"timeout_s": 10.0},
-            "vendor_writers": [writer("vendor_controller"), writer("policy_runtime")],
-            "resources": [],
+        "lifecycle": {
+            "command_timeout_s": 2.0,
+            "on_start": [{"command": ["down", "mc"]}, {"command": ["down", "policy_runtime"]}],
+            "on_stop": [{"command": ["up", "policy_runtime"]}, {"command": ["up", "mc"]}],
         },
         "protection": {name: {"verified": True} for name in PROTECTION},
         "selfcheck": [{"check": "versions"}],

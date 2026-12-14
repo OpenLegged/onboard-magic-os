@@ -48,6 +48,10 @@ def quality(report, reception, freshness):
     pairs = report["samples"]
     summary = {"calibrated": False, "pairs": len(pairs)}
     issues = []
+    max_age = freshness.get("max_age_s")
+    if max_age is not None and (type(max_age) not in (int, float) or not math.isfinite(max_age) or max_age < 0):
+        issues.append("max_age_s must be a finite nonnegative duration")
+        max_age = None
     for role in INPUTS:
         count, start, end = reception[role]
         result = summary[role] = {
@@ -62,7 +66,6 @@ def quality(report, reception, freshness):
         fields = next((ep["fields"] for ep in report["endpoints"] if ep["role"] == role), None)
         fields = fields if isinstance(fields, dict) else {}
         previous = None
-        max_age = freshness.get("max_age_s")
         for pair in pairs:
             msg = pair[role]
             try:
@@ -97,7 +100,7 @@ def quality(report, reception, freshness):
                 previous = measured
                 if age < 0:
                     issues.append(f"{role}: future timestamp or clock mismatch")
-                elif type(max_age) in (float, int) and age > max_age:
+                elif max_age and age > max_age:
                     issues.append(f"{role}: exceeds max_age_s or clock mismatch")
                 result["age_ms"] = age * 1000
                 if result["max_age_ms"] is None or result["age_ms"] > result["max_age_ms"]:
