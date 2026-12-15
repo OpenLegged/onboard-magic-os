@@ -11,6 +11,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from botlab._compat import zip
 from omo.contract import Effort
 from omo.ros.ros1_fields import message_schema
 

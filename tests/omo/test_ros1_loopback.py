@@ -8,11 +8,12 @@ import logging
 import os
 import subprocess
 import sys
-import time
 from contextlib import contextmanager
 from types import ModuleType, SimpleNamespace
 
 import pytest
+
+from omo import _clock as time
 
 
 def _environment(tmp_path):

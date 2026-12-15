@@ -4,8 +4,9 @@
 
 Run both steps on **the computer running the BotLab web page**. The computer downloads the packages while the board stays offline. You can start without OMO or a source checkout on the computer. Replace `user@board.local` in every command with the board's SSH username and hostname or IPv4 address. Omit passwords and port numbers.
 
-- The computer needs Python 3.10+, pip, ssh and scp. The commands use curl on macOS and Linux, or PowerShell and `py -3` on Windows.
-- The board needs SSH access, x86_64 or aarch64 Linux, glibc 2.17+, standard CPython 3.10+, venv and systemd user services.
+- The computer needs Python 3.8+, pip, ssh and scp. The commands use curl on macOS and Linux, or PowerShell and `py -3` on Windows.
+- The board needs SSH access, x86_64 or aarch64 Linux, glibc 2.17+, standard CPython 3.8+, venv and systemd user services.
+- The installer checks for glibc 2.17 or later. Individual wheels may require a newer version. The Python 3.8 offline download was verified with ARM64 platform tags for glibc 2.31.
 
 ## 1. Install OMO on the board
 

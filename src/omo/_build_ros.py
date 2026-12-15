@@ -45,7 +45,7 @@ def _build(package: Path, roots: list[Path], libraries: tuple[str, ...], *,
     """Compile, smoke-import and atomically install one board-specific extension."""
     module, source = ("_ros1_native", "ros1.cpp") if ros1 else ("_ros_native", "ros.cpp")
     prefix = Path(sys.prefix).resolve()
-    if (prefix / "release.json").is_file() and package.is_relative_to(prefix):
+    if (prefix / "release.json").is_file() and (package == prefix or prefix in package.parents):
         raise RuntimeError("Install a new OMO release instead of modifying a verified environment")
     target = package / (module + (sysconfig.get_config_var("EXT_SUFFIX") or ".so"))
     compiler = shutil.which("c++")
@@ -74,8 +74,8 @@ def _build(package: Path, roots: list[Path], libraries: tuple[str, ...], *,
     libs = [str(root / "lib") for root in roots if (root / "lib").is_dir()]
     darwin = sys.platform == "darwin"
     linker = ["-bundle", "-undefined", "dynamic_lookup"] if darwin else ["-shared"]
-    if darwin and ros1:
-        # The macOS roscpp SDK links transitive dependencies via @rpath.
+    if darwin:
+        # Both macOS ROS SDKs link transitive dependencies via @rpath.
         linker.extend(f"-Wl,-rpath,{path}" for path in [*libs, "/usr/lib"])
     # A non-interactive SSH install may not have sourced setup.bash.
     env = os.environ.copy()

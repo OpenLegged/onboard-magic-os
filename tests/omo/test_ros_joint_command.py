@@ -5,6 +5,7 @@ from types import SimpleNamespace
 
 
 def _exercise(convert):
+    from botlab._compat import zip
     from omo.adapter import CALIBRATION_SCHEMA
     from omo.contract import CONTROL, EFFORT, POSITION_PD, CommandFrame, Effort, PositionPd
     from omo.real.commands import CommandEncoder

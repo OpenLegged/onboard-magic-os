@@ -156,7 +156,7 @@ def test_local_hil_stop_while_paused_and_restart(tmp_path, page, monkeypatch, ha
         # session starts at the first control of the next scene generation.
         selection = dict(project_id=run["project"], build_id=run["build_id"])
         for stale in ({"run_id": run_id + 1}, {"build_id": "0" * 64}):
-            request("reset", **(selection | {"run_id": run_id} | stale))
+            request("reset", **{**selection, "run_id": run_id, **stale})
             assert not json.loads(take(REPLY))["ok"]
         pending = request("reset", run_id=run_id, **selection)
         assert transport.decode_web_reset(take(RESET))[0] == state.generation

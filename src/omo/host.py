@@ -215,7 +215,7 @@ class ControlHost:
         self._timings.computed()
         self._sequence = frame.sequence
         if self._web_hil:
-            telemetry = self._project.telemetry() | self._timings.latest_ms()
+            telemetry = {**self._project.telemetry(), **self._timings.latest_ms()}
             telemetry["receipt_ms"] = adapter.receipt_ms
             receipt = adapter.command(frame, telemetry=telemetry)
         else:

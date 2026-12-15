@@ -7,6 +7,7 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 
+from botlab._compat import zip
 from botlab._runtime import _executor
 from botlab._runtime._observations import ObservationProcessor
 from botlab._runtime._processors import _math, _parts

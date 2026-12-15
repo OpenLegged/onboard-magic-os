@@ -5,6 +5,8 @@ from __future__ import annotations
 import math
 from dataclasses import replace
 
+from botlab._compat import ulp, zip
+
 from .._errors import AdapterError, AuthorityError
 from ..adapter import load_manifest
 from ..contract import STOP, CommandFrame
@@ -91,7 +93,7 @@ class DevicePolicy:
             due = self._start + self._count * self.period_s
             if requested_at < self._start:
                 return self._stop(guard, "invalid policy clock")
-            if requested_at + 2 * math.ulp(due) < due:
+            if requested_at + 2 * ulp(due) < due:
                 return None
             if requested_at >= due + self.period_s:
                 return self._stop(guard, deadline_error("missed a policy period", due, requested_at, due + self.period_s))

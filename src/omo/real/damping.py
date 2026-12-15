@@ -5,8 +5,8 @@ from __future__ import annotations
 import math
 import subprocess
 import sys
-import time
 
+from .. import _clock as time
 from .._errors import AdapterError, AuthorityError
 from ..adapter import load_manifest
 from ..contract import POSITION_PD

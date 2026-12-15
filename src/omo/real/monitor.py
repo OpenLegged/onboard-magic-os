@@ -8,10 +8,10 @@ import struct
 import subprocess
 import sys
 import threading
-import time
 from contextlib import suppress
 from pathlib import Path
 
+from .. import _clock as time
 from .._errors import OmoError
 from ..adapter import load_manifest
 from .ros_port import MissingStopInterface, require_output, ros_command

@@ -7,6 +7,8 @@ import secrets
 from dataclasses import replace
 from pathlib import Path
 
+from botlab._compat import is_relative_to
+
 from ._errors import AdapterError
 from .adapter import MANIFEST_PATH
 from .botlab_project import CompiledProject
@@ -39,7 +41,7 @@ def _bind_profile(directory, manifest):
         if not isinstance(name, str) or not name or Path(name).is_absolute():
             raise AdapterError("robot.model_asset.path must be project-relative")
         path = (root / name).resolve()
-        if not path.is_relative_to(root) or not path.is_file():
+        if not is_relative_to(path, root) or not path.is_file():
             raise AdapterError("robot.model_asset.path must be a file within the project")
         if hashlib.sha256(path.read_bytes()).hexdigest() != asset.get("sha256"):
             raise AdapterError("robot.model_asset.sha256 differs from the project model")

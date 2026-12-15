@@ -77,6 +77,31 @@ def test_transform_applies_to_included_document(scene):
     np.testing.assert_array_equal(result.geom_pos[0], [0, 0, 3])
 
 
+def test_staged_mjcf_preserves_texture_light_and_mesh_inertia(tmp_path):
+    mujoco = pytest.importorskip("mujoco")
+    entry = tmp_path / "model.xml"
+    xml = """<mujoco><asset>
+        <texture name="skin" type="2d" builtin="flat" width="4" height="4"/>
+        <material name="paint"><layer role="rgb" texture="skin"/></material>
+        <mesh name="tetra" inertia="shell" vertex="0 0 0 1 0 0 0 1 0 0 0 1"/>
+      </asset><worldbody><light type="directional"/>
+        <include file="body.xml"/>
+      </worldbody></mujoco>"""
+    (tmp_path / "body.xml").write_text("""<mujocoinclude><body><freejoint/>
+        <geom type="mesh" mesh="tetra" density="1" material="paint"/>
+        </body></mujocoinclude>""")
+    entry.write_text(xml)
+    model = _load_model_with_transform(entry, lambda text: text, mujoco)
+    assert entry.read_text() == xml
+    assert model.mat_texid[0, int(mujoco.mjtTextureRole.mjTEXROLE_RGB)] == 0
+    if hasattr(model, "light_directional"):
+        assert model.light_directional[0]
+    else:
+        assert model.light_type[0] == mujoco.mjtLightType.mjLIGHT_DIRECTIONAL
+    # With unit surface density a shell's mass equals the tetrahedron's area.
+    assert model.body_mass[1] == pytest.approx((3 + 3 ** 0.5) / 2)
+
+
 def test_packaging_rejects_absolute_dependencies(scene):
     scene.write_text(f"<mujoco><include file='{scene.parent.parent}/shared/body.xml'/></mujoco>")
     with pytest.raises(BotLabError, match='must be project-relative'):

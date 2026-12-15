@@ -23,6 +23,7 @@ from typing import TYPE_CHECKING, Any
 
 import rfc8785
 
+from ._compat import is_relative_to
 from ._contract import PRESET_FILE_SUFFIX, SUPPORTED_NODE_TYPES
 from ._errors import BotLabError
 from ._json import json_value
@@ -380,7 +381,7 @@ def _project_relative_assets(project_dir: Path, source_files: dict[str, str], ma
         if not _is_safe_archive_path(source):
             raise BotLabError(f'Unsafe project asset path "{source}" in resource {resource["id"]!r}')
         candidate = project_dir / source
-        if not candidate.resolve().is_relative_to(project_dir.resolve()):
+        if not is_relative_to(candidate.resolve(), project_dir.resolve()):
             raise BotLabError(f'Resource path "{source}" escapes the project.')
         if not candidate.exists():
             raise BotLabError(
@@ -396,7 +397,7 @@ def _project_relative_assets(project_dir: Path, source_files: dict[str, str], ma
         elif candidate.is_dir():
             for item in sorted(candidate.rglob("*")):
                 if item.is_file():
-                    if not item.resolve().is_relative_to(project_dir.resolve()):
+                    if not is_relative_to(item.resolve(), project_dir.resolve()):
                         raise BotLabError(f'Resource path "{item}" escapes the project.')
                     posix = item.relative_to(project_dir).as_posix()
                     if not is_project_junk_file(posix):

@@ -5,6 +5,7 @@ from dataclasses import replace
 
 import pytest
 
+from botlab._compat import zip
 from omo import transport
 from omo._errors import OmoError
 from omo.bus import COMMAND, INFO, RECEIPT, RESET, STATE, MemoryBus
@@ -105,7 +106,7 @@ def test_relay_keeps_explicit_pause_on_rewritten_heartbeat_only():
     web.check_ready()
     assert states[-2:] == [replace(state, generation=2) for state in (paused, resumed)]
     assert "paused" not in json.loads(transport.encode_state(resumed))
-    broken = json.loads(transport.encode_state(paused)) | {"paused": 1}
+    broken = dict(json.loads(transport.encode_state(paused)), paused=1)
     assert not all(item.valid for item in transport.decode_state(json.dumps(broken)).inputs)
 
 

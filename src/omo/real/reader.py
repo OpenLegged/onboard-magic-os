@@ -2,8 +2,7 @@
 
 from __future__ import annotations
 
-import time
-
+from .. import _clock as time
 from .._errors import AdapterError, OmoError
 from ..ros.bus import require_ros
 from ..ros.native import NativeNode, open_node

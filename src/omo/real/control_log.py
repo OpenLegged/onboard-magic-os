@@ -8,10 +8,12 @@ from collections import deque
 from dataclasses import dataclass, fields
 from pathlib import Path
 
+from botlab._compat import SLOTS
+
 from ..contract import _number
 
 
-@dataclass(slots=True)
+@dataclass(**SLOTS)
 class Step:
     step: int
     requested_at: float

@@ -24,6 +24,8 @@ from typing import Any
 
 import yaml
 
+from botlab._compat import is_relative_to, zip
+
 from .._errors import AdapterError, ManifestError
 from ..torque_speed import TorqueSpeed, load_simulation_limits
 
@@ -359,7 +361,7 @@ def _project_mapping(root: Path, name: str) -> dict:
         path = (root / name).resolve(strict=True)
     except (OSError, RuntimeError, ValueError) as exc:
         raise _fail(name, f"cannot resolve project file: {exc}") from exc
-    _require(path.is_relative_to(root) and path.is_file(), name, "expected a file within the project")
+    _require(is_relative_to(path, root) and path.is_file(), name, "expected a file within the project")
     data = read_yaml(path)
     _require(isinstance(data, dict), name, "expected a mapping")
     return data

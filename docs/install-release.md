@@ -20,7 +20,9 @@
 
 网页用户只需在板卡安装 `onboard-magic-os`。电脑如需[本地 SDK 和 CLI](sdk-cli.md)，可安装同一个发行包。BotLab 在已配对设备上检测到 `omo` 管道后启用[完整控制器 HIL](hil.md)。既有部署可查阅[旧模型 Agent 手册](archive/model-service.md)或[分机调试记录](archive/model-service.md#分机调试)。
 
-以下入口共用 Python 3.10+ 和 OMO 的 `runtime` 依赖。
+以下入口共用 Python 3.8+ 和 OMO 的 `runtime` 依赖。持续集成覆盖标准 CPython 3.8 至 3.13。3.8、3.9 主要面向依赖旧系统 Python 的板卡。新环境建议选用仍在维护、与设备 ROS 和消息包兼容的 Python 版本。
+
+Python 3.8 和 3.9 解析到 `websockets` 13.1 和 MuJoCo 3.2 或 3.3 系列。离线安装还要求目标架构、解释器 ABI 和 glibc 版本对应的二进制包齐全。板端按目标 Python 的头文件重新编译 C++ 扩展，不能直接复制其他 Python 版本的扩展。
 
 | 入口 | 用途 | 板内通信 |
 | --- | --- | --- |
@@ -101,7 +103,7 @@ git clone --branch main --single-branch https://github.com/OpenLegged/onboard-ma
 cd onboard-magic-os
 ```
 
-构建电脑需要 Python 3.10+、pip 和 uv。以下命令使用新的目录，并假设目标为 Ubuntu 22.04、aarch64、CPython 3.10。其他目标请按实际解释器和平台调整。电脑本机验证可以省略全部 `--python-version`、`--abi`、`--implementation` 和 `--platform` 参数。
+构建电脑需要 Python 3.8+、pip 和 uv。以下命令使用新的目录，并假设目标为 Ubuntu 22.04、aarch64、CPython 3.10。对于 Ubuntu 20.04 上的 CPython 3.8，请把版本和 ABI 换成 `--python-version 3.8 --abi cp38`，并按板端 glibc 版本选择平台标签。其他目标请按实际解释器和平台调整。电脑本机验证可以省略全部 `--python-version`、`--abi`、`--implementation` 和 `--platform` 参数。
 
 ```bash
 mkdir -p bundle/wheels

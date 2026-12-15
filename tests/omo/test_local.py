@@ -248,7 +248,7 @@ def test_partial_frame_does_not_lose_its_progress_timeout(partial):
         inbox = local._Inbox(parent)
         child.sendall(local._LENGTH.pack(1) + b"H" + partial)
         assert inbox.receive() == b"H"
-        with pytest.raises(TimeoutError):
+        with pytest.raises(socket.timeout):
             inbox.receive()
 
 

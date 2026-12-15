@@ -8,6 +8,7 @@ from __future__ import annotations
 import importlib
 from pathlib import Path
 
+from .._compat import zip
 from ._onnx import require_embedded_tensors
 from .protocol import HilError
 

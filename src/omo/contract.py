@@ -16,6 +16,7 @@ import math
 import operator
 from collections.abc import Mapping
 from dataclasses import dataclass
+from typing import Union
 
 from ._kernel import native
 
@@ -251,7 +252,7 @@ class MujocoCtrl:
     ctrl: float
 
 
-Target = PositionPd | Effort | MujocoCtrl
+Target = Union[PositionPd, Effort, MujocoCtrl]
 TARGET_TYPES = {
     EFFORT: Effort, POSITION_PD: PositionPd, MUJOCO_CTRL: MujocoCtrl,
 }

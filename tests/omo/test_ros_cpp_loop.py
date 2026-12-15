@@ -43,6 +43,7 @@ def _reject(error, operation, *args):
 
 
 def _exercise():
+    from omo import _clock as time
     from omo import _ros_native as api
 
     prefix = "synthetic_" + secrets.token_hex(8)

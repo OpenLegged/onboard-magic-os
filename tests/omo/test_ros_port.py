@@ -3,12 +3,12 @@ from __future__ import annotations
 
 import json
 import sys
-import time
 from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
 
+from omo import _clock as time
 from omo._errors import AdapterError, AuthorityError
 from omo.adapter import load_manifest, validate_manifest
 from omo.real import ros_port

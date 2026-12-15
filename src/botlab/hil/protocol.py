@@ -8,6 +8,8 @@ import socket
 import struct
 from urllib.parse import urlsplit
 
+from .._compat import zip
+
 VERSION = 1
 MAX_MODEL_BYTES = 32 * 1024 * 1024
 MAX_CHUNK_BYTES = 32 * 1024 * 1024

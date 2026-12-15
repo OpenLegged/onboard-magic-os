@@ -4,7 +4,8 @@ from __future__ import annotations
 
 import math
 import re
-from functools import cache
+
+from botlab._compat import cache, zip
 
 from .._errors import AdapterError
 

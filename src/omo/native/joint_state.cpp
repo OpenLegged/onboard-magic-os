@@ -1,7 +1,7 @@
 // Map a complete ROS joint snapshot into the project's canonical joint order.
 // Unsupported containers or invalid snapshots go back to Python for diagnostics.
 #define PY_SSIZE_T_CLEAN
-#include <Python.h>
+#include "python_compat.hpp"
 #include <cmath>
 #include <memory>
 #include <unordered_map>

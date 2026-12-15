@@ -9,9 +9,12 @@ project's control_hz) is measured on real hardware via `botlab target bench`.
 from __future__ import annotations
 
 import base64
+import errno
+import gc
 import hashlib
 import inspect
 import json
+import os
 import socket
 import struct
 import threading
@@ -32,14 +35,56 @@ from botlab.hil.wsstream import WebSocketStream, connect_gateway
 pytest.importorskip("websockets")
 from websockets.exceptions import ConnectionClosed, InvalidStatus  # noqa: E402
 from websockets.sync.client import connect as ws_connect  # noqa: E402
-from websockets.sync.server import serve as ws_serve  # noqa: E402
+
+from botlab._websocket import serve as ws_serve  # noqa: E402
 
 TOKEN = "gateway-test-token"
 DEVICE = "bench-board"
 ORIGIN = "https://botlab.enkeebot.com"
 # websockets 17.1+ gates the historical connect (a plain connection object)
 # behind legacy=True; 16.x, the Python 3.10 line, has only that behavior.
+DIRECT = {"proxy": None} if "proxy" in inspect.signature(ws_connect).parameters else {}
 LEGACY = {"legacy": True} if "legacy" in inspect.signature(ws_connect).parameters else {}
+
+
+def test_legacy_keepalive_closes_an_unresponsive_connection():
+    from botlab._websocket import start_keepalive
+
+    closed = threading.Event()
+    calls = []
+
+    class SilentPeer:
+        def ping(self):
+            return threading.Event()
+
+        def close(self, code, reason):
+            calls.append((code, reason))
+            closed.set()
+
+    stopped = start_keepalive(SilentPeer(), interval=0.01, timeout=0.03)
+    try:
+        assert closed.wait(2)
+        assert calls == [(1011, "keepalive ping timeout")]
+    finally:
+        stopped.set()
+
+
+def test_server_shutdown_releases_wakeup_pipe():
+    with ws_serve(lambda ws: None, "127.0.0.1", 0) as server:
+        handles = [getattr(server, name, None) for name in ("shutdown_watcher", "shutdown_notifier")]
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        with ws_connect(f"ws://127.0.0.1:{server.socket.getsockname()[1]}", **DIRECT):
+            pass
+    thread.join(timeout=2)
+    assert not thread.is_alive()
+    del server
+    gc.collect()
+    for handle in handles:
+        if isinstance(handle, int):  # POSIX pipe in websockets 13.1
+            with pytest.raises(OSError) as error:
+                os.fstat(handle)
+            assert error.value.errno == errno.EBADF
 
 
 class EchoBackend:
@@ -368,7 +413,7 @@ def expect_close(raw) -> tuple[int, str]:
 
 
 def browser_socket(endpoint, origin=ORIGIN, *, device=DEVICE, channel="device", headers=None):
-    return ws_connect(f"{endpoint}/{channel}/{device}", origin=origin, proxy=None,
+    return ws_connect(f"{endpoint}/{channel}/{device}", origin=origin, **DIRECT,
                       additional_headers=headers, open_timeout=5, **LEGACY)
 
 
@@ -456,8 +501,9 @@ def test_gateway_session_end_closes_only_its_coordinator(gateway, ending):
 
 def test_gateway_overlapping_origins_and_duplicate_owners(gateway):
     endpoint, server = gateway
-    with (dial_agent(endpoint) as agent, session_socket(endpoint) as first,
-          session_socket(endpoint) as second, session_socket(endpoint, "http://localhost:1234") as other):
+    with dial_agent(endpoint) as agent, session_socket(endpoint) as first, session_socket(
+        endpoint
+    ) as second, session_socket(endpoint, "http://localhost:1234") as other:
         wait_registered(server)
         with browser_socket(endpoint) as browser:
             browser.send(b"first")

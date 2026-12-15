@@ -32,6 +32,7 @@ def _wait(probe, description):
 
 
 def _exercise():
+    from omo import _clock as time
     from omo import _ros_native as api
 
     prefix = "synthetic_stream_" + secrets.token_hex(8)

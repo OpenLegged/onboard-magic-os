@@ -21,7 +21,8 @@ import base64
 import json
 import math
 from dataclasses import asdict
-from functools import cache
+
+from botlab._compat import cache
 
 from ._errors import AdapterError
 from ._kernel import native

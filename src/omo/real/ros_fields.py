@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import re
 
+from botlab._compat import zip
+
 from .._errors import AdapterError
 from .commands import fill_command
 

@@ -6,11 +6,13 @@ import math
 import os
 import re
 import threading
-import time
 from dataclasses import dataclass
 from functools import partial
 from pathlib import Path
 
+from botlab._compat import zip
+
+from .. import _clock as time
 from .._errors import AdapterError, AuthorityError
 from ..adapter import Manifest
 from ..contract import CONTROL, IDLE, POSITION_PD, STOP, InputStatus, Receipt, RobotState

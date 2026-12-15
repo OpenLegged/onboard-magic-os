@@ -8,13 +8,13 @@ from __future__ import annotations
 
 import sys
 import threading
-import time
 from collections import deque
 from collections.abc import Callable
 from concurrent.futures import Future
 from contextlib import ExitStack
 from typing import NamedTuple
 
+from .. import _clock as time
 from .._errors import AdapterError, AuthorityError
 from .ros1_graph import Ros1Graph, check_master
 

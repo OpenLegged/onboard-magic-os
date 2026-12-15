@@ -1,6 +1,6 @@
 // Typed ROS 2 I/O for paired simulation and live adapters. No vendor headers.
 #define PY_SSIZE_T_CLEAN
-#include <Python.h>
+#include "python_compat.hpp"
 #include <rcl/rcl.h>
 #include <rcl/error_handling.h>
 #include <rcl/graph.h>
@@ -343,4 +343,4 @@ PyModuleDef module = {
 };
 }  // namespace
 
-PyMODINIT_FUNC PyInit__ros_native() { return PyModule_Create(&module); }
+OMO_MODULE_INIT PyInit__ros_native() { return PyModule_Create(&module); }

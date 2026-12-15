@@ -44,11 +44,11 @@ import sys
 import tarfile
 import tempfile
 import threading
-import time
 from collections import deque
 from collections.abc import Callable, Iterable
 from contextlib import nullcontext, suppress
 from dataclasses import asdict
+from functools import partial
 from importlib import metadata
 from pathlib import Path
 
@@ -62,6 +62,7 @@ from botlab.hil.artifacts import (
 from botlab.hil.protocol import HilError
 
 from . import __version__, authority
+from . import _clock as time
 from ._errors import AuthorityError, OmoError
 from .adapter.manifest import MANIFEST_PATH, project_lifecycle
 from .ownership_approval import ApprovalRequired, PendingApproval, require_approved
@@ -113,6 +114,17 @@ _ORPHAN_GUARD = (
 
 class Refused(OmoError):
     """A request the device answers with its reason, and does nothing for."""
+
+
+if sys.version_info >= (3, 10):
+    _Workspace = partial(tempfile.TemporaryDirectory, ignore_cleanup_errors=True)
+else:
+    class _Workspace(tempfile.TemporaryDirectory):
+        """A failed cleanup must not hide the controller's handoff outcome."""
+
+        def cleanup(self) -> None:
+            with suppress(OSError):
+                super().cleanup()
 
 
 # -- the archive ---------------------------------------------------------------
@@ -739,7 +751,7 @@ class Keeper:
         selection = _build(request)
         stream = _text(request, "stream", re.compile(r"[A-Za-z0-9_-]{16,64}"), "stream")
         self._close_monitor()
-        workspace = tempfile.TemporaryDirectory(prefix="observe-", dir=self._runs, ignore_cleanup_errors=True)
+        workspace = _Workspace(prefix="observe-", dir=self._runs)
         try:
             self._unpack(*selection, workspace, current=True)
             self._paired()
@@ -805,7 +817,7 @@ class Keeper:
         if self._simulation is not None and not physical:
             self._simulation.check_ready()
         number = self._next_run_number()
-        workspace = tempfile.TemporaryDirectory(prefix="controller-", dir=self._runs, ignore_cleanup_errors=True)
+        workspace = _Workspace(prefix="controller-", dir=self._runs)
         lock = seat = None
         try:
             # The release remains immutable. A running project never writes
@@ -1089,7 +1101,7 @@ class Keeper:
         for _, line in reversed(run.tail()):
             if line.startswith("omo-result: "):
                 try:
-                    report = json.loads(line.removeprefix("omo-result: "))
+                    report = json.loads(line[len("omo-result: "):])
                 except (ValueError, RecursionError):
                     continue
                 if isinstance(report, dict):
@@ -1190,7 +1202,7 @@ class Keeper:
             half.write_text(json.dumps(record), encoding="utf-8")
             os.replace(half, path)
             for old in self._runs.glob("*"):
-                number = old.name.removesuffix(".timing.csv") if old.name.endswith(".timing.csv") else old.stem
+                number = old.name[:-len(".timing.csv")] if old.name.endswith(".timing.csv") else old.stem
                 if number.isdigit() and int(number) <= record["id"] - KEPT_RUNS:
                     old.unlink(missing_ok=True)
         except OSError:

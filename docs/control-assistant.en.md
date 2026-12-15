@@ -30,7 +30,7 @@ generic middleware, then drive the robot simulation in the page via `botlab cont
 
 This workflow connects the computer's CLI to the browser simulation. It requires no board services
 or local project files. For the first installation, use an internet-connected computer with Python
-3.10 or later. Start in an empty folder and open every subsequent terminal in that folder.
+3.8 or later. Start in an empty folder and open every subsequent terminal in that folder.
 
 If this guide already created a `.venv` there, check the platform-specific `botlab control --help`
 command below. Proceed to step 3 to reuse a working installation. For an update, stop the existing

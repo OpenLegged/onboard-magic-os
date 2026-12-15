@@ -34,7 +34,7 @@ def test_legacy_upgrade_restart_and_rollback(tmp_path):
     root = home / ".omo/runtime"
     old = home / "old-sdk"
     state = home / "botlab"
-    env = installer.clean_env() | {"HOME": str(home)}
+    env = dict(installer.clean_env(), HOME=str(home))
     snapshots = {}
     for name in ("projects/original/controller.py", "agent/identity", "configuration/adapter.yaml",
                  "calibration/offsets.yaml", "logs/previous.log", "agent/gateway-token.env"):
@@ -58,7 +58,7 @@ def test_legacy_upgrade_restart_and_rollback(tmp_path):
             return None
         return json.loads(output)
 
-    venv.EnvBuilder(with_pip=True).create(old)
+    venv.EnvBuilder(symlinks=True, with_pip=True).create(old)
     run(old / "bin/python", "-I", "-m", "pip", "--disable-pip-version-check", "install",
         "--no-index", "--only-binary=:all:", "--find-links", dependencies,
         f"{legacy}[gateway,target]")
@@ -78,7 +78,7 @@ def test_legacy_upgrade_restart_and_rollback(tmp_path):
                    "--retry-interval", "0"]
         if prefix != old:
             command.extend(["--pipe", "omo=127.0.0.1:8766"])
-        with subprocess.Popen(command, cwd=home, env=env | {"BOTLAB_HIL_TOKEN": token}) as process:
+        with subprocess.Popen(command, cwd=home, env=dict(env, BOTLAB_HIL_TOKEN=token)) as process:
             try:
                 deadline = time.monotonic() + 10
                 while "test" not in gateway.agents:

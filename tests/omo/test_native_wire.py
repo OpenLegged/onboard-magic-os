@@ -30,7 +30,8 @@ def test_normal_frame_uses_the_cpp_codec_and_keeps_the_numeric_types(monkeypatch
 
 def test_binary64_values_roundtrip():
     rng = random.Random(3560)
-    values = [v for v in struct.unpack("=4096d", rng.randbytes(32768)) if math.isfinite(v)]
+    data = rng.getrandbits(8 * 32768).to_bytes(32768, "little")
+    values = [v for v in struct.unpack("=4096d", data) if math.isfinite(v)]
     values.extend([0., -0., 1., 1e-4, 1e16, 5e-324, -1.7976931348623157e308])
     text = native.encode_json(values)
     assert text is not NotImplemented

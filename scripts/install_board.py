@@ -41,9 +41,9 @@ def wheel_tags(board: dict) -> list[str]:
     arch = board["machine"]
     libc = re.fullmatch(r"glibc 2\.(\d{1,2})", board.get("libc") or "")
     if (board["os"] != "linux" or arch not in ("x86_64", "aarch64")
-            or board["implementation"] != "cpython" or major != 3 or not 10 <= minor <= 99
+            or board["implementation"] != "cpython" or major != 3 or not 8 <= minor <= 99
             or board["free_threaded"] or not libc or int(libc[1]) < 17):
-        raise ValueError("Expected Linux aarch64 or x86_64, glibc >= 2.17 and standard CPython 3.10+.")
+        raise ValueError("Expected Linux aarch64 or x86_64, glibc >= 2.17 and standard CPython 3.8+.")
     tags = ["--implementation", "cp", "--abi", f"cp3{minor}", "--python-version", f"3.{minor}"]
     for glibc_minor in range(int(libc[1]), 16, -1):
         tags.extend(["--platform", f"manylinux_2_{glibc_minor}_{arch}"])
@@ -134,13 +134,12 @@ def main() -> int:
     parser.add_argument("host", type=destination, help="SSH destination, e.g. user@board.local")
     parser.add_argument("--device", help="Device ID. Keep the stored ID or generate one if omitted.")
     args = parser.parse_args()
-    if sys.version_info < (3, 10):  # noqa: UP036 - bootstrap before the package is installed
-        # macOS may resolve python3 to the system 3.9 even when Homebrew Python is available.
-        for name in ("python3.12", "python3.13", "python3.11", "python3.10", "python3.14"):
+    if sys.version_info < (3, 8):  # noqa: UP036 - bootstrap before the package is installed
+        for name in ("python3.12", "python3.13", "python3.11", "python3.10", "python3.14", "python3.9", "python3.8"):
             executable = shutil.which(name)
             if executable:
                 os.execv(executable, [executable, *sys.argv])
-        parser.error("Install Python 3.10+ with pip on this computer.")
+        parser.error("Install Python 3.8+ with pip on this computer.")
     try:
         install(args.host, args.device)
     except (ValueError, OSError, KeyError, zipfile.BadZipFile, subprocess.CalledProcessError) as exc:

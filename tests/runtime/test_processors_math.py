@@ -483,7 +483,7 @@ class ClampProcessorTest(unittest.TestCase):
 
     def test_bounds_that_round_to_the_same_float32_can_still_be_inverted(self):
         with self.assertRaisesRegex(ValueError, r"min\[0\] must be <= max\[0\]"):
-            _math.ClampProcessor().init({"min": math.nextafter(1.0, 2.0), "max": 1.0}, [1])
+            _math.ClampProcessor().init({"min": float(np.nextafter(1.0, 2.0)), "max": 1.0}, [1])
 
     def test_scalar_bound_preserves_signed_zero_ties(self):
         processor = init_processor(_math.ClampProcessor, {"min": 0.0, "max": 1.0}, [1])

@@ -27,6 +27,7 @@ from tempfile import TemporaryDirectory
 import pytest
 
 from botlab import open_headless
+from botlab._compat import zip
 from omo import transport
 from omo.botlab_project import CompiledProject
 from omo.contract import ACTIVE, IDLE, AdapterInfo, Gate, InputStatus, RobotState, check_frame

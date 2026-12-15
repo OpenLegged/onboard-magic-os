@@ -65,7 +65,7 @@ ROS 1 和 ROS 2 均通过 [`RosEndpoints`](https://github.com/OpenLegged/onboard
 
 ## 板端依赖
 
-OMO 使用 Python 3.10+。请确认运行 OMO 的解释器可以导入所选 ROS 后端、设备消息包和用到的服务类型。安装 OMO 不会安装 ROS 或生成原厂消息包。
+OMO 使用 Python 3.8+。请确认运行 OMO 的解释器可以导入所选 ROS 后端、设备消息包和用到的服务类型。安装 OMO 不会安装 ROS 或生成原厂消息包。
 
 - **ROS 1** 使用 `rospy`、`roslib.message` 和 `genpy`。运行前确认 `ROS_MASTER_URI` 指向可访问且已启动的 ROS Master。默认地址为 `http://localhost:11311`。OMO 不会启动 Master。配对 HIL 只接受本机回环地址。原生扩展 `omo._ros1_native` 通过 `roscpp` 收发话题。OMO 在创建端点时从 `genpy` 生成的消息类读取类型、MD5 和字段布局，无需为每种原厂消息重编扩展。服务调用仍用 `rospy`。
 - **ROS 2** 使用 `rclpy` 和 `rosidl_runtime_py`。确认服务环境中的 ROS 域和 DDS 配置。原生扩展 `omo._ros_native` 要求话题类型提供 `rosidl_typesupport_cpp` 和 `rosidl_typesupport_introspection_cpp` 库。服务发现与调用仍用 `rclpy`。

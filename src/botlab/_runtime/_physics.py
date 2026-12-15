@@ -16,6 +16,7 @@ import re
 
 import numpy as np
 
+from .._compat import zip
 from ..sdk._runtime_types import Frame
 from ._physics_ctrl import (
     PreparedSubstepPd,

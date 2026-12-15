@@ -111,7 +111,7 @@ struct Stream {
     }
     bool advance(bool receipt) {
         require(reader.sequence && reader.received > 0 &&
-                reader.received <= duration<double>(steady_clock::now().time_since_epoch()).count(),
+                reader.received <= omo::monotonic(),
                 "missing or future ROS feedback");
         if (reader.sequence == sequence) return false;
         const auto stamp = source.read(reader.message.data);
@@ -321,7 +321,7 @@ public:
             current = latest;
         }
         if (current.fault) std::rethrow_exception(current.fault);
-        const auto now = duration<double>(steady_clock::now().time_since_epoch()).count();
+        const auto now = omo::monotonic();
         const auto wall_ns = receipt ? 0 : ros_clock_ns();
         ros_feedback::require(current.joint.sequence, "missing aligned ROS feedback or sensor skew");
         current.joint.check(receipt, now, wall_ns, age);

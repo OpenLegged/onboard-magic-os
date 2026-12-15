@@ -4,12 +4,13 @@ import importlib.util
 import logging
 import subprocess
 import sys
-import time
 from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
 
+from botlab._compat import zip
+from omo import _clock as time
 from tests.omo.test_ros1_loopback import _device, _driver_profile, _environment
 
 _RUN = [sys.executable, "-m", "tests.omo.test_ros1_stream"]

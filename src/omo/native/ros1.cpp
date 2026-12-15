@@ -1,7 +1,7 @@
 // ROS 1 topics. Generated Python classes supply the wire schema at bind time.
 // roscpp owns TCPROS and the native loops never call Python to process a packet.
 #define PY_SSIZE_T_CLEAN
-#include <Python.h>
+#include "python_compat.hpp"
 #include <ros/ros.h>
 #include <ros/callback_queue.h>
 #include <ros/message_event.h>
@@ -440,4 +440,4 @@ PyModuleDef module = {
     nullptr, nullptr, nullptr, nullptr
 };
 } // namespace
-PyMODINIT_FUNC PyInit__ros1_native() { return PyModule_Create(&module); }
+OMO_MODULE_INIT PyInit__ros1_native() { return PyModule_Create(&module); }
