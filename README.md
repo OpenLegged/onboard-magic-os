@@ -37,6 +37,7 @@ ssh -t -o ExitOnForwardFailure=yes -o ServerAliveInterval=15 -L 127.0.0.1:50060:
 | 要做的事 | 文档 |
 | --- | --- |
 | 理解进程、消息路径和时钟 | [当前架构](docs/architecture.md) |
+| 构建 ROS 1 或 ROS 2 收发扩展 | [执行内核](docs/install-release.md#执行内核) · [ROS 1 本机回环测试](docs/install-release.md#ros-1-本机回环测试) |
 | 查看部署版本、监控和耗时 | [网页 HIL](docs/hil.md) |
 | 接入机型、检查 ROS 映射 | [配置契约](docs/sim2real.md) · [YAML 模板](docs/config/sim2real.yaml) |
 | 采集数据、标定关节、运行策略 | [真机调试](docs/real-ros-port.md) |

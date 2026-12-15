@@ -1,6 +1,7 @@
 """Exercise the ROS 1 XML-RPC and TCPROS discovery path without a ROS install."""
 
 import sys
+import threading
 from contextlib import nullcontext
 from types import SimpleNamespace
 from xmlrpc.client import loads
@@ -32,7 +33,7 @@ def server(monkeypatch):
         "lookupService": "rosrpc://driver:5678",
     }
     header = {"callerid": driver, "type": "std_srvs/Trigger"}
-    calls, probes = [], []
+    calls, probes, transports = [], [], []
 
     def request(transport, host, handler, body, verbose):
         args, method = loads(body)
@@ -41,6 +42,19 @@ def server(monkeypatch):
         else:
             assert host == "master:11311"
         calls.append((method, *args))
+        if method == "system.multicall":
+            transports.append(transport)
+            if "wait" in responses:
+                responses["wait"]()
+            results = []
+            for call in args[0]:
+                kind = call["methodName"]
+                assert kind in ("getSystemState", "lookupNode")
+                value = responses[kind]
+                if isinstance(value, Exception):
+                    raise value
+                results.append([[1, "ok", value]])
+            return (results,)
         result = responses[method]
         if isinstance(result, Exception):
             raise result
@@ -58,7 +72,8 @@ def server(monkeypatch):
         read_ros_handshake_header=lambda *_: header,
     ))
     node = ros1_graph.Ros1Graph(SimpleNamespace(get_name=lambda: "/omo"))
-    yield SimpleNamespace(node=node, state=state, responses=responses, calls=calls, probes=probes, header=header)
+    yield SimpleNamespace(node=node, state=state, responses=responses, calls=calls, probes=probes,
+                          header=header, transports=transports)
     node.close_graph()
 
 
@@ -184,3 +199,118 @@ def test_ros1_default_queue_does_not_relax_identity_or_type(server):
         _match({**endpoint, "type": "other/msg/State"}, peers)
     with pytest.raises(AdapterError, match="exactly one"):
         _match(endpoint, peers + peers)
+
+
+def _bind(server, *, output=True):
+    inputs = {"joint_state": {"name": "/bench/joints", "node": "/bench/driver"}}
+    command = {"name": "/bench/targets", "node": "/bench/driver"} if output else None
+    server.state[1].append(["/bench/joints", ["/omo"]])
+    server.node.get_publishers_info_by_topic("/bench/joints")
+    if output:
+        server.state[0].append(["/bench/targets", ["/omo"]])
+    return inputs, command
+
+
+@pytest.mark.parametrize("fault, message", [
+    ("source", "source"), ("subscription", "lost ROS 1 subscription"),
+    ("driver", "exclusive"), ("writer", "exclusive"),
+    ("identity", "identity changed"), ("master", "graph query failed"),
+])
+def test_watcher_revokes_on_graph_change_and_stays_revoked(server, fault, message):
+    inputs, command = _bind(server)
+    # The extra recorder neither replaces the driver nor invalidates the graph.
+    server.state[1][0][1].append("/recorder")
+    revoked = threading.Event()
+    leases = []
+    watch = server.node.watch(inputs, command, max_age=.5, on_valid=leases.append, on_error=revoked.set)
+    try:
+        watch.check()
+        assert leases
+        if fault == "source":
+            server.state[0][0][1].append("/unexpected")
+        elif fault == "subscription":
+            server.state[1][-1][1].clear()
+        elif fault == "driver":
+            server.state[1][0][1].remove("/bench/driver")
+        elif fault == "writer":
+            server.state[0][-1][1].append("/other")
+        elif fault == "identity":
+            server.responses["lookupNode"] = "http://replacement:1234/"
+        else:
+            server.responses["getSystemState"] = TimeoutError("lost Master")
+        assert revoked.wait(1)
+        for _ in range(2):
+            with pytest.raises(AuthorityError, match=message):
+                watch.check()
+    finally:
+        watch.close()
+
+
+def test_watcher_checks_discovered_identity_before_first_lease(server):
+    inputs, command = _bind(server)
+    server.responses["lookupNode"] = "http://replacement:1234/"
+    revoked = []
+    with pytest.raises(AuthorityError, match="identity changed"):
+        server.node.watch(inputs, command, max_age=.5, on_valid=pytest.fail, on_error=lambda: revoked.append(True))
+    assert revoked == [True]
+
+
+@pytest.mark.parametrize("check_before_reply", [True, False])
+def test_watch_expiry_is_terminal_even_when_master_eventually_replies(server, monkeypatch, check_before_reply):
+    inputs, command = _bind(server, output=False)
+    now = 1.0
+    monkeypatch.setattr(ros1_graph, "time", SimpleNamespace(monotonic=lambda: now))
+    started, resume, revoked = threading.Event(), threading.Event(), threading.Event()
+    leases = []
+
+    def hold_response():
+        started.set()
+        assert resume.wait(1)
+
+    watch = server.node.watch(inputs, command, max_age=.01, on_valid=leases.append, on_error=revoked.set)
+    try:
+        server.responses["wait"] = hold_response
+        assert started.wait(1)
+        assert server.transports[0] is not server.node._graph_master("transport")
+        before = len(server.calls)
+        for _ in range(50):
+            watch.check()
+        assert len(server.calls) == before
+        now = 1.011
+        if check_before_reply:
+            with pytest.raises(AuthorityError, match="graph expired"):
+                watch.check()
+            assert revoked.is_set()
+        resume.set()
+        assert revoked.wait(1)
+        with pytest.raises(AuthorityError, match="graph expired"):
+            watch.check()
+        assert set(leases) == {1.01}
+    finally:
+        resume.set()
+        watch.close()
+
+
+def test_close_prevents_callbacks_from_a_still_pending_query(server):
+    inputs, command = _bind(server)
+    started, resume = threading.Event(), threading.Event()
+    notifications = []
+
+    def hold_response():
+        started.set()
+        assert resume.wait(1)
+
+    watch = server.node.watch(inputs, command, max_age=.5, on_valid=notifications.append,
+                              on_error=lambda: notifications.append(None))
+    try:
+        server.responses["wait"] = hold_response
+        assert started.wait(1)
+        before = notifications.copy()
+        watch.close()
+        with pytest.raises(AuthorityError, match="closed"):
+            watch.check()
+    finally:
+        resume.set()
+        watch.close()
+    watch._thread.join(1)
+    assert not watch._thread.is_alive() and notifications == before

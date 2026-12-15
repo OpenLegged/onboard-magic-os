@@ -67,8 +67,10 @@ ROS 1 和 ROS 2 均通过 [`RosEndpoints`](https://github.com/OpenLegged/onboard
 
 OMO 使用 Python 3.10+。请确认运行 OMO 的解释器可以导入所选 ROS 后端、设备消息包和用到的服务类型。安装 OMO 不会安装 ROS 或生成原厂消息包。
 
-- **ROS 1** 使用 `rospy`、`roslib.message` 和 `genpy`。运行前确认 `ROS_MASTER_URI` 指向可访问且已启动的 ROS Master。默认地址为 `http://localhost:11311`。OMO 不会启动 Master。配对 HIL 只接受本机回环地址。
-- **ROS 2** 使用 `rclpy` 和 `rosidl_runtime_py`。确认服务环境中的 ROS 域和 DDS 配置。可选的 ROS 2 C++ 收发扩展须与 OMO 使用同一 CPython ABI，话题类型须提供 `rosidl_typesupport_cpp` 和 `rosidl_typesupport_introspection_cpp` 库。未构建扩展时使用 Python 收发。
+- **ROS 1** 使用 `rospy`、`roslib.message` 和 `genpy`。运行前确认 `ROS_MASTER_URI` 指向可访问且已启动的 ROS Master。默认地址为 `http://localhost:11311`。OMO 不会启动 Master。配对 HIL 只接受本机回环地址。原生扩展 `omo._ros1_native` 通过 `roscpp` 收发话题。OMO 在创建端点时从 `genpy` 生成的消息类读取类型、MD5 和字段布局，无需为每种原厂消息重编扩展。服务调用仍用 `rospy`。
+- **ROS 2** 使用 `rclpy` 和 `rosidl_runtime_py`。确认服务环境中的 ROS 域和 DDS 配置。原生扩展 `omo._ros_native` 要求话题类型提供 `rosidl_typesupport_cpp` 和 `rosidl_typesupport_introspection_cpp` 库。服务发现与调用仍用 `rclpy`。
+
+配对 HIL 和真机调试优先加载所选版本的 [C++ 收发扩展](install-release.md#执行内核)。扩展须与 OMO 使用同一 CPython ABI。缺少扩展时自动使用对应的 Python 后端，已安装的扩展加载失败时报告错误。
 
 真机会话子进程用 OMO 的 Python 运行 `-m omo.real.live`。HIL 的阻尼步骤使用 `-m omo.real.damping`。两者均保留 ROS 的 Python 和动态库搜索路径。Linux 上会在环境末尾加入已有的 `/usr/lib/python3/dist-packages`。配对 HIL 的仿真通信限定在本机，真机调试和阻尼进程保留设备原有的 ROS 网络配置，包括 ROS 1 的 `ROS_IP` 和 `ROS_HOSTNAME`。
 
@@ -96,7 +98,9 @@ ROS_MASTER_URI=http://127.0.0.1:11311
 
 两个后端在 YAML 中都使用 `package/msg/Type` 和 `package/srv/Type`。例如 `sensor_msgs/msg/Imu` 在 ROS 1 中解析为 `sensor_msgs/Imu`，`std_srvs/srv/Trigger` 解析为 `std_srvs/Trigger`。
 
-- **时间与序号**　时间字段仍可写 `header.stamp`，OMO 将 ROS 1 的 `secs`、`nsecs` 与通用记录的 `sec`、`nanosec` 相互转换。[rospy 发送时会改写顶层消息的 `header.seq`](https://github.com/ros/ros_comm/blob/noetic-devel/clients/rospy/src/rospy/msg.py#L134-L140)。需要保留 OMO 帧号时，请将 `fields.sequence` 映射到独立字段。
+ROS 1 原生扩展面向控制消息。为限制异常数组长度引起的内存分配，每条消息在编解码时最多分配 1,048,576 个字段和数组元素，嵌套字段也计入。大图像等消息可能超过这个限制。
+
+- **时间与序号**　时间字段仍可写 `header.stamp`，OMO 将 ROS 1 的 `secs`、`nsecs` 与通用记录的 `sec`、`nanosec` 相互转换。将 `fields.sequence` 映射到 `header.seq` 时，OMO 的 C++ 扩展会保留该序号，[rospy 发送时会改写顶层消息的 `header.seq`](https://github.com/ros/ros_comm/blob/noetic-devel/clients/rospy/src/rospy/msg.py#L134-L140)。两种路径都要保留 OMO 帧号时，请映射到独立字段。
 - **队列与保留**　`io.qos` 中的 `depth` 指定本地队列深度。OMO 发布时将 `transient_local` 映射为 `latch=True`，向后来连接的订阅者提供最近一条消息。关节指令必须为 `volatile`，不保留历史指令。
 - **现场检查**　TCPROS 不提供 DDS 的可靠性和持久性元数据，ROS 1 图报告中这两项及对端队列深度均为 `null`。填写 `best_effort` 不会切换到 UDP。显式配置输入持久性时，OMO 在收包时核对 TCPROS 连接头的 `latching` 标记。
 - **会话隔离**　`rospy` 节点的生命周期与进程一致。OMO 为每次真机输出和 HIL 结束后的独立阻尼任务分别启动子进程。同一进程中注销指令发布者后立即在同名话题重建，订阅者可能漏收新一轮指令。配对 HIL 的常驻网关为每次运行分配独立话题命名空间。
@@ -180,7 +184,7 @@ protection:
 - `on_start` 完成后才检查指令接收方、创建发布者并核对新反馈。指令话题只允许一个发布者，YAML 指定的接收端必须存在且唯一。允许录包等其他订阅者。ROS 图无法判断额外订阅者如何使用指令。
 - 停止服务按 `request` 的固定数据请求。只有唯一匹配的服务返回 `accepted` 所指定的布尔字段为真，且随后收到比服务确认更新的有效测量、实测 `stopped=true`，才确认停机。确认后移除指令发布者，再执行剩余的停止命令。接收请求、网页断开或超时都不能替代停机确认。
 
-[`CommandEncoder`](https://github.com/OpenLegged/onboard-magic-os/blob/main/src/omo/real/commands.py) 为当前设备和控制模式缓存字段、单位、关节方向与零偏。ROS 2 原生周期发送器在接管时绑定关节顺序，反馈顺序在运行中改变会终止该会话。普通逐帧编码在顺序变化时重建索引。缺失、重复或多出的关节会阻止输出。发送时按本帧反馈顺序填写目标，使用本次序号、发送时间和测量元数据。
+[`CommandEncoder`](https://github.com/OpenLegged/onboard-magic-os/blob/main/src/omo/real/commands.py) 为当前设备和控制模式缓存字段、单位、关节方向与零偏。两个 ROS 后端的原生周期发送器都在接管时绑定关节顺序，反馈顺序在运行中改变会终止该会话。普通逐帧编码在顺序变化时重建索引。缺失、重复或多出的关节会阻止输出。发送时按本帧反馈顺序填写目标，使用本次序号、发送时间和测量元数据。
 
 ### 真机输出的时钟与超时
 
@@ -188,15 +192,19 @@ HIL 收到控制结果后才推进一个仿真控制周期。真机由板端调�
 
 真机由发送器统一调度。首步从取最新观测并请求计算时起算，模型加载和接管不计入。调度以控制周期为基准，迟到整周期时跳过错过的时刻，不补算积压动作。板内进程按会话约定的关节顺序交换定长二进制数据。收到结果时唤醒发送器，在可用的发送时刻发布。独立通道按步号回传决策和指标，监控阻塞时可丢弃显示帧。
 
-配置的频率是调度目标，无法保证实时达到。ROS 1 由 Python 调度，消息编解码、ROS 图查询和网络延迟都会影响实际频率。可用[板端逐帧耗时](#板端逐帧耗时)核对目标设备上的表现。
+配置的频率是调度目标，系统负载、消息编解码和网络延迟都会影响实际频率。ROS 1 和 ROS 2 都不保证实时性。ROS 1 原生扩展的性能验证仅覆盖[本机虚拟回环](install-release.md#ros-1-本机回环测试)，请用[板端逐帧耗时](#板端逐帧耗时)核对目标设备上的表现。
 
-安装 ROS 2 原生扩展后，对允许原样重发的策略目标，板端按以下分工执行。
+**ROS 1 的控制权检查**　接管时先核对端点、类型和连接。进入输出循环后，控制采样和指令发送均只检查本地状态，不逐帧同步请求 Master。[后台线程](https://github.com/OpenLegged/onboard-magic-os/blob/main/src/omo/ros/ros1_graph.py)核对输入发布者、本机订阅、指令的唯一发布者、指定接收者和相关节点的 URI。原生和 Python 路径使用同一规则。
 
-- 接收线程校验新反馈、关节顺序和已声明的硬件状态。首次绑定端点后，仅在 ROS 图变化时复查。按接收时间计时时，重复的正值关节或 IMU 时间戳沿用原数据和原到达时间。零值或倒退仍报错。
+ROS 图检查结果的有效期取 `health_s` 与 100 ms 中的较小值，独立阻尼未指定 `health_s` 时用 50 ms。有效期从发起查询时算起，检查通过后等待有效期的三分之一再查。发现节点 URI 改变、注册不符、独占写权丢失、查询异常或结果过期时停止输出。两次检查之间存在检测窗口，短暂变化可能漏检。现场检查、只读监控和停机服务核对仍可同步查询 Master。
+
+**原生周期发送**　对允许原样重发的策略目标，ROS 1 和 ROS 2 共用 C++ 反馈缓存、周期调度和首发确认机制。
+
+- 接收线程校验新反馈、关节顺序和已声明的硬件状态。ROS 2 在首次绑定端点后按图变化事件复查。按接收时间计时时，重复的正值关节或 IMU 时间戳沿用原数据和原到达时间。零值或倒退仍报错。
 - 关节与 IMU 的时间差超过 `max_skew_s` 时，暂用上一次配对成功的观测。两路时间都不顺延。没有有效配对或原配对过期时无法继续输出。接收端依据实际缓存判断时效，Python 不再用先前取出的快照判断接收是否中断。
 - 每次策略请求只读一份完整观测。控制器与显示复用同一份数据，回包和心跳只取反馈状态。控制器按会话准备观测索引、模型与设备约束，按调用批量填入实测关节和 IMU。每个进程在自己的边界校验指令。若要按最新状态重新限矩，还需校验变换后的目标。
 - 通过校验的目标放入一个待发槽。支持的扁平关节消息直接写入 ROS 缓冲区。提交后可以开始下一次计算，若第二份结果已就绪而上次首发还未确认，先领取上次回执。不会排队累积历史目标。
-- C++ 按 `command_hz` 重发，更新序号和时间字段，读取最新的反馈状态和截止时间。重发时不进入 Python、不遍历关节。只有实际发布成功才更新曲线和发布计数。结束时先等待发送线程退出、处理最后的回执，再移除发布者或执行阻尼。
+- C++ 按 `command_hz` 发布，每次读取最新的反馈状态和截止时间，更新映射的序号和时间戳。重发时不进入 Python、不遍历关节。首发回执只确认本机 ROS 发布调用成功，无法证明设备已执行。只有实际发布成功才更新曲线和发布计数。结束时先等待发送线程退出、处理最后的回执，再移除发布者或执行阻尼。
 
 [C++ 周期发送器](https://github.com/OpenLegged/onboard-magic-os/blob/main/src/omo/real/stream.py)仅用于具备原生 ROS 支持、没有 `conditioning` 且无需按当前转速重新限矩的真机策略。关节标定、配置了 `conditioning` 的策略、绑定转速限矩曲线的 `effort` 输出和没有原生扩展的环境均由 [Python 调度](https://github.com/OpenLegged/onboard-magic-os/blob/main/src/omo/real/sender.py)。
 

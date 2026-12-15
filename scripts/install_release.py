@@ -27,12 +27,13 @@ for file in d.files or ():
         if base64.urlsafe_b64encode(digest).rstrip(b"=").decode() != file.hash.value:
             raise RuntimeError(f"Installed file differs from RECORD: {file}")
 # The target-specific extensions are built after pip, outside the wheel's RECORD.
-# Check both before importing the kernel. ROS is loaded only in its own environment.
+# Check all before importing the kernel. ROS is loaded only in its own environment.
 extra = {}
 files = {str(file) for file in d.files or ()}
 record = pathlib.Path(sys.prefix) / "release.json"
 previous = json.loads(record.read_text())["runtime"] if record.exists() else None
-for builder, module in (("_build_native", "_native"), ("_build_ros", "_ros_native")):
+for builder, module in (("_build_native", "_native"), ("_build_ros", "_ros_native"),
+                        ("_build_ros1", "_ros1_native")):
     if f"omo/{builder}.py" not in files:
         continue  # Keep the original manifest shape for older releases.
     spec = util.find_spec(f"omo.{module}")
@@ -157,7 +158,7 @@ def populate(release: Path, wheel: Path, links: Path, args: argparse.Namespace) 
     # Old wheels also remain installable for migration and rollback tests.
     build = """
 from importlib import import_module, util
-for name in ("omo._build_native", "omo._build_ros"):
+for name in ("omo._build_native", "omo._build_ros", "omo._build_ros1"):
     if util.find_spec(name) is not None:
         output = import_module(name).build(optional=True)
         if output:

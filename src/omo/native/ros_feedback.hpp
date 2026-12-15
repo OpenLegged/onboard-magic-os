@@ -3,7 +3,6 @@
 // Included after Node and ros_command_header.hpp. Resolve the YAML layout once
 // under the GIL. Only generated ROS fields and C++ values survive construction.
 namespace ros_feedback {
-using namespace rosidl_typesupport_introspection_cpp;
 using ros_live::get;
 using ros_live::text;
 
@@ -19,81 +18,23 @@ inline double seconds(PyObject* config, const char* key) {
     return result;
 }
 
-inline Reader& input(Node& node, PyObject* index) {
+inline ReaderBuffer& input(Node& node, PyObject* index) {
     require(PyLong_CheckExact(index), "invalid feedback reader");
     const size_t i = PyLong_AsSize_t(index);
     require(i < node.readers.size() && node.readers[i], "invalid feedback reader");
     return *node.readers[i];
 }
 
-// A resolved scalar or a generated sequence. Sequence element addresses are
-// deliberately never cached across rcl_take(), which may reallocate storage.
-struct Value : ros_live::Path {
-    Value(const Members& layout, const std::string& name, bool array = false)
-        : Path(layout, name) {
-        require(field->is_array_ == array, "feedback field shape differs from YAML");
-        if (array) require(field->size_function && field->get_const_function,
-                           "missing ROS feedback sequence accessor");
-    }
-    const void* base(const void* msg) const {
-        return static_cast<const unsigned char*>(msg) + offset;
-    }
-    size_t count(const void* msg) const { return field->size_function(base(msg)); }
-    const void* at(const void* msg, size_t i = 0) const {
-        if (!field->is_array_) return base(msg);
-        const auto* result = field->get_const_function(base(msg), i);
-        require(result, "missing ROS feedback sequence element");
-        return result;
-    }
-    const std::string& string(const void* msg, size_t i = 0) const {
-        require(field->type_id_ == ROS_TYPE_STRING, "expected string feedback");
-        return *static_cast<const std::string*>(at(msg, i));
-    }
-    bool flag(const void* msg) const {
-        require(field->type_id_ == ROS_TYPE_BOOLEAN, "expected boolean hardware status");
-        return *static_cast<const bool*>(base(msg));
-    }
-    double number(const void* msg, size_t i = 0) const {
-        using omo_ros::field_detail::as;
-        const void* p = at(msg, i);
-        double value;
-        switch (field->type_id_) {
-            case ROS_TYPE_FLOAT: value = as<float>(p); break;
-            case ROS_TYPE_DOUBLE: value = as<double>(p); break;
-            case ROS_TYPE_LONG_DOUBLE: value = static_cast<double>(as<long double>(p)); break;
-            case ROS_TYPE_INT8: return as<int8_t>(p);
-            case ROS_TYPE_INT16: return as<int16_t>(p);
-            case ROS_TYPE_INT32: return as<int32_t>(p);
-            case ROS_TYPE_INT64: return static_cast<double>(as<int64_t>(p));
-            case ROS_TYPE_UINT8: return as<uint8_t>(p);
-            case ROS_TYPE_UINT16: return as<uint16_t>(p);
-            case ROS_TYPE_UINT32: return as<uint32_t>(p);
-            case ROS_TYPE_UINT64: return static_cast<double>(as<uint64_t>(p));
-            default: throw std::runtime_error("expected numeric ROS feedback");
-        }
-        require(std::isfinite(value), "non-finite ROS feedback");
-        return value;
-    }
-};
-
 struct Stamp {
     Value source;
     std::optional<Value> sec, ns;
 
-    static bool integer(const Value& field) {
-        switch (field.field->type_id_) {
-            case ROS_TYPE_INT8: case ROS_TYPE_INT16: case ROS_TYPE_INT32: case ROS_TYPE_INT64:
-            case ROS_TYPE_UINT8: case ROS_TYPE_UINT16: case ROS_TYPE_UINT32: case ROS_TYPE_UINT64:
-                return true;
-            default: return false;
-        }
-    }
     Stamp(const Members& layout, const std::string& path) : source(layout, path) {
-        if (source.field->type_id_ == ROS_TYPE_MESSAGE) {
-            const auto& clock = ros_live::nested(*source.field);
+        if (source.compound()) {
+            const auto& clock = source.nested();
             sec.emplace(clock, "sec");
             ns.emplace(clock, "nanosec");
-            require(integer(*sec) && integer(*ns), "expected integer ROS time fields");
+            require(sec->integer() && ns->integer(), "expected integer ROS time fields");
         }
     }
     int64_t read(const void* msg) const {
@@ -102,7 +43,7 @@ struct Stamp {
             require(s >= 0 && s < 2147483648., "invalid ROS timestamp");
             return std::llround(s * 1e9);
         }
-        auto* clock = source.base(msg);
+        auto* clock = source.at(msg);
         const auto s = sec->number(clock), n = ns->number(clock);
         require(s >= 0 && s < 2147483648. && n >= 0 && n < 1000000000, "invalid ROS timestamp");
         return static_cast<int64_t>(s) * 1000000000 + static_cast<int64_t>(n);
@@ -130,13 +71,13 @@ struct Timing {
 
 // After the initial snapshot only the single receiving thread touches this state.
 struct Stream {
-    Reader& reader;
+    ReaderBuffer& reader;
     Stamp source;
     uint64_t sequence = 0;
     int64_t last = 0;
     std::optional<Message> held;
 
-    Stream(Reader& reader, PyObject* fields, bool receipt)
+    Stream(ReaderBuffer& reader, PyObject* fields, bool receipt)
         : reader(reader), source(reader.message.fields,
             text(get(fields, receipt && get(fields, "publish_stamp", true) ? "publish_stamp" : "stamp"))) {}
 
@@ -203,7 +144,7 @@ struct Joints : Stream {
     std::string frame_id;
     std::vector<Value> columns;
 
-    Joints(Reader& reader, PyObject* fields, PyObject* command, PyObject* config, bool receipt)
+    Joints(ReaderBuffer& reader, PyObject* fields, PyObject* command, PyObject* config, bool receipt)
         : Stream(reader, fields, receipt) {
         auto* names = get(config, "order");
         require(PyTuple_CheckExact(names) || PyList_CheckExact(names), "expected ordered joint names");
@@ -212,7 +153,7 @@ struct Joints : Stream {
         require(!order.empty(), "empty feedback joint order");
         const auto& layout = reader.message.fields;
         if (auto* path = get(fields, "items", true)) items.emplace(layout, text(path), true);
-        const auto& row = items ? ros_live::nested(*items->field) : layout;
+        const auto& row = items ? items->nested() : layout;
         for (const auto* key : {"name", "position", "velocity", "effort"})
             columns.emplace_back(row, text(get(fields, key)), !items);
         if (auto* path = get(fields, "device_ok", true)) ok.emplace(layout, text(path));
@@ -257,14 +198,13 @@ struct Vector {
 
     Vector(const Members& layout, PyObject* fields, const char* name, size_t n) : length(n) {
         const auto path = text(get(fields, name));
-        if (ros_live::Path(layout, path).field->is_array_) {
+        if (is_array(layout, path)) {
             components.emplace_back(layout, path, true);
         } else {
             for (size_t i = 0; i < n; ++i) components.emplace_back(layout, path + "." + "xyzw"[i]);
         }
         const auto cov = std::string(name) + "_covariance";
-        for (size_t i = 0; i < layout.member_count_; ++i)
-            if (cov == layout.members_[i].name_) covariance.emplace(layout, cov, true);
+        if (has_field(layout, cov)) covariance.emplace(layout, cov, true);
     }
     void check(const void* msg) const {
         if (covariance && covariance->count(msg))
@@ -282,7 +222,7 @@ struct Vector {
 
 struct Imu : Stream {
     Vector orientation, gyro, accel;
-    Imu(Reader& reader, PyObject* fields, bool receipt)
+    Imu(ReaderBuffer& reader, PyObject* fields, bool receipt)
         : Stream(reader, fields, receipt), orientation(reader.message.fields, fields, "orientation", 4),
           gyro(reader.message.fields, fields, "angular_velocity", 3),
           accel(reader.message.fields, fields, "linear_acceleration", 3) {}
@@ -342,7 +282,7 @@ public:
 
     // Called immediately after a successful take. Resolve and validate values
     // outside the cache lock. A duplicate publication must not renew age.
-    bool observe(Reader& reader) noexcept {
+    bool observe(ReaderBuffer& reader) noexcept {
         try {
             const bool joint = &reader == &joints.reader;
             const auto previous = joint ? pending.joint.sequence : pending.inertial.sequence;
@@ -382,7 +322,7 @@ public:
         }
         if (current.fault) std::rethrow_exception(current.fault);
         const auto now = duration<double>(steady_clock::now().time_since_epoch()).count();
-        const auto wall_ns = receipt ? 0 : duration_cast<nanoseconds>(system_clock::now().time_since_epoch()).count();
+        const auto wall_ns = receipt ? 0 : ros_clock_ns();
         ros_feedback::require(current.joint.sequence, "missing aligned ROS feedback or sensor skew");
         current.joint.check(receipt, now, wall_ns, age);
         const double elapsed = now - current.joint.received;

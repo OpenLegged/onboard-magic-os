@@ -49,6 +49,7 @@ struct Message {
               name, "rosidl_typesupport_introspection_cpp", *introspection)->data)) {
         reset();
     }
+    void seal() {}  // rcl serializes the generated message at publish.
     void reset() {
         if (data) fields.fini_function(data);
         else data = ::operator new(fields.size_of_);
@@ -72,29 +73,20 @@ struct Message {
           fields(other.fields), data(std::exchange(other.data, nullptr)) {}
 };
 
-struct RosStream;
-struct Reader;
-bool stream_event(RosStream& stream, Reader* reader);
-struct Reader {
-    std::mutex mutex;
+using MessageType = std::string;
+#include "ros_reader.hpp"
+
+struct Reader : ReaderBuffer {
     rcl_node_t* node;
-    Message message;
-    std::optional<Message> staging;
-    std::string type_name;
     rcl_subscription_t sub = rcl_get_zero_initialized_subscription();
-    uint64_t sequence = 0, snapshot_sequence = 0;
-    double received = 0;
-    int64_t stamp = 0;
-    PyObject* snapshot = nullptr;
 
     Reader(rcl_node_t* owner, const char* type, const char* topic, rmw_qos_profile_t qos)
-        : node(owner), message(type), type_name(type) {
+        : ReaderBuffer(type), node(owner) {
         auto options = rcl_subscription_get_default_options();
         options.qos = qos;
         check(rcl_subscription_init(&sub, node, message.type, topic, &options));
     }
     ~Reader() {
-        Py_XDECREF(snapshot);
         finish(rcl_subscription_fini(&sub, node));
     }
     bool take(RosStream* stream) {
@@ -105,40 +97,9 @@ struct Reader {
         const auto result = rcl_take(&sub, target, nullptr, nullptr);
         if (result == RCL_RET_SUBSCRIPTION_TAKE_FAILED) return false;
         check(result);
-        if (staging) std::swap(staging->data, message.data);
-        const auto old_received = received;
-        const auto old_stamp = stamp;
-        received = duration<double>(steady_clock::now().time_since_epoch()).count();
-        stamp = duration_cast<nanoseconds>(system_clock::now().time_since_epoch()).count();
-        ++sequence;
-        if (stream && !stream_event(*stream, this) && staging) {
-            std::swap(staging->data, message.data);
-            received = old_received;
-            stamp = old_stamp;
-            --sequence;
-            return false;
-        }
-        return true;
-    }
-    // Convert only samples actually consumed. Reusing a sample never renews its age.
-    PyObject* latest() {
-        std::lock_guard<std::mutex> lock(mutex);
-        if (!sequence) Py_RETURN_NONE;
-        return entry(message.data, received, stamp, sequence);
-    }
-    // Caller holds the reader mutex. A paired read can select the previous
-    // accepted message while a newer one is waiting for its counterpart.
-    PyObject* entry(const void* data, double rx, int64_t wall, uint64_t seq) {
-        if (snapshot_sequence != seq) Py_CLEAR(snapshot);
-        if (!snapshot) {
-            PyObject* values = omo_ros::read_fields(message.fields, data);
-            if (!values) return nullptr;
-            snapshot = Py_BuildValue("(dLNK)", rx, static_cast<long long>(wall),
-                                     values, static_cast<unsigned long long>(seq));
-            if (!snapshot) return nullptr;
-            snapshot_sequence = seq;
-        }
-        return Py_NewRef(snapshot);
+        const auto arrival = omo::monotonic();
+        const auto wall = duration_cast<nanoseconds>(system_clock::now().time_since_epoch()).count();
+        return accept(stream, arrival, wall);
     }
 };
 
@@ -155,6 +116,7 @@ struct Writer {
         options.qos = qos;
         check(rcl_publisher_init(&pub, node, message.type, topic, &options));
     }
+    void publish(const Message& image) { check(rcl_publish(&pub, image.data, nullptr)); }
     ~Writer() { if (node) finish(rcl_publisher_fini(&pub, node)); }
     void close() {
         check(rcl_publisher_fini(&pub, node));
@@ -227,6 +189,13 @@ struct Node {
             check(rcl_wait_set_add_guard_condition(&wait, rcl_node_get_graph_guard_condition(&node), nullptr));
         for (auto& reader : readers) check(rcl_wait_set_add_subscription(&wait, &reader->sub, nullptr));
     }
+    bool wait_ready(int64_t ns, bool watch) {
+        prepare_wait(watch);
+        const auto result = rcl_wait(&wait, ns);
+        if (result == RCL_RET_TIMEOUT) return false;
+        check(result);
+        return true;
+    }
     size_t take_ready(RosStream* owner, bool watch, bool drain) {
         if (watch && owner && wait.guard_conditions[0]) stream_event(*owner, nullptr);
         const auto n = readers.size();
@@ -252,9 +221,15 @@ Node& get(PyObject* value) {
     return *n;
 }
 
+#include "ros_mapping.hpp"
+int64_t ros_clock_ns() {
+    return duration_cast<nanoseconds>(system_clock::now().time_since_epoch()).count();
+}
+#include "ros2_values.hpp"
 #include "ros_command_header.hpp"
 #include "ros_feedback.hpp"
 #include "ros_stream.hpp"
+#include "ros_stream_api.hpp"
 
 PyObject* open_node(PyObject* args) {
     const char *name, *ns;
@@ -304,70 +279,6 @@ PyObject* endpoint(PyObject* args) {
     return PyLong_FromSize_t(n.readers.size() - 1);
 }
 
-PyObject* poll(PyObject* args) {
-    PyObject* obj;
-    long long timeout;
-    if (!PyArg_ParseTuple(args, "OL", &obj, &timeout)) return nullptr;
-    auto& n = get(obj);
-    if (n.polling) throw std::runtime_error("concurrent ROS spins");
-    struct Polling {
-        Node& node;
-        ~Polling() { node.polling = false; }
-    } polling{n};
-    n.polling = true;
-    auto stream = n.stream;
-    if (stream && stream->background && !stream->closing && timeout > 0) {
-        // Reuse the port's receiver thread. Do not return to Python on every
-        // sensor packet. Only latest() builds a Python snapshot, on demand.
-        const auto end = steady_clock::now() + nanoseconds(timeout);
-        {
-            UnlockPython release;
-            std::lock_guard<std::mutex> lock(stream->receiving);
-            try {
-                while (!stream->closing && steady_clock::now() < end) {
-                    n.prepare_wait(true);
-                    const auto result = rcl_wait(&n.wait, std::min(timeout, 2000000LL));
-                    if (result == RCL_RET_TIMEOUT) continue;
-                    check(result);
-                    n.take_ready(stream.get(), true, true);
-                }
-            } catch (...) {
-                stream->port.disconnected.store(true);
-                throw;
-            }
-        }
-        Py_RETURN_NONE;
-    }
-    n.prepare_wait(bool(stream));
-    rcl_ret_t result;
-    Py_BEGIN_ALLOW_THREADS
-    result = rcl_wait(&n.wait, timeout);
-    Py_END_ALLOW_THREADS
-    if (result == RCL_RET_TIMEOUT) Py_RETURN_NONE;
-    check(result);
-    const auto i = n.take_ready(n.stream.get(), stream && stream == n.stream, false);
-    if (i == n.readers.size()) Py_RETURN_NONE;
-    return PyLong_FromSize_t(i);
-}
-
-PyObject* latest(PyObject* args) {
-    PyObject* obj;
-    Py_ssize_t index;
-    if (!PyArg_ParseTuple(args, "On", &obj, &index)) return nullptr;
-    return get(obj).readers.at(index)->latest();
-}
-
-template<bool sample>
-PyObject* stream_feedback(PyObject* args) {
-    PyObject* obj;
-    if (!PyArg_ParseTuple(args, "O", &obj)) return nullptr;
-    auto& stream = get(obj).stream;
-    if (!stream || stream->closing) throw std::runtime_error("no live periodic writer");
-    auto& feedback = stream->port.connected();
-    if constexpr (sample) return feedback.sample();
-    return PyFloat_FromDouble(feedback.check().joint.received);
-}
-
 PyObject* count(PyObject* args) {
     PyObject* obj;
     Py_ssize_t index;
@@ -375,63 +286,6 @@ PyObject* count(PyObject* args) {
     size_t size = 0;
     check(rcl_publisher_get_subscription_count(&get(obj).writer(index).pub, &size));
     return PyLong_FromSize_t(size);
-}
-
-// Encode before the sender checks the final command and measurement deadlines.
-// A token can be published once and only while it is the latest prepared write.
-PyObject* prepare(PyObject* args) {
-    PyObject *obj, *values, *joints = nullptr;
-    Py_ssize_t index;
-    if (!PyArg_ParseTuple(args, "OnO|O", &obj, &index, &values, &joints)) return nullptr;
-    auto& w = get(obj).writer(index);
-    w.ready = false;
-    w.message.reset();
-    // Reading target attributes can re-enter Python. Keep the buffer owned
-    // until the complete conversion, just as during rcl_publish.
-    struct Busy {
-        Writer& writer;
-        ~Busy() { writer.publishing = false; }
-    } busy{w};
-    w.publishing = true;
-    if (!omo_ros::populate(w.message.fields, w.message.data, values, joints)) {
-        if (PyErr_Occurred()) return nullptr;
-        Py_RETURN_NOTIMPLEMENTED;
-    }
-    w.ready = true;
-    return PyLong_FromUnsignedLongLong(++w.generation);
-}
-
-PyObject* publish(PyObject* args) {
-    PyObject* obj;
-    Py_ssize_t index;
-    unsigned long long token;
-    if (!PyArg_ParseTuple(args, "OnK", &obj, &index, &token)) return nullptr;
-    auto& n = get(obj);
-    if (n.stream) throw std::runtime_error("periodic writer owns this publisher");
-    auto& w = n.writer(index);
-    if (!w.ready || w.generation != token) throw std::runtime_error("stale prepared ROS message");
-    w.ready = false;
-    // Reliable DDS may block. The capsule argument pins the node and the
-    // busy flag prevents rebinding or destroying this buffer without the GIL.
-    w.publishing = true;
-    rcl_ret_t result;
-    Py_BEGIN_ALLOW_THREADS
-    result = rcl_publish(&w.pub, w.message.data, nullptr);
-    Py_END_ALLOW_THREADS
-    w.publishing = false;
-    check(result);
-    Py_RETURN_NONE;
-}
-
-PyObject* remove_writer(PyObject* args) {
-    PyObject* obj;
-    Py_ssize_t index;
-    if (!PyArg_ParseTuple(args, "On", &obj, &index)) return nullptr;
-    auto& n = get(obj);
-    if (n.stream) throw std::runtime_error("stop periodic publishing before removing a writer");
-    n.writer(index).close();
-    n.writers[index].reset();
-    Py_RETURN_TRUE;
 }
 
 PyObject* graph(PyObject* args) {
@@ -475,35 +329,9 @@ PyObject* nodes(PyObject* args) {
     return rows;
 }
 
-template<PyObject* (*f)(PyObject*)>
-PyObject* call(PyObject*, PyObject* args) {
-    try {
-        return f(args);
-    } catch (const std::exception& e) {
-        if (!PyErr_Occurred()) PyErr_SetString(PyExc_RuntimeError, e.what());
-    } catch (...) {
-        PyErr_SetString(PyExc_RuntimeError, "ROS 2 transport failure");
-    }
-    return nullptr;
-}
-
+#include "ros_module.hpp"
 PyMethodDef methods[] = {
-    {"open_node", call<open_node>, METH_VARARGS, nullptr},
-    {"check_message", call<check_message>, METH_VARARGS, nullptr},
-    {"endpoint", call<endpoint>, METH_VARARGS, nullptr},
-    {"poll", call<poll>, METH_VARARGS, nullptr},
-    {"latest", call<latest>, METH_VARARGS, nullptr},
-    {"count", call<count>, METH_VARARGS, nullptr},
-    {"prepare", call<prepare>, METH_VARARGS, nullptr},
-    {"stream_start", call<stream_start>, METH_VARARGS, nullptr},
-    {"stream_feedback", call<stream_feedback<false>>, METH_VARARGS, nullptr},
-    {"stream_sample", call<stream_feedback<true>>, METH_VARARGS, nullptr},
-    {"stream_submit", call<stream_submit>, METH_VARARGS, nullptr},
-    {"stream_ack", call<stream_ack>, METH_VARARGS, nullptr},
-    {"stream_heartbeat", call<stream_heartbeat>, METH_VARARGS, nullptr},
-    {"stream_stop", call<stream_stop>, METH_VARARGS, nullptr},
-    {"publish", call<publish>, METH_VARARGS, nullptr},
-    {"remove_writer", call<remove_writer>, METH_VARARGS, nullptr},
+#include "ros_methods.inc"
     {"graph", call<graph>, METH_VARARGS, nullptr},
     {"nodes", call<nodes>, METH_VARARGS, nullptr},
     {nullptr, nullptr, 0, nullptr}

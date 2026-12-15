@@ -221,6 +221,7 @@ class RosPort:
         self._failure = None
         self._node = self._thread = self._transport = None
         self._ros1 = False
+        self._watch = None
         self._publisher = self._guard = self._stop_request = None
         self._inspected = False
 
@@ -236,9 +237,9 @@ class RosPort:
         try:
             name = f"omo_live_{os.getpid()}"
             if self._ros1:
-                from ..ros.ros1 import Ros1Node
+                from ..ros.ros1_native import open_ros1_node
 
-                node = self._node = Ros1Node(name)
+                node = self._node = open_ros1_node(name)
             else:
                 node = self._node = open_node(name) or self._ros.create_node(
                     name, enable_rosout=False, start_parameter_services=False, use_global_arguments=False,
@@ -252,7 +253,7 @@ class RosPort:
                 kind = self.io["joint_command"]["type"]
                 self._command = kind if self._transport.native else get_message(kind)
                 if self._transport.native:
-                    node.api.check_message(kind)
+                    node.check_message(kind)
                 elif self._ros1:
                     from ..ros.ros1_fields import build_message
 
@@ -298,6 +299,7 @@ class RosPort:
 
     def __exit__(self, *_exc):
         self._stop_stream()
+        self._close_watch()
         self._closing.set()
         if self._thread is not None and self._thread.is_alive():
             self._thread.join()
@@ -322,7 +324,10 @@ class RosPort:
                 qos = _match(ep, peers)
                 message_type = ep["type"] if self._transport.native else get_message(ep["type"])
                 if self._transport.native:
-                    self._subscriptions[role] = self._transport.subscribe(message_type, ep["name"], None, ros_qos(qos))
+                    index = self._transport.subscribe(message_type, ep["name"], None, ros_qos(qos, ros1=self._ros1))
+                    self._subscriptions[role] = index
+                    if self._ros1:
+                        self._node.bind_input(index, ep, ep["node"])
             except (ImportError, AttributeError, ValueError, TypeError, RuntimeError) as exc:
                 if role != "imu" or self.output:
                     raise
@@ -353,9 +358,11 @@ class RosPort:
         def receive(message):
             nonlocal sequence
             sequence += 1
-            arrival = (self._node.reception(message, self._inputs[role]) if self._ros1
-                       else (time.monotonic(), self._now_ns()))
-            entry = (*arrival, message, sequence)
+            if self._ros1:
+                rx, stamp = self._node.reception(message, self._inputs[role])
+                entry = (rx, stamp, message, sequence)
+            else:
+                entry = (time.monotonic(), self._now_ns(), message, sequence)
             with self._condition:
                 self._latest[role] = entry
                 self._condition.notify_all()
@@ -411,14 +418,17 @@ class RosPort:
             latest = self._entries(joints_only).copy()
         if any(k not in latest or (after is not None and latest[k][0] <= after) for k in required):
             raise AdapterError("ROS measurement timeout")
-        if self._ros1:
+        if self._watch is not None:
+            self._watch.check()
+        elif self._ros1:
+            # Read-only monitoring can tolerate losing the optional IMU.
             self._node.refresh_graph()
         for role, ep in self._inputs.items():
             if joints_only and role != "joint_state":
                 latest.pop(role, None)
                 continue
-            if self._stream is not None:
-                continue  # C++ tracks the bound endpoints on ROS graph events.
+            if self._stream is not None or self._watch is not None:
+                continue  # ROS 2 graph events or the ROS 1 background monitor.
             try:
                 if self._ros1:
                     self._node.check_input(ep["name"], ep["node"])
@@ -541,10 +551,16 @@ class RosPort:
         )
         if self._transport.native:
             self._build_command = self._publisher.prepare
-        elif self._ros1:
-            self._publisher.receiver = ep["node"]
+        if self._ros1:
+            self._node.bind_writer(self._publisher, ep["node"])
         if not self._transport.wait_for_receiver(self._publisher, self.timeout, interval=.01):
             raise AdapterError("joint_command: no matched receiver")
+        if self._ros1:
+            # Keep Master round trips out of both the native and Python
+            # control loops. A delayed monitor cannot renew an expired grant.
+            watchdog = self.manifest.required_protection.get("sender_watchdog") or {}
+            max_age = min(.1, watchdog.get("health_s", .05))
+            self._watch = self._node.watch_output(self._inputs, ep, self._publisher, max_age)
         if self.damping_only:
             # Discard transient history and wait for a live state after discovery.
             self._snapshot(after=time.monotonic())
@@ -582,12 +598,17 @@ class RosPort:
         if self._stream is not None:
             self._stream.close()
 
-    def _check_writer(self, *, refresh=True):
+    def _close_watch(self):
+        if self._watch is not None:
+            self._watch.close()
+            self._watch = None
+
+    def _check_writer(self):
         ep = self.endpoints["joint_command"]
         if self._ros1:
-            if refresh:
-                self._node.refresh_graph()
-            self._node.check_writer(ep["name"], ep["node"])
+            if self._watch is None:
+                raise AuthorityError("missing ROS 1 graph monitor")
+            self._watch.check()
             if not self._publisher.get_subscription_count():
                 raise AuthorityError("joint_command: configured ROS 1 driver disconnected")
             return
@@ -678,9 +699,7 @@ class RosPort:
         sec, ns = divmod(self._now_ns(), 10**9)
         stamp = {"sec": sec, "nanosec": ns}
         if self._stream is None:
-            # Reuse the graph snapshot just collected with these inputs.
-            # _pending checks a fresh snapshot again before every write.
-            self._check_writer(refresh=False)
+            self._check_writer()
             health, latest, raw = self._pair(latest, raw, sec + ns * 1e-9)
         else:
             health = self._native_health(latest["joint_state"][0])
@@ -775,6 +794,7 @@ class RosPort:
     def detach_writer(self):
         """Withdraw only OMO's publisher. This does not attest to physical stop."""
         self._stop_stream()
+        self._close_watch()
         if self._publisher is None or not self._node.destroy_publisher(self._publisher):
             raise AuthorityError("could not remove OMO writer")
         self._publisher = None

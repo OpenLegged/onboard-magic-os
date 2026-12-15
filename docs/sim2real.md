@@ -168,6 +168,8 @@ omo adapter inspect "$PROJECT" --samples 10 --device-id "$DEVICE_ID" --raw --jso
 
 [ROS 端点](https://github.com/OpenLegged/onboard-magic-os/blob/main/src/omo/real/graph.py)按机型清单描述。话题端点使用 `node`、`topic` 和 `type`，服务使用 `node`、`service` 和 `type`。名称均为绝对路径，类型格式为 `pkg/msg/Type` 或 `pkg/srv/Type`。`io.qos` 按话题角色声明 `reliability`、`durability` 和本地队列深度 `depth`。ROS 2 现场发现的深度可能未知，报告仅展示该值。ROS 1 使用相同的类型和配置格式，详见[类型和队列](real-ros-port.md#ros-1-的类型和队列)。ROS 图是发现时的快照，不能证明独占控制权。
 
+ROS 1 的原生扩展从 `genpy` 消息类读取字段布局。将 `io.joint_command.fields.sequence` 映射到 `header.seq` 时，C++ 路径会保留 OMO 序号，`rospy` 路径会覆盖顶层消息中的这个字段。若两种路径都要保留 OMO 序号，选用消息中的独立字段。
+
 采样摘要 `quality` 按每路回调统计接收频率，按配对样本检查关节数、IMU 完整性与时间戳。未配置 `fields.stamp` 时，摘要优先读取存在的 `header.meas_stamp`，该字段不存在时才读取 `header.stamp`。摘要列出 `stamp_field` 和 `invalid_stamps`，零值不会被发布时间填补。摘要不使用校准数据，无法验证时钟同步、设备身份或控制能力。
 
 输入的 `fields` 使用点分路径。`joint_state` 支持并列数组，或由 `items` 指定关节列表，再按每项相对路径取值。`stamp` 在消息根部解析，支持秒数或 ROS 的 `sec`、`nanosec`。离线实测回放要求两路源时间戳采用共同的 ROS 时钟。重复、逆序、过期、未来或跨传感器偏差超过 `max_skew_s` 的样本会被拒绝。网页真机调试另支持[按板端接收时间检查](real-ros-port.md#真机输出的时钟与超时)。
@@ -240,7 +242,7 @@ limit_pd_target_to_joint_range: false
 | 直接调用 `DevicePolicy(project, live=False)` | 调用方负责授权、检查与接管，进入 `armed` 后绑定策略。每步要求关节和 IMU 时间戳都推进。提前调用返回 `None`，错过整周期返回停止帧。发送截止按请求时刻加 `min(ttl_s, 2T)` 计算，还受原始观测时效限制 |
 | BotLab 真机策略 | [PolicyLink](https://github.com/OpenLegged/onboard-magic-os/blob/main/src/omo/real/worker.py) 每次只发出一个在途请求，迟到时跳过错过的时刻，可复用仍有效的配对观测。计算完成时才开始首发计时，原观测不续期。目标换帧时限从首次确认发布算起 |
 
-[Sender](https://github.com/OpenLegged/onboard-magic-os/blob/main/src/omo/real/sender.py) 的发送频率由 `io.rates.command_hz` 指定。启用 ROS 2 原生扩展时，网页真机策略可把能原样重发的目标交给 [C++ 周期发送器](https://github.com/OpenLegged/onboard-magic-os/blob/main/src/omo/real/stream.py)。需要按新测量重算设备约束的目标和关节标定仍由 Python 调度。若填写 `limits.slew`，须给每个关节正数上限。原样重发不重置变化率的计时起点。详见[真机输出的时钟与超时](real-ros-port.md#真机输出的时钟与超时)。
+[Sender](https://github.com/OpenLegged/onboard-magic-os/blob/main/src/omo/real/sender.py) 的目标发送频率由 `io.rates.command_hz` 指定。启用 ROS 1 或 ROS 2 的[原生扩展](install-release.md#执行内核)时，网页真机策略可把能原样重发的目标交给共用的 [C++ 周期发送器](https://github.com/OpenLegged/onboard-magic-os/blob/main/src/omo/real/stream.py)。需要按新测量重算设备约束的目标和关节标定仍由 Python 调度。若填写 `limits.slew`，须给每个关节正数上限。原样重发不重置变化率的计时起点。ROS 1 还根据 `protection.sender_watchdog.health_s` 限制后台注册检查结果的有效期，详见[真机输出的时钟与超时](real-ros-port.md#真机输出的时钟与超时)。
 
 ## 3. 统一状态与指令
 

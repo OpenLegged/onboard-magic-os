@@ -9,19 +9,25 @@ import os
 import subprocess
 import sys
 import time
-from types import ModuleType
+from contextlib import contextmanager
+from types import ModuleType, SimpleNamespace
 
 import pytest
 
 
-def test_ros1_loopback(tmp_path):
+def _environment(tmp_path):
     pytest.importorskip("rosmaster.master")
     pytest.importorskip("rospy")
     pytest.importorskip("sensor_msgs.msg")
     pytest.importorskip("std_srvs.srv")
     env = {key: value for key, value in os.environ.items() if not key.startswith(("ROS_", "OMO_ROS_"))}
     env.update(ROS_IP="127.0.0.1", ROS_HOME=str(tmp_path), ROS_VERSION="1")
-    subprocess.run([sys.executable, "-m", "tests.omo.test_ros1_loopback"], env=env, check=True, timeout=30)
+    return env
+
+
+def test_ros1_loopback(tmp_path):
+    subprocess.run([sys.executable, "-m", "tests.omo.test_ros1_loopback"],
+                   env=_environment(tmp_path), check=True, timeout=30)
 
 
 def _messages():
@@ -34,12 +40,13 @@ def _messages():
         "example_msgs/JointReport", fields + "bool healthy\nbool manual\nbool is_stopped\n",
     )["example_msgs/JointReport"]
     msg.JointCommand = generate_dynamic(
-        "example_msgs/JointCommand", fields + "uint32 sequence\nfloat64[] stiffness\nfloat64[] damping\n",
+        "example_msgs/JointCommand", fields + "uint32 sequence\nfloat64[] stiffness\nfloat64[] damping\ntime measured\n",
     )["example_msgs/JointCommand"]
     return msg
 
 
-def _bench():
+@contextmanager
+def _device():
     from rosmaster.master import Master
 
     master = Master(port=0)
@@ -58,7 +65,9 @@ def _bench():
         imu = rospy.Publisher("imu", Imu, queue_size=1)
         commands = []
         stops = []
-        rospy.Subscriber("targets", msg.JointCommand, commands.append, queue_size=1)
+        driver = SimpleNamespace(commands=commands, stops=stops, names=["B", "A"], manual=False, paused=False,
+                                 rospy=rospy, msg=msg, stamps=set())
+        driver.sink = rospy.Subscriber("targets", msg.JointCommand, commands.append, queue_size=10)
 
         def stop(_request):
             stops.append(True)
@@ -68,33 +77,54 @@ def _bench():
         rospy.Service("status", Trigger, lambda _: TriggerResponse(success=True))
 
         def emit(_event):
+            if driver.paused:
+                return
             stamp = rospy.Time.now()
+            driver.stamps.add(stamp.to_nsec())
             motion = Imu()
             motion.header.stamp = stamp
             motion.orientation.w = 1.
             imu.publish(motion)
-            joints.publish(msg.JointReport(stamp, ["B", "A"], [-.3, .2], [0., 0.], [0., 0.],
-                                           True, False, bool(stops)))
+            joints.publish(msg.JointReport(stamp, driver.names, [-.3, .2], [0., 0.], [0., 0.],
+                                           True, driver.manual, bool(stops)))
 
         timer = rospy.Timer(rospy.Duration(.005), emit)
         try:
-            # Each physical session has its own process and ROS node.
-            client = [sys.executable, "-m", "tests.omo.test_ros1_loopback"]
-            subprocess.run([*client, "live"], check=True, timeout=15)
-            assert stops == [True] and len(commands) == 1
-            assert commands[0].name == ["B", "A"] and commands[0].sequence == 1
-            assert list(commands[0].position) == pytest.approx([0., .1])
-            subprocess.run([*client, "damping"], check=True, timeout=10)
-            assert stops == [True] and len(commands) >= 3, (stops, [c.sequence for c in commands])
-            for command in commands[1:]:
-                assert list(command.position) == pytest.approx([-.3, .2])
-                assert list(command.stiffness) == [0., 0.]
-                assert list(command.damping) == [.5, .5]
+            yield driver
         finally:
             timer.shutdown()
             rospy.signal_shutdown("bench finished")
     finally:
         master.stop()
+
+
+def _bench():
+    with _device() as driver:
+        commands, stops = driver.commands, driver.stops
+        # Each physical session has its own process and ROS node.
+        client = [sys.executable, "-m", "tests.omo.test_ros1_loopback"]
+        subprocess.run([*client, "live"], check=True, timeout=15)
+        assert stops == [True] and len(commands) == 1
+        assert commands[0].name == ["B", "A"] and commands[0].sequence == 1
+        assert list(commands[0].position) == pytest.approx([0., .1])
+        subprocess.run([*client, "damping"], check=True, timeout=10)
+        assert stops == [True] and len(commands) >= 3, (stops, [c.sequence for c in commands])
+        for command in commands[1:]:
+            assert list(command.position) == pytest.approx([-.3, .2])
+            assert list(command.stiffness) == [0., 0.]
+            assert list(command.damping) == [.5, .5]
+
+
+def _driver_profile():
+    from tests.omo.test_ros_port import _profile
+
+    _messages()
+    profile = _profile()
+    io = profile.document["io"]
+    io["joint_state"]["type"] = "example_msgs/msg/JointReport"
+    for role in ("joint_state", "joint_command"):
+        io[role]["fields"]["stamp"] = "stamp"
+    return profile
 
 
 def _client(mode):
@@ -105,14 +135,9 @@ def _client(mode):
     from omo.ros.ros1 import shutdown_ros1
     from tests.omo.conftest import control, stop
     from tests.omo.test_live import _damping
-    from tests.omo.test_ros_port import _arm, _profile
+    from tests.omo.test_ros_port import _arm
 
-    _messages()
-    profile = _profile()
-    io = profile.document["io"]
-    io["joint_state"]["type"] = "example_msgs/msg/JointReport"
-    for role in ("joint_state", "joint_command"):
-        io[role]["fields"]["stamp"] = "stamp"
+    profile = _driver_profile()
     try:
         if mode == "damping":
             # No IMU, service or policy is needed for HIL damping.

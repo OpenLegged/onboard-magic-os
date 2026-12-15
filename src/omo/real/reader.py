@@ -91,6 +91,8 @@ def _sample(node, ros, report, count, timeout):
             ep["type"] if native else get_message(ep["type"]), ep["name"], receive(ep),
             ros_qos(ep["qos"], ros1=ros1),
         )
+        if native and ros1:
+            node.bind_input(subscriptions[ep["role"]], ep, ep["observed"][0]["node"])
     deadline = time.monotonic() + timeout
     while len(pairs) < count:
         remaining = deadline - time.monotonic()
@@ -116,9 +118,9 @@ def read_ros(report: dict, *, timeout: float, samples: int) -> None:
         ros.init(args=[])
     try:
         if ros1:
-            from ..ros.ros1 import Ros1Node
+            from ..ros.ros1_native import open_ros1_node
 
-            node = Ros1Node("omo_read_only")
+            node = open_ros1_node("omo_read_only")
         else:
             node = open_node("omo_read_only") or ros.create_node(
                 "omo_read_only", enable_rosout=False, start_parameter_services=False,

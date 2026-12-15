@@ -108,10 +108,11 @@
 
 板卡安装器配置的 `omo-hil-controller.service` 运行 `omo serve --device ID`。[服务进程](https://github.com/OpenLegged/onboard-magic-os/blob/main/src/omo/ros/serve.py)包含网关、内置 Agent、部署管理和通用仿真节点。每次 HIL 项目启动时，服务创建独立的控制器进程。网页与 OMO 间使用网页 HIL 协议 v3，离线关节后端使用 v2。网关初始握手沿用 HIL v1，打开管道后再由仿真端点核对 v3。
 
-- 配对服务按[板端环境](real-ros-port.md#选择-ros-版本)选择 ROS 1 或 ROS 2。[仿真节点](https://github.com/OpenLegged/onboard-magic-os/blob/main/src/omo/ros/managed.py) `omo_web_sim` 与宿主 `omo_host` 在同机通信，每次运行分配新命名空间 `/omo/sim/run_<随机值>`，`--namespace` 可替换前缀 `/omo`。仿真和真机共用 [RosEndpoints](https://github.com/OpenLegged/onboard-magic-os/blob/main/src/omo/ros/endpoints.py)。ROS 1 使用 `rospy`，需要已运行的本机 ROS Master，`ROS_MASTER_URI` 须为回环地址。ROS 2 使用已构建的 C++ 收发扩展，未构建时使用 `rclpy`，已有扩展加载失败时报告错误。真机话题和字段取自项目 YAML。
+- 配对服务按[板端环境](real-ros-port.md#选择-ros-版本)选择 ROS 1 或 ROS 2。[仿真节点](https://github.com/OpenLegged/onboard-magic-os/blob/main/src/omo/ros/managed.py) `omo_web_sim` 与宿主 `omo_host` 在同机通信，每次运行分配新命名空间 `/omo/sim/run_<随机值>`，`--namespace` 可替换前缀 `/omo`。ROS 1 需要已运行的本机 ROS Master，`ROS_MASTER_URI` 须为回环地址。
+- 仿真与真机共用 [RosEndpoints](https://github.com/OpenLegged/onboard-magic-os/blob/main/src/omo/ros/endpoints.py)，话题收发优先加载对应的 [C++ 扩展](install-release.md#执行内核)。ROS 1 使用 `omo._ros1_native`，缺少时使用 `rospy`。ROS 2 使用 `omo._ros_native`，缺少时使用 `rclpy`。已有扩展加载失败时报告错误。独立运行 `omo ros sim`、`omo ros host` 或 `omo ros relay` 时仍使用各自的 Python 后端。
 - [未配置 ROS 的环境](https://github.com/OpenLegged/onboard-magic-os/blob/main/src/omo/ros/runtime.py)使用[本地进程通道](https://github.com/OpenLegged/onboard-magic-os/blob/main/src/omo/local.py)，通过私有套接字对传输数据。已配置的 ROS 环境无法加载或存在多个无法区分的安装时，服务报错。显式运行 `omo ros serve` 必须有 ROS 1 或 ROS 2。
 
-两种配对 ROS 路径的[七个话题](https://github.com/OpenLegged/onboard-magic-os/blob/main/src/omo/ros/bus.py)均使用 `std_msgs/String` 和深度 1。`info` 和 `state` 保留最新值，其他话题首次发布前等待接收方。ROS 1 使用 TCPROS 和 `latch`，ROS 2 使用可靠传输和对应的持久性设置。前五个话题承载 [JSON 消息](https://github.com/OpenLegged/onboard-magic-os/blob/main/src/omo/transport.py)，最后两个只在板内用于原地重置。
+两种配对 ROS 路径的[七个仿真话题](https://github.com/OpenLegged/onboard-magic-os/blob/main/src/omo/ros/bus.py)均使用 `std_msgs/String` 和深度 1。真机话题和字段另从项目 YAML 读取。`info` 和 `state` 保留最新值，其他话题首次发布前等待接收方。ROS 1 使用 TCPROS 和 `latch`，ROS 2 使用可靠传输和对应的持久性设置。前五个话题承载 [JSON 消息](https://github.com/OpenLegged/onboard-magic-os/blob/main/src/omo/transport.py)，最后两个只在板内用于原地重置。
 
 | 话题 | 方向 | 用途 |
 | --- | --- | --- |

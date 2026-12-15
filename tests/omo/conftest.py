@@ -21,7 +21,7 @@ def hide_ros(monkeypatch):
     """Keep ROS-free and stand-in tests independent of the current board shell."""
     for key in ("OMO_ROS_VERSION", "ROS_VERSION"):
         monkeypatch.delenv(key, raising=False)
-    for name in ("rclpy", "rospy"):
+    for name in ("rclpy", "rospy", "omo._ros1_native"):
         monkeypatch.setitem(sys.modules, name, None)
 
 

@@ -6,6 +6,7 @@ publishers and timers. Network callbacks enqueue work, never run the controller.
 
 from __future__ import annotations
 
+import sys
 import threading
 import time
 from collections import deque
@@ -14,7 +15,7 @@ from concurrent.futures import Future
 from contextlib import ExitStack
 from typing import NamedTuple
 
-from .._errors import AdapterError
+from .._errors import AdapterError, AuthorityError
 from .ros1_graph import Ros1Graph, check_master
 
 _init_lock = threading.Lock()
@@ -31,6 +32,10 @@ def shutdown_ros1():
     """Only at process exit. rospy cannot reinitialize after signal_shutdown."""
     import rospy
 
+    # Unregister roscpp services before a local Master can disappear.
+    native = sys.modules.get("omo._ros1_native")
+    if native is not None:
+        native.shutdown()
     if rospy.core.is_initialized() and not rospy.is_shutdown():
         rospy.signal_shutdown("OMO process exiting")
 
@@ -39,6 +44,7 @@ class _Publisher:
     def __init__(self, publisher):
         self._publisher = publisher
         self.receiver = None
+        self.watch = None
 
     def get_subscription_count(self):
         if self.receiver is not None:
@@ -48,6 +54,11 @@ class _Publisher:
         return self._publisher.get_num_connections()
 
     def publish(self, message):
+        if self.receiver is not None:
+            # Encoding can outlive the graph check at the start of the tick.
+            if self.watch is None or not self.get_subscription_count():
+                raise AuthorityError("joint_command: configured ROS 1 driver disconnected")
+            self.watch.check()
         self._publisher.publish(message)
 
     def unregister(self):
@@ -154,6 +165,13 @@ class Ros1Node(Ros1Graph):
         publisher.unregister()
         self._publishers.remove(publisher)
         return True
+
+    def bind_writer(self, publisher, receiver):
+        publisher.receiver = receiver
+
+    def watch_output(self, inputs, command, publisher, max_age):
+        publisher.watch = self.watch(inputs, command, max_age=max_age)
+        return publisher.watch
 
     def create_client(self, service, name):
         client = _Client(self, service, name)

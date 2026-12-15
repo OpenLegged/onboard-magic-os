@@ -9,8 +9,8 @@ import pytest
 
 from omo import manage
 from omo._cli import main
-from omo._errors import AdapterError, OmoError
-from omo.ros import ros1, runtime, serve
+from omo._errors import AdapterError, AuthorityError, OmoError
+from omo.ros import ros1, ros1_native, runtime, serve
 from omo.ros.managed import RosSimulation
 from tests.omo.conftest import hide_ros
 from tests.omo.test_local import Browser
@@ -55,6 +55,44 @@ def test_version_selection_does_not_mask_explicit_or_broken_installations(rospy,
     monkeypatch.setattr(runtime, "import_module", Mock(side_effect=missing))
     with pytest.raises(OmoError, match="installed ROS 2"):
         runtime.require_ros()
+
+
+def test_native_selection_only_falls_back_for_absent_extension(rospy, monkeypatch):
+    load = Mock(side_effect=ModuleNotFoundError(name="omo._ros1_native"))
+    monkeypatch.setattr(ros1_native, "import_module", load)
+    with runtime.ros_node("sim", managed_namespace="/paired") as node:
+        assert isinstance(node, ros1.Ros1Node)
+    load.assert_called_once_with("omo._ros1_native")
+    load.side_effect = ModuleNotFoundError("missing dependency", name="dependency")
+    with pytest.raises(ModuleNotFoundError, match="missing dependency"):
+        ros1_native.open_ros1_node("sim")
+    load.side_effect = ImportError("incompatible ABI")
+    with pytest.raises(ImportError, match="incompatible ABI"):
+        ros1_native.open_ros1_node("sim")
+    rospy.init_node.assert_called_once()
+
+
+def test_native_graph_deadline_is_bound_to_the_actual_writer(rospy, monkeypatch):
+    api = Mock()
+    api.name.return_value = "/bench/sim_42"
+    api.endpoint.return_value = 7
+    monkeypatch.setattr(ros1_native, "check_master", Mock())
+    monkeypatch.setattr(ros1_native, "import_module", Mock(return_value=api))
+    monkeypatch.setattr(ros1_native, "message_schema", Mock(return_value="schema"))
+    with runtime.ros_node("sim", managed_namespace="/paired") as node:
+        assert node.get_fully_qualified_name() == node._graph_caller == "/bench/sim_42"
+        pub = node.create_publisher(object, "/targets", {"depth": 1, "durability": "volatile"})
+        api.endpoint.assert_called_once_with(node.handle, True, "schema", "/targets", 1, False)
+        node.bind_writer(pub, "/driver")
+        api.bind_writer.assert_called_once_with(node.handle, 7, "/driver")
+        node.watch = Mock()
+        node.watch_output({}, {}, pub, .05)
+        callbacks = node.watch.call_args.kwargs
+        callbacks["on_valid"](1.2)
+        api.authority.assert_called_once_with(node.handle, 7, 1.2)
+        callbacks["on_error"]()
+        api.authority.assert_called_with(node.handle, 7, 0.)
+    rospy.init_node.assert_not_called()
 
 
 def test_managed_gateway_is_lazy_isolated_and_reuses_rospy(rospy, monkeypatch, tmp_path):
@@ -129,8 +167,17 @@ def test_recorder_connection_cannot_satisfy_a_bound_command_channel(rospy):
         assert not pub.get_subscription_count()
         receivers.add("/driver")
         assert pub.get_subscription_count()
+        node.watch = Mock()
+        watch = node.watch_output({}, {}, pub, .05)
+        watch.check.side_effect = AuthorityError("expired during encode")
+        with pytest.raises(AuthorityError, match="expired during encode"):
+            pub.publish("stale")
+        watch.check.side_effect = None
         receivers.remove("/driver")
         assert not pub.get_subscription_count()
+        with pytest.raises(AuthorityError, match="disconnected"):
+            pub.publish("no driver")
+        wire.publish.assert_not_called()
         assert node.destroy_publisher(pub)
     wire.unregister.assert_called_once()
 

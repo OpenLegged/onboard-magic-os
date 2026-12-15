@@ -22,3 +22,4 @@ MUJOCO_LOG.TXT
 # Target-specific Python extension, compiled after wheel installation
 /src/omo/_native*.so
 /src/omo/_ros_native*.so
+/src/omo/_ros1_native*.so

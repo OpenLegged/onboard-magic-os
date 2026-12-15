@@ -145,3 +145,30 @@ def build_message(cls, values):
         return _fill(cls(), values)
     except (ImportError, AttributeError, TypeError, ValueError, OverflowError) as exc:
         raise AdapterError(f"cannot populate ROS 1 message: {exc}") from exc
+
+
+@cache
+def _wire_layout(cls):
+    """Describe each generated slot in serialization order, before starting any I/O."""
+    fields = []
+    for name, (kind, count) in _layout(cls).items():
+        if kind in ("time", "duration"):
+            word = "uint32" if kind == "time" else "int32"
+            nested = (("sec", word, None, None), ("nanosec", word, None, None))
+        elif kind in _INTEGERS or kind in ("bool", "string", "float32", "float64"):
+            nested = None
+        else:
+            nested = _wire_layout(_element_class(cls, kind))
+        # None is a scalar, -1 is a length-prefixed array, 0+ is a fixed extent.
+        length = None if count is None else int(count) if count else -1
+        fields.append((name, kind, length, nested))
+    return tuple(fields)
+
+
+def message_schema(kind):
+    """TCPROS handshake metadata and a type-independent native wire layout."""
+    cls = get_message(kind)
+    try:
+        return cls._type, cls._md5sum, cls._full_text, _wire_layout(cls)
+    except (AttributeError, TypeError, ValueError, RecursionError) as exc:
+        raise AdapterError(f"invalid generated ROS 1 message {kind}: {exc}") from exc

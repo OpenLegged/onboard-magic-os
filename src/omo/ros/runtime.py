@@ -154,7 +154,10 @@ def create_node(name, managed_namespace=None):
         from .ros1 import Ros1Node
 
         if managed_namespace is not None:
+            from .ros1_native import open_ros1_node
+
             _require_local_master()
+            return open_ros1_node(name)
         return Ros1Node(name)
     if managed_namespace is not None:
         from .native import simulation_node
