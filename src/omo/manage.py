@@ -343,7 +343,7 @@ def _runtime_record() -> dict:
     """Identify the running environment, even when two builds share a version."""
     from botlab import __version__ as sdk
 
-    from ._kernel import native
+    from ._kernel import KERNEL_NAME
 
     versions = {}
     for name in ("numpy", "mujoco", "onnxruntime", "onnxruntime-gpu"):
@@ -352,7 +352,7 @@ def _runtime_record() -> dict:
         except metadata.PackageNotFoundError:
             continue
     result = {"sdk": sdk, "python": platform.python_version(), "dependencies": versions,
-              "kernel": "cpp" if native is not None else "python"}
+              "kernel": KERNEL_NAME}
     # Read the activated venv once. A later upgrade may change the current link.
     path = Path(sys.prefix).resolve() / "release.json"
     if path.is_file():

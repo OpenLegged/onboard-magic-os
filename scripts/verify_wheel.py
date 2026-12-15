@@ -21,6 +21,7 @@ import signal
 import socket
 import subprocess
 import sys
+import sysconfig
 import threading
 import time
 import urllib.error
@@ -79,6 +80,7 @@ import mujoco
 import numpy
 import onnxruntime
 import websockets
+from omo._kernel import native
 
 root = Path(botlab.__file__).resolve().parent
 assert root.is_relative_to(Path(sys.prefix).resolve()), root
@@ -86,6 +88,8 @@ dist = importlib.metadata.distribution("onboard-magic-os")
 assert dist.version == omo.__version__, (dist.version, omo.__version__)
 for package in (botlab, omo):
     assert Path(package.__file__).resolve() == Path(dist.locate_file(package.__name__ + "/__init__.py")).resolve()
+assert Path(native.__file__).resolve().parent == Path(omo.__file__).resolve().parent
+assert callable(native.Plan) and callable(native.joint_command)
 assert not any("botlab-python" in requirement.lower() for requirement in dist.requires or ())
 try:
     importlib.metadata.distribution("botlab-python")
@@ -113,7 +117,8 @@ print(json.dumps({"package": str(root), "version": dist.version, "botlab": botla
 '''
 
 
-def verify_archive(wheel: Path) -> None:
+def verify_archive(wheel: Path) -> bool:
+    """Verify the archive and report whether the installer must compile the kernel."""
     with zipfile.ZipFile(wheel) as archive:
         names = set(archive.namelist())
         required = {f"botlab/docs/{name}" for name in DOCS}
@@ -130,8 +135,13 @@ def verify_archive(wheel: Path) -> None:
             "omo/native/periodic.hpp", "omo/native/ros_stream.hpp", "omo/native/ros_command_header.hpp",
             "omo/native/ros_feedback.hpp", "omo/real/stream.py", "omo/real/step_wire.py",
         })
-        if any(name.endswith((".so", ".pyd", ".dylib")) for name in names):
-            raise ValueError("portable wheel must not contain host binaries")
+        binaries = {name for name in names if name.endswith((".so", ".pyd", ".dylib"))}
+        portable = wheel.name.endswith("-none-any.whl")
+        if portable:
+            if binaries:
+                raise ValueError("portable wheel must not contain host binaries")
+        elif binaries != {"omo/_native" + sysconfig.get_config_var("EXT_SUFFIX")}:
+            raise ValueError("platform wheel must contain only the matching omo._native binary")
         if any(".wasm" in name for name in names):
             raise ValueError("core wheel must not contain WASM runtimes (including compressed copies)")
         if any(name.startswith("botlab/ui/") for name in names):
@@ -139,6 +149,7 @@ def verify_archive(wheel: Path) -> None:
         missing = required - names
         if missing:
             raise ValueError(f"wheel is missing required files: {', '.join(sorted(missing))}")
+        return portable
 
 
 def native_editor_smoke(out: Path, cli: Path, project: Path, env: dict[str, str]) -> dict:
@@ -233,7 +244,7 @@ def main(argv: list[str] | None = None) -> int:
     uv = shutil.which("uv")
     if uv is None:
         parser.error("uv must be installed and available on PATH")
-    verify_archive(wheel)
+    build_kernel = verify_archive(wheel)
     digest = hashlib.sha256(wheel.read_bytes()).hexdigest()
     runtime = args.browser_runtime.resolve() if args.browser_runtime else None
     if runtime is not None and not runtime.is_file():
@@ -275,6 +286,8 @@ def main(argv: list[str] | None = None) -> int:
         cli = bin_dir / f"botlab{suffix}"
         omo = bin_dir / f"omo{suffix}"
         run("install", [uv, "pip", "install", "--python", str(python), f"{wheel}[runtime]"])
+        if build_kernel:
+            run("build-kernel", [str(python), "-I", "-m", "omo._build_native"])
         run("installed", [str(python), "-I", "-c", CHECK_INSTALL, str(wheel)])
         run("omo-version", [str(omo), "--version"])
         run("omo-help", [str(python), "-I", "-m", "omo", "--help"])

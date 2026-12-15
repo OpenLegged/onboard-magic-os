@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import subprocess
 import sys
 import sysconfig
@@ -11,6 +12,7 @@ from pathlib import Path
 import pytest
 
 from omo import _build_ros as builder
+from omo import _native
 from scripts import install_release as installer
 
 
@@ -120,30 +122,41 @@ def test_offline_release_checks_ros_digest_without_loading_it(tmp_path):
     (tmp_path / "omo/_build_native.py").touch()
     files.write_text("omo/_build_native.py,,\n")
 
-    def check(*, changed=False):
+    def check(*, error=None, rollback=False):
         result = subprocess.run([
             sys.executable, "-I", "-S", "-c",
             "import sys; sys.prefix=sys.argv[1]; sys.path.insert(0, sys.prefix)\n" + installer.CHECK,
-            str(tmp_path),
+            str(tmp_path), *(["--rollback"] if rollback else []),
         ], capture_output=True, text=True)
-        if changed:
-            assert result.returncode and "changed: _ros_native" in result.stderr
+        if error:
+            assert result.returncode and error in result.stderr, result.stderr
             return
         assert result.returncode == 0, result.stderr
         return json.loads(result.stdout)
 
-    legacy = check()
+    record = tmp_path / "release.json"
+    check(error="Missing required OMO C++ kernel")
+    record.write_text(json.dumps({"runtime": {"native_sha256": None}}))
+    check(error="Missing required OMO C++ kernel")  # Reinstall cannot reuse this release.
+    legacy = check(rollback=True)
     assert "ros_native_sha256" not in legacy and legacy["native_sha256"] is None
+    record.unlink()
+    kernel = Path(shutil.copy2(_native.__file__, tmp_path / "omo"))
+    check(error="Missing OMO kernel methods")
+    (tmp_path / "omo/_kernel.py").write_text("from . import _native as native")
     (tmp_path / "omo/_build_ros.py").touch()
     files.write_text("omo/_build_native.py,,\nomo/_build_ros.py,,\n")
     assert check()["ros_native_sha256"] is None
     extension = tmp_path / "omo" / ("_ros_native" + sysconfig.get_config_var("EXT_SUFFIX"))
     extension.write_bytes(b"board-specific binary")
     runtime = check()
+    assert runtime["native_sha256"] == installer.sha256(kernel)
     assert runtime["ros_native_sha256"] == installer.sha256(extension)
-    (tmp_path / "release.json").write_text(json.dumps({"runtime": runtime}))
+    record.write_text(json.dumps({"runtime": runtime}))
     assert check() == runtime
     extension.write_bytes(b"tampered")
-    check(changed=True)
+    check(error="changed: _ros_native")
     extension.unlink()
-    check(changed=True)
+    check(error="changed: _ros_native")
+    kernel.unlink()
+    check(error="Missing required OMO C++ kernel", rollback=True)

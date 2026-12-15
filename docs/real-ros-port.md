@@ -178,7 +178,7 @@ HIL 收到控制结果后才推进一个仿真控制周期。真机由板端调�
 - 通过校验的目标放入一个待发槽。支持的扁平关节消息直接写入 ROS 缓冲区。提交后可以开始下一次计算，若第二份结果已就绪而上次首发还未确认，先领取上次回执。不会排队累积历史目标。
 - C++ 按 `command_hz` 重发，更新序号和时间字段，读取最新的反馈状态和截止时间。重发时不进入 Python、不遍历关节。只有实际发布成功才更新曲线和发布计数。结束时先等待发送线程退出、处理最后的回执，再移除发布者或执行阻尼。
 
-[C++ 周期发送器](https://github.com/OpenLegged/onboard-magic-os/blob/main/src/omo/real/stream.py)仅用于具备原生 ROS 支持、没有 `conditioning` 且无需按当前转速重新限矩的真机策略。关节标定、配置了 `conditioning` 的策略、绑定转速限矩曲线的 `effort` 输出和没有原生扩展的环境均由 [Python 调度](https://github.com/OpenLegged/onboard-magic-os/blob/main/src/omo/real/sender.py)。
+[C++ 周期发送器](https://github.com/OpenLegged/onboard-magic-os/blob/main/src/omo/real/stream.py)仅用于具备原生 ROS 支持、没有 `conditioning` 且无需按当前转速重新限矩的真机策略。关节标定、配置了 `conditioning` 的策略、绑定转速限矩曲线的 `effort` 输出和没有 ROS 2 收发扩展的环境均由 [Python 调度](https://github.com/OpenLegged/onboard-magic-os/blob/main/src/omo/real/sender.py)。
 
 网页启动的真机策略没有从请求时刻起算的固定两周期计算限时。直接调用 [`DevicePolicy(project, live=False)`](sim2real.md#24-本地策略与发送接口)时另有时限。启用观测年龄检查时，原始输入仍须在首发时有效，接收新测量不会给旧计算结果续期。输入年龄从关节与 IMU 中较早的一路算起。计算完成后才开始计算这次结果的发送时限。每个新目标首次确认发布后，才开始计算该目标的换帧时限。重复发送不会重置换帧时限。日志中的 `elapsed`、`limit`、`overdue` 分别表示实际用时、可用时间和超出时间，单位为毫秒。
 

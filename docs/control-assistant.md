@@ -22,7 +22,7 @@
 
 ## 1. 检查本地环境
 
-此流程只连接电脑上的 CLI 和网页仿真，无需安装板卡服务或下载项目。首次使用需要联网电脑和 Python 3.10+。在一个空目录中开始，后续终端都进入同一目录。
+此流程只连接电脑上的 CLI 和网页仿真，无需安装板卡服务或下载项目。从源码安装 OMO 时，pip 会编译必装的 [C++ 计算内核](install-release.md#执行内核)。请使用联网电脑，准备标准 CPython 3.10+（启用 GIL）、对应的开发头文件和 C++17 工具链。macOS 和 Linux 需能找到 `c++`。在一个空目录中开始，后续终端都进入同一目录。
 
 已有本指南创建的 `.venv` 时，可用下方对应系统的 `botlab control --help` 检查命令是否可用。复用已安装环境可直接进入第 3 步。更新时先停用原服务，在新目录重新安装。
 
@@ -38,7 +38,9 @@ python3 -m venv .venv
 .venv/bin/botlab control --help
 ```
 
-**Windows PowerShell**
+**Windows Developer PowerShell**
+
+请准备 MSVC C++17 编译工具及匹配的 CPython 头文件和导入库（`libs`）。打开与 Python 架构一致的 Visual Studio Developer PowerShell，确认能找到 `cl.exe`。
 
 ```powershell
 py -3 -m venv .venv

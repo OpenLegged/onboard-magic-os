@@ -17,8 +17,34 @@ import tempfile
 import venv
 from pathlib import Path
 
-CHECK = """
+BUILD = """
 from importlib import metadata, util
+from pathlib import Path
+
+# A platform wheel already owns its kernel. Rebuilding would invalidate RECORD.
+# The portable board bundle instead supplies C++ sources and a required builder.
+spec = util.find_spec("omo._native")
+if spec is None:
+    if util.find_spec("omo._build_native") is None:
+        raise RuntimeError("OMO requires a native kernel or its offline builder (omo._build_native)")
+    from omo import _build_native
+    output = _build_native.build()
+    if not output:
+        raise RuntimeError("Missing required OMO C++ kernel after build")
+    print(f"Built {output}")
+else:
+    files = metadata.distribution("onboard-magic-os").files or ()
+    if not any(file.locate() == Path(spec.origin) and file.hash and file.hash.mode == "sha256" for file in files):
+        raise RuntimeError("Prebuilt OMO C++ kernel is missing from wheel RECORD or lacks a SHA-256 digest")
+if util.find_spec("omo._build_ros") is not None:
+    from omo import _build_ros
+    output = _build_ros.build(optional=True)
+    if output:
+        print(f"Built {output}")
+"""
+
+CHECK = """
+from importlib import machinery, metadata, util
 import base64, hashlib, json, pathlib, sys
 d = metadata.distribution("onboard-magic-os")
 for file in d.files or ():
@@ -26,40 +52,46 @@ for file in d.files or ():
         digest = hashlib.sha256(file.locate().read_bytes()).digest()
         if base64.urlsafe_b64encode(digest).rstrip(b"=").decode() != file.hash.value:
             raise RuntimeError(f"Installed file differs from RECORD: {file}")
-# The target-specific extensions are built after pip, outside the wheel's RECORD.
+# Board-built extensions are created after pip, outside the wheel's RECORD.
 # Check both before importing the kernel. ROS is loaded only in its own environment.
 extra = {}
 files = {str(file) for file in d.files or ()}
 record = pathlib.Path(sys.prefix) / "release.json"
 previous = json.loads(record.read_text())["runtime"] if record.exists() else None
+# Only an explicit rollback may return to a recorded Python-only release.
+legacy = "--rollback" in sys.argv[1:] and previous is not None and previous.get("native_sha256") is None
 for builder, module in (("_build_native", "_native"), ("_build_ros", "_ros_native")):
-    if f"omo/{builder}.py" not in files:
+    if f"omo/{builder}.py" not in files and (module != "_native" or legacy):
         continue  # Keep the original manifest shape for older releases.
     spec = util.find_spec(f"omo.{module}")
     digest = None
     if spec is not None:
+        if not isinstance(spec.loader, machinery.ExtensionFileLoader):
+            raise RuntimeError(f"Expected a compiled OMO extension: {module}")
         path = pathlib.Path(spec.origin)
         if path.is_symlink() or path.parent != d.locate_file("omo"):
             raise RuntimeError(f"Unexpected OMO extension location: {module}")
         digest = hashlib.sha256(path.read_bytes()).hexdigest()
+    elif module == "_native" and not legacy:
+        raise RuntimeError("Missing required OMO C++ kernel (omo._native)")
     key = module[1:] + "_sha256"
     extra[key] = digest
     if previous is not None and previous[key] != digest:
         raise RuntimeError(f"Installed OMO extension changed: {module}")
-if "native_sha256" in extra:
+if extra.get("native_sha256"):
     from omo._kernel import native
     # Rollback checks the ABI of the selected release, not the newest wheel.
     methods = ("run_graph", "affine", "vector_math", "clamp", "finite_column", "float_column",
-               "valid_indices", "encode_json", "decode_json")
+               "valid_indices", "encode_json", "decode_json", "decode_envelope", "pd_columns")
     if "omo/native/observations.cpp" in files:
-        methods += ("mux", "position_pd", "observation_unchanged", "finite_coordinates")
+        methods += ("mux", "position_pd", "fill_observations", "observation_unchanged", "finite_coordinates")
     if "botlab/_runtime/_static_plan.py" in files:
         methods += ("Plan",)
     if "omo/native/joints.cpp" in files:
         methods += ("joint_command",)
     if "omo/native/joint_state.cpp" in files:
         methods += ("joint_state",)
-    if native is not None and not all(callable(getattr(native, name, None)) for name in methods):
+    if not all(callable(getattr(native, name, None)) for name in methods):
         raise RuntimeError("Missing OMO kernel methods")
 import botlab, omo, mujoco, numpy, onnxruntime, websockets, yaml
 if d.version != omo.__version__:
@@ -119,12 +151,13 @@ def clean_env() -> dict[str, str]:
     } | {"PIP_CONFIG_FILE": os.devnull, "PYTHONNOUSERSITE": "1"}
 
 
-def verify(release: Path) -> dict:
+def verify(release: Path, *, rollback: bool = False) -> dict:
     def output(command):
         return subprocess.check_output(command, env=clean_env(), cwd=release, text=True)
 
     binaries = release / "bin"
-    result = json.loads(output([binaries / "python", "-I", "-c", CHECK]))
+    options = ["--rollback"] if rollback else []
+    result = json.loads(output([binaries / "python", "-I", "-c", CHECK, *options]))
     if output([binaries / "omo", "--version"]).strip() != "omo " + result["version"]:
         raise ValueError("OMO CLI version mismatch")
     if "--pipe" not in output([binaries / "botlab-agent", "--help"]):
@@ -154,16 +187,7 @@ def populate(release: Path, wheel: Path, links: Path, args: argparse.Namespace) 
         [*install, "--no-index", "--only-binary=:all:", "--find-links", links, f"{wheel}[runtime]"],
         env=env, cwd=release, check=True, stdout=sys.stderr,
     )
-    # Old wheels also remain installable for migration and rollback tests.
-    build = """
-from importlib import import_module, util
-for name in ("omo._build_native", "omo._build_ros"):
-    if util.find_spec(name) is not None:
-        output = import_module(name).build(optional=True)
-        if output:
-            print(f"Built {output}")
-"""
-    subprocess.run([python, "-I", "-c", build], env=env, cwd=release,
+    subprocess.run([python, "-I", "-c", BUILD], env=env, cwd=release,
                    check=True, stdout=sys.stderr)
 
 
@@ -287,7 +311,7 @@ def main() -> int:
                 previous = target(root, "previous")
                 if previous is None:
                     raise ValueError("No previous release to restore")
-                result = activate(root, previous)
+                result = activate(root, previous, verified=verify(previous, rollback=True))
             else:
                 result = install(root, args)
             print(json.dumps(result))

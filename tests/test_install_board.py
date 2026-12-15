@@ -57,6 +57,7 @@ def test_download_and_stage_from_main(monkeypatch, tmp_path, device):
         calls.append(args)
         assert kw["check"]
         if "wheel" in args:
+            assert kw["env"]["OMO_BOARD_BUNDLE"] == "1"
             folder = args[args.index("--wheel-dir") + 1]
             (folder / "onboard_magic_os-0.1-py3-none-any.whl").write_bytes(b"omo")
         elif "download" in args:

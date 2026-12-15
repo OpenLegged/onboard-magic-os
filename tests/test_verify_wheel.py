@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import runpy
+import sysconfig
 import zipfile
 from pathlib import Path
 
@@ -13,7 +14,7 @@ VERIFY = runpy.run_path(str(Path(__file__).resolve().parents[1] / "scripts/verif
 
 def _wheel(tmp_path: Path, *, missing_doc: bool = False, missing_omo: bool = False,
            omit: str | None = None) -> Path:
-    wheel = tmp_path / "candidate.whl"
+    wheel = tmp_path / "candidate-1-py3-none-any.whl"
     names = [
         "botlab/_cli.py", "botlab/_runtime/run.py", "botlab/sdk/__init__.py",
         "botlab/hil/agent.py", "omo/__init__.py", "omo/_cli.py", "omo/__main__.py",
@@ -99,7 +100,20 @@ def test_core_wheel_rejects_bundled_wasm(tmp_path, name):
 
 
 def test_core_wheel_without_wasm_passes(tmp_path):
-    VERIFY["verify_archive"](_wheel(tmp_path))
+    assert VERIFY["verify_archive"](_wheel(tmp_path)) is True
+
+
+def test_platform_wheel_must_ship_only_the_matching_kernel(tmp_path):
+    wheel = _wheel(tmp_path).rename(tmp_path / "candidate-1-cp313-cp313-linux_x86_64.whl")
+    with pytest.raises(ValueError, match="matching omo._native"):
+        VERIFY["verify_archive"](wheel)
+    with zipfile.ZipFile(wheel, "a") as archive:
+        archive.writestr("omo/_native" + sysconfig.get_config_var("EXT_SUFFIX"), b"binary")
+    assert VERIFY["verify_archive"](wheel) is False
+    with zipfile.ZipFile(wheel, "a") as archive:
+        archive.writestr("omo/_ros_native.so", b"unrelated")
+    with pytest.raises(ValueError, match="matching omo._native"):
+        VERIFY["verify_archive"](wheel)
 
 
 def test_portable_wheel_must_not_ship_a_build_computer_binary(tmp_path):
