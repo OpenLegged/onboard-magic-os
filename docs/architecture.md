@@ -11,7 +11,7 @@ OMO 是运行在电脑或机载板卡上的 BotLab 项目运行时。**同一个
 | 普通网页仿真 | 浏览器 | 网页场景 | 浏览器中的 MuJoCo，无需 OMO |
 | [网页 HIL](hil.md) | 电脑或板卡上的 OMO 控制子进程 | 网页在同一仿真时刻采集的观测和输入 | 网页等到本拍控制指令才推进 MuJoCo |
 | 本机原生仿真 | 本地 Python 运行时 | 本机模型 | 本机 MuJoCo。`botlab run --native` 和 `--headless` 运行项目，`omo sim` 另经关节适配器 |
-| [真机调试](real-ros-port.md) | 采集只读。标定由发送进程生成目标，策略由独立进程计算 | 机载 ROS 2 接口 | 原厂执行端。网页可做固定基座对照，仿真数据不回填设备反馈 |
+| [真机调试](real-ros-port.md) | 采集只读。标定由发送进程生成目标，策略由独立进程计算 | 机载 ROS 1 或 ROS 2 接口 | 原厂执行端。网页可做固定基座对照，仿真数据不回填设备反馈 |
 
 电脑和板卡上的 OMO 使用相同的网页 HIL 协议。普通 HIL 不要求原厂消息包或实体机器人。**项目配置的板端启停步骤是独立的动作，HIL 也可能通过这些步骤影响真机。**
 
@@ -41,11 +41,11 @@ flowchart TB
         Manager -.->|启动与监督| Host
         Manager <-->|只读采集| Monitor
         Manager <-->|启动、续租、停止、监控| Sender
-        WebSim <-->|通用 ROS 2 话题或本地通道| Host
+        WebSim <-->|通用 ROS 话题或本地通道| Host
         Sender <-->|观测与目标| Worker
     end
     Page <-->|SSH 转发的单条 WebSocket 连接| Gateway
-    Device["真机原厂 ROS 2 节点"]
+    Device["真机原厂 ROS 节点"]
     Device -->|反馈| Monitor
     Device <-->|按项目 YAML 映射| Sender
     Manager -.->|HIL 结束时可选的独立阻尼进程| Device
@@ -84,27 +84,41 @@ HIL 由管理器监督启停。若项目要求在 HIL 结束时向真机发阻�
 
 真机由发送进程处理停机与交接。查看结果时要区分仿真停止回执、阻尼消息已发送、物理停机确认和启停步骤执行结果。具体含义见[正常结束与故障停机](real-ros-port.md#正常结束与故障停机)。
 
-## ROS 2 和本地通道
+## ROS 1、ROS 2 和本地通道
 
-[服务入口](https://github.com/OpenLegged/onboard-magic-os/blob/main/src/omo/ros/runtime.py)先选择通信环境，再由[端点实现](https://github.com/OpenLegged/onboard-magic-os/blob/main/src/omo/ros/native.py)选择 ROS 2 收发方式。
+[服务入口](https://github.com/OpenLegged/onboard-magic-os/blob/main/src/omo/ros/runtime.py)按[板端环境](real-ros-port.md#选择-ros-版本)选择通信后端。使用 ROS 时，HIL 与真机共用 [RosEndpoints](https://github.com/OpenLegged/onboard-magic-os/blob/main/src/omo/ros/endpoints.py) 管理订阅和发布。
+
+真机运行时，控制器和 RL 策略只处理统一的观测和目标。发送进程通过 [RosPort](https://github.com/OpenLegged/onboard-magic-os/blob/main/src/omo/real/ros_port.py) 执行两条路径共用的标定、控制权检查和停机确认。下图的两个后端按环境二选一。
+
+```mermaid
+flowchart TB
+    Page["BotLab 网页"] <-->|部署、启停、监控| Runtime["OMO Runtime"]
+    Runtime --> Policy["控制器 / RL 策略"]
+    Policy <-->|观测与目标| Port["统一硬件接口 RosPort"]
+    Port <-->|ROS 2| ROS2["rclpy 或原生话题收发扩展"]
+    Port <-->|ROS 1| ROS1["rospy"]
+    ROS2 <--> Driver2["ROS 2 设备驱动"]
+    ROS1 <--> Driver1["ROS 1 设备驱动"]
+```
 
 | 条件 | 实际路径 |
 | --- | --- |
-| `omo serve --device ID` 且有可用 ROS 2 | [RosSimulation](https://github.com/OpenLegged/onboard-magic-os/blob/main/src/omo/ros/managed.py) 为每次 HIL 运行分配 `/omo/sim/run_<随机值>`（默认前缀）。服务内的 `omo_web_sim` 节点与独立宿主的 `omo_host` 节点通过[七个通用话题](hil.md#统一状态与指令)在本机通信 |
-| 配对环境没有 ROS 2 | [LocalSimulation](https://github.com/OpenLegged/onboard-magic-os/blob/main/src/omo/local.py) 为本次 HIL 创建私有套接字对，以二进制传递完整样本和指令。网页协议保持相同，真机仍需 ROS 2 |
-| 独立 `omo serve` 不带设备 ID | 提供本地管道。`omo ros serve` 显式要求 ROS 2。自管入口见[进阶使用环境](install-release.md#进阶使用环境) |
-| ROS 2 已配置但无法加载 | 报告环境错误。已安装的原生扩展损坏也会报错 |
-| ROS 2 可用 | HIL 与真机共用 [RosEndpoints](https://github.com/OpenLegged/onboard-magic-os/blob/main/src/omo/ros/endpoints.py)。扩展可用时加载 C++ 话题收发模块，未构建时使用 `rclpy`。ROS 服务发现与调用保留在 `rclpy` |
+| `omo serve --device ID` 且有可用 ROS 1 或 ROS 2 | [RosSimulation](https://github.com/OpenLegged/onboard-magic-os/blob/main/src/omo/ros/managed.py) 为每次 HIL 运行分配 `/omo/sim/run_<随机值>`（默认前缀）。服务内的 `omo_web_sim` 节点与独立宿主的 `omo_host` 节点通过[七个通用话题](hil.md#统一状态与指令)在本机通信 |
+| 配对环境没有 ROS | [LocalSimulation](https://github.com/OpenLegged/onboard-magic-os/blob/main/src/omo/local.py) 为本次 HIL 创建私有套接字对，以二进制传递完整样本和指令。网页协议保持相同，真机仍需 ROS |
+| 独立 `omo serve` 不带设备 ID | 提供本地管道。`omo ros serve` 显式要求 ROS 1 或 ROS 2。自管入口见[进阶使用环境](install-release.md#进阶使用环境) |
+| 已配置的 ROS 无法加载 | 报告环境错误。ROS 2 后端加载已安装的原生扩展失败时也会报错 |
+| 选择 ROS 1 | 通过 `rospy` 和 TCPROS 收发消息、调用服务。需要已有的 ROS Master，配对 HIL 使用本机回环地址 |
+| 选择 ROS 2 | 扩展可用时加载 [C++ 话题收发模块](https://github.com/OpenLegged/onboard-magic-os/blob/main/src/omo/ros/native.py)，未构建时使用 `rclpy`。ROS 服务发现与调用保留在 `rclpy` |
 
-仿真话题使用 OMO 定义的通用消息内容，ROS 本机通信限制仅作用于仿真。真机和停止阻尼沿用设备 ROS 环境，通过机型清单匹配节点、类型、字段、单位、关节顺序和 QoS。支持的接口可直接用 YAML 适配，无需新增机型专用节点。新的传动语义或控制模式需要先扩展通用后端。
+仿真话题使用 OMO 定义的通用消息内容，ROS 本机通信限制仅作用于仿真。真机和停止阻尼沿用设备 ROS 环境，通过机型清单匹配节点、类型、字段、单位和关节顺序。[队列与 QoS](real-ros-port.md#ros-1-的类型和队列)按所选后端处理。支持的接口可直接用 YAML 适配，无需新增机型专用节点。新的传动语义或控制模式需要先扩展通用后端。
 
 ## 通用执行内核
 
 [CompiledProject](https://github.com/OpenLegged/onboard-magic-os/blob/main/src/omo/botlab_project.py) 加载项目模型并解析布局。OMO 与 BotLab 原生运行时复用 [`compute_control`](https://github.com/OpenLegged/onboard-magic-os/blob/main/src/botlab/_runtime/_host_runtime.py)。网页 HIL 支持控制图和只依赖观测快照的 `Controller.step`。真机和 `omo sim` 需要能静态解析的关节输出。网页可执行的项目仍需核对[关节后端要求](hil.md#网页-hil-与离线仿真)。
 
-Python 负责项目加载、依赖排序、会话与资源管理。安装时可按环境编译 [C++17 控制内核](https://github.com/OpenLegged/onboard-magic-os/blob/main/src/omo/native/module.cpp)和 [ROS 2 收发扩展](https://github.com/OpenLegged/onboard-magic-os/blob/main/src/omo/native/ros.cpp)，分别在使用它们的进程内加载。运行时无需编译或启动额外的常驻服务。核对方法见[执行内核](install-release.md#执行内核)。
+Python 负责项目加载、依赖排序、会话与资源管理。安装时可按环境编译 [C++17 控制内核](https://github.com/OpenLegged/onboard-magic-os/blob/main/src/omo/native/module.cpp)和 [ROS 2 收发扩展](https://github.com/OpenLegged/onboard-magic-os/blob/main/src/omo/native/ros.cpp)，分别在使用它们的进程内加载。运行这些扩展无需再次编译或启动额外的常驻服务。核对方法见[执行内核](install-release.md#执行内核)。
 
-- **真机收发**　原生扩展按 YAML 加载 ROS 生成的[字段描述](https://github.com/OpenLegged/onboard-magic-os/blob/main/src/omo/native/ros_fields.hpp)。[关节反馈](https://github.com/OpenLegged/onboard-magic-os/blob/main/src/omo/native/joint_state.cpp)按项目顺序还原单位、方向和零偏。[指令组装](https://github.com/OpenLegged/onboard-magic-os/blob/main/src/omo/native/joints.cpp)按设备顺序写入逐关节记录或并列数组。发送进程一次只把一个可重复发布的策略目标交给 [C++ 发送线程](https://github.com/OpenLegged/onboard-magic-os/blob/main/src/omo/native/ros_stream.hpp)。接收线程更新反馈缓存，发送线程按板端单调时钟调度，重发时复用已校验目标并更新消息头。动态限矩和标定按各自的节拍生成指令。
+- **ROS 2 真机收发**　原生扩展按 YAML 加载 ROS 生成的[字段描述](https://github.com/OpenLegged/onboard-magic-os/blob/main/src/omo/native/ros_fields.hpp)。[关节反馈](https://github.com/OpenLegged/onboard-magic-os/blob/main/src/omo/native/joint_state.cpp)按项目顺序还原单位、方向和零偏。[指令组装](https://github.com/OpenLegged/onboard-magic-os/blob/main/src/omo/native/joints.cpp)按设备顺序写入逐关节记录或并列数组。发送进程一次只把一个可重复发布的策略目标交给 [C++ 发送线程](https://github.com/OpenLegged/onboard-magic-os/blob/main/src/omo/native/ros_stream.hpp)。接收线程更新反馈缓存，发送线程按板端单调时钟调度，重发时复用已校验目标并更新消息头。动态限矩和标定按各自的节拍生成指令。
 - **控制图**　[算子描述](https://github.com/OpenLegged/onboard-magic-os/blob/main/src/botlab/_runtime/_static_plan.py)标识内置处理器、参数和运行前提。[C++ 执行计划](https://github.com/OpenLegged/onboard-magic-os/blob/main/src/omo/native/graph.cpp)在图编译时一次性解析指令、连线和输入输出槽位。每个控制周期调用一次计划，直接执行可识别的静态算子。模型节点沿用原处理器、ONNX Runtime 会话、控制分频和推理统计。
 - **观测**　项目准备阶段解析[观测绑定](https://github.com/OpenLegged/onboard-magic-os/blob/main/src/botlab/_runtime/_observations/_prepared.py)和静态变换。常用浮动基座观测、关节量和上一拍动作由 [C++ 批量填充](https://github.com/OpenLegged/onboard-magic-os/blob/main/src/omo/native/observations.cpp)，整组完成后才交换输出。每个观测有两个备用数组，有外部引用的快照不会被覆盖。遇到独立传感器样本、动态回调、配置改变或没有空闲数组时，沿用逐项读取逻辑。网页传来的传感器样本始终优先。
 - **数值算子**　[原生算子](https://github.com/OpenLegged/onboard-magic-os/blob/main/src/omo/native/math.cpp)直接读写连续数组，处理仿射变换、向量算术、拼接和项目已有的位置 PD 节点。计算图可直接执行标量仿射与连续列的最近帧采样。遇到特殊数值、别名、非常规布局或追踪请求，保留原处理器的语义和诊断。网页仍负责按子步执行项目输出。

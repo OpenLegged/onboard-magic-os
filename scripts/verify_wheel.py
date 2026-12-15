@@ -127,6 +127,7 @@ def verify_archive(wheel: Path) -> None:
             "omo/native/joints.cpp", "omo/native/joint_state.cpp", "omo/_build_ros.py",
             "omo/native/joint_command.hpp", "omo/native/ros_joint_command.hpp",
             "omo/native/ros.cpp", "omo/native/ros_fields.hpp", "omo/ros/native.py",
+            "omo/ros/ros1.py", "omo/ros/ros1_graph.py", "omo/ros/ros1_fields.py",
             "omo/native/periodic.hpp", "omo/native/ros_stream.hpp", "omo/native/ros_command_header.hpp",
             "omo/native/ros_feedback.hpp", "omo/real/stream.py", "omo/real/step_wire.py",
         })

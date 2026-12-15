@@ -12,6 +12,7 @@ from ..bus import COMMAND, INFO, RECEIPT, RESET, STATE
 from ..manage import Refused
 from ..web_sim import WebSimulation
 from .bus import RESTART, RESTARTED, RosBus
+from .runtime import create_node
 
 
 def controller_bus(node, namespace, timeout):
@@ -48,8 +49,6 @@ class RosSimulation(WebSimulation):
 
     @contextmanager
     def attach(self, connection):
-        from .native import simulation_node
-
         namespace = f"{self._prefix}/run_{secrets.token_hex(12)}"
         with self._lock:
             self.check_ready()
@@ -57,7 +56,7 @@ class RosSimulation(WebSimulation):
                 raise Refused("the simulation page disconnected")
             if self.bus is not None:
                 raise Refused("the simulation already has a control host")
-            self._node = simulation_node("omo_web_sim", namespace)
+            self._node = create_node("omo_web_sim", namespace)
         try:
             with self._lock:
                 bus = RosBus(self._node, namespace, publish=(INFO, STATE, RECEIPT, RESTART),

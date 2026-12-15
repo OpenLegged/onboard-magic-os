@@ -1,6 +1,6 @@
 # Onboard Magic OS (OMO)
 
-OMO 把 BotLab 项目部署到 Linux 板卡上，运行项目的控制器、控制图和模型。网页和板卡共用一套项目格式。切换到真机时，OMO 按项目的 `config/sim2real.yaml` 连接原厂 ROS 2 接口。
+OMO 把 BotLab 项目部署到 Linux 板卡上，运行项目的控制器、控制图和模型。网页和板卡共用一套项目格式。切换到真机时，OMO 按项目的 `config/sim2real.yaml` 连接原厂 [ROS 1 或 ROS 2 接口](docs/real-ros-port.md#板端依赖)。
 
 - **[网页 HIL](docs/hil.md)**　板卡计算控制指令，网页收到指令后推进物理仿真。普通 HIL 无需实体机器人，也可以在电脑上验证。
 - **[真机调试](docs/real-ros-port.md)**　从工具箱启动数据采集或关节标定，也可以在板卡上运行项目。进入模式本身不会采集数据或启动电机。

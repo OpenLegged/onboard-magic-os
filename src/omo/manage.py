@@ -398,11 +398,15 @@ def _number(request: dict, key: str, least: float, most: float) -> float:
 
 def _host_environment() -> dict[str, str]:
     """Pass only runtime variables, never gateway credentials or SSH sockets."""
+    from .ros.runtime import restore_device_environment
+
     names = {"HOME", "USER", "LANG", "PATH", "TMPDIR", "PYTHONPATH", "LD_LIBRARY_PATH",
              "DYLD_LIBRARY_PATH", "VIRTUAL_ENV", "AMENT_PREFIX_PATH", "COLCON_PREFIX_PATH",
-             "CMAKE_PREFIX_PATH", "CYCLONEDDS_URI", "FASTRTPS_DEFAULT_PROFILES_FILE"}
+             "CMAKE_PREFIX_PATH", "CYCLONEDDS_URI", "FASTRTPS_DEFAULT_PROFILES_FILE",
+             "OMO_ROS_VERSION"}
     prefixes = ("ROS_", "RMW_", "MUJOCO_", "OMP_", "OPENBLAS_", "LC_")
     env = {k: v for k, v in os.environ.items() if k in names or k.startswith(prefixes)}
+    restore_device_environment(env)
     env["PYTHONUNBUFFERED"] = "1"
     return env
 
@@ -885,7 +889,9 @@ class Keeper:
                 if isinstance(link, str):
                     namespace = link
                     command = [*host_command(folder, seconds, timeout, namespace), "--managed"]
-                    env["ROS_LOCALHOST_ONLY"] = "1"
+                    from .ros.runtime import configure_managed_host
+
+                    configure_managed_host(env)
                 elif not physical:
                     command = self._command(folder, seconds, timeout)
                     if link is not None:

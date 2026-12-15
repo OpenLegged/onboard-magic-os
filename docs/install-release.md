@@ -24,14 +24,14 @@
 
 | 入口 | 用途 | 板内通信 |
 | --- | --- | --- |
-| `omo serve --device ID` | 安装器托管的配对服务，默认监听 `127.0.0.1:50060` | 优先使用 ROS 2，未安装 ROS 时使用本地进程通道 |
+| `omo serve --device ID` | 安装器托管的配对服务，默认监听 `127.0.0.1:50060` | 支持 ROS 1 和 ROS 2，未配置 ROS 时使用本地进程通道 |
 | `omo serve`（无设备 ID） | 供外部 Agent 接入的管道，默认监听 `127.0.0.1:8766` | 本地进程通道 |
-| `omo ros serve`（无设备 ID） | 供外部 Agent 接入的 ROS 管道，默认监听 `127.0.0.1:8766` | 必须有匹配 Python ABI 的 ROS 2、`rclpy` 和 `std_msgs` |
-| `omo sim PROJECT --seconds 1` | 用本机 MuJoCo 离线验证项目 | 无需配对或 ROS 2 |
+| `omo ros serve`（无设备 ID） | 供外部 Agent 接入的 ROS 管道，默认监听 `127.0.0.1:8766` | 需要 ROS 1 或 ROS 2 及对应的 Python 运行时和 `std_msgs` |
+| `omo sim PROJECT --seconds 1` | 用本机 MuJoCo 离线验证项目 | 无需配对或 ROS |
 
 带 `--device` 的服务需要板端内部凭据 `BOTLAB_HIL_GATEWAY_TOKEN`。两步安装由 systemd 从私有的 `~/.omo/runtime/board.env` 注入，用户无需查看或填写。按第 2 步启动即可。单独运行无设备 ID 的管道不会创建配对网关或授权网页。
 
-配对服务先尝试导入 `rclpy`。找不到时，依次检查板端指定的 `OMO_ROS_SETUP`、`ROS_DISTRO` 对应的安装目录或唯一的 `/opt/ros/*/setup.bash`。已配置的环境加载失败或存在多个无法区分的安装时，服务会报错。自定义路径见[板端依赖](real-ros-port.md#板端依赖)。
+配对服务按 `OMO_ROS_VERSION`、`ROS_VERSION` 的顺序选择版本。未指定时先查找 `rclpy`，再查找 `rospy`。使用 ROS 1 进行配对 HIL 时请先启动本机 ROS Master。环境脚本 `OMO_ROS_SETUP` 和版本选择规则见[板端依赖](real-ros-port.md#板端依赖)。
 
 普通 HIL 的 ROS 话题使用 `std_msgs/String`，无需原厂消息包。真机调试或带有真机阻尼步骤的 HIL 还需要对应的原厂接口。安装器不安装 ROS 或原厂消息包。
 
@@ -43,7 +43,7 @@
 
 两步安装的第 1 步会在目标机离线构建 C++ 扩展，使用目标机已有的 `c++`、支持浮点 `std::to_chars` 和 `std::from_chars` 的 C++17 标准库、对应的 CPython 开发头文件。电脑打出的通用 wheel 携带 C++ 源码。板上缺少工具或编译失败时，安装器显示提示，继续使用同一包中的 Python 执行路径。已编译的扩展若加载或完整性检查失败，安装器会中止切换。
 
-安装器另行检测 ROS 2 C++ 开发环境。有可用的 SDK 时，它会编译并验证 `omo._ros_native`，用于配对 HIL 和真机调试。没有开发环境时沿用 Python ROS 路径。已检出 SDK 后若扩展编译或导入失败，安装会在切换前中止。独立开发环境可在加载 ROS 环境后执行 `python -m omo._build_ros` 构建这个扩展。
+安装器另行检测 ROS 2 C++ 开发环境。有可用的 SDK 时，它会编译并验证 `omo._ros_native`，用于 ROS 2 的配对 HIL 和真机调试。ROS 1 和未构建 ROS 2 扩展的环境使用 Python 收发。已检出 SDK 后若扩展编译或导入失败，安装会在切换前中止。独立开发环境可在加载 ROS 2 环境后执行 `python -m omo._build_ros` 构建这个扩展。
 
 在板上可用下列命令查看当前版本的构建结果。运行记录的 `runtime.kernel` 仅标记控制内核。ROS 扩展的实际加载还需要匹配的 ROS 环境和消息类型库。
 
@@ -93,7 +93,7 @@ shasum -a 256 "$wheel"
 python3 bundle/install_release.py digest bundle/wheels
 ```
 
-保存最后两行输出中的两个摘要，随版本记录单独保管。通过可信渠道把 `bundle/` 传到目标。在跨平台下载时，部分依赖的环境标记可能按下载机解释器求值。应在目标 Python 上运行下面的离线安装确认依赖完整。ROS 2 包由目标环境提供。
+保存最后两行输出中的两个摘要，随版本记录单独保管。通过可信渠道把 `bundle/` 传到目标。在跨平台下载时，部分依赖的环境标记可能按下载机解释器求值。应在目标 Python 上运行下面的离线安装确认依赖完整。所选 ROS 版本的包由目标环境提供。
 
 ## 手动安装离线包（进阶）
 

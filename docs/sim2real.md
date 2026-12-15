@@ -136,7 +136,7 @@ lifecycle:
 | 真机接管检查失败，尚未进入可输出状态 | 仅配置命令时尝试执行停止列表。含阻尼时不发阻尼，也不执行后续命令 |
 | 真机进入可输出状态后 | 正常结束按配置执行阻尼或独立停机。异常停机未确认时不执行后续命令。首帧前撤销、已输出故障等情况见[正常结束与故障停机](real-ros-port.md#正常结束与故障停机) |
 
-`action: damping` 仅可放在 `on_stop` 首项，须提供正数 `kd` 和 `duration_s`，设备只能声明 `position_pd`。HIL 阻尼使用关节传感器坐标，不需要 IMU 或完整零位标定，须显式填写 `io.qos.joint_state` 和 `io.qos.joint_command`。真机策略和标定允许自动发现输入 QoS。发布阻尼成功不能证明设备已经停机。
+`action: damping` 仅可放在 `on_stop` 首项，须提供正数 `kd` 和 `duration_s`，设备只能声明 `position_pd`。HIL 阻尼使用关节传感器坐标，不需要 IMU 或完整零位标定，须显式填写 `io.qos.joint_state` 和 `io.qos.joint_command`。真机策略和标定可省略输入 QoS，详见[输入订阅设置](real-ros-port.md#只读监控)。发布阻尼成功不能证明设备已经停机。
 
 **迁移旧配置**　将旧清单移到 `config/sim2real.yaml`，核对型号、配置标识和版本后，将独立标定移到 `calibration`。移除旧的重复身份字段、`ownership` 和 `behaviors.stop.mode: hold_last_target`，改用上面的启停列表。没有实测标定时可写 `calibration: null`，不要用默认姿态或策略偏移推算单机零位。
 
@@ -150,7 +150,7 @@ omo adapter replay examples/arm examples/arm/recording.json --device-id demo --j
 omo adapter replay examples/arm examples/arm/recording.json --device-id demo --compute --json
 ```
 
-在已经加载 ROS 2 环境及原厂消息包的设备上，`PROJECT` 指向设备上的 BotLab 工程目录，`DEVICE_ID` 为实际设备标识。下面的命令查询现场图并将十对原始样本保存到本地。
+在已经加载 [ROS 1 或 ROS 2 环境及原厂消息包](real-ros-port.md#板端依赖)的设备上，`PROJECT` 指向设备上的 BotLab 工程目录，`DEVICE_ID` 为实际设备标识。下面的命令查询现场图并将十对原始样本保存到本地。
 
 ```sh
 omo adapter inspect "$PROJECT" --timeout 6 --json
@@ -160,13 +160,13 @@ omo adapter inspect "$PROJECT" --samples 10 --device-id "$DEVICE_ID" --raw --jso
 | 操作 | 核验范围 |
 | --- | --- |
 | `omo adapter list-io PATH` | 离线列出节点、话题、服务、类型、方向与 QoS。输入端点方向为 `read`，指令端点为 `write`，服务为 `call`，均从 OMO 一侧描述 |
-| `omo adapter inspect PATH` | 查询 ROS 图，比对节点全名、消息类型、可靠性与持久性，报告缺失端点、多个输入发布者和现有指令写入者。服务仅核对名称、类型与提供方 |
-| `inspect --samples N --device-id ID` | 只订阅两路输入，按最新关节状态和 IMU 配对，记录原始数据及接收时间。项目内的标定完整时自动映射为状态。使用 `--raw` 或标定尚未完成时仅保留原始样本。发现和采样分别使用 `--timeout` 指定的秒数 |
+| `omo adapter inspect PATH` | 查询 ROS 图，比对节点全名和消息类型，ROS 2 还比对可靠性与持久性。报告缺失端点、多个输入发布者和现有指令写入者。服务仅核对名称、类型与提供方 |
+| `inspect --samples N --device-id ID` | 只订阅两路输入，按最新关节状态和 IMU 配对，记录原始数据及接收时间。项目内的标定完整时自动映射为状态。使用 `--raw` 或标定尚未完成时仅保留原始样本。采样等待使用 `--timeout` 指定的秒数。ROS 2 还会等待相同时间进行发现，ROS 1 直接查询 Master 和节点 |
 | `omo adapter replay PATH RECORDING` | 按 `--device-id`、内嵌标定和录制信息核对设备、机型及版本。标定不完整或身份不符时拒绝映射。可用 `--compute` 执行当前可信项目，或用 `--project` 显式指定同一项目，按控制频率计算拟输出，核验观测、关节、控制模式与静态限位 |
 
 使用 `--reference baseline.json --atol 0.000001` 可逐项比较回放报告中的状态和拟输出，默认绝对容差为零。退出码 `0` 表示本次只读操作没有发现差异，`2` 表示存在差异，`1` 表示操作失败。报告中的 `pending` 独立列出完整配置的待核实项。
 
-[ROS 端点](https://github.com/OpenLegged/onboard-magic-os/blob/main/src/omo/real/graph.py)按机型清单描述。话题端点使用 `node`、`topic` 和 `type`，服务使用 `node`、`service` 和 `type`。名称均为绝对路径，类型格式为 `pkg/msg/Type` 或 `pkg/srv/Type`。`io.qos` 按话题角色声明 `reliability`、`durability` 和本地队列深度 `depth`。现场发现的深度可能未知，报告仅展示该值。ROS 图是发现时的快照，不能证明独占控制权。
+[ROS 端点](https://github.com/OpenLegged/onboard-magic-os/blob/main/src/omo/real/graph.py)按机型清单描述。话题端点使用 `node`、`topic` 和 `type`，服务使用 `node`、`service` 和 `type`。名称均为绝对路径，类型格式为 `pkg/msg/Type` 或 `pkg/srv/Type`。`io.qos` 按话题角色声明 `reliability`、`durability` 和本地队列深度 `depth`。ROS 2 现场发现的深度可能未知，报告仅展示该值。ROS 1 使用相同的类型和配置格式，详见[类型和队列](real-ros-port.md#ros-1-的类型和队列)。ROS 图是发现时的快照，不能证明独占控制权。
 
 采样摘要 `quality` 按每路回调统计接收频率，按配对样本检查关节数、IMU 完整性与时间戳。未配置 `fields.stamp` 时，摘要优先读取存在的 `header.meas_stamp`，该字段不存在时才读取 `header.stamp`。摘要列出 `stamp_field` 和 `invalid_stamps`，零值不会被发布时间填补。摘要不使用校准数据，无法验证时钟同步、设备身份或控制能力。
 
@@ -240,11 +240,11 @@ limit_pd_target_to_joint_range: false
 | 直接调用 `DevicePolicy(project, live=False)` | 调用方负责授权、检查与接管，进入 `armed` 后绑定策略。每步要求关节和 IMU 时间戳都推进。提前调用返回 `None`，错过整周期返回停止帧。发送截止按请求时刻加 `min(ttl_s, 2T)` 计算，还受原始观测时效限制 |
 | BotLab 真机策略 | [PolicyLink](https://github.com/OpenLegged/onboard-magic-os/blob/main/src/omo/real/worker.py) 每次只发出一个在途请求，迟到时跳过错过的时刻，可复用仍有效的配对观测。计算完成时才开始首发计时，原观测不续期。目标换帧时限从首次确认发布算起 |
 
-[Sender](https://github.com/OpenLegged/onboard-magic-os/blob/main/src/omo/real/sender.py) 的发送频率由 `io.rates.command_hz` 指定。网页真机策略可把能原样重发的目标交给 [C++ 周期发送器](https://github.com/OpenLegged/onboard-magic-os/blob/main/src/omo/real/stream.py)。需要按新测量重算设备约束的目标和关节标定仍由 Python 调度。若填写 `limits.slew`，须给每个关节正数上限。原样重发不重置变化率的计时起点。详见[真机输出的时钟与超时](real-ros-port.md#真机输出的时钟与超时)。
+[Sender](https://github.com/OpenLegged/onboard-magic-os/blob/main/src/omo/real/sender.py) 的发送频率由 `io.rates.command_hz` 指定。启用 ROS 2 原生扩展时，网页真机策略可把能原样重发的目标交给 [C++ 周期发送器](https://github.com/OpenLegged/onboard-magic-os/blob/main/src/omo/real/stream.py)。需要按新测量重算设备约束的目标和关节标定仍由 Python 调度。若填写 `limits.slew`，须给每个关节正数上限。原样重发不重置变化率的计时起点。详见[真机输出的时钟与超时](real-ros-port.md#真机输出的时钟与超时)。
 
 ## 3. 统一状态与指令
 
-[控制契约](https://github.com/OpenLegged/onboard-magic-os/blob/main/src/omo/contract.py)定义适配信息、状态、指令和回执。采用 ROS 2 的 HIL 和真机通过 [`RosEndpoints`](https://github.com/OpenLegged/onboard-magic-os/blob/main/src/omo/ros/endpoints.py) 创建订阅和发布者。真机按项目 `io` 映射设备接口，网页 HIL 使用内置的[七个仿真话题](hil.md#统一状态与指令)。同步步进、重置和[远端回执](hil.md#远端回执与会话)见 [HIL](hil.md)。
+[控制契约](https://github.com/OpenLegged/onboard-magic-os/blob/main/src/omo/contract.py)定义适配信息、状态、指令和回执。采用 ROS 1 或 ROS 2 的 HIL 和真机通过 [`RosEndpoints`](https://github.com/OpenLegged/onboard-magic-os/blob/main/src/omo/ros/endpoints.py) 创建订阅和发布者。真机按项目 `io` 映射设备接口，网页 HIL 使用内置的[七个仿真话题](hil.md#统一状态与指令)。同步步进、重置和[远端回执](hil.md#远端回执与会话)见 [HIL](hil.md)。
 
 真机记录回放通过[测量校验](https://github.com/OpenLegged/onboard-magic-os/blob/main/src/omo/real/measurements.py)核对校准后的关节与 IMU，支持角速度、重力投影和 IMU 向量。仅用于展示的缺失观测（例如仿真基座高度）会连同相关指标一起移除，缺少控制器需要的观测仍会阻止计算。当前不支持需要接触历史快照、相机或高度扫描的控制图。
 

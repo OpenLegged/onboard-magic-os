@@ -1,4 +1,4 @@
-"""ROS 2 transport in the board's per-run process. Never drives the web physics."""
+"""Supervised ROS hardware port in the board's per-run process."""
 
 from __future__ import annotations
 
@@ -8,6 +8,7 @@ import re
 import threading
 import time
 from dataclasses import dataclass
+from functools import partial
 from pathlib import Path
 
 from .._errors import AdapterError, AuthorityError
@@ -16,10 +17,10 @@ from ..contract import CONTROL, IDLE, POSITION_PD, STOP, InputStatus, Receipt, R
 from ..ros.bus import require_ros
 from ..ros.endpoints import RosEndpoints
 from ..ros.native import Publisher, open_node
-from ..ros.runtime import include_system_packages
+from ..ros.runtime import include_system_packages, ros_version
 from .commands import CommandEncoder, _check_paths, _mapping, fill_command
 from .graph import INPUTS, _describe_peer, _node_name, describe, inspect_graph
-from .reader import ros_qos
+from .reader import message_types, ros_qos
 from .ros_fields import make_command_builder, make_state_reader
 from .samples import LiveMapping, LiveSample, _field, _imu, _joints, _timestamp, sample_times
 from .sender import measurement_deadline
@@ -146,6 +147,8 @@ class Reading:
 def _discover_publishers(node, topic, deadline):
     """Startup only. DDS can discover a writer before ROS resolves its node."""
     while True:
+        if getattr(node, "ros_version", None) == 1:
+            node.refresh_graph()
         peers = node.get_publishers_info_by_topic(topic)
         if len(peers) > 1:
             return peers  # Let _match reject ambiguous sources immediately.
@@ -174,6 +177,10 @@ def _match(endpoint, peers):
         if endpoint[key] != peer[key]:
             raise AdapterError(f"{endpoint['name']}: {key} differs from sim2real.yaml "
                                f"(expected {endpoint[key]}, observed {peer[key]})")
+    if getattr(peers[0], "ros_version", None) == 1:
+        # TCPROS has no DDS compatibility negotiation. Only the queue depth
+        # is needed for an input with no requested subscription settings.
+        return endpoint["qos"] or {"depth": 1}
     qos = {key: peer[key] for key in ("reliability", "durability")}
     if (qos["reliability"] not in ("reliable", "best_effort")
             or qos["durability"] not in ("volatile", "transient_local")):
@@ -213,23 +220,29 @@ class RosPort:
         self._closing = threading.Event()
         self._failure = None
         self._node = self._thread = self._transport = None
+        self._ros1 = False
         self._publisher = self._guard = self._stop_request = None
         self._inspected = False
 
     def __enter__(self):
         include_system_packages()
         self._ros = require_ros()
-        from rclpy.signals import SignalHandlerOptions
-        from rosidl_runtime_py.convert import message_to_ordereddict
-        from rosidl_runtime_py.utilities import get_message
+        self._ros1 = ros_version() == 1
+        get_message, self._convert = message_types(self._ros1)
+        if not self._ros1:
+            from rclpy.signals import SignalHandlerOptions
 
-        self._convert = message_to_ordereddict
-        self._ros.init(args=[], signal_handler_options=SignalHandlerOptions.NO)
+            self._ros.init(args=[], signal_handler_options=SignalHandlerOptions.NO)
         try:
             name = f"omo_live_{os.getpid()}"
-            node = self._node = open_node(name) or self._ros.create_node(
-                name, enable_rosout=False, start_parameter_services=False, use_global_arguments=False,
-            )
+            if self._ros1:
+                from ..ros.ros1 import Ros1Node
+
+                node = self._node = Ros1Node(name)
+            else:
+                node = self._node = open_node(name) or self._ros.create_node(
+                    name, enable_rosout=False, start_parameter_services=False, use_global_arguments=False,
+                )
             self._transport = RosEndpoints(node)
             self._executor = self._transport.executor
             if self._transport.native and self.output and not self.damping_only and self.io.get("services"):
@@ -240,6 +253,10 @@ class RosPort:
                 self._command = kind if self._transport.native else get_message(kind)
                 if self._transport.native:
                     node.api.check_message(kind)
+                elif self._ros1:
+                    from ..ros.ros1_fields import build_message
+
+                    self._build_command = partial(build_message, self._command)
                 else:
                     self._build_command = make_command_builder(
                         self._command, self.io["joint_command"]["fields"], reuse_rows=True,
@@ -251,11 +268,17 @@ class RosPort:
                         mode = POSITION_PD if self.manifest.live_mode == "calibration" else modes[0]
                         self._encode_command.prepare(self.device_id, mode)
             if self.output and not self.damping_only and self.manifest.uses_stop_service:
-                from rosidl_runtime_py.utilities import get_service
-
                 stop = self.io["services"]["stop"]
-                service = get_service(stop["type"])
-                self._request = fill_command(service.Request(), stop.get("request", {}))
+                if self._ros1:
+                    from ..ros.ros1_fields import build_message, get_service
+
+                    service = get_service(stop["type"])
+                    self._request = build_message(service._request_class, stop.get("request", {}))
+                else:
+                    from rosidl_runtime_py.utilities import get_service
+
+                    service = get_service(stop["type"])
+                    self._request = fill_command(service.Request(), stop.get("request", {}))
                 self._client = node.create_client(service, stop["service"])
                 if not self._client.wait_for_service(timeout_sec=self.timeout):
                     raise AdapterError("io.services.stop: stop service unavailable")
@@ -282,7 +305,7 @@ class RosPort:
             self._transport.close()
         if self._node:
             self._node.destroy_node()
-        if self._ros.ok():
+        if not self._ros1 and self._ros.ok():
             self._ros.shutdown()
 
     def _subscribe(self, get_message):
@@ -306,12 +329,14 @@ class RosPort:
                 self.warnings.append(f"imu: {exc}")
                 continue
             if ep["qos"] is None and not self.output:
-                self.warnings.append(f"io.qos.{role}: using discovered QoS for monitoring")
+                mode = "ROS 1 queue depth 1" if self._ros1 else "discovered QoS"
+                self.warnings.append(f"io.qos.{role}: using {mode} for monitoring")
             self._inputs[role] = {**ep, "qos": qos}
             if not self._transport.native:
                 self._readers[role] = (make_state_reader(message_type, self.io[role]["fields"], self._convert)
                                        if role == "joint_state" else self._convert)
-                self._transport.subscribe(message_type, ep["name"], self._callback(role), ros_qos(qos))
+                self._transport.subscribe(message_type, ep["name"], self._callback(role),
+                                          ros_qos(qos, ros1=self._ros1))
 
     def _entries(self, joints_only=False):
         if not self._transport.native:
@@ -328,7 +353,9 @@ class RosPort:
         def receive(message):
             nonlocal sequence
             sequence += 1
-            entry = (time.monotonic(), self._now_ns(), message, sequence)
+            arrival = (self._node.reception(message, self._inputs[role]) if self._ros1
+                       else (time.monotonic(), self._now_ns()))
+            entry = (*arrival, message, sequence)
             with self._condition:
                 self._latest[role] = entry
                 self._condition.notify_all()
@@ -346,6 +373,8 @@ class RosPort:
                 self._condition.notify_all()
 
     def _now_ns(self):
+        if self._ros1:
+            return self._node.now_ns()
         if self._transport.native:
             # Same system clock as the non-simulated, non-remapped live ROS node.
             return time.time_ns()
@@ -382,6 +411,8 @@ class RosPort:
             latest = self._entries(joints_only).copy()
         if any(k not in latest or (after is not None and latest[k][0] <= after) for k in required):
             raise AdapterError("ROS measurement timeout")
+        if self._ros1:
+            self._node.refresh_graph()
         for role, ep in self._inputs.items():
             if joints_only and role != "joint_state":
                 latest.pop(role, None)
@@ -389,7 +420,10 @@ class RosPort:
             if self._stream is not None:
                 continue  # C++ tracks the bound endpoints on ROS graph events.
             try:
-                _match(ep, self._node.get_publishers_info_by_topic(ep["name"]))
+                if self._ros1:
+                    self._node.check_input(ep["name"], ep["node"])
+                else:
+                    _match(ep, self._node.get_publishers_info_by_topic(ep["name"]))
             except AdapterError:
                 if self.output or role != "imu":
                     raise
@@ -476,6 +510,12 @@ class RosPort:
     def _check_service(self):
         # A ROS service client addresses a name, not a specific provider.
         spec = self.io["services"]["stop"]
+        if self._ros1:
+            self._node.refresh_graph()
+            providers = self._node.service_providers(spec["service"], md5sum=self._client.md5sum)
+            if providers != [(spec["node"], spec["type"])]:
+                raise AuthorityError("missing, ambiguous or unexpected stop service")
+            return
         providers = []
         for name, namespace in self._node.get_node_names_and_namespaces():
             for service, types in self._node.get_service_names_and_types_by_node(name, namespace):
@@ -496,9 +536,13 @@ class RosPort:
             self._check_service()
         ep = self.endpoints["joint_command"]
         _match(ep, self._node.get_subscriptions_info_by_topic(ep["name"]))
-        self._publisher = self._transport.publisher(self._command, ep["name"], ros_qos(ep["qos"]))
+        self._publisher = self._transport.publisher(
+            self._command, ep["name"], ros_qos(ep["qos"], ros1=self._ros1),
+        )
         if self._transport.native:
             self._build_command = self._publisher.prepare
+        elif self._ros1:
+            self._publisher.receiver = ep["node"]
         if not self._transport.wait_for_receiver(self._publisher, self.timeout, interval=.01):
             raise AdapterError("joint_command: no matched receiver")
         if self.damping_only:
@@ -538,8 +582,15 @@ class RosPort:
         if self._stream is not None:
             self._stream.close()
 
-    def _check_writer(self):
+    def _check_writer(self, *, refresh=True):
         ep = self.endpoints["joint_command"]
+        if self._ros1:
+            if refresh:
+                self._node.refresh_graph()
+            self._node.check_writer(ep["name"], ep["node"])
+            if not self._publisher.get_subscription_count():
+                raise AuthorityError("joint_command: configured ROS 1 driver disconnected")
+            return
         publishers = self._node.get_publishers_info_by_topic(ep["name"])
         if (len(publishers) != 1 or _node_name(publishers[0]) != self._node.get_fully_qualified_name()
                 or publishers[0].topic_type != ep["type"]
@@ -627,7 +678,9 @@ class RosPort:
         sec, ns = divmod(self._now_ns(), 10**9)
         stamp = {"sec": sec, "nanosec": ns}
         if self._stream is None:
-            self._check_writer()
+            # Reuse the graph snapshot just collected with these inputs.
+            # _pending checks a fresh snapshot again before every write.
+            self._check_writer(refresh=False)
             health, latest, raw = self._pair(latest, raw, sec + ns * 1e-9)
         else:
             health = self._native_health(latest["joint_state"][0])

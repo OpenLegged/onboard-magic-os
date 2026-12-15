@@ -1,4 +1,4 @@
-"""Run one generic BotLab simulation node, on ROS 2 or local PC streams."""
+"""Run one generic BotLab simulation node on ROS 1, ROS 2 or local PC streams."""
 
 from __future__ import annotations
 
@@ -12,11 +12,11 @@ import threading
 from pathlib import Path
 
 from .._errors import OmoError
-from ..bus import INFO, RECEIPT, STATE
 from ..manage import _ORPHAN_GUARD, Keeper, host_duration
 from ..web_sim import WebSimulation
 from ..wire.bus import WireBus
-from .bus import RosBus, require_ros
+from .bus import require_ros, simulation_bus
+from .runtime import ros_session
 
 DEFAULT_ROOT = Path("~/botlab")  # Same project store as the paired HIL Agent.
 
@@ -163,9 +163,7 @@ def run(
         raise OmoError("timeout must be positive and finite")
     root = Path(root or DEFAULT_ROOT).expanduser().resolve()
     if not local:
-        from .runtime import include_system_packages
-        include_system_packages()
-        rclpy = require_ros()
+        require_ros()
     wire = WireBus()
     if device is None:
         wire.listen("127.0.0.1", address[1])
@@ -186,35 +184,11 @@ def run(
             with hil_cpus():
                 return _run_service(None, wire, root, command=command, **options)
         if device is not None:
-            from rclpy.signals import SignalHandlerOptions
-
             from ..local import hil_cpus
 
-            # Restrict the simulation context to this computer. Device ROS
-            # processes retain the board's own network and discovery settings.
-            with hil_cpus():
-                previous = os.environ.get("ROS_LOCALHOST_ONLY")
-                os.environ["ROS_LOCALHOST_ONLY"] = "1"
-                try:
-                    rclpy.init(args=[], signal_handler_options=SignalHandlerOptions.NO)
-                finally:
-                    if previous is None:
-                        os.environ.pop("ROS_LOCALHOST_ONLY")
-                    else:
-                        os.environ["ROS_LOCALHOST_ONLY"] = previous
-                try:
-                    return _run_service(None, wire, root, managed_ros=True, ros=os.environ.get("ROS_DISTRO"), **options)
-                finally:
-                    rclpy.try_shutdown()
-        from rclpy.node import Node
-
-        rclpy.init()
-        node = Node("omo_web_sim")
-        try:
-            bus = RosBus(node, namespace, publish=(INFO, STATE, RECEIPT))
+            with hil_cpus(), ros_session(managed=True):
+                return _run_service(None, wire, root, managed_ros=True, ros=os.environ.get("ROS_DISTRO"), **options)
+        with simulation_bus("omo_web_sim", namespace) as bus:
             return _run_service(bus, wire, root, ros=os.environ.get("ROS_DISTRO"), **options)
-        finally:
-            node.destroy_node()
-            rclpy.try_shutdown()
     finally:
         wire.close()

@@ -106,18 +106,23 @@ def _node_name(info) -> str:
 
 def _describe_peer(peer) -> dict:
     qos = peer.qos_profile
+    if qos is None and getattr(peer, "ros_version", None) != 1:
+        raise AdapterError("missing ROS 2 peer QoS profile")
     return {
         "node": _node_name(peer),
         "type": peer.topic_type,
-        "reliability": qos.reliability.name.lower(),
-        "durability": qos.durability.name.lower(),
-        "depth": qos.depth,
+        "reliability": qos.reliability.name.lower() if qos is not None else None,
+        "durability": qos.durability.name.lower() if qos is not None else None,
+        "depth": qos.depth if qos is not None else None,
     }
 
 
 def inspect_graph(node, report: dict) -> None:
     """Use only ROS graph calls. Command topics are inspected in both directions."""
     differences = report["differences"]
+    ros1 = getattr(node, "ros_version", None) == 1
+    if ros1:
+        node.refresh_graph()
     nodes = {}
     for name, namespace in node.get_node_names_and_namespaces():
         nodes[f"{namespace.rstrip('/')}/{name}"] = (name, namespace)
@@ -127,7 +132,10 @@ def inspect_graph(node, report: dict) -> None:
             ep["observed"] = []
             for full_name, node_id in nodes.items():
                 if expected is None or expected == full_name:
-                    for service, types in node.get_service_names_and_types_by_node(*node_id):
+                    # ROS 1 must probe the service header. Limit that query to
+                    # the configured endpoint, never unrelated services.
+                    options = {"service": name} if ros1 else {}
+                    for service, types in node.get_service_names_and_types_by_node(*node_id, **options):
                         if service == name:
                             ep["observed"].extend({"node": full_name, "type": t} for t in types)
         else:
@@ -149,7 +157,7 @@ def inspect_graph(node, report: dict) -> None:
         for peer in matching:
             if ep["type"] and ep["type"] != peer["type"]:
                 differences.append(f"{role}: type {peer['type']} != {ep['type']}")
-            if ep["qos"]:
+            if ep["qos"] and not ros1:
                 # DDS discovery frequently returns depth 0 (unknown). Depth on
                 # the local reader controls buffering, not endpoint matching.
                 for key in ("reliability", "durability"):

@@ -19,6 +19,7 @@ from tests.omo.conftest import (
     ROOT,
     TEMPLATE,
     complete_document,
+    hide_ros,
     profile_path,
     remove_field,
 )
@@ -297,7 +298,7 @@ def test_wire_host_says_when_the_adapter_cannot_be_reached(tmp_path, capsys):
 
 
 def test_the_ros_commands_say_when_ros_is_missing(monkeypatch, capsys, tmp_path):
-    monkeypatch.setitem(sys.modules, "rclpy", None)
+    hide_ros(monkeypatch)
     commands = (
         ("host", str(tmp_path / "missing")),
         ("sim", str(tmp_path / "missing")),

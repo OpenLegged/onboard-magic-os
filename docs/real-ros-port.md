@@ -1,8 +1,8 @@
-# BotLab 真机调试与 ROS 2
+# BotLab 真机调试与 ROS 1、ROS 2
 
 BotLab 用一个设备会话串联只读采集和真机输出。板端采集进程订阅关节及可用的 IMU，开始标定或运行项目时切换为发送进程。两种输出共用设备读取、控制权交接、限位、编码和停止流程。网页可用固定基座仿真对照已发指令，仿真结果不进入真机控制环。
 
-采用 ROS 2 时，真机与 [HIL](hil.md) 共用 [`RosEndpoints`](https://github.com/OpenLegged/onboard-magic-os/blob/main/src/omo/ros/endpoints.py) 管理订阅、发布和执行器。HIL 通过[仿真话题](hil.md#统一状态与指令)与网页同步步进。真机按 [`sim2real.yaml`](sim2real.md) 直接映射原厂节点、话题和消息类型，按板端时钟运行。整体分工见 [OMO 架构](architecture.md)。
+ROS 1 和 ROS 2 均通过 [`RosEndpoints`](https://github.com/OpenLegged/onboard-magic-os/blob/main/src/omo/ros/endpoints.py) 管理订阅、发布和回调。[HIL](hil.md) 通过[仿真话题](hil.md#统一状态与指令)与网页同步步进。真机按 [`sim2real.yaml`](sim2real.md) 直接映射原厂节点、话题和消息类型，按板端时钟运行。切换 ROS 版本不改变控制器接口、采集流程、控制权交接或停机确认规则。整体分工见 [OMO 架构](architecture.md)。
 
 ## 调试任务生命周期
 
@@ -65,23 +65,41 @@ BotLab 用一个设备会话串联只读采集和真机输出。板端采集进�
 
 ## 板端依赖
 
-板上应已有 ROS 2、`rclpy`、`rosidl_runtime_py` 及相应的设备消息包。启用 C++ 收发时，话题类型需要 ROS 生成的 `rosidl_typesupport_cpp` 和 `rosidl_typesupport_introspection_cpp` 库。使用停止服务的配置还需要该服务的 Python 类型支持。没有构建 ROS 扩展时，收发使用 `rclpy` 和消息的 Python 类型支持。ROS 扩展必须与 OMO 使用同一 CPython ABI。确认 ROS 域、DDS 配置及消息包能在 OMO 用户的服务环境中使用。安装 OMO 本身不会生成原厂消息包。
+OMO 使用 Python 3.10+。请确认运行 OMO 的解释器可以导入所选 ROS 后端、设备消息包和用到的服务类型。安装 OMO 不会安装 ROS 或生成原厂消息包。
 
-真机会话子进程用 OMO 的 Python 运行 `-m omo.real.live`。HIL 的阻尼步骤使用 `-m omo.real.damping`。两者均保留 ROS 的 Python 和动态库搜索路径。Linux 上会在环境末尾加入已有的 `/usr/lib/python3/dist-packages`。配对 HIL 的仿真通信限定在本机，真机调试和阻尼进程使用设备自己的 ROS 网络配置。
+- **ROS 1** 使用 `rospy`、`roslib.message` 和 `genpy`。运行前确认 `ROS_MASTER_URI` 指向可访问且已启动的 ROS Master。默认地址为 `http://localhost:11311`。OMO 不会启动 Master。配对 HIL 只接受本机回环地址。
+- **ROS 2** 使用 `rclpy` 和 `rosidl_runtime_py`。确认服务环境中的 ROS 域和 DDS 配置。可选的 ROS 2 C++ 收发扩展须与 OMO 使用同一 CPython ABI，话题类型须提供 `rosidl_typesupport_cpp` 和 `rosidl_typesupport_introspection_cpp` 库。未构建扩展时使用 Python 收发。
 
-配对服务 `omo serve --device ID` 优先使用能直接导入的 `rclpy`。需要加载 ROS 环境时，使用以下选择顺序。
+真机会话子进程用 OMO 的 Python 运行 `-m omo.real.live`。HIL 的阻尼步骤使用 `-m omo.real.damping`。两者均保留 ROS 的 Python 和动态库搜索路径。Linux 上会在环境末尾加入已有的 `/usr/lib/python3/dist-packages`。配对 HIL 的仿真通信限定在本机，真机调试和阻尼进程保留设备原有的 ROS 网络配置，包括 ROS 1 的 `ROS_IP` 和 `ROS_HOSTNAME`。
+
+### 选择 ROS 版本
+
+服务先读取 `OMO_ROS_VERSION`，未指定时读取 `ROS_VERSION`，取值为 `1` 或 `2`。两者均未指定时，先尝试导入 `rclpy`，找不到该模块时再尝试 `rospy`。指定版本后只使用该版本。已安装的模块加载失败时会报错。
+
+配对服务 `omo serve --device ID` 找不到所需模块时，按以下顺序查找环境脚本。真机和阻尼子进程也按此顺序加载环境。请确保环境脚本与选定的版本一致。
 
 1. 板端 `OMO_ROS_SETUP` 指定的绝对路径。原厂消息在工作区时，使用已包含 ROS 基础环境的可信 `install/setup.bash`。
 2. 服务设置了 `ROS_DISTRO` 时使用 `/opt/ros/<发行版>/setup.bash`。
 3. 若只有一个 `/opt/ros/*/setup.bash`，自动选用它。若有多个安装且未指定环境，配对服务会提示指定 `OMO_ROS_SETUP`。加载失败会报告错误。
 
-需要自定义环境时，可在板端运行 OMO 的用户目录中创建 `~/.config/environment.d/90-omo-ros.conf`。下列路径只是示例。用户级 systemd 重新加载环境后，新启动的服务读取此变量。请保持安装器管理的服务单元及 `board.env` 原样，安装器会拒绝服务覆盖文件。
+需要自定义环境时，可在板端运行 OMO 的用户目录中创建 `~/.config/environment.d/90-omo-ros.conf`。下例选择 ROS 1，路径和 Master 端口按实际环境填写。用户级 systemd 重新加载环境后，新启动的服务读取这些变量。请保持安装器管理的服务单元及 `board.env` 原样，安装器会拒绝服务覆盖文件。
 
 ```ini
+OMO_ROS_VERSION=1
 OMO_ROS_SETUP=/opt/vendor_ws/install/setup.bash
+ROS_MASTER_URI=http://127.0.0.1:11311
 ```
 
 只允许板端管理员选择可信安装目录。项目 YAML 不提供环境脚本。项目启停命令需单独授权。
+
+### ROS 1 的类型和队列
+
+两个后端在 YAML 中都使用 `package/msg/Type` 和 `package/srv/Type`。例如 `sensor_msgs/msg/Imu` 在 ROS 1 中解析为 `sensor_msgs/Imu`，`std_srvs/srv/Trigger` 解析为 `std_srvs/Trigger`。
+
+- **时间与序号**　时间字段仍可写 `header.stamp`，OMO 将 ROS 1 的 `secs`、`nsecs` 与通用记录的 `sec`、`nanosec` 相互转换。[rospy 发送时会改写顶层消息的 `header.seq`](https://github.com/ros/ros_comm/blob/noetic-devel/clients/rospy/src/rospy/msg.py#L134-L140)。需要保留 OMO 帧号时，请将 `fields.sequence` 映射到独立字段。
+- **队列与保留**　`io.qos` 中的 `depth` 指定本地队列深度。OMO 发布时将 `transient_local` 映射为 `latch=True`，向后来连接的订阅者提供最近一条消息。关节指令必须为 `volatile`，不保留历史指令。
+- **现场检查**　TCPROS 不提供 DDS 的可靠性和持久性元数据，ROS 1 图报告中这两项及对端队列深度均为 `null`。填写 `best_effort` 不会切换到 UDP。显式配置输入持久性时，OMO 在收包时核对 TCPROS 连接头的 `latching` 标记。
+- **会话隔离**　`rospy` 节点的生命周期与进程一致。OMO 为每次真机输出和 HIL 结束后的独立阻尼任务分别启动子进程。同一进程中注销指令发布者后立即在同名话题重建，订阅者可能漏收新一轮指令。配对 HIL 的常驻网关为每次运行分配独立话题命名空间。
 
 ## 只读监控
 
@@ -125,7 +143,7 @@ io:
 ```
 
 - 用预设的 `jointNames` 确定顺序，按 `vendor_map` 匹配名称。关节消息可以是并行数组，也可以用 `fields.items: joints` 表示逐关节结构体数组，此时 `name/position/velocity/effort` 相对于数组元素。时间戳和硬件状态仍相对于消息根。重复、缺失或多余关节会报错。
-- ROS 节点和话题使用全名。每个输入需要唯一且类型匹配的发布者。只读采集与真机输出可自动发现输入 QoS。省略对应输入项或设为 `null` 时，采用发布者的可靠性和持久性、深度 1。显式填写时，可靠性和持久性须匹配。输出须明确填写 `io.qos.joint_command`。上例的 `joint_state: null` 不适用于 HIL 阻尼。
+- ROS 节点和话题使用全名。每个输入需要唯一且类型匹配的发布者。网页采集与真机输出省略输入 QoS 或设为 `null` 时，两种后端都使用深度 1。ROS 2 还会采用发布者的可靠性和持久性，显式填写时这两项须匹配。输出须明确填写 `io.qos.joint_command`。上例的 `joint_state: null` 不适用于 HIL 阻尼。
 - 只读进程每次回传后等待约 1/30 秒。未填写 `io.freshness` 时，读取使用端口的默认超时 5 秒作为年龄上限。真机输出使用[控制周期对应的默认值](#真机输出的时钟与超时)。
 - 支持角度 `rad` 或 `deg`、角速度 `rad/s` 或 `deg/s`。向网页统一返回弧度、弧度每秒、牛米和米每二次方秒。姿态按 `w,x,y,z` 排列。IMU 缺测或估计无效时不填零，保留有效的关节数据。
 - 若 `calibration` 不完整或 `device_id` 不匹配，只展示换算单位后的传感器坐标数据，并标记 `calibrated=false`。标定完整时按每个关节的 `direction × (角度 − zero_rad)` 和 IMU 的安装方向、偏置换算。只读不创建关节指令发布者和停止服务客户端，也不会接管控制权。
@@ -162,13 +180,15 @@ protection:
 - `on_start` 完成后才检查指令接收方、创建发布者并核对新反馈。指令话题只允许一个发布者，YAML 指定的接收端必须存在且唯一。允许录包等其他订阅者。ROS 图无法判断额外订阅者如何使用指令。
 - 停止服务按 `request` 的固定数据请求。只有唯一匹配的服务返回 `accepted` 所指定的布尔字段为真，且随后收到比服务确认更新的有效测量、实测 `stopped=true`，才确认停机。确认后移除指令发布者，再执行剩余的停止命令。接收请求、网页断开或超时都不能替代停机确认。
 
-[`CommandEncoder`](https://github.com/OpenLegged/onboard-magic-os/blob/main/src/omo/real/commands.py) 为当前设备和控制模式缓存字段、单位、关节方向与零偏。原生周期发送器在接管时绑定关节顺序，反馈顺序在运行中改变会终止该会话。普通逐帧编码在顺序变化时重建索引。缺失、重复或多出的关节会阻止输出。发送时按本帧反馈顺序填写目标，使用本次序号、发送时间和测量元数据。
+[`CommandEncoder`](https://github.com/OpenLegged/onboard-magic-os/blob/main/src/omo/real/commands.py) 为当前设备和控制模式缓存字段、单位、关节方向与零偏。ROS 2 原生周期发送器在接管时绑定关节顺序，反馈顺序在运行中改变会终止该会话。普通逐帧编码在顺序变化时重建索引。缺失、重复或多出的关节会阻止输出。发送时按本帧反馈顺序填写目标，使用本次序号、发送时间和测量元数据。
 
 ### 真机输出的时钟与超时
 
 HIL 收到控制结果后才推进一个仿真控制周期。真机由板端调度，按项目控制频率请求计算，按设备发送频率发布。每次请求用一份可用观测计算控制图，模型调用次数由控制图决定。控制频率 50 Hz、发送频率 500 Hz 时，计划每 20 ms 请求一次计算，每 2 ms 发送一次，两个结果之间可重发仍有效的目标。控制进程同时只处理一份请求，不积压历史观测。
 
 真机由发送器统一调度。首步从取最新观测并请求计算时起算，模型加载和接管不计入。调度以控制周期为基准，迟到整周期时跳过错过的时刻，不补算积压动作。板内进程按会话约定的关节顺序交换定长二进制数据。收到结果时唤醒发送器，在可用的发送时刻发布。独立通道按步号回传决策和指标，监控阻塞时可丢弃显示帧。
+
+配置的频率是调度目标，无法保证实时达到。ROS 1 由 Python 调度，消息编解码、ROS 图查询和网络延迟都会影响实际频率。可用[板端逐帧耗时](#板端逐帧耗时)核对目标设备上的表现。
 
 安装 ROS 2 原生扩展后，对允许原样重发的策略目标，板端按以下分工执行。
 
