@@ -272,7 +272,8 @@ def test_one_observation_per_step_with_independent_write_slots(managed, monkeypa
     assert log.current.last_write == len(writes)
 
 
-def test_native_stream_prepares_once_per_decision_and_accounts_for_every_write(managed, monkeypatch):
+@pytest.mark.parametrize(("delayed", "complete"), [(False, False), (True, False), (True, True)])
+def test_native_stream_prepares_once_per_decision_and_accounts_for_every_write(managed, monkeypatch, delayed, complete):
     mapped = Mock(wraps=latest_sample)
     monkeypatch.setattr("omo.real.sender.latest_sample", mapped)
     guard, clock = managed.guard, managed.clock
@@ -285,15 +286,25 @@ def test_native_stream_prepares_once_per_decision_and_accounts_for_every_write(m
 
     def request(data):
         requested, _, _, _ = policy.wire.unpack_request(data, policy.session)
+        if complete and channel.sendall.call_count == 4:
+            channel.recv.return_value = b'{"end":"completed"}\n'
+            return
         frame = replace(managed.frame, sequence=channel.sendall.call_count, expires_at=requested + guard.ttl)
         channel.recv.return_value = _reply(policy, frame, requested)
+
+    receipts, views = [], []
+
+    def acknowledge(handle, wait):
+        if delayed and not wait:
+            return None
+        return receipts.pop(0)
 
     def submit(handle, index, token, fields, expires):
         assert (handle, index) == ("node", 0) and expires > clock()
         before = clock()
         clock.sleep(.0001)
         # The native receipt closes the previous target's row.
-        return (token - 1) * 10, .0002, .0021, before, clock()
+        receipts.append((((token - 1) * 10, .0002, .0021, .0001, .0002, .0001), before, clock()))
 
     def stop(frame):
         assert port._stream is None and port.last_stream_sequence == 30
@@ -303,7 +314,9 @@ def test_native_stream_prepares_once_per_decision_and_accounts_for_every_write(m
     monkeypatch.setattr(live.time, "sleep", clock.sleep)
     channel.sendall.side_effect = request
     api.stream_submit.side_effect = submit
-    api.stream_stop.return_value = (30, .0003, .0022, True, None)
+    api.stream_ack.side_effect = acknowledge
+    summary = (30, .0003, .0022, .0002, .0001, .0003)
+    api.stream_stop.side_effect = lambda handle: (summary, True, None, receipts.pop() if receipts else None, None)
     port = live.RosPort(guard.manifest, guard.target)
     port.output = port._inspected = True
     port._node, port._publisher = Mock(api=api, handle="node"), Mock(index=0)
@@ -314,25 +327,35 @@ def test_native_stream_prepares_once_per_decision_and_accounts_for_every_write(m
     port._now_ns = lambda: 100_024_000_000
     port._encode_command = Mock(wraps=CommandEncoder(guard.manifest))
     port._build_command = Mock(side_effect=lambda values: values["sequence"])
-    port.sample = lambda: (replace(managed.health, stamp=clock()), managed.report, stamp(24))
+    port.sample = Mock(side_effect=lambda: (replace(managed.health, stamp=clock()), managed.report, stamp(24)))
+    port.stream_health = Mock(side_effect=lambda: replace(managed.health, stamp=clock()))
     port.stop = stop
     port.confirm_stop = lambda: (replace(managed.receipt, sequence=guard.sent_sequence, stamp=clock()), True)
     log = live.ControlLog()
-    alive = Mock(deadline=1., side_effect=lambda: clock() < .060)
-    live._send_loop(guard, port, alive, lambda _: None, policy=policy, log=log)
+    alive = Mock(deadline=1., side_effect=lambda: clock() < (.080 if complete else .060))
+    live._send_loop(guard, port, alive, views.append, policy=policy, log=log)
 
+    assert [v.sequence for v in views if isinstance(v, live._Display)] == [1, 2, 3]
+    assert not receipts
     assert guard.released and guard.stop_confirmed and port.publish_attempted
     api.stream_start.assert_called_once()
     api.stream_stop.assert_called_once_with("node")
     port._check_writer.assert_called_once()
-    assert channel.sendall.call_count == port._encode_command.call_count == port._build_command.call_count == 3
-    assert mapped.call_count == 3
+    assert port._encode_command.call_count == port._build_command.call_count == 3
+    assert mapped.call_count == channel.sendall.call_count == 3 + int(complete)
+    assert guard.reason == ("completed" if complete else "requested")
+    assert port.stream_health.call_count >= 3
+    assert sum(call.args[1] for call in api.stream_ack.call_args_list) == (2 + int(complete) if delayed else 0)
+    assert [row.gap_late_ms for row in log.rows if row.writes] == pytest.approx([.1, .1, .2])
+    assert [row.gap_prepare_ms for row in log.rows if row.writes] == pytest.approx([.2, .2, .1])
+    assert [row.gap_publish_ms for row in log.rows if row.writes] == pytest.approx([.1, .1, .3])
+    assert all(row.max_prepare_ms + row.slot_wait_ms == pytest.approx(row.wait_send_ms) for row in log.rows if row.writes)
     assert [call.args[2] for call in api.stream_submit.call_args_list] == [1, 2, 3]
     port._transport.publish.assert_not_called()
-    assert [row.writes for row in log.rows] == [10, 10, 10]
-    assert [row.last_write for row in log.rows] == [10, 20, 30]
-    assert [row.max_send_ms for row in log.rows] == pytest.approx([.2, .2, .3])
-    assert [row.max_write_gap_ms for row in log.rows] == pytest.approx([2.1, 2.1, 2.2])
+    assert [row.writes for row in log.rows if row.writes] == [10, 10, 10]
+    assert [row.last_write for row in log.rows if row.writes] == [10, 20, 30]
+    assert [row.max_send_ms for row in log.rows if row.writes] == pytest.approx([.2, .2, .3])
+    assert [row.max_write_gap_ms for row in log.rows if row.writes] == pytest.approx([2.1, 2.1, 2.2])
 
 
 @pytest.mark.parametrize("first_ms", [23, 68])

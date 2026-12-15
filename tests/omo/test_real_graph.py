@@ -70,6 +70,26 @@ def test_graph_matches_topics_services_and_directions():
     assert not report["output_enabled"]
 
 
+def test_command_recorder_does_not_replace_or_duplicate_the_configured_driver():
+    graph = Graph()
+    driver = graph.subscribers[0]
+    recorder = peer("recorder", driver.topic_type)
+    for receivers, issue in (
+        ([recorder, driver], None),
+        ([recorder], "no write peer"),
+        ([recorder, driver, driver], "ambiguous receiver"),
+    ):
+        graph.subscribers = receivers
+        report = describe(load_manifest(EXAMPLE))
+        inspect_graph(graph, report)
+        if issue:
+            assert issue in " ".join(report["differences"])
+        else:
+            assert not report["differences"]
+            command = next(ep for ep in report["endpoints"] if ep["role"] == "joint_command")
+            assert [p["node"] for p in command["observed"]] == ["/bench/recorder", "/bench/driver"]
+
+
 def test_reports_node_type_qos_service_conflicts_and_ambiguous_input():
     graph = Graph()
     graph.publishers["/bench/joints"] = [peer("driver", "other/msg/A", "RELIABLE")]

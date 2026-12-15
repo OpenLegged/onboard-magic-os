@@ -57,7 +57,13 @@ struct Sink {
     }
 };
 
-using Writer = omo::Periodic<Sink::Target>;
+struct Writer : omo::Periodic<Sink::Target> {
+    using Periodic::Periodic;
+    omo::FirstWrite submit(std::unique_ptr<const Sink::Target> image, double until) {
+        offer(std::move(image), until);
+        return take(true).value();
+    }
+};
 
 static void handoff() {
     Sink sink;
@@ -154,6 +160,47 @@ static void failure(const std::string& stage) {
     require(result.last == (repeat ? 1u : 0u) && result.last == sink.rows.size(), "false confirmation");
 }
 
+static void async_receipt() {
+    Sink sink;
+    std::promise<void> entered, release;
+    auto unblock = release.get_future();
+    sink.publishing = [&](uint64_t seq) {
+        if (seq != 1) return;
+        entered.set_value();
+        require(unblock.wait_for(2s) == std::future_status::ready, "offer blocked on publication");
+    };
+    Writer writer(500, 0, monotonic() + 5);
+    writer.offer(sink.image(1), monotonic() + 3);
+    entered.get_future().get();
+    require(!writer.take(), "queueing a target cannot confirm publication");
+    fails([&] { writer.offer(sink.image(2), monotonic() + 1); }, "concurrent");
+    release.set_value();
+    sink.await(2);
+    fails([&] { writer.offer(sink.image(2), monotonic() + 1); }, "concurrent");
+    const auto receipt = writer.take();
+    require(receipt && !receipt->previous.last && !writer.take(), "receipt must be consumed once");
+    writer.offer(sink.image(2), monotonic() + 3);
+    sink.await(4, monotonic() + .015);
+    auto final = writer.stop();
+    const auto second = writer.take();
+    require(second && second->previous.last >= 2 && final.last > second->previous.last,
+            "stop lost a successful first write");
+    require(!writer.take(), "duplicate stop receipt");
+}
+
+static void gap_breakdown() {
+    Sink sink;
+    sink.preparing = [](uint64_t seq) { if (seq == 2) std::this_thread::sleep_for(30ms); };
+    sink.publishing = [](uint64_t seq) { if (seq == 2) std::this_thread::sleep_for(10ms); };
+    Writer writer(500, 0, monotonic() + 5);
+    writer.submit(sink.image(1), monotonic() + 2);
+    sink.await(3);
+    const auto w = writer.stop();
+    require(w.prepare >= .029 && w.publish >= .009 && w.late >= 0, "missing gap costs");
+    const auto planned = w.gap - w.prepare - w.publish - w.late;
+    require(planned >= -1e-8 && planned <= .002001, "costs refer to different publications");
+}
+
 static void stop_during_prepare() {
     Sink sink;
     std::promise<void> entered, cancelled;
@@ -181,6 +228,8 @@ int main(int argc, char** argv) {
         if (name == "handoff") handoff();
         else if (name == "lease" || name == "target") timeout(name == "lease");
         else if (name == "in_flight") in_flight();
+        else if (name == "async") async_receipt();
+        else if (name == "gap") gap_breakdown();
         else if (name == "stop") stop_during_prepare();
         else if (name == "invalid") {
             fails([] { Writer writer(0, 0, monotonic() + 1); }, "invalid");

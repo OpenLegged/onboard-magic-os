@@ -59,6 +59,18 @@ class JointLimits:
     kp: Range | None = None
     kd: Range | None = None
 
+    def intersect(self, other: JointLimits) -> JointLimits:
+        """Compile both sets of bounds once. Disjoint intervals admit no value."""
+        def shared(a, b):
+            if a is None or b is None:
+                return b if a is None else a
+            return Range(max(a.low, b.low), min(a.high, b.high))
+
+        return JointLimits(
+            shared(self.position, other.position), shared(self.velocity, other.velocity),
+            shared(self.effort, other.effort), shared(self.kp, other.kp), shared(self.kd, other.kd),
+        )
+
 
 @dataclass(frozen=True)
 class Actuation:
@@ -491,8 +503,9 @@ def _check_targets(frame: CommandFrame, gate: Gate) -> str | None:
         problem = _check_target(name, target, limits)
         if problem is not None:
             return problem
-    missing = [name for name in gate.joints if name not in seen]
-    if missing:
+    # Every seen name is unique and authorized. Only a short frame needs a scan.
+    if len(seen) != len(gate.joints):
+        missing = [name for name in gate.joints if name not in seen]
         return (
             f"frame names {len(seen)} of {len(gate.joints)} joints; missing: "
             + ", ".join(missing)
@@ -507,7 +520,7 @@ def _check_target(name: str, target: Target, limits: JointLimits) -> str | None:
         return None
     if isinstance(target, Effort):
         return _outside(name, "tau", target.tau, limits.effort)
-    # This check runs for every joint at the device write rate. Avoid constructing
+    # This check runs for every joint in a new command. Avoid constructing
     # field tables and formatting diagnostic strings on the success path.
     problem = (_outside(name, "q_des", target.q_des, limits.position)
                or _outside(name, "dq_des", target.dq_des, limits.velocity)

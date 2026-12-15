@@ -13,20 +13,22 @@ struct Peer {
         auto info = rcl_get_zero_initialized_topic_endpoint_info_array();
         auto query = publishers ? rcl_get_publishers_info_by_topic : rcl_get_subscriptions_info_by_topic;
         check(query(node, &allocator, topic.c_str(), false, &info));
-        bool ok = info.size == 1;
-        if (ok) {
-            const auto& p = info.info_array[0];
-            if (bind) {
-                std::string ns(p.node_namespace);
-                if (ns == "/") ns.clear();
-                ok = ns + "/" + p.node_name == expected && p.topic_type == type;
-                std::copy_n(p.endpoint_gid, id.size(), id.begin());
-            } else {
-                ok = std::equal(id.begin(), id.end(), p.endpoint_gid);
-            }
+        // The configured receiver must still be present. Other subscribers
+        // (e.g. a recorder) do not compete for publication authority.
+        size_t matches = 0;
+        bool ok = !publishers || info.size == 1;
+        for (size_t i = 0; ok && i < info.size; ++i) {
+            const auto& p = info.info_array[i];
+            std::string ns(p.node_namespace);
+            if (ns == "/") ns.clear();
+            if (ns + "/" + p.node_name != expected) continue;
+            ++matches;
+            if (bind) std::copy_n(p.endpoint_gid, id.size(), id.begin());
+            ok = p.topic_type == type && std::equal(id.begin(), id.end(), p.endpoint_gid);
         }
         finish(rcl_topic_endpoint_info_array_fini(&info, &allocator));
-        if (!ok) throw std::runtime_error("ROS endpoint changed or no longer exclusive: " + topic);
+        if (!ok || matches != 1)
+            throw std::runtime_error("ROS endpoint changed or no longer exclusive: " + topic);
     }
 };
 
@@ -53,10 +55,11 @@ struct StreamPort {
         add("joint_command", true, false);
     }
 
-    int64_t measurement() {
+    RosFeedback& connected() {
         if (disconnected.load()) throw std::runtime_error("ROS endpoint lost or changed");
-        return feedback.check();
+        return feedback;
     }
+    int64_t measurement() { return connected().check().measured; }
 };
 
 struct CachedTarget {
@@ -81,7 +84,6 @@ struct RosStream {
     omo::Periodic<CachedTarget> loop;
     std::mutex receiving;
     std::atomic<bool> closing{false};
-    bool submitting = false;
     const bool background;
     RosStream(Node& n, Writer& w, PyObject* config, double hz, double timeout, double lease)
         : port(n, w, config), loop(hz, timeout, lease),
@@ -138,23 +140,38 @@ PyObject* stream_submit(PyObject* args) {
     auto& n = get(obj);
     auto stream = n.stream;
     auto& w = n.writer(index);
-    if (!stream || stream->closing || stream->submitting || &stream->port.writer != &w ||
+    if (!stream || stream->closing || &stream->port.writer != &w ||
         !w.ready || w.generation != token)
         throw std::runtime_error("stale or mismatched periodic command");
     w.ready = false;
     auto target = std::make_unique<CachedTarget>(stream->port, fields);
-    stream->submitting = true;
-    omo::FirstWrite ack{};
-    try {
+    stream->loop.offer(std::move(target), expiry);
+    Py_RETURN_NONE;
+}
+
+PyObject* write_summary(const omo::Writes& w) {
+    return Py_BuildValue("(Kddddd)", static_cast<unsigned long long>(w.last), w.longest, w.gap,
+                         w.late, w.prepare, w.publish);
+}
+
+PyObject* first_write(const std::optional<omo::FirstWrite>& ack) {
+    if (!ack) Py_RETURN_NONE;
+    return Py_BuildValue("(Ndd)", write_summary(ack->previous), ack->before, ack->after);
+}
+
+PyObject* stream_ack(PyObject* args) {
+    PyObject* obj;
+    int wait;
+    if (!PyArg_ParseTuple(args, "Op", &obj, &wait)) return nullptr;
+    auto stream = get(obj).stream;
+    if (!stream || stream->closing) throw std::runtime_error("no live periodic writer");
+    if (!wait) return first_write(stream->loop.take());
+    std::optional<omo::FirstWrite> ack;
+    {
         UnlockPython release;
-        ack = stream->loop.submit(std::move(target), expiry);
-    } catch (...) {
-        stream->submitting = false;
-        throw;
+        ack = stream->loop.take(true);
     }
-    stream->submitting = false;
-    return Py_BuildValue("(Kdddd)", static_cast<unsigned long long>(ack.previous.last),
-                         ack.previous.longest, ack.previous.gap, ack.before, ack.after);
+    return first_write(ack);
 }
 
 PyObject* stream_stop(PyObject* args) {
@@ -174,6 +191,15 @@ PyObject* stream_stop(PyObject* args) {
     std::string error;
     try { stream->loop.check_error(); }
     catch (const std::exception& e) { error = e.what(); }
-    return Py_BuildValue("(KddOs)", static_cast<unsigned long long>(summary.last), summary.longest,
-                         summary.gap, stream->loop.attempted_write() ? Py_True : Py_False, error.c_str());
+    // A conversion failure at handoff must not hide a completed first write.
+    PyObject* feedback = nullptr;
+    try { feedback = stream->port.feedback.sample(true); }
+    catch (...) {}
+    if (!feedback) {
+        PyErr_Clear();
+        feedback = Py_NewRef(Py_None);
+    }
+    return Py_BuildValue("(NOsNN)", write_summary(summary),
+                         stream->loop.attempted_write() ? Py_True : Py_False, error.c_str(),
+                         first_write(stream->loop.take()), feedback);
 }

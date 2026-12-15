@@ -125,6 +125,7 @@ def verify_archive(wheel: Path) -> None:
             "omo/native/clip.cpp", "omo/native/stateful.cpp", "botlab/_runtime/_static_plan.py",
             "omo/native/math.cpp", "omo/native/columns.cpp", "omo/native/wire.cpp", "omo/native/observations.cpp",
             "omo/native/joints.cpp", "omo/native/joint_state.cpp", "omo/_build_ros.py",
+            "omo/native/joint_command.hpp", "omo/native/ros_joint_command.hpp",
             "omo/native/ros.cpp", "omo/native/ros_fields.hpp", "omo/ros/native.py",
             "omo/native/periodic.hpp", "omo/native/ros_stream.hpp", "omo/native/ros_command_header.hpp",
             "omo/native/ros_feedback.hpp", "omo/real/stream.py", "omo/real/step_wire.py",

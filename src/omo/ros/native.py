@@ -26,9 +26,9 @@ class Publisher:
     def get_subscription_count(self):
         return self.owner.api.count(self.owner.handle, self.index)
 
-    def prepare(self, values):
+    def prepare(self, values, *joints):
         try:
-            return self.owner.api.prepare(self.owner.handle, self.index, values)
+            return self.owner.api.prepare(self.owner.handle, self.index, values, *joints)
         except (TypeError, ValueError, OverflowError, RuntimeError) as exc:
             raise AdapterError(f"cannot populate ROS message: {exc}") from exc
 

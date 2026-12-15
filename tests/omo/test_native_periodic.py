@@ -22,7 +22,7 @@ def periodic_probe(tmp_path_factory):
 
 
 @pytest.mark.parametrize("scenario", [
-    "handoff", "lease", "target", "delivery", "in_flight", "prepare", "publish", "repeat", "stop", "invalid",
+    "handoff", "async", "gap", "lease", "target", "delivery", "in_flight", "prepare", "publish", "repeat", "stop", "invalid",
 ])
 def test_periodic_writer(periodic_probe, scenario):
     # A stalled submission or a missing notification must fail a test, never hang pytest.

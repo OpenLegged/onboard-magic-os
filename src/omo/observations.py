@@ -98,17 +98,27 @@ class Observations:
                     self.sim_fields.add("cvel")
                 if kind == "obs-base-height":
                     self.sim_fields.add("xpos")
-        self._readers = ()
-        self._batch = ()
-        if web and native is not None:
-            from botlab._runtime._observations._prepared import prepare_reader
+        self._free_roots = free_roots
+        self._measurement_bindings = None
+        self._readers = self._batch = ()
+        if web:
+            self._prepare_readers(measured=False)
+        else:
+            self._joint_names = tuple(layout.actuation)
+            self._joint_entries = tuple(layout.actuation.values())
 
-            self._readers = tuple(
-                None if b["nodeId"] in self.subscription.sources else prepare_reader(b, model, free_roots)
-                for b in bindings
-            )
-            if all(hasattr(r, "batch") for r in self._readers):
-                self._batch = tuple(r.batch for r in self._readers)
+    def _prepare_readers(self, *, measured):
+        if native is None:
+            return
+        from botlab._runtime._observations._prepared import prepare_reader
+
+        self._readers = tuple(
+            None if b["nodeId"] in self.subscription.sources else
+            prepare_reader(b, self.model, self._free_roots, measured=measured)
+            for b in self.bindings
+        )
+        self._batch = (tuple(r.batch for r in self._readers)
+                       if all(hasattr(r, "batch") for r in self._readers) else ())
 
     def validate_controls(self, controls, *, simulation):
         if not simulation:
@@ -170,9 +180,12 @@ class Observations:
 
     def _validate_joint_sample(self, state, valid, simulation):
         layout = self.layout.actuation
-        names = sorted(sample.name for sample in state.joints)
-        if names != sorted(layout):
-            raise AdapterError(f"the state names {names} and the adapter declares {sorted(layout)}")
+        names = tuple(sample.name for sample in state.joints)
+        if names != self._joint_names:
+            if sorted(names) != sorted(layout):
+                raise AdapterError(f"the state names {sorted(names)} and the adapter declares {sorted(layout)}")
+            self._joint_names = names
+            self._joint_entries = tuple(layout[name] for name in names)
         if state.imu is not None:
             imu = state.imu
             if not (valid.get("imu") and _unit_quaternion(imu.orientation)
@@ -184,12 +197,18 @@ class Observations:
         if not simulation:
             if state.sim_data is not None or self.layout.mode == MUJOCO_CTRL:
                 raise AdapterError("MuJoCo buffers require a simulation state")
-            from .real.measurements import validate_measurements
+            # The first measured frame selects the available metrics. Reset
+            # can select a different binding list (e.g. a recording with IMU).
+            if self._measurement_bindings is not self.bindings:
+                from .real.measurements import validate_measurements
 
-            validate_measurements(self.model, self.bindings, layout, state)
-        for joint in state.joints:
-            entry = layout[joint.name]
-            if not all(map(math.isfinite, (joint.position, joint.velocity, joint.effort))):
+                self._needs_imu = validate_measurements(self.model, self.bindings, layout)
+                self._prepare_readers(measured=True)
+                self._measurement_bindings = self.bindings
+            if self._needs_imu and state.imu is None:
+                raise AdapterError("this project requires a measured IMU")
+        for joint, entry in zip(state.joints, self._joint_entries, strict=True):
+            if not (math.isfinite(joint.position) and math.isfinite(joint.velocity) and math.isfinite(joint.effort)):
                 raise AdapterError(f"non-finite sample for joint {joint.name!r}")
             if simulation and (
                 state.qpos[entry.qpos] != joint.position or state.qvel[entry.dof] != joint.velocity
@@ -218,8 +237,7 @@ class Observations:
             data = SimpleNamespace(
                 qpos=np.full(model.nq, np.nan), qvel=np.full(model.nv, np.nan),
             )
-            for joint in state.joints:
-                entry = self.layout.actuation[joint.name]
+            for joint, entry in zip(state.joints, self._joint_entries, strict=True):
                 data.qpos[entry.qpos], data.qvel[entry.dof] = joint.position, joint.velocity
         context = {"model": model, "data": data, "last_action": last_action, "parameters": parameters}
         if samples:
@@ -240,10 +258,12 @@ class Observations:
         import numpy as np
 
         samples = context.get("samples", {})
-        if self._batch and self._readers and not samples and native is not None:
+        if self._batch and self._readers and not samples and native is not None and (self.web or not simulation):
             data = context["data"]
+            imu = state.imu
             if native.fill_observations(
                 self._batch, self.bindings, data.qpos, data.qvel, context["last_action"], np.ndarray,
+                (*imu.orientation, *imu.angular_velocity) if imu is not None else None,
             ):
                 return
 
@@ -257,7 +277,7 @@ class Observations:
                 # The page has already run the reader, including user transforms.
                 binding["processor"].set_data_all(samples[source])
                 continue
-            reader = self._readers[index] if index < len(self._readers) else None
+            reader = self._readers[index] if self.web and index < len(self._readers) else None
             if reader is not None and reader(binding, context["data"], context["last_action"]):
                 continue
             kind = binding["type"]

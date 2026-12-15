@@ -107,3 +107,13 @@ def test_joint_rows_preserve_order_and_reject_mutation_in_the_same_generation(pa
     rows[0]["name"] = rows[1]["name"]
     with pytest.raises(AdapterError, match="duplicate vendor"):
         map_recording(profile, "demo", recording)
+
+
+def test_native_observation_matches_recording_without_rechecking_layout(paused, monkeypatch):
+    port, sender = paused
+    _, recording, stamp = port.sample()
+    expected = sender.read_sample(recording, stamp)
+    sample = recording["samples"][0]
+    monkeypatch.setattr("omo.real.samples._layout", lambda *_: pytest.fail("unexpected layout check"))
+    measured = sample.cache.measured(sample, stamp, 0.)
+    assert measured == expected

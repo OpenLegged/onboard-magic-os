@@ -140,9 +140,9 @@ def publish_damping(port, step):
         now_ns = port._now_ns()
         sec, ns = divmod(now_ns, 10**9)
         stamp = dict(sec=sec, nanosec=ns)
-        measured = _timestamp(joint, port.io["joint_state"]["fields"])
         if manifest.receipt_clock or (source_clock is None and "publish_stamp" in port.io["joint_state"]["fields"]):
-            port._check_source_stamp("joint_state", latest["joint_state"][3], joint)
+            latest["joint_state"], joint = port._receipt("joint_state", latest["joint_state"], joint)
+        measured = _timestamp(joint, port.io["joint_state"]["fields"])
         if source_clock == "ros" and (measured <= 0 or not 0 <= sec + ns * 1e-9 - measured <= max_age):
             raise AuthorityError("damping: stale or future measurement")
         if previous is not None and measured < previous:

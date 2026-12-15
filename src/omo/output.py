@@ -24,6 +24,13 @@ from .contract import (
 )
 
 
+def _index_key(values):
+    # BotLab hands out fresh index arrays and processors may change them in-place.
+    if hasattr(values, "dtype") and values.dtype.kind in "iu":
+        return values.dtype, values.shape, values.tobytes()
+    return tuple(map(int, values))
+
+
 class BrowserOutput:
     """The web scene can include passive coordinates after the project robots."""
 
@@ -73,6 +80,7 @@ class OutputLayout:
             self.mode = POSITION_PD if pd is not None else EFFORT
         if info and self.mode not in info.modes:
             raise AdapterError(f"backend does not support {self.mode}")
+        self._pd_indices = None
         targets = self.targets(control, pd)  # check addressing before computing any commands
         if self.mode == POSITION_PD:
             # The target buffer is not initialized until the graph has run.
@@ -98,8 +106,20 @@ class OutputLayout:
             )
         if pd is None or control is not None or len(pd["target"]) != len(self.actuation):
             raise AdapterError("position PD must provide one target per actuator")
+        indices = (_index_key(pd["ctrl_indices"]), _index_key(pd["qpos_indices"]), _index_key(pd["qvel_indices"]))
+        if indices != self._pd_indices:
+            self._pd_names = self._resolve_pd(pd)
+            self._pd_indices = indices
+        return tuple(
+            (name, PositionPd(float(q), 0.0, float(kp), float(kd), 0.0, float(low), float(high)))
+            for name, q, kp, kd, low, high in zip(
+                self._pd_names, pd["target"], pd["kps"], pd["kds"], pd["effort_min"], pd["effort_max"], strict=True,
+            )
+        )
+
+    def _resolve_pd(self, pd):
         by_index = {entry.actuator: name for name, entry in self.actuation.items()}
-        targets = []
+        names = []
         for slot in range(len(pd["target"])):
             actuator = int(pd["ctrl_indices"][slot])
             name = by_index.pop(actuator, None)
@@ -108,12 +128,8 @@ class OutputLayout:
             entry = self.actuation[name]
             if (int(pd["qpos_indices"][slot]), int(pd["qvel_indices"][slot])) != (entry.qpos, entry.dof):
                 raise AdapterError(f"the plan reads joint {name!r} at the wrong model indices")
-            target, kp, kd, low, high = (
-                float(pd[field][slot]) for field in ("target", "kps", "kds", "effort_min", "effort_max")
-            )
-            value = PositionPd(target, 0.0, kp, kd, 0.0, low, high)
-            targets.append((name, value))
-        return tuple(targets)
+            names.append(name)
+        return tuple(names)
 
     def frame(self, state: RobotState, result, *, session, sequence, validity_s,
               controller="omo", task="run") -> CommandFrame:

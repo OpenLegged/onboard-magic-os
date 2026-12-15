@@ -96,8 +96,19 @@ bool transform(float* values, Py_ssize_t n, PyObject* params, bool multiply) {
     return true;
 }
 
+// The measured orientation and body rates are independent of the simulator's
+// free joint. Both sources round to float32 before projecting gravity.
+bool imu_slice(PyObject* imu, Py_ssize_t start, Py_ssize_t n, float* values) {
+    if (!PyTuple_CheckExact(imu) || PyTuple_GET_SIZE(imu) != 7 || start > 7 - n) return false;
+    for (Py_ssize_t i = 0; i < n; ++i) {
+        auto* item = PyTuple_GET_ITEM(imu, start + i);
+        if (!PyFloat_CheckExact(item) || !rounded(PyFloat_AS_DOUBLE(item), values[i])) return false;
+    }
+    return true;
+}
+
 bool fill(float* values, Py_ssize_t n, PyObject* field, Py_ssize_t start,
-          const Vector& qpos, const Vector& qvel, PyObject* action, PyObject* array) {
+          const Vector& qpos, const Vector& qvel, PyObject* action, PyObject* array, PyObject* imu) {
     if (!PyUnicode_CheckExact(field) || start < 0) return false;
     auto is = [field](const char* name) { return PyUnicode_CompareWithASCIIString(field, name) == 0; };
     if (is("action")) {
@@ -113,11 +124,17 @@ bool fill(float* values, Py_ssize_t n, PyObject* field, Py_ssize_t start,
         }
         return true;
     }
-    if (is("gravity")) {
-        if (n != 3 || start > qpos.size() - 4) return false;
+    if (is("imu")) return imu_slice(imu, start, n, values);
+    if (is("gravity") || is("imu-gravity")) {
+        if (n != 3) return false;
         float q[4];
-        for (int i = 0; i < 4; ++i)
-            if (!rounded(qpos.coord(start + i), q[i])) return false;
+        if (is("imu-gravity")) {
+            if (!imu_slice(imu, start, 4, q)) return false;
+        } else {
+            if (start > qpos.size() - 4) return false;
+            for (int i = 0; i < 4; ++i)
+                if (!rounded(qpos.coord(start + i), q[i])) return false;
+        }
         const double w = q[0], x = q[1], y = q[2], z = q[3];
         return rounded(2 * (-z * x + w * y), values[0]) &&
                rounded(-2 * (z * y + w * x), values[1]) &&
@@ -144,9 +161,9 @@ bool reusable(PyObject* slot, PyObject* array, PyObject* base) {
 }
 
 PyObject* fill_observations(PyObject*, PyObject* args) {
-    PyObject *ops, *bindings, *pos, *vel, *action, *array;
-    if (!PyArg_UnpackTuple(args, "fill_observations", 6, 6,
-                           &ops, &bindings, &pos, &vel, &action, &array)) return nullptr;
+    PyObject *ops, *bindings, *pos, *vel, *action, *array, *imu = Py_None;
+    if (!PyArg_UnpackTuple(args, "fill_observations", 6, 7,
+                           &ops, &bindings, &pos, &vel, &action, &array, &imu)) return nullptr;
     if (!PyTuple_CheckExact(ops) || !PyList_CheckExact(bindings) ||
         PyTuple_GET_SIZE(ops) != PyList_GET_SIZE(bindings))
         Py_RETURN_FALSE;
@@ -192,7 +209,7 @@ PyObject* fill_observations(PyObject*, PyObject* args) {
         const auto start = PyLong_AsSsize_t(get(7)), n = PyLong_AsSsize_t(get(8));
         if (PyErr_Occurred()) return nullptr;
         if (!out.read(slot, array, 'f') || out.b.readonly || out.size() != n ||
-            !fill(out.values(), n, get(6), start, qpos, qvel, action, array) ||
+            !fill(out.values(), n, get(6), start, qpos, qvel, action, array, imu) ||
             !transform(out.values(), n, get(9), false) || !transform(out.values(), n, get(10), true)) {
             if (PyErr_Occurred()) return nullptr;
             Py_RETURN_FALSE;
@@ -208,7 +225,7 @@ PyObject* fill_observations(PyObject*, PyObject* args) {
 }  // namespace
 
 PyMethodDef observation_methods[] = {
-    {"fill_observations", fill_observations, METH_VARARGS, "Fill a prepared simulation batch."},
+    {"fill_observations", fill_observations, METH_VARARGS, "Fill a simulation or measurement batch."},
     {"observation_unchanged", unchanged, METH_VARARGS, "Check the static inputs to an observation reader."},
     {"finite_coordinates", finite_coordinates, METH_O, "Check a tuple of floating point coordinates."},
     {nullptr, nullptr, 0, nullptr}

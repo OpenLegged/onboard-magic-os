@@ -9,8 +9,10 @@ from __future__ import annotations
 
 import math
 import struct
+from operator import attrgetter, itemgetter
 
 from .._errors import AuthorityError
+from .._kernel import native
 from ..contract import (
     CONTROL,
     EFFORT,
@@ -23,16 +25,22 @@ from ..contract import (
     JointSample,
     PositionPd,
     RobotState,
-    _number,
+    _finite_column,
 )
 
+_joint_name = attrgetter("name")
+_target_name = itemgetter(0)
 
-def _unpack(layout, payload):
+
+def _unpack(layout, payload, integers=0):
     try:
         values = layout.unpack(payload)
     except (struct.error, TypeError, BufferError) as exc:
         raise AuthorityError(f"invalid policy payload, expected {layout.size} bytes") from exc
-    if not all(map(math.isfinite, values)):
+    # Struct.unpack yields plain floats after the two unsigned reply counters.
+    finite = (native.finite_coordinates(values[integers:]) if native is not None
+              else all(map(math.isfinite, values)))
+    if not finite:
         raise AuthorityError("non-finite policy payload")
     return values
 
@@ -52,25 +60,33 @@ class StepWire:
         self._inputs = tuple(InputStatus(role, True) for role in self.roles)
         self._imu = "imu" in self.roles
         # Request time, age, source stamps, joint triples, optional IMU (4 + 3 + 3).
-        count = 2 + len(self.roles) + 3 * len(self.names) + (10 if self._imu else 0)
+        self._offset = 2 + len(self.roles)
+        count = self._offset + 3 * len(self.names) + (10 if self._imu else 0)
         self._request = struct.Struct(f"<{count}d")
+        self._joints = tuple((name, self._offset + 3 * i) for i, name in enumerate(self.names))
         # Sequence, calls, expiry, worker start, compute, inference, CPU, targets.
         width = 1 if mode == EFFORT else 7
         self._reply = struct.Struct(f"<QQ{5 + width * len(self.names)}d")
+        self._targets = tuple((name, 7 + width * i) for i, name in enumerate(self.names))
         self.request_size = self._request.size
         self.reply_size = self._reply.size
+
+    def _ordered(self, rows, key, label):
+        """Both endpoints normally supply the negotiated order, including on the first frame."""
+        if tuple(map(key, rows)) == self.names:
+            return rows
+        by_name = {key(row): row for row in rows}
+        if len(rows) != len(self.names) or by_name.keys() != self._keys:
+            raise AuthorityError(f"policy {label} layout mismatch")
+        return (by_name[name] for name in self.names)
 
     def pack_request(self, requested_at, state, stamps, age):
         try:
             if (state.status != IDLE or state.inputs != self._inputs or len(stamps) != len(self.roles)
                     or state.stamp != stamps[0] or (state.imu is not None) != self._imu):
                 raise AuthorityError("policy input layout mismatch")
-            by_name = {j.name: j for j in state.joints}
-            if len(state.joints) != len(self.names) or by_name.keys() != self._keys:
-                raise AuthorityError("policy joint layout mismatch")
             values = [requested_at, age, *stamps]
-            for name in self.names:
-                joint = by_name[name]
+            for joint in self._ordered(state.joints, _joint_name, "joint"):
                 values.extend((joint.position, joint.velocity, joint.effort))
             if self._imu:
                 imu = state.imu
@@ -79,7 +95,7 @@ class StepWire:
                 values.extend(imu.orientation)
                 values.extend(imu.angular_velocity)
                 values.extend(imu.linear_acceleration)
-            if not all(map(_number, values)) or age < 0 or min(stamps) <= 0:
+            if not _finite_column(values) or age < 0 or min(stamps) <= 0:
                 raise AuthorityError("invalid policy observation")
             return self._request.pack(*values)
         except (AttributeError, TypeError, ValueError, KeyError, struct.error) as exc:
@@ -88,12 +104,10 @@ class StepWire:
     def unpack_request(self, payload, session):
         data = _unpack(self._request, payload)
         requested_at, age = data[:2]
-        offset = 2 + len(self.roles)
-        stamps = data[2:offset]
+        stamps = data[2:self._offset]
         if age < 0 or min(stamps) <= 0:
             raise AuthorityError("invalid policy observation time")
-        joints = tuple(JointSample(name, *data[i:i + 3]) for name, i in
-                       zip(self.names, range(offset, offset + 3 * len(self.names), 3), strict=True))
+        joints = tuple(JointSample(name, data[i], data[i + 1], data[i + 2]) for name, i in self._joints)
         imu = ImuSample(data[-10:-6], data[-6:-3], data[-3:]) if self._imu else None
         state = RobotState(session.target, session.generation, 1, stamps[0], IDLE, joints, self._inputs, imu)
         return requested_at, state, stamps, age
@@ -103,31 +117,27 @@ class StepWire:
             if (frame.kind != CONTROL or frame.mode != self.mode or frame.output is not None
                     or frame.controller != "omo" or frame.task != "run"):
                 raise AuthorityError("invalid policy command layout")
-            targets = dict(frame.targets)
-            if len(frame.targets) != len(self.names) or targets.keys() != self._keys:
-                raise AuthorityError("policy target layout mismatch")
-            values = [frame.expires_at, stats["_worker_start"], stats["compute_ms"],
-                      stats["inference_ms"], stats["cpu_ms"]]
+            targets = self._ordered(frame.targets, _target_name, "target")
+            values = [frame.sequence, stats["calls"], frame.expires_at, stats["_worker_start"],
+                      stats["compute_ms"], stats["inference_ms"], stats["cpu_ms"]]
             if self.mode == EFFORT:
-                values.extend(targets[name].tau for name in self.names)
+                values.extend(target.tau for _, target in targets)
             else:
-                for name in self.names:
-                    t = targets[name]
+                for _, t in targets:
                     values.extend((t.q_des, t.dq_des, t.kp, t.kd, t.tau_ff, t.tau_min, t.tau_max))
-            if type(frame.sequence) is not int or type(stats["calls"]) is not int or not all(map(_number, values)):
+            if type(frame.sequence) is not int or type(stats["calls"]) is not int or not _finite_column(values):
                 raise AuthorityError("invalid numeric policy reply")
-            return self._reply.pack(frame.sequence, stats["calls"], *values)
-        except (AttributeError, TypeError, ValueError, KeyError, struct.error) as exc:
+            return self._reply.pack(*values)
+        except (AttributeError, TypeError, ValueError, KeyError, IndexError, struct.error) as exc:
             raise AuthorityError("malformed policy reply") from exc
 
     def unpack_reply(self, payload, session):
-        data = _unpack(self._reply, payload)
+        data = _unpack(self._reply, payload, integers=2)
         sequence, calls, expires_at, start, compute, inference, cpu = data[:7]
         if self.mode == EFFORT:
             targets = tuple((name, Effort(tau)) for name, tau in zip(self.names, data[7:], strict=True))
         else:
-            targets = tuple((name, PositionPd(*data[i:i + 7])) for name, i in
-                            zip(self.names, range(7, len(data), 7), strict=True))
+            targets = tuple((name, PositionPd(*data[i:i + 7])) for name, i in self._targets)
         frame = CommandFrame(session.target, session.generation, session.session, "omo", "run",
                              sequence, expires_at, CONTROL, self.mode, targets)
         return frame, dict(_worker_start=start, compute_ms=compute, inference_ms=inference, calls=calls, cpu_ms=cpu)

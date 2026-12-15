@@ -15,6 +15,7 @@
 #include <string>
 #include <vector>
 #include "ros_fields.hpp"
+#include "ros_joint_command.hpp"
 #include "periodic.hpp"
 
 namespace {
@@ -98,7 +99,7 @@ struct Reader {
     }
     bool take(RosStream* stream) {
         std::lock_guard<std::mutex> lock(mutex);
-        // A repeated IMU packet cannot replace an accepted sample, even if
+        // A repeated sensor packet cannot replace an accepted sample, even if
         // Python has not yet asked for that sample.
         void* target = staging ? staging->data : message.data;
         const auto result = rcl_take(&sub, target, nullptr, nullptr);
@@ -123,14 +124,19 @@ struct Reader {
     PyObject* latest() {
         std::lock_guard<std::mutex> lock(mutex);
         if (!sequence) Py_RETURN_NONE;
-        if (snapshot_sequence != sequence) Py_CLEAR(snapshot);
+        return entry(message.data, received, stamp, sequence);
+    }
+    // Caller holds the reader mutex. A paired read can select the previous
+    // accepted message while a newer one is waiting for its counterpart.
+    PyObject* entry(const void* data, double rx, int64_t wall, uint64_t seq) {
+        if (snapshot_sequence != seq) Py_CLEAR(snapshot);
         if (!snapshot) {
-            PyObject* values = omo_ros::read_fields(message.fields, message.data);
+            PyObject* values = omo_ros::read_fields(message.fields, data);
             if (!values) return nullptr;
-            snapshot = Py_BuildValue("(dLNK)", received, static_cast<long long>(stamp),
-                                     values, static_cast<unsigned long long>(sequence));
+            snapshot = Py_BuildValue("(dLNK)", rx, static_cast<long long>(wall),
+                                     values, static_cast<unsigned long long>(seq));
             if (!snapshot) return nullptr;
-            snapshot_sequence = sequence;
+            snapshot_sequence = seq;
         }
         return Py_NewRef(snapshot);
     }
@@ -265,11 +271,14 @@ PyObject* open_node(PyObject* args) {
 // creating a publisher. Offline mapping tests may also supply sample values.
 PyObject* check_message(PyObject* args) {
     const char* type;
-    PyObject* values = nullptr;
-    if (!PyArg_ParseTuple(args, "s|O!", &type, &PyDict_Type, &values)) return nullptr;
+    PyObject *values = nullptr, *joints = nullptr;
+    if (!PyArg_ParseTuple(args, "s|O!O", &type, &PyDict_Type, &values, &joints)) return nullptr;
     Message message(type);
     if (!values) Py_RETURN_NONE;
-    if (!omo_ros::write_fields(message.fields, message.data, values)) return nullptr;
+    if (!omo_ros::populate(message.fields, message.data, values, joints)) {
+        if (PyErr_Occurred()) return nullptr;
+        Py_RETURN_NOTIMPLEMENTED;
+    }
     return omo_ros::read_fields(message.fields, message.data);
 }
 
@@ -348,6 +357,17 @@ PyObject* latest(PyObject* args) {
     return get(obj).readers.at(index)->latest();
 }
 
+template<bool sample>
+PyObject* stream_feedback(PyObject* args) {
+    PyObject* obj;
+    if (!PyArg_ParseTuple(args, "O", &obj)) return nullptr;
+    auto& stream = get(obj).stream;
+    if (!stream || stream->closing) throw std::runtime_error("no live periodic writer");
+    auto& feedback = stream->port.connected();
+    if constexpr (sample) return feedback.sample();
+    return PyFloat_FromDouble(feedback.check().joint.received);
+}
+
 PyObject* count(PyObject* args) {
     PyObject* obj;
     Py_ssize_t index;
@@ -360,13 +380,23 @@ PyObject* count(PyObject* args) {
 // Encode before the sender checks the final command and measurement deadlines.
 // A token can be published once and only while it is the latest prepared write.
 PyObject* prepare(PyObject* args) {
-    PyObject *obj, *values;
+    PyObject *obj, *values, *joints = nullptr;
     Py_ssize_t index;
-    if (!PyArg_ParseTuple(args, "OnO", &obj, &index, &values)) return nullptr;
+    if (!PyArg_ParseTuple(args, "OnO|O", &obj, &index, &values, &joints)) return nullptr;
     auto& w = get(obj).writer(index);
     w.ready = false;
     w.message.reset();
-    if (!omo_ros::write_fields(w.message.fields, w.message.data, values)) return nullptr;
+    // Reading target attributes can re-enter Python. Keep the buffer owned
+    // until the complete conversion, just as during rcl_publish.
+    struct Busy {
+        Writer& writer;
+        ~Busy() { writer.publishing = false; }
+    } busy{w};
+    w.publishing = true;
+    if (!omo_ros::populate(w.message.fields, w.message.data, values, joints)) {
+        if (PyErr_Occurred()) return nullptr;
+        Py_RETURN_NOTIMPLEMENTED;
+    }
     w.ready = true;
     return PyLong_FromUnsignedLongLong(++w.generation);
 }
@@ -466,7 +496,10 @@ PyMethodDef methods[] = {
     {"count", call<count>, METH_VARARGS, nullptr},
     {"prepare", call<prepare>, METH_VARARGS, nullptr},
     {"stream_start", call<stream_start>, METH_VARARGS, nullptr},
+    {"stream_feedback", call<stream_feedback<false>>, METH_VARARGS, nullptr},
+    {"stream_sample", call<stream_feedback<true>>, METH_VARARGS, nullptr},
     {"stream_submit", call<stream_submit>, METH_VARARGS, nullptr},
+    {"stream_ack", call<stream_ack>, METH_VARARGS, nullptr},
     {"stream_heartbeat", call<stream_heartbeat>, METH_VARARGS, nullptr},
     {"stream_stop", call<stream_stop>, METH_VARARGS, nullptr},
     {"publish", call<publish>, METH_VARARGS, nullptr},

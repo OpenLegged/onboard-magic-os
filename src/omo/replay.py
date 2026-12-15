@@ -46,11 +46,29 @@ def _bind_profile(directory, manifest):
     return manifest
 
 
-def _check(frame, gate, now, *, check_position=True):
-    if not check_position:
-        gate = replace(gate, joints={name: replace(limit, position=None)
-                                     for name, limit in gate.joints.items()})
+def _without_position(gate):
+    return replace(gate, joints={name: replace(limit, position=None)
+                                 for name, limit in gate.joints.items()})
+
+
+def _combined_gate(device, model):
+    # Both gates require exactly their own joint set. Different sets have no
+    # compatible mode. Keep the originals for reporting the actual mismatch.
+    if device.joints.keys() != model.joints.keys():
+        return replace(device, modes=())
+    return replace(device,
+                   modes=tuple(mode for mode in device.modes if mode in model.modes),
+                   joints={name: limits.intersect(model.joints[name]) for name, limits in device.joints.items()})
+
+
+def _check(frame, gate, now, *, sources=()):
     if problem := check_frame(frame, gate, now=now):
+        # Report the original bound and first failing joint, even if model
+        # and device ranges only partially overlap.
+        for source in sources:
+            bound = replace(source, session=gate.session, last_sequence=gate.last_sequence)
+            if reason := check_frame(frame, bound, now=now):
+                raise AdapterError(reason)
         raise AdapterError(problem)
 
 
@@ -106,8 +124,33 @@ class ReplayController:
         # Only legacy standalone profiles can define device-side transformations.
         self._conditioner = (Conditioner(self.manifest) if self.manifest is not None
                              and "conditioning" in self.manifest.document else None)
-        self._device_gate = None
+        self._sources = ()
+        self._raw_gates = ()
         self._rejected = False
+
+    def _prepare_gates(self, state):
+        layout = self.project.output
+        modes = (MUJOCO_CTRL,) if state.qpos is not None and layout.mode == MUJOCO_CTRL else MODES
+        model = Gate(state.target_id, state.generation, modes, layout.limits)
+        shared = state.qpos is not None or (self.manifest is not None and self.manifest.control is not None)
+        skip_range = shared and not self.project.physics.limit_pd_target_to_joint_range
+        self._gate = _without_position(model) if skip_range else model
+        if self.manifest is None:
+            return
+        device = output_gate(self.manifest, state)
+        # Only a transformation needs separate checks before and after it.
+        if self._conditioner is not None:
+            clamp = self.manifest.document["conditioning"].get("position_policy") == "clamp"
+            self._raw_gates = (_without_position(model), _without_position(device)) if clamp else (model, device)
+        elif layout.mode == EFFORT and self.manifest.control and self.manifest.control.torque_speed:
+            self._raw_gates = (model, device)
+        if self._raw_gates:
+            self._raw_gate = _combined_gate(*self._raw_gates)
+        # Direct effort used to encounter model limits first, before any
+        # velocity derating. Keep that diagnostic order even without curves.
+        model_first = layout.mode == EFFORT and not self._raw_gates
+        self._sources = (model, device) if model_first else (device, self._gate)
+        self._gate = _combined_gate(device, self._gate)
 
     def compute(self, state: RobotState, *, parameters=None, commands=None, dt=None) -> CommandFrame:
         previous = self._last
@@ -116,20 +159,24 @@ class ReplayController:
         if self.manifest is not None:
             if any(x is not None for x in (state.qpos, state.qvel, state.sim_data, state.sensors)):
                 raise AdapterError("device replay accepts measured state only, without simulation coordinates")
-            if self._device_gate is None:
-                self._device_gate = output_gate(self.manifest, state)
         if previous is not None:
             binding = (previous.status == IDLE and previous.session is None
                        and state.status == ACTIVE and state.session is not None)
             if ((state.target_id, state.generation) != (previous.target_id, previous.generation)
                     or (state.session != previous.session and not binding)):
                 raise AdapterError("recording changed target, generation or session: reset required")
-            if state.sequence <= previous.sequence or state.stamp <= previous.stamp:
+            # An independent live control tick can reuse a coherent sensor
+            # pair. Its sequence advances but its sensor timestamp does not.
+            live = self.manifest is not None and self.manifest.live_mode == "policy"
+            if (state.sequence <= previous.sequence or state.stamp < previous.stamp
+                    or (not live and state.stamp == previous.stamp)):
                 raise AdapterError("recording contains a duplicate or stale state")
             if (state.qpos is None) != (previous.qpos is None):
                 raise AdapterError("recording changed its source of coordinates")
         if (state.qpos is None) != (state.qvel is None):
             raise AdapterError("recording must provide qpos and qvel together")
+        if previous is None:
+            self._prepare_gates(state)
         result = self.project.compute(
             state, simulation=state.qpos is not None, parameters=parameters, commands=commands, dt=dt,
         )
@@ -138,27 +185,17 @@ class ReplayController:
             state, result, session=self._session, sequence=self._sequence + 1,
             validity_s=2 / self.control_hz,
         )
-        modes = (MUJOCO_CTRL,) if state.qpos is not None and layout.mode == MUJOCO_CTRL else MODES
-        model_gate = Gate(state.target_id, state.generation, modes, layout.limits)
         if self.manifest is not None:
             # Once the policy has advanced, a failed gate must not silently skip a frame.
             self._rejected = True
-            if self._conditioner is not None:
-                allow_projection = self.manifest.document["conditioning"].get("position_policy") == "clamp"
-                for gate in (model_gate, self._device_gate):
-                    _check(frame, gate, state.stamp, check_position=not allow_projection)
-                frame = self._conditioner.apply(frame, state)
-            elif frame.mode == EFFORT:
-                # A speed limit cannot legitimize an invalid direct effort.
-                _check(frame, model_gate, state.stamp)
-                _check(frame, self._device_gate, state.stamp)
-                frame = limit_drive_effort(self.manifest, frame, state)
-            _check(frame, self._device_gate, state.stamp)
-            self._device_gate = replace(self._device_gate, session=frame.session, last_sequence=frame.sequence)
-        # A bound device and simulation run the same graph and reference checks.
-        shared = state.qpos is not None or (self.manifest is not None and self.manifest.control is not None)
-        check_position = not shared or self.project.physics.limit_pd_target_to_joint_range
-        _check(frame, model_gate, state.stamp, check_position=check_position)
+            if self._raw_gates:
+                raw = replace(self._raw_gate, session=self._gate.session, last_sequence=self._gate.last_sequence)
+                _check(frame, raw, state.stamp, sources=self._raw_gates)
+                frame = (self._conditioner.apply(frame, state) if self._conditioner is not None
+                         else limit_drive_effort(self.manifest, frame, state))
+        _check(frame, self._gate, state.stamp, sources=self._sources)
+        if self.manifest is not None:
+            self._gate = replace(self._gate, session=frame.session, last_sequence=frame.sequence)
         self._rejected = False
         self._sequence += 1
         self._last = state

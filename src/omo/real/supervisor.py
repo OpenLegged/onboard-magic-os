@@ -66,6 +66,7 @@ class Supervisor:
         self.stop_sent = self.stop_confirmed = self.released = False
         self.damping_sent = self.cancelled_before_control = False
         self._deadline = math.inf
+        self._periodic = False
         self._last = -math.inf
         self._stop = None
         self._sent_at = None
@@ -212,7 +213,7 @@ class Supervisor:
             return "invalid sender clock"
         if (not isinstance(health, Health) or not _number(health.stamp) or now < health.stamp):
             return "sender health unknown or stale"
-        if now >= health.stamp + self.health_s:
+        if not self._periodic and now >= health.stamp + self.health_s:
             return deadline_error("sender health stale", health.stamp, now, health.stamp + self.health_s)
         if type(health.other_writers) is not int or health.other_writers != 0:
             return "single writer not confirmed"
@@ -255,7 +256,9 @@ class Supervisor:
             self._request_stop(self._health.input_issue or "stale input")
         elif self._health.control_connected is not True:
             self._request_stop("control link lost")
-        elif now >= self._deadline or (self.pending and now >= self.pending.expires_at):
+        # The native writer checks the live cache and both deadlines on the
+        # actual write clock. A delayed Python poll may precede its receipt.
+        elif not self._periodic and (now >= self._deadline or (self.pending and now >= self.pending.expires_at)):
             started, deadline = self._requested_at, self._deadline
             if self.pending and self.pending.expires_at < deadline:
                 started, deadline = self.pending_requested_at, self.pending.expires_at
@@ -307,6 +310,7 @@ class Supervisor:
         self._retransmission = retransmission
         self.pending_requested_at = (self._requested_at if retransmission and frame.expires_at == self._deadline
                                      else requested_at)
+        self._submitted_at = self._last
         self.pending = frame
 
     def wait_for_request(self, mailbox):
@@ -350,22 +354,22 @@ class Supervisor:
             # The native writer has already checked deadlines and completed
             # rcl_publish. Reacquiring the GIL does not change its receipt.
             if (frame is not self.pending or frame.kind != CONTROL or not _number(published_at)
-                    or not self._last <= published_at <= self.clock()):
+                    or not self._submitted_at <= published_at <= self.clock()):
                 raise AuthorityError("invalid periodic write receipt")
-            self._last = published_at
+            self._last = max(self._last, published_at)
         if self.pending is None or frame != self.pending:
             if self.phase != phase and self.reason:
                 raise AuthorityError(self.reason)
             raise AuthorityError("no matching send pending")
         self.pending = None
-        self._sent_at = self._last
+        self._sent_at = self._last if published_at is None else published_at
         if frame.kind == CONTROL:
             if not self._retransmission:
                 self._requested_at = self.pending_requested_at
             if self.first_control_at is None:
                 self.first_control_at = self._sent_at
             if self._advance_slew:
-                self._applied_at = self._last
+                self._applied_at = self._sent_at
             self._previous = frame
             self._gate = replace(self._gate, last_sequence=frame.sequence)
             self.phase, self.sent_sequence = "active", frame.sequence

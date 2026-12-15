@@ -1,4 +1,4 @@
-"""Fast readers for full, validated simulation coordinates.
+"""Fast readers for validated simulation coordinates and measured inputs.
 
 No sensor data or previous outputs are cached. Unsupported configurations
 and changes to an existing binding use the regular SDK reader.
@@ -27,12 +27,12 @@ def _coefficients(values):
     return tuple(map(float, np.atleast_1d(values)))
 
 
-def prepare_reader(binding, model, roots):
+def prepare_reader(binding, model, roots, *, measured=False):
     """Resolve static addresses once. Return None for the general reader."""
     if native is None or type(binding) is not dict:
         return None
     kind, config = binding["type"], binding["data"]
-    if type(config) is not dict or config.get("imuSensors"):
+    if type(config) is not dict or (not measured and config.get("imuSensors")):
         return None
     if config.get("targetKind") == "body" or config.get("gravityTargetKind") == "body":
         return None
@@ -41,13 +41,19 @@ def prepare_reader(binding, model, roots):
     if type(dim) is not int or dim <= 0 or type(p) is not int or type(v) is not int:
         return None
     free = roots.get(p) == v
-    if kind == "obs-dof-pos" and free:
-        source, start = "qpos", p + 7
+    if measured and kind in ("obs-imu", "obs-base-ang-vel", "obs-projected-gravity"):
+        # The ordinary fallback must still read the IMU from RobotState.
+        source = "imu-gravity" if kind == "obs-projected-gravity" else "imu"
+        start = 4 if kind == "obs-base-ang-vel" else 0
+        dim = 7 if kind == "obs-imu" else 3
+        read = None
+    elif kind == "obs-dof-pos" and (free or measured):
+        source, start = "qpos", p + (7 if free else 0)
         if dim > model.nq - start:
             return None
         read = _slice("qpos", start, dim)
-    elif kind == "obs-dof-vel" and free:
-        source, start = "qvel", v + 6
+    elif kind == "obs-dof-vel" and (free or measured):
+        source, start = "qvel", v + (6 if free else 0)
         if dim > model.nv - start:
             return None
         read = _slice("qvel", start, dim)
@@ -96,7 +102,7 @@ def prepare_reader(binding, model, roots):
     processor = binding["processor"]
 
     def fill(current, data, action):
-        if not native.observation_unchanged(current, saved, config, fields):
+        if read is None or not native.observation_unchanged(current, saved, config, fields):
             return False
         values = read(data, action)
         if values is None:

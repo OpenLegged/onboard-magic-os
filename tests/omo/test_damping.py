@@ -192,3 +192,33 @@ def test_damping_uses_only_mapped_joint_feedback(tmp_path, ros, status):
         with pytest.raises((AdapterError, AuthorityError)):
             damping._finish_hil(tmp_path, "demo", digest)
         assert not any(isinstance(frame, dict) for frame in ros.calls)
+
+
+@pytest.mark.parametrize("status", ["repeat", "stale", "takeover"])
+def test_stream_handoff_keeps_original_joint_receipt_during_damping(ros, monkeypatch, status):
+    from omo.real.ros_port import RosPort
+
+    doc = example()
+    doc["io"]["clocks"] = None
+    profile = validate_manifest(doc).for_live("demo")
+    with RosPort(profile, "demo", damping_only=True) as port:
+        port.inspect_health()
+        latest, raw = port._snapshot(joints_only=True)
+        received, stamp, _, seq = latest["joint_state"]
+        joint = raw["joint_state"]
+        entry = (received - (1. if status == "stale" else 0.), stamp, joint, seq)
+        port._adopt_feedback((entry, None))
+
+        def repeated(**options):
+            msg = dict(joint, position=[0., 0.], manual=status == "takeover")
+            return {"joint_state": (received, stamp, msg, seq + 1)}, {"joint_state": msg}
+
+        monkeypatch.setattr(port, "_snapshot", repeated)
+        if status == "repeat":
+            assert port.damp(profile.lifecycle.damping)
+            assert ros.calls[-1]["position"] == pytest.approx([-.3, .2])
+        else:
+            reason = "manual takeover" if status == "takeover" else "sender health deadline"
+            with pytest.raises(AuthorityError, match=reason):
+                port.damp(profile.lifecycle.damping)
+            assert not any(isinstance(frame, dict) for frame in ros.calls)

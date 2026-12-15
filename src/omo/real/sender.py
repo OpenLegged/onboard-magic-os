@@ -88,7 +88,6 @@ class Sender:
         self._limiter = _limiter(guard.manifest)
         self._held = self._requested_at = self._start = self._stamps = None
         self._applied_sequence = None
-        self.stream = None
 
     def delegate(self, port, mode, lease, log):
         """Only targets independent of per-write drive limits can be cached."""
@@ -96,8 +95,8 @@ class Sender:
         if (self.guard.manifest.live_mode == "policy" and self._limiter is None
                 and not (mode == "effort" and control and control.torque_speed)
                 and hasattr(type(port), "start_stream")):
-            self.stream = port.start_stream(lease, log)
-        return self.stream
+            return port.start_stream(lease, log)
+        return None
 
     @property
     def next_due(self) -> float | None:
@@ -194,18 +193,17 @@ class Sender:
                                          f"excess {(duration - guard.ttl) * 1000:.3f} ms)")
                 self._held = replace(frame, targets=tuple((name, target) for name, target in frame.targets))
                 self._requested_at = requested_at
-            if self._held is None or (self.stream is not None and frame is None):
+            if self._held is None:
                 return
             index = guard.sent_sequence or 0
-            if self.stream is None:
-                if self._start is None:
-                    self._start = now
-                due = self.next_due
-                if now + 2 * math.ulp(due) < due:
-                    return
-                if now >= due + self.period_s:
-                    # Skip missed slots without bursting through stale commands.
-                    self._start = now - index * self.period_s
+            if self._start is None:
+                self._start = now
+            due = self.next_due
+            if now + 2 * math.ulp(due) < due:
+                return
+            if now >= due + self.period_s:
+                # Skip missed slots without bursting through stale commands.
+                self._start = now - index * self.period_s
             if sample is None:
                 started = now
                 sample = latest_sample(guard.manifest, guard.target, recording, stamp)
@@ -243,7 +241,7 @@ class Sender:
             sent = self._send_checked(command) if self._send_checked is not None else self._send(command, values)
             if sent is not True:
                 raise AuthorityError("command write not confirmed")
-            guard.confirm_sent(command, published_at=self.stream.after if self.stream else None)
+            guard.confirm_sent(command)
             self._applied_sequence = self._held.sequence
             return command
         except Exception as error:

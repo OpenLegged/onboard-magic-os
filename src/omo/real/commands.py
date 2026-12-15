@@ -213,6 +213,22 @@ class CommandEncoder:
         problem = _malformed(frame)
         if problem:
             raise AdapterError(problem)
+        return self.encode_checked(frame, joint_state=joint_state, stamp=stamp, sequence=sequence)
+
+    def prepare_checked(self, frame: CommandFrame, *, joint_state, stamp, prepare):
+        """Stage a supervised command directly in the native publisher's buffer."""
+        if self._binding != (frame.target_id, frame.mode):
+            self.prepare(frame.target_id, frame.mode)
+        if self._plan is not None and self._flat and len(self._plan[2]) == 1:
+            header = _header(self._fields, self._source, joint_state, stamp, frame.sequence)
+            token = prepare(header, (self._plan, self._by_name, dict(frame.targets), joint_state))
+            if token is not NotImplemented:
+                return token
+        # Keep the dictionary path for other layouts and exact diagnostics.
+        return prepare(self.encode_checked(frame, joint_state=joint_state, stamp=stamp, sequence=frame.sequence))
+
+    def encode_checked(self, frame: CommandFrame, *, joint_state: dict, stamp: dict, sequence: int) -> dict:
+        """Encode an immutable target already accepted by the session supervisor."""
         if frame.kind != CONTROL:
             raise AdapterError("STOP requires a verified driver stop operation")
         try:

@@ -15,7 +15,7 @@ from ..adapter import Manifest
 from ..contract import CONTROL, IDLE, POSITION_PD, STOP, InputStatus, Receipt, RobotState
 from ..ros.bus import require_ros
 from ..ros.endpoints import RosEndpoints
-from ..ros.native import open_node
+from ..ros.native import Publisher, open_node
 from ..ros.runtime import include_system_packages
 from .commands import CommandEncoder, _check_paths, _mapping, fill_command
 from .graph import INPUTS, _describe_peer, _node_name, describe, inspect_graph
@@ -163,6 +163,10 @@ def _discover_publishers(node, topic, deadline):
 
 
 def _match(endpoint, peers):
+    if endpoint["direction"] == "write":
+        # A recorder or topic echo is not a second controller. Only the
+        # configured driver can satisfy the command subscription.
+        peers = [peer for peer in peers if _node_name(peer) == endpoint["node"]]
     if len(peers) != 1:
         raise AdapterError(f"{endpoint['name']}: expected exactly one ROS peer, got {len(peers)}")
     peer = _describe_peer(peers[0])
@@ -202,8 +206,8 @@ class RosPort:
         self.warnings = []
         self._condition = threading.Condition()
         self._latest = {}
-        self._source_stamps = {}
-        self._last_imu = self._stream = None
+        self._accepted = {}
+        self._paired = self._stream = None
         self.last_stream_sequence = 0
         self._mapping = None
         self._closing = threading.Event()
@@ -312,6 +316,9 @@ class RosPort:
     def _entries(self, joints_only=False):
         if not self._transport.native:
             return self._latest
+        if self._stream is not None:
+            joint, imu = self._node.api.stream_sample(self._node.handle)
+            return {"joint_state": joint} if imu is None or joints_only else {"joint_state": joint, "imu": imu}
         return {role: entry for role, index in self._subscriptions.items()
                 if (not joints_only or role == "joint_state") and (entry := self._node.latest(index)) is not None}
 
@@ -515,7 +522,7 @@ class RosPort:
                 or guard.target != self.device_id or guard.manifest != self.manifest):
             raise AuthorityError("an inspected port and its armed supervisor are required")
         self._guard = guard
-        self._mapping = LiveMapping(guard.manifest)
+        self._mapping = LiveMapping(guard.manifest, guard.target)
 
     def start_stream(self, lease, log):
         if not self._transport.native:
@@ -536,47 +543,64 @@ class RosPort:
         publishers = self._node.get_publishers_info_by_topic(ep["name"])
         if (len(publishers) != 1 or _node_name(publishers[0]) != self._node.get_fully_qualified_name()
                 or publishers[0].topic_type != ep["type"]
-                or self._publisher.get_subscription_count() != 1):
+                or self._publisher.get_subscription_count() < 1):
             raise AuthorityError("joint_command: exclusive connection unavailable")
         _match(ep, self._node.get_subscriptions_info_by_topic(ep["name"]))
 
-    def _check_source_stamp(self, role, sequence, message):
-        # A publication stamp may prove progress, never measurement time.
-        fields = self.io[role]["fields"]
-        source = _timestamp(message, {"stamp": fields.get("publish_stamp", fields["stamp"])})
-        prev_sequence, prev_source = self._source_stamps.get(role, (0, 0))
-        if role == "imu" and sequence != prev_sequence and source > 0 and source == prev_source:
-            return False
-        if sequence != prev_sequence and source <= prev_source:
-            raise AdapterError(f"{role}: unset, repeated or out-of-order sensor stamp")
-        self._source_stamps[role] = sequence, source
-        return True
+    def _adopt_feedback(self, feedback):
+        # Decode the stamp lazily on the next update, never during close.
+        self._accepted = {role: (entry, entry[2], None) for role, entry in zip(INPUTS, feedback, strict=False)
+                          if entry is not None}
 
-    def _sample(self, after=None):
-        latest, raw = self._snapshot(after)
-        if self._stream is None:
-            self._check_writer()
+    def _receipt(self, role, entry, message):
+        # A publication stamp may prove progress, never measurement time.
+        previous = self._accepted.get(role)
+        if previous and entry[3] == previous[0][3]:
+            return entry, message
+        fields = self.io[role]["fields"]
+        clock = {"stamp": fields.get("publish_stamp", fields["stamp"])}
+        source = _timestamp(message, clock)
+        prev_source = previous[2] if previous else 0
+        if prev_source is None:
+            prev_source = _timestamp(previous[1], clock)
+            self._accepted[role] = previous[0], previous[1], prev_source
+        if source > 0 and source == prev_source and (self._inspected or role == "imu"):
+            return previous[0], previous[1]
+        if source <= prev_source:
+            raise AdapterError(f"{role}: unset, repeated or out-of-order sensor stamp")
+        self._accepted[role] = entry, message, source
+        return entry, message
+
+    def _native_health(self, received):
+        fields = self.io["joint_state"]["fields"]
+        return Health(stamp=received, other_writers=0, inputs_fresh=True, control_connected=True,
+                      device_ok=True if "device_ok" in fields else None,
+                      takeover=False if "manual_takeover" in fields else None)
+
+    def stream_health(self):
+        """Read C++ feedback status without materializing the two ROS messages."""
+        return self._native_health(self._node.api.stream_feedback(self._node.handle))
+
+    def _pair(self, latest, raw, now):
+        # Only the portable path gets individual, unpaired ROS messages.
+        # Status must always reflect the newest packet, even on a duplicate.
         ok, takeover = self._hardware(raw["joint_state"])
-        sec, ns = divmod(self._now_ns(), 10**9)
-        stamp = {"sec": sec, "nanosec": ns}
-        now = sec + ns * 1e-9
         if self.manifest.receipt_clock:
             now = time.monotonic()
             for role in self.manifest.input_roles:
-                fresh = self._check_source_stamp(role, latest[role][3], raw[role])
-                if role == "imu":
-                    # Some drivers publish the same IMU packet more than once.
-                    # Keep its original sensor generation and receipt time.
-                    if fresh:
-                        self._last_imu = latest[role], raw[role]
-                    else:
-                        latest[role], raw[role] = self._last_imu
-                        raw["received_by_role_s"][role] = latest[role][0]
-                        raw["received_s"] = max(raw["received_by_role_s"].values())
+                latest[role], raw[role] = self._receipt(role, latest[role], raw[role])
+                raw["received_by_role_s"][role] = latest[role][0]
+            raw["received_s"] = max(raw["received_by_role_s"].values())
         stamps = sample_times(self.manifest, raw)
         freshness = self.io["freshness"]
         oldest, newest = min(stamps), max(stamps)
         age, skew = freshness["max_age_s"], freshness["max_skew_s"]
+        if self._paired and 0 < oldest <= newest <= now and newest > oldest + skew:
+            # An asynchronous update can temporarily leave one topic ahead.
+            # The previous pair keeps its original age and health deadline.
+            latest, raw = self._paired
+            stamps = sample_times(self.manifest, raw)
+            oldest, newest = min(stamps), max(stamps)
         issue = None
         if not 0 < oldest <= newest <= now:
             issue = "unset or future measurement"
@@ -595,15 +619,32 @@ class RosPort:
         # Sender health always tracks the actual joint arrival, even without an age limit.
         health = Health(stamp=latest["joint_state"][0], other_writers=0, takeover=takeover,
                         device_ok=ok, inputs_fresh=issue is None, control_connected=True, input_issue=issue)
+        self._oldest = oldest
+        return health, latest, raw
+
+    def _sample(self, after=None):
+        latest, raw = self._snapshot(after)
+        sec, ns = divmod(self._now_ns(), 10**9)
+        stamp = {"sec": sec, "nanosec": ns}
+        if self._stream is None:
+            self._check_writer()
+            health, latest, raw = self._pair(latest, raw, sec + ns * 1e-9)
+        else:
+            health = self._native_health(latest["joint_state"][0])
+        if health.inputs_fresh and "imu" in latest:
+            # This is also the portable fallback immediately after closing
+            # a native stream, before stop or damping.
+            self._paired = latest, raw
         if self._mapping is not None:
             raw = LiveSample(raw, latest, self._mapping)
+        self._source, self._stamp = raw["joint_state"], stamp
+        if self._stream is not None:
+            return health, raw, stamp
         recording = {
             "device_id": self.device_id, "adapter": self.manifest.document["adapter"],
             "model": self.manifest.document["robot"]["model"],
             "calibration_version": (self.manifest.calibration or {}).get("version"), "samples": [raw],
         }
-        self._source, self._stamp = raw["joint_state"], stamp
-        self._oldest = oldest
         return health, recording, stamp
 
     def sample(self):
@@ -618,22 +659,33 @@ class RosPort:
             raise AuthorityError("no matching supervised write")
         if self._stream is None:
             self._check_writer()
-        guard.tick()
-        if guard.pending is not frame:
-            raise AuthorityError(guard.reason or "supervisor revoked the write")
+            guard.tick()
+            if guard.pending is not frame:
+                raise AuthorityError(guard.reason or "supervisor revoked the write")
         return guard
 
     def send(self, frame, values=_NO_VALUES):
         """Encode the supervised frame once, in the latest device order."""
         guard = self._pending(frame, CONTROL)
-        started = guard.pending_requested_at
-        if started is None:
-            started = guard.clock()
-        expected = self._encode_command(frame, joint_state=self._source,
-                                        stamp=self._stamp, sequence=frame.sequence)
-        if values is not _NO_VALUES and expected != values:
-            raise AuthorityError("encoded values do not match the pending frame")
-        message = self._build_command(expected)
+        if self._stream is None:
+            started = guard.pending_requested_at
+            if started is None:
+                started = guard.clock()
+        encoder = self._encode_command
+        if values is _NO_VALUES and isinstance(self._publisher, Publisher) and isinstance(encoder, CommandEncoder):
+            message = encoder.prepare_checked(frame, joint_state=self._source, stamp=self._stamp,
+                                              prepare=self._publisher.prepare)
+        else:
+            encode = encoder.encode_checked if isinstance(encoder, CommandEncoder) else encoder
+            expected = encode(frame, joint_state=self._source, stamp=self._stamp, sequence=frame.sequence)
+            if values is not _NO_VALUES and expected != values:
+                raise AuthorityError("encoded values do not match the pending frame")
+            message = self._build_command(expected)
+        if self._stream is not None:
+            # The periodic writer checks feedback and the frame deadline at
+            # the actual first publish, not when Python stages the image.
+            self._stream.submit(message, frame)
+            return True
         guard.tick()
         if guard.pending is not frame:
             raise AuthorityError(guard.reason or "supervisor revoked the write")
@@ -646,12 +698,21 @@ class RosPort:
             raise AuthorityError("future measurement before publish")
         if not now <= deadline:
             raise AuthorityError(deadline_error("measurement expired before publish", self._oldest, now, deadline))
-        if self._stream is not None:
-            self._stream.submit(message, frame)
-        else:
-            self.publish_attempted = True
-            self._transport.publish(self._publisher, message)
+        self.publish_attempted = True
+        self._transport.publish(self._publisher, message)
         return True
+
+    def damping_health(self):
+        """Use the same joint generation as the joint-only damping loop."""
+        latest, raw = self._snapshot(joints_only=True)
+        joint = raw["joint_state"]
+        ok, takeover = self._hardware(joint)
+        entry = latest["joint_state"]
+        if self.manifest.receipt_clock:
+            entry, _ = self._receipt("joint_state", entry, joint)
+        self._check_writer()
+        return Health(stamp=entry[0], other_writers=0, device_ok=ok, takeover=takeover,
+                      inputs_fresh=True, control_connected=True)
 
     def damp(self, step):
         from .damping import publish_damping

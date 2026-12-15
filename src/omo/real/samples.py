@@ -162,8 +162,10 @@ class LiveSample(dict):
 class LiveMapping:
     """Keep one immutable conversion per subscription. Never cache freshness or health."""
 
-    def __init__(self, manifest):
+    def __init__(self, manifest, device_id=None):
         self.manifest = manifest
+        self.device_id = device_id
+        self.layout = _layout(manifest, device_id) if device_id is not None else None
         self._joints = self._imu = None
         self._mount = _mount(manifest.calibration["imu"]) if "imu" in manifest.input_roles else None
         self.inputs = tuple(InputStatus(role, True) for role in manifest.input_roles)
@@ -171,6 +173,19 @@ class LiveMapping:
         columns = tuple(fields[k] for k in ("name", "position", "velocity", "effort"))
         self._columns = columns
         self._row = itemgetter(*columns) if all("." not in k for k in columns) else None
+
+    def measured(self, sample, stamp, now):
+        """Map the native receiver's verified pair without building a recording."""
+        raw, roles, io, layout, _, _, _ = self.layout
+        calibration = self.manifest.calibration
+        stamps = sample_times(self.manifest, sample)
+        if not self.manifest.receipt_clock:
+            now = stamp["sec"] + stamp["nanosec"] * 1e-9
+        corrections = None if raw else calibration["joints"]
+        joints = _joints(sample["joint_state"], io["joint_state"], layout, corrections, raw=raw)
+        imu = self.imu(sample, io["imu"], calibration["imu"]) if "imu" in roles else None
+        state = RobotState(self.device_id, 1, 1, stamps[0], IDLE, joints, self.inputs, imu)
+        return state, sample["joint_state"], stamps, now - min(stamps)
 
     def _joint_values(self, msg, fields):
         # ROS dictionaries are mutable. Snapshot only the mapped scalar fields,
@@ -248,7 +263,7 @@ def _check_capture(recording, io, roles):
             raise AdapterError(f"{role}: recorded timestamp source {source} changed")
 
 
-def _map(manifest, device_id, recording):
+def _layout(manifest, device_id):
     doc, calibration = manifest.document, manifest.calibration
     if not isinstance(device_id, str) or not device_id.strip():
         raise AdapterError("device_id is required")
@@ -263,20 +278,10 @@ def _map(manifest, device_id, recording):
     if (not doc["robot"]["model"] or not doc["adapter"]["id"]
             or not doc["adapter"]["version"] or not doc["adapter"]["interface_version"]):
         raise AdapterError("missing model or adapter identity")
-    if recording["device_id"] != device_id or recording["model"] != doc["robot"]["model"]:
-        raise AdapterError("recording: device_id or model mismatch")
-    if any(recording["adapter"][k] != doc["adapter"][k] for k in ("id", "version")):
-        raise AdapterError("recording: adapter id or version mismatch")
-    interface = recording["adapter"].get("interface_version")
-    if type(interface) is not int or interface != doc["adapter"]["interface_version"]:
-        raise AdapterError("recording: adapter interface version mismatch")
     version = (calibration or {}).get("version")
     if not raw and (not isinstance(version, str) or not version.strip()):
         raise AdapterError("missing calibration version")
-    if "calibration_version" in recording and recording["calibration_version"] != version:
-        raise AdapterError("recording: calibration version mismatch")
     io, layout = doc["io"], doc["joints"]
-    _check_capture(recording, io, roles)
     if (layout["state_space"] != "joint" or layout["transmission_plugin"] != "identity"
             or not layout["canonical_order"] or not layout["vendor_map"]):
         raise AdapterError("only explicit joint-space identity transmission is supported")
@@ -290,6 +295,23 @@ def _map(manifest, device_id, recording):
     skew = _number(io["freshness"]["max_skew_s"])
     if age < 0 or skew < 0:
         raise AdapterError("max_age_s and max_skew_s must be nonnegative")
+    return raw, roles, io, layout, version, age, skew
+
+
+def _map(manifest, device_id, recording):
+    doc, calibration = manifest.document, manifest.calibration
+    raw, roles, io, layout, version, age, skew = _layout(manifest, device_id)
+    if recording["device_id"] != device_id or recording["model"] != doc["robot"]["model"]:
+        raise AdapterError("recording: device_id or model mismatch")
+    if any(recording["adapter"][k] != doc["adapter"][k] for k in ("id", "version")):
+        raise AdapterError("recording: adapter id or version mismatch")
+    interface = recording["adapter"].get("interface_version")
+    if type(interface) is not int or interface != doc["adapter"]["interface_version"]:
+        raise AdapterError("recording: adapter interface version mismatch")
+    if "calibration_version" in recording and recording["calibration_version"] != version:
+        raise AdapterError("recording: calibration version mismatch")
+    if "action" in recording:
+        _check_capture(recording, io, roles)
     if not isinstance(recording["samples"], list) or not recording["samples"]:
         raise AdapterError("empty or invalid recording")
     states, previous = [], None

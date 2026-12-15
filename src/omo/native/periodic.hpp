@@ -1,7 +1,7 @@
 #pragma once
 
 // This scheduler owns the only writer. A caller can offer one new validated
-// image and wait for its first publication; it never queues old targets.
+// image and collect its first-publication receipt later; it never queues old targets.
 // Neither the clock nor repeated writes depend on a Python callback.
 #include <algorithm>
 #include <chrono>
@@ -12,6 +12,7 @@
 #include <limits>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <stdexcept>
 #include <thread>
 #include <utility>
@@ -26,6 +27,9 @@ struct Writes {
     uint64_t last = 0;
     double longest = 0;
     double gap = 0;
+    // All three durations refer to the same longest gap. The rest of
+    // that interval was planned sleep until the next command slot.
+    double late = 0, prepare = 0, publish = 0;
 };
 
 struct FirstWrite {
@@ -47,7 +51,7 @@ class Periodic {
     std::unique_ptr<const Target> pending;
     double pending_until = 0;
     Writes writes{};
-    FirstWrite receipt{};
+    std::optional<FirstWrite> receipt;
     std::thread thread;
 
     static auto instant(double t) {
@@ -91,13 +95,18 @@ class Periodic {
                 const double after = monotonic();
                 lock.lock();
                 if (first) {
-                    receipt = {writes, before, after};
+                    receipt = FirstWrite{writes, before, after};
                     writes = {};
                     held_until = timeout > 0 ? after + timeout : std::numeric_limits<double>::infinity();
                 }
                 writes.last = next;
                 writes.longest = std::max(writes.longest, after - before);
-                if (last) writes.gap = std::max(writes.gap, after - last);
+                if (last && after - last > writes.gap) {
+                    writes.gap = after - last;
+                    writes.late = now - std::max(last, due);
+                    writes.prepare = before - now;
+                    writes.publish = after - before;
+                }
                 last = after;
                 // Anchor to the beginning of the slot. Never add a period
                 // of sleep to preparation, and never replay missed slots.
@@ -137,18 +146,23 @@ public:
             throw std::runtime_error("invalid or expired control lease");
         lease = until;
     }
-    FirstWrite submit(std::unique_ptr<const Target> next, double until) {
+    void offer(std::unique_ptr<const Target> next, double until) {
         Lock lock(mutex);
         ready();
-        if (busy || !next || !std::isfinite(until))
+        if (busy || receipt || !next || !std::isfinite(until))
             throw std::runtime_error("invalid or concurrent target");
         busy = true;
         pending_until = until;
         pending = std::move(next);
-        event.notify_all();
-        event.wait(lock, [this] { return !busy || stopping; });
-        if (busy) ready();
-        return receipt;
+        // An active writer already has its next wake scheduled. Only the
+        // first target (or an earlier expiry) needs to interrupt that wait.
+        if (!attempted || until < monotonic() + period) event.notify_one();
+    }
+    std::optional<FirstWrite> take(bool wait = false) {
+        Lock lock(mutex);
+        if (wait) event.wait(lock, [this] { return !busy || stopping; });
+        if (!receipt && wait) ready();
+        return std::exchange(receipt, std::nullopt);
     }
     Writes stop() {
         {

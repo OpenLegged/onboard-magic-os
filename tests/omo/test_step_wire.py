@@ -48,6 +48,31 @@ def test_command_roundtrip_requires_complete_named_targets_and_keeps_binary64(mo
     assert wire.unpack_reply(payload, SESSION) == (frame, STATS)
 
 
+@pytest.mark.parametrize("python_only", [False, True])
+def test_order_changes_are_byte_identical_and_later_steps_leave_snapshots_intact(monkeypatch, python_only):
+    if python_only:
+        monkeypatch.setattr("omo.real.step_wire.native", None)
+        monkeypatch.setattr("omo.contract.native", None)
+    wire = StepWire(NAMES, ROLES, POSITION_PD)
+    frame = control(sequence=2**53 + 3, target_id="bench", generation=5, session="token")
+    req = wire.pack_request(21., STATE, STAMPS, .002)
+    rep = wire.pack_reply(frame, STATS)
+    decoded = wire.unpack_request(req, SESSION), wire.unpack_reply(rep, SESSION)
+    assert wire.pack_request(21., replace(STATE, joints=STATE.joints[::-1]), STAMPS, .002) == req
+    assert wire.pack_reply(replace(frame, targets=frame.targets[::-1]), STATS) == rep
+
+    changed = replace(STATE, joints=(replace(STATE.joints[0], position=.875), STATE.joints[1]))
+    assert wire.pack_request(22., changed, STAMPS, .003) != req
+    assert wire.pack_reply(replace(frame, sequence=9), STATS) != rep
+    assert decoded == ((21., STATE, STAMPS, .002), (frame, STATS))
+    assert wire.unpack_request(req, SESSION) == decoded[0]
+    assert wire.unpack_reply(rep, SESSION) == decoded[1]
+    with pytest.raises(AuthorityError, match="invalid policy observation"):
+        wire.pack_request(False, STATE, STAMPS, .002)
+    with pytest.raises(AuthorityError, match="invalid numeric policy reply"):
+        wire.pack_reply(frame, {**STATS, "cpu_ms": math.nan})
+
+
 @pytest.mark.parametrize("names,roles,mode", [
     ((), ROLES, EFFORT), (("a", "a"), ROLES, EFFORT), (NAMES, ("imu",), EFFORT),
     (NAMES, ROLES, "botlab"), (NAMES, ("joint_state", "other"), POSITION_PD),

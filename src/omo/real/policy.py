@@ -102,8 +102,10 @@ class DevicePolicy:
                 state, _, stamps, age = latest_sample(profile, guard.target, recording, stamp)
             else:
                 state, stamps, age = measured
-            if self._stamps and any(t < prev or (t == prev and not (profile.receipt_clock and i == 1))
-                                    for i, (t, prev) in enumerate(zip(stamps, self._stamps, strict=True))):
+            # The live receiver may reuse the last aligned pair without
+            # advancing either timestamp. Offline replay still requires progress.
+            if self._stamps and any(t < prev or (t == prev and not live)
+                                    for t, prev in zip(stamps, self._stamps, strict=True)):
                 return self._stop(guard, "policy requires new joint and IMU samples")
             # Local receipt times and policy requests already share a clock.
             # Mapping the inputs consumes time but cannot move either deadline.

@@ -20,7 +20,8 @@ def unavailable_observations(bindings, state):
     }
 
 
-def validate_measurements(model, bindings, layout, state):
+def validate_measurements(model, bindings, layout):
+    """Check the selected graph and model once. Return whether it needs IMU samples."""
     import mujoco
 
     missing = []
@@ -38,5 +39,4 @@ def validate_measurements(model, bindings, layout, state):
     ]
     if unmeasured:
         raise AdapterError("missing measured observations: " + ", ".join(unmeasured))
-    if state.imu is None and any(b["type"] in _IMU for b in bindings):
-        raise AdapterError("this project requires a measured IMU")
+    return any(b["type"] in _IMU for b in bindings)

@@ -100,14 +100,19 @@ inline bool integer(const Field& field, void* ptr, PyObject* value) {
 }
 
 template<typename T>
+inline bool store_real(const Field& field, void* ptr, double n) {
+    if (!std::isfinite(n) || std::abs(n) > std::numeric_limits<T>::max())
+        return error(field, "expected a finite number in range");
+    as<T>(ptr) = static_cast<T>(n);
+    return true;
+}
+
+template<typename T>
 inline bool real(const Field& field, void* ptr, PyObject* value) {
     if (!PyFloat_CheckExact(value) && !PyLong_CheckExact(value))
         return error(field, "expected a number");
     const auto n = PyFloat_AsDouble(value);
-    if (PyErr_Occurred() || !std::isfinite(n) || std::abs(n) > std::numeric_limits<T>::max())
-        return error(field, "expected a finite number in range");
-    as<T>(ptr) = static_cast<T>(n);
-    return true;
+    return !PyErr_Occurred() && store_real<T>(field, ptr, n);
 }
 
 inline bool write_one(const Field& field, void* ptr, PyObject* value) {
@@ -213,10 +218,7 @@ inline PyObject* read_array(const Field& field, const void* ptr) {
     return values.release();
 }
 
-inline bool write_array(const Field& field, void* ptr, PyObject* values) {
-    if (!PyList_CheckExact(values) && !PyTuple_CheckExact(values))
-        return error(field, "expected a list or tuple");
-    const auto n = static_cast<size_t>(PySequence_Fast_GET_SIZE(values));
+inline bool size_array(const Field& field, void* ptr, size_t n) {
     if (!valid_size(field, n)) return error(field, "invalid sequence length");
     if (!field.array_size_ || field.is_upper_bound_) {
         if (!field.resize_function) return error(field, "missing sequence resize function");
@@ -224,6 +226,14 @@ inline bool write_array(const Field& field, void* ptr, PyObject* values) {
     }
     if (!field.size_function || field.size_function(ptr) != n)
         return error(field, "failed to size sequence");
+    return true;
+}
+
+inline bool write_array(const Field& field, void* ptr, PyObject* values) {
+    if (!PyList_CheckExact(values) && !PyTuple_CheckExact(values))
+        return error(field, "expected a list or tuple");
+    const auto n = static_cast<size_t>(PySequence_Fast_GET_SIZE(values));
+    if (!size_array(field, ptr, n)) return false;
     for (size_t i = 0; i < n; ++i) {
         auto* value = PySequence_Fast_GET_ITEM(values, i);
         void* item = field.get_function ? field.get_function(ptr, i) : nullptr;
@@ -236,6 +246,13 @@ inline bool write_array(const Field& field, void* ptr, PyObject* values) {
         } else return error(field, "missing sequence writer");
     }
     return true;
+}
+
+inline const Field* member(const Members& members, PyObject* key) {
+    for (size_t i = 0; i < members.member_count_; ++i)
+        if (PyUnicode_CompareWithASCIIString(key, members.members_[i].name_) == 0)
+            return &members.members_[i];
+    return nullptr;
 }
 }  // namespace field_detail
 
@@ -266,14 +283,12 @@ inline bool write_fields(const Members& members, void* data, PyObject* dict) {
             PyErr_SetString(PyExc_TypeError, "ROS field names must be strings");
             return false;
         }
-        size_t i = 0;
-        while (i < members.member_count_ &&
-               PyUnicode_CompareWithASCIIString(key, members.members_[i].name_) != 0) ++i;
-        if (i == members.member_count_) {
+        const auto* match = field_detail::member(members, key);
+        if (!match) {
             PyErr_Format(PyExc_ValueError, "ROS %s: unknown field %U", members.message_name_, key);
             return false;
         }
-        const auto& field = members.members_[i];
+        const auto& field = *match;
         auto* ptr = static_cast<unsigned char*>(data) + field.offset_;
         if (field.is_array_ ? !field_detail::write_array(field, ptr, value)
                             : !field_detail::write_one(field, ptr, value)) return false;

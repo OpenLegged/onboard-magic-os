@@ -27,6 +27,7 @@ from ..contract import CONTROL, EFFORT, CommandFrame, RobotState
 from .control_log import ControlLog
 from .monitor import PULSE, USER_STOP
 from .ros_port import RosPort, require_output
+from .samples import LiveSample
 from .sender import Sender
 from .supervisor import MotionConsent, Supervisor
 from .worker import compute_worker, open_policy
@@ -151,14 +152,23 @@ def _send_loop(guard, port, alive, display, policy=None, sine=None, log=None):
     def read(recording, stamp):
         if log is not None:
             start = guard.clock()
-        measured = sender.read_sample(recording, stamp, sampled_at=started)
-        if log is not None and log.current is not None:
-            log.current.max_map_ms = max(log.current.max_map_ms or 0., (guard.clock() - start) * 1000)
+        if isinstance(recording, LiveSample):
+            measured = recording.cache.measured(recording, stamp, guard.clock())
+        else:
+            measured = sender.read_sample(recording, stamp, sampled_at=started)
+        if log is not None:
+            log.mapped(start, guard.clock(), new_request=stream is not None)
         return measured
 
     before = after = None
     stream = None
-    requested_sample = None
+    requested_state = queued_view = None
+
+    def on_written(sent, published_at):
+        state, sequence, telemetry = queued_view
+        display(_Display(state, sent, published_at - guard.first_control_at, sender.period_s,
+                         None, sequence, telemetry, True))
+
     sender = Sender(guard, send_checked=publish if log is not None else port.send, stop=port.stop)
     failure = None
     last_view = None
@@ -169,7 +179,7 @@ def _send_loop(guard, port, alive, display, policy=None, sine=None, log=None):
         if stream is not None:
             wake = min(wake, guard.clock() + guard.health_s * .5, alive.deadline)
         deadline = guard.output_deadline
-        if deadline is not None:
+        if stream is None and deadline is not None:
             wake = min(wake, deadline)
         if policy is not None and policy.waiting:
             # A reply can arrive between writes. Decode it promptly without
@@ -186,8 +196,9 @@ def _send_loop(guard, port, alive, display, policy=None, sine=None, log=None):
         if stream is not None and (issue := stream.close()):
             raise AuthorityError(issue)
         if normal and guard.manifest.lifecycle.damping:
-            # Check again after computation and immediately before damping.
-            guard.tick(port.sample()[0])
+            # Damping reads joints only. A final unmatched IMU must not
+            # roll health back to a pair from before the native session.
+            guard.tick(port.damping_health() if stream is not None else port.sample()[0])
             if guard.phase in ("armed", "active"):
                 with suppress(Exception):
                     display(_RESTORING)
@@ -214,13 +225,21 @@ def _send_loop(guard, port, alive, display, policy=None, sine=None, log=None):
     try:
         if policy is not None:
             stream = sender.delegate(port, policy.wire.mode, alive, log)
+            if stream is not None:
+                stream.on_written = on_written
         while guard.phase in ("armed", "active"):
             # Observe physical takeover even on the final tick. Neither a
             # page cancellation nor a policy exception may use older health.
+            if stream is not None:
+                stream.collect()
             started = guard.clock()
-            health, recording, stamp = port.sample()
-            if log is not None:
-                log.sample(started, guard.clock())
+            snapshot = stream is None or policy.due_at(started)
+            if snapshot:
+                health, recording, stamp = port.sample()
+                if log is not None:
+                    log.sample(started, guard.clock(), new_request=stream is not None)
+            else:
+                health = port.stream_health()
             guard.tick(health)
             if guard.phase not in ("armed", "active"):
                 break
@@ -239,7 +258,7 @@ def _send_loop(guard, port, alive, display, policy=None, sine=None, log=None):
             else:
                 frame = policy.poll(guard)
                 now = guard.clock()
-                if (frame is None and not policy.end and last_step == policy.sequence
+                if (snapshot and frame is None and not policy.end and last_step == policy.sequence
                         and policy.due_at(now)):
                     # The same mapped snapshot goes to both the worker and this write.
                     measured = read(recording, stamp)
@@ -247,11 +266,15 @@ def _send_loop(guard, port, alive, display, policy=None, sine=None, log=None):
                     if stream is not None:
                         # A static target and its display refer to this request.
                         # The native receiver tracks live health and header fields.
-                        requested_sample = measured, recording, stamp
+                        requested_state = measured[0]
                 end = policy.end
             if end and end != "completed":
-                guard._request_stop(end)
+                finish(end, normal=False)
                 break
+            if stream is not None and (frame is not None or end == "completed"):
+                # Only the next ready target or natural completion needs the
+                # previous receipt. Cancellation and errors stop immediately.
+                stream.collect(wait=True)
             if not alive():
                 finish("requested", normal=getattr(alive, "user_stop", False) is True)
                 break
@@ -259,9 +282,12 @@ def _send_loop(guard, port, alive, display, policy=None, sine=None, log=None):
                 finish("completed", normal=True)
                 break
             if policy is not None:
-                if stream is not None and frame is None:
-                    # C++ owns every ROS slot. Python wakes on the policy
-                    # socket, lease checks and the next observation request.
+                if stream is not None:
+                    if frame is not None:
+                        guard.submit(frame, requested_at=policy.requested_at)
+                        queued_view = requested_state, policy.sequence, policy.telemetry
+                        port.send(frame)
+                        last_step = policy.sequence
                     wait(policy.deadline if policy.waiting else policy.due)
                     continue
                 if frame is None and policy.waiting and (
@@ -271,10 +297,7 @@ def _send_loop(guard, port, alive, display, policy=None, sine=None, log=None):
                     # Recheck the lease and read fresh sensors on wakeup.
                     wait(guard.clock() + sender.period_s)
                     continue
-                if stream is not None:
-                    measured, recording, stamp = requested_sample
-                    requested_sample = None
-                elif measured is None:
+                if measured is None:
                     measured = read(recording, stamp)
             source = sine if sine is not None else policy
             if log is not None:
@@ -283,9 +306,7 @@ def _send_loop(guard, port, alive, display, policy=None, sine=None, log=None):
                                requested_at=source.requested_at if frame is not None else None)
             if log is not None and sent and sent.kind == CONTROL:
                 log.active = row = log.ready
-                if stream is not None:
-                    before, after = stream.before, stream.after
-                row.wrote(stream.first if stream else sent.sequence, before, after, guard.output_deadline)
+                row.wrote(sent.sequence, before, after, guard.output_deadline)
                 row.max_prepare_ms = max(row.max_prepare_ms or 0., (before - prepare) * 1000)
             if guard.phase not in ("armed", "active"):
                 break
@@ -301,8 +322,8 @@ def _send_loop(guard, port, alive, display, policy=None, sine=None, log=None):
                     display(_Display(measured[0], sent, elapsed, sender.period_s,
                                      frame if sine else None, last_step,
                                      policy.telemetry if policy else None, first))
-            wake = policy.due if stream is not None else sender.next_due
-            if stream is None and policy is not None and not policy.waiting and last_step == policy.sequence:
+            wake = sender.next_due
+            if policy is not None and not policy.waiting and last_step == policy.sequence:
                 wake = min(wake, policy.due)
             wait(wake)
     except Exception as exc:

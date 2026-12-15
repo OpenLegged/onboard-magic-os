@@ -93,17 +93,35 @@ def _exercise():
         assert api.poll(peer, 100_000_000) is None
 
     def submit(writer, token):
-        return api.stream_submit(host, writer, token, io["joint_command"]["fields"], time.monotonic() + 2.)
+        assert api.stream_submit(host, writer, token, io["joint_command"]["fields"],
+                                 time.monotonic() + 2.) is None
+        ack = api.stream_ack(host, True)
+        assert ack and api.stream_ack(host, False) is None
+        return ack
 
     feedback()
+    inspected = api.latest(host, state_rx)
+    duplicate = joint_message(9.)
+    duplicate["header"]["stamp"] = inspected[2]["header"]["stamp"]
+    api.publish(peer, state_tx, api.prepare(peer, state_tx, duplicate))
+    _wait(lambda: api.poll(host, 100_000_000) == state_rx, "inspection handoff")
+    config["inspection"] = {"joint_state": inspected}
+    recorder = api.open_node(prefix + "_recorder", "/", True)
+    api.endpoint(recorder, False, joint_type, command["topic"], 1, False, False)
+    _wait(lambda: api.count(host, tx) == 2, "recorder discovery")
     api.stream_start(host, tx, config, hz, 0., time.monotonic() + 3.)
     try:
+        entry, inertial = api.stream_sample(host)
+        assert entry[0] == api.stream_feedback(host) and inertial is None
+        assert entry[:3] == inspected[:3]
+        del config["inspection"]
         assert api.poll(peer, 10_000_000) is None
         target = joint_message(.25)
         token = api.prepare(host, tx, target)
-        previous, _, _, before, first = submit(tx, token)
+        (previous, *_), before, first = submit(tx, token)
         assert previous == 0 and before <= first
         api.stream_heartbeat(host, time.monotonic() + 5.)
+        del recorder  # Discovery changes must not break the bound driver.
         # Neither editing the Python input nor preparing the next image can
         # alter the active target. Only stream_submit transfers ownership.
         target["position"][0] = 8.
@@ -118,8 +136,9 @@ def _exercise():
             feedback()
             time.sleep(.04)
         assert len(stamps) > 1 and stamps[-1] > stamps[0] > 7 * 10**9
-        count, longest, gap, before, replaced = submit(tx, second)
+        (count, longest, gap, late, prepare, publish), before, replaced = submit(tx, second)
         assert count > 1 and first < before <= replaced
+        assert 0 <= late + prepare + publish <= gap + 1e-9 and publish <= longest
         receive(rx, lambda msg: msg["position"] == [-.25] * len(names))
         # Two first-write acknowledgements delimit exactly count publication
         # intervals. A depth-one receiver can intentionally skip many samples.
@@ -127,8 +146,9 @@ def _exercise():
               f"{count/(replaced-first):.2f} Hz (target {hz:g}), "
               f"max publish {longest*1000:.3f} ms, max gap {gap*1000:.3f} ms", flush=True)
     finally:
-        last, _, _, attempted, error = api.stream_stop(host)
-    assert not error and attempted and last > count
+        (last, *_), attempted, error, pending, feedback_pair = api.stream_stop(host)
+    assert not error and attempted and last > count and pending is None
+    assert feedback_pair == (api.latest(host, state_rx), None)
     idle()
 
     # Echo measurement time while retaining a cached target. A change of
@@ -152,8 +172,9 @@ def _exercise():
 
         assert "joint order" in _wait(fault, "order fault")
     finally:
-        _, _, _, attempted, error = api.stream_stop(host)
+        _, attempted, error, _, feedback_pair = api.stream_stop(host)
     assert attempted and "joint order" in error
+    assert feedback_pair is None
     idle()
 
     # JointState has no sequence field. Use a standard nested uint32 to
@@ -170,7 +191,7 @@ def _exercise():
         assert 0 < a < b
         time.sleep(max(0., until - time.monotonic()) + .15)
     finally:
-        last, _, _, attempted, error = api.stream_stop(host)
+        (last, *_), attempted, error, _, _ = api.stream_stop(host)
     assert attempted and last >= b and "control link lost" in error
     idle()
 
@@ -191,6 +212,13 @@ def _exercise():
             api.poll(host, 50_000_000)
 
         send_imu(1, 1.)
+        first = api.latest(host, state_rx)
+        duplicate = joint_message(9.)
+        duplicate["header"]["stamp"] = first[2]["header"]["stamp"]
+        api.publish(peer, state_tx, api.prepare(peer, state_tx, duplicate))
+        api.poll(host, 50_000_000)
+        assert api.latest(host, state_rx) is first
+        assert api.stream_feedback(host) == first[0]
         send_imu(1, 2.)
         original = api.latest(host, imu_rx)
         assert original[3] == 1 and original[2]["angular_velocity"]["x"] == 1.
@@ -199,12 +227,48 @@ def _exercise():
         send_imu(2, 4.)
         new = api.latest(host, imu_rx)
         assert new[0] > original[0] and new[3] == 2 and new[2]["angular_velocity"]["x"] == 4.
-        submit(seq_tx, api.prepare(host, seq_tx, {"data": [.125]}))
+        token = api.prepare(host, seq_tx, {"data": [.125]})
+        api.stream_submit(host, seq_tx, token, io["joint_command"]["fields"], time.monotonic() + 2.)
         receive(seq_rx)
     finally:
-        _, _, _, attempted, error = api.stream_stop(host)
-    assert attempted and not error
+        _, attempted, error, pending, feedback_pair = api.stream_stop(host)
+    assert attempted and not error and pending and pending[0][0] == 0
+    assert feedback_pair == (first, new)
     idle()
+
+    # Advance one ROS clock at a time so this pairing test has no dependency
+    # on scheduler jitter or the relative arrival times of DDS packets.
+    io.update(clocks={"joint_state": "ros", "imu": "ros"}, freshness=dict(max_age_s=0., max_skew_s=.02))
+    config.update(health_s=.8)
+
+    def send_joint(sec):
+        msg = joint_message(float(sec))
+        msg["header"]["stamp"]["sec"] = sec
+        api.publish(peer, state_tx, api.prepare(peer, state_tx, msg))
+        api.poll(host, 50_000_000)
+
+    send_joint(10)  # Seed the synthetic clock before binding the stream.
+    api.stream_start(host, seq_tx, config, hz, 0., time.monotonic() + 5.)
+    try:
+        send_imu(10, 10.)
+        pair = api.stream_sample(host)
+        send_joint(11)
+        send_joint(12)
+        assert api.stream_sample(host) == pair and api.stream_feedback(host) == pair[0][0]
+        send_imu(12, 12.)
+        joint, imu = api.stream_sample(host)
+        assert joint[2]["position"][0] == imu[2]["angular_velocity"]["x"] == 12.
+        send_imu(13, 13.)
+        assert api.stream_sample(host) == (joint, imu)
+        time.sleep(.81)
+        try:
+            api.stream_feedback(host)
+        except RuntimeError as exc:
+            assert "sender health stale" in str(exc)
+        else:
+            raise AssertionError("a frozen feedback pair was renewed")
+    finally:
+        assert api.stream_stop(host)[-1] is None
 
 
 if __name__ == "__main__":

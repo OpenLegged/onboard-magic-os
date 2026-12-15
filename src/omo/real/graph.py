@@ -144,6 +144,8 @@ def inspect_graph(node, report: dict) -> None:
         matching = [p for p in ep["observed"] if expected is None or expected == p["node"]]
         if not matching:
             differences.append(f"{role}: no {ep['direction']} peer {expected or '*'} on {name}")
+        elif ep["direction"] == "write" and expected and len(matching) > 1:
+            differences.append(f"{role}: ambiguous receiver, {len(matching)} subscriptions at {expected}")
         for peer in matching:
             if ep["type"] and ep["type"] != peer["type"]:
                 differences.append(f"{role}: type {peer['type']} != {ep['type']}")

@@ -31,6 +31,7 @@ class Step:
     from_worker_ms: float | None = None
     reply_ms: float | None = None
     wait_send_ms: float | None = None
+    slot_wait_ms: float | None = None
     send_ms: float | None = None
     first_output_ms: float | None = None
     margin_ms: float | None = None
@@ -39,6 +40,9 @@ class Step:
     last_write: int | None = None
     max_send_ms: float | None = None
     max_write_gap_ms: float | None = None
+    gap_late_ms: float | None = None
+    gap_prepare_ms: float | None = None
+    gap_publish_ms: float | None = None
     max_loop_gap_ms: float | None = None
     max_sample_ms: float | None = None
     max_map_ms: float | None = None
@@ -90,14 +94,22 @@ class ControlLog:
         self.count = 0
         self.current = self.ready = self.active = None
         self._origin = self._loop = None
+        self._map_ms = None
         self._sample_ms = 0.
         self._gap_ms = 0.
 
-    def sample(self, start, end):
+    def mapped(self, start, end, *, new_request):
+        duration = (end - start) * 1000
+        if new_request:
+            self._map_ms = duration
+        elif self.current is not None:
+            self.current.max_map_ms = max(self.current.max_map_ms or 0., duration)
+
+    def sample(self, start, end, *, new_request=False):
         self._sample_ms = (end - start) * 1000
         self._gap_ms = (start - self._loop) * 1000 if self._loop is not None else 0.
         self._loop = start
-        if self.current is not None:
+        if not new_request and self.current is not None:
             self.current.max_sample_ms = max(self.current.max_sample_ms, self._sample_ms)
             self.current.max_loop_gap_ms = max(self.current.max_loop_gap_ms, self._gap_ms)
 
@@ -112,7 +124,8 @@ class ControlLog:
         self.current = Step(self.count, now, (now - self._origin) * 1000, interval,
                             max(0., now - due) * 1000, age * 1000, budget * 1000 if budget is not None else None,
                             previous_left_ms=previous,
-                            max_sample_ms=self._sample_ms, max_loop_gap_ms=self._gap_ms)
+                            max_sample_ms=self._sample_ms, max_loop_gap_ms=self._gap_ms, max_map_ms=self._map_ms)
+        self._map_ms = None
         self.rows.append(self.current)
         return self.current
 

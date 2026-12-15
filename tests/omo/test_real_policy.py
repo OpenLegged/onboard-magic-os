@@ -375,3 +375,23 @@ def test_narrow_device_authorization_rejects_instead_of_rewriting(project, rig):
     with ReplayController(project, manifest=profile) as controller:
         with pytest.raises(AdapterError, match="q_des"):
             controller.compute(state)
+
+
+def test_live_can_reuse_a_paired_snapshot_without_renewing_its_age(project, rig):
+    guard = arm(rig)
+    with DevicePolicy(project, live=True) as policy:
+        guard.manifest = policy.controller.manifest
+        guard.manifest.document["io"]["freshness"]["max_age_s"] = .04
+        sample = map_recording(guard.manifest, "demo", rig.report)[0]
+        stamps = (sample.stamp, sample.stamp)
+        start = rig.clock()
+        for sequence in (1, 2):
+            age = rig.clock() - start
+            reply = policy._propose(guard, None, None, measured=(sample, stamps, age))
+            assert reply.kind == CONTROL, policy.reason
+            assert reply.sequence == sequence
+            assert reply.expires_at == pytest.approx(start + .04)
+            rig.clock.sleep(.021)
+        expired = policy._propose(guard, None, None, measured=(sample, stamps, .042))
+        assert expired.kind == STOP
+        assert "measurement lifetime" in policy.reason

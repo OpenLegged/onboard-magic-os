@@ -5,6 +5,7 @@ import json
 import sys
 import time
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 
@@ -412,6 +413,96 @@ def test_republished_imu_reuses_original_sample_and_receipt_until_stamp_advances
             port.sample()
 
 
+def test_republished_joints_reuse_measurement_without_renewal_or_hiding_takeover(ros):
+    profile = _profile()
+    profile.document["io"]["clocks"] = None
+    with RosPort(profile, "demo", output=True) as port:
+        sender = _arm(port)
+        ros.pause = True
+        ros.emit()
+        original, recording, stamp = port.sample()
+        first = recording["samples"][0]
+        joints = sender.read_sample(recording, stamp)[0].joints
+        for manual, healthy in ((False, True), (True, True), (False, False)):
+            ros.callbacks["/bench/joints"](dict(first["joint_state"], position=[9., 9.],
+                                               manual=manual, healthy=healthy))
+            health, recording, stamp = port.sample()
+            assert health.stamp == original.stamp < port._latest["joint_state"][0]
+            assert health.takeover == manual and health.device_ok == healthy
+            sample = recording["samples"][0]
+            assert sample.joint_sequence == first.joint_sequence
+            assert sample["joint_state"] == first["joint_state"]
+            assert sender.read_sample(recording, stamp)[0].joints is joints
+        ros.emit()
+        assert port.sample()[0].stamp > original.stamp
+        ros.callbacks["/bench/joints"](first["joint_state"])
+        with pytest.raises(AdapterError, match="joint_state: .*out-of-order"):
+            port.sample()
+
+
+def test_native_status_read_does_not_fetch_or_revalidate_payload(ros):
+    port = RosPort(_profile(), "demo", output=True)
+    api = Mock()
+    port._node = SimpleNamespace(handle="node", api=api)
+    port._stream = port._guard = port._thread = object()
+    port._transport = SimpleNamespace(native=True)
+    port._inputs = {"joint_state": None, "imu": None}
+    api.stream_feedback.return_value = 13.
+    health = port.stream_health()
+    assert health.stamp == 13. and health.inputs_fresh and health.device_ok and not health.takeover
+    api.stream_sample.assert_not_called()
+    api.stream_sample.return_value = ((13., 0, ros.pair["joint_state"], 2), (12.99, 0, ros.pair["imu"], 1))
+    port._pair = Mock(side_effect=AssertionError("unnecessary Python pair check"))
+    assert port.sample()[0] == health
+    api.stream_sample.assert_called_once_with("node")
+    api.stream_feedback.side_effect = RuntimeError("manual takeover")
+    with pytest.raises(RuntimeError, match="manual takeover"):
+        port.stream_health()
+
+
+@pytest.mark.parametrize("max_age", [0, .1])
+def test_asynchronous_topics_use_one_coherent_pair_until_freshness_or_health_expires(ros, max_age):
+    profile = _profile()
+    profile.document["io"].update(clocks=None, freshness={"max_age_s": max_age, "max_skew_s": .02})
+    with RosPort(profile, "demo", output=True) as port:
+        guard = _arm(port).guard
+        ros.pause = True
+        ros.emit()
+        first, recording, _ = port.sample()
+        pair = recording["samples"][0]
+        # Advance a local clock, without depending on wall-clock scheduling.
+        now = first.stamp + .03
+        entry = port._latest["joint_state"]
+        joint = dict(pair["joint_state"], header={"stamp": 1.e9})
+        port._latest["joint_state"] = (now, entry[1], joint, entry[3] + 1)
+        with pytest.MonkeyPatch.context() as patch:
+            patch.setattr(ros_port, "time", SimpleNamespace(monotonic=lambda: now))
+            health, recording, _ = port.sample()
+            assert health == first and recording["samples"][0] == pair
+            # Damping follows joints only and never goes back to the prior pair.
+            assert port.damping_health().stamp == now
+            # When the IMU catches up, promote both new measurements together.
+            entry = port._latest["imu"]
+            imu = dict(pair["imu"], header={"stamp": 1.e9})
+            port._latest["imu"] = (now, entry[1], imu, entry[3] + 1)
+            fresh, recording, _ = port.sample()
+            sample = recording["samples"][0]
+            assert fresh.stamp == now
+            assert sample["joint_state"] == joint and sample["imu"] == imu
+            # IMU alone advances, but cannot renew the aligned pair.
+            now += guard.health_s + .001
+            imu = dict(imu, header={"stamp": 1.e9 + 1})
+            port._latest["imu"] = (now, entry[1], imu, entry[3] + 2)
+            health, _, _ = port.sample()
+            assert health.stamp == fresh.stamp
+            if max_age:
+                assert not health.inputs_fresh and "stale input" in health.input_issue
+            else:
+                guard.clock = lambda: now
+                guard.tick(health)
+                assert guard.phase == "fault" and "sender health stale" in guard.reason
+
+
 def test_zero_age_never_accepts_future_measurements(ros):
     profile = _profile()
     profile.document["io"]["freshness"]["max_age_s"] = 0
@@ -514,6 +605,16 @@ def test_lost_exclusivity_blocks_writes(ros):
                         frame=control(target_id="demo", expires_at=time.monotonic() + .1))
         assert not sender.guard.stop_confirmed
     assert ros.calls == ["client", "publisher"]
+
+
+def test_recorder_allowed_only_alongside_configured_driver(ros):
+    ros.subscribers.insert(0, peer("recorder", "example_msgs/msg/JointCommand"))
+    with RosPort(_profile(), "demo", output=True) as port:
+        _arm(port)
+        assert port.sample()[0].inputs_fresh
+        ros.subscribers.pop()
+        with pytest.raises(AdapterError, match="exactly one ROS peer"):
+            port.sample()
 
 
 def test_ros_environment_uses_board_setting_as_one_literal_argument(tmp_path, monkeypatch):
