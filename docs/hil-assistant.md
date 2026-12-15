@@ -4,27 +4,34 @@
 
 两步都在**打开 BotLab 网页的电脑**上执行。电脑联网下载，板卡全程离线。电脑无需安装 OMO 或预先下载源码。把所有命令中的 `user@board.local` 换成板卡的 SSH 用户名和主机名或 IPv4 地址，不要在地址中附加密码或端口。
 
-- 电脑需要 Python 3.10+、pip、ssh 和 scp。
+- 电脑需要 Python 3.10+、pip、ssh 和 scp。macOS 或 Linux 命令还使用 curl，Windows 命令使用 PowerShell 和 `py -3`。
 - 板卡需支持 SSH，使用 x86_64 或 aarch64 Linux、glibc 2.17+、标准 CPython 3.10+、venv 和 systemd 用户服务。
 
 ## 1. 把 OMO 安装到板卡
 
-在电脑的**空目录**中打开终端，按系统选择一组命令。首次安装自动生成设备 ID（`omo-` 后接 16 个随机十六进制字符）。如需自定义，在安装命令末尾加 `--device ID`。ID 限 1–64 个 ASCII 字母、数字、下划线或连字符，不能以 `-` 开头。升级时沿用原 ID，安装器会拒绝覆盖不同的 ID。
+在电脑的**空目录**中打开终端，按系统复制整段命令。首次安装默认生成设备 ID（`omo-` 后接 16 个随机十六进制字符）。如需自定义，在调用 Python 的那一行，将 SSH 参数写成 `user@board.local --device ID`。ID 限 1–64 个 ASCII 字母、数字、下划线或连字符，不能以 `-` 开头。升级时沿用原 ID，安装器会拒绝覆盖不同的 ID。
+
+命令先从 GitHub Contents API 下载安装脚本，失败或超时后改从 raw 地址下载。下载成功后只运行一次安装器。
 
 **macOS 或 Linux**
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/OpenLegged/onboard-magic-os/main/scripts/install_board.py -o install_board.py && python3 install_board.py user@board.local
+(curl -fL --connect-timeout 8 --max-time 30 -o install_board.py -H 'Accept: application/vnd.github.raw+json' 'https://api.github.com/repos/OpenLegged/onboard-magic-os/contents/scripts/install_board.py?ref=main' ||
+ curl -fL --connect-timeout 8 --max-time 30 -o install_board.py 'https://raw.githubusercontent.com/OpenLegged/onboard-magic-os/main/scripts/install_board.py') && python3 install_board.py user@board.local
 ```
 
-**Windows PowerShell**　逐行执行，第一行成功后再运行第二行。
+**Windows PowerShell**
 
 ```powershell
-Invoke-WebRequest -UseBasicParsing -Uri 'https://raw.githubusercontent.com/OpenLegged/onboard-magic-os/main/scripts/install_board.py' -OutFile install_board.py -ErrorAction Stop
-py -3 install_board.py user@board.local
+& {
+  $params = @{ UseBasicParsing=$true; TimeoutSec=30; OutFile='install_board.py'; ErrorAction='Stop' }
+  try { Invoke-WebRequest @params -Headers @{ Accept='application/vnd.github.raw+json' } -Uri 'https://api.github.com/repos/OpenLegged/onboard-magic-os/contents/scripts/install_board.py?ref=main' }
+  catch { Invoke-WebRequest @params -Uri 'https://raw.githubusercontent.com/OpenLegged/onboard-magic-os/main/scripts/install_board.py' }
+  py -3 install_board.py user@board.local
+}
 ```
 
-安装器通过 SSH 预检板卡，在电脑上下载 [OMO 官方仓库](https://github.com/OpenLegged/onboard-magic-os) 的 `main` 分支 ZIP 和依赖，传到板卡离线安装，并配置设备和 systemd 用户单元。首次安装不启动服务，也不启用登录自启。升级保留原自启设置，不会停止运行中的服务。看到 `OMO installed` 后继续。
+安装器通过 SSH 预检板卡，在电脑上下载 [OMO 官方仓库](https://github.com/OpenLegged/onboard-magic-os) 的 `main` 分支 ZIP 和依赖，传到板卡离线安装，并配置设备和 systemd 用户单元。板卡有对应工具链时会构建[原生扩展](install-release.md#执行内核)。首次安装不启动服务，也不启用登录自启。升级保留原自启设置，遇到正在使用的旧版会提示先停止服务。看到 `OMO installed` 后继续。
 
 ## 2. 启动所需服务并连接 BotLab
 
@@ -36,17 +43,21 @@ ssh -t -o ExitOnForwardFailure=yes -o ServerAliveInterval=15 -L 127.0.0.1:50060:
 
 这条命令建立 SSH 转发。板端脚本检查并按需启动 OMO 服务，确认网关就绪后授权当前网页。它不会重启已有服务或运行项目。
 
-回到「添加设备」，填写终端显示的 `Device ID` 和 `Gateway`（默认 `ws://127.0.0.1:50060`）。保存后点「连接」。只要这个 SSH 会话仍在运行，刷新同一网站后也能重新连接。
+核对终端显示的 `BotLab` 与浏览器当前来源一致。回到「添加设备」，只填终端显示的 `Device ID` 和 `Gateway`（默认 `ws://127.0.0.1:50060`）。保存后点「连接」。只要这个 SSH 会话仍在运行，刷新同一网站后也能重新连接。
+
+### 连接后
 
 **HIL 也可能使真机运动。** 项目的 `lifecycle.on_start` 和 `on_stop` 在板上按顺序执行。若配置了阻尼，HIL 需要通过真机输出检查，并在正常结束且确认仿真停止后向真机关节发布阻尼指令。
 
-打开可信项目，点「运行」。BotLab 自动编译、部署并运行当前版本。板卡执行项目 Python 代码，网页负责物理仿真。首个物理步完成后可点「暂停」，工作区未改时点「继续」从原处恢复。暂停期间请保持连接。需要结束会话时，从运行菜单点「停止」。在「已部署项目」中可切换版本，也可以点「部署当前项目」编译并部署工作区修改，部署完成后不会自动启动。请等板卡确认停止后再切版或删除。验证 HIL 时请保持编辑或演示模式。切到[真机调试](real-ros-port.md)后，运行项目可能使电机运动。
+- **只部署**　在「已部署项目」中部署当前项目或选择已有版本。单独部署不会启动控制器。
+- **[网页 HIL](hil.md)**　在编辑或演示模式启动「运行」或「实时仿真」。BotLab 编译、部署并启动当前版本。板卡执行项目 Python 代码，网页负责物理仿真。暂停期间保持连接。切版或删除前，先停止并等板卡确认。
+- **[真机调试](real-ros-port.md)**　真机标定和「真机运行」都可能使电机运动。
 
-**项目启停授权**　首次使用或配置变更时，在 BotLab 核对可信项目的设备、版本、全部[启停步骤](s1-config-and-lifecycle.md#板端控制权交接)和参数。勾选同意后点「保存授权」。保存不会启动项目。确认现场允许这些动作后再点「运行」。授权留在板卡，关闭 SSH 不会清除它。
+**项目启停授权**　只对可信项目操作。首次使用[启停步骤](sim2real.md#板端控制权交接)或授权范围发生变化时，在 BotLab 核对设备、版本、命令和阻尼参数，勾选同意后点「保存授权」。保存不会启动项目。确认现场允许这些动作后再手动启动。项目授权保存在板卡上，关闭 SSH 只撤销这次网页连接授权。
 
 **使用范围**　只在可信电脑、板卡和网页来源上使用。配对网站的同源脚本也能提交授权。来源校验会拦截其他网站的浏览器请求，但本地进程可以伪造 `Origin`。板端自动生成并保留内部凭据，硬件凭据不会写入 BotLab 项目。
 
-**AI 助手**　只使用用户提供的 SSH 目标。安装前可一次询问缺少的用户名和地址、是否自定义设备 ID，已明确的选择无需重问。按 BotLab 提示词中当前网页的实际来源返回完整的第 2 条命令。仅接受 HTTPS 或本机回环 HTTP 来源，保留协议、主机和非默认端口。若来源缺失或无效，请用户从网页复制第 2 条命令，不要猜测来源或读取凭据文件。
+**AI 助手**　只使用用户提供的 SSH 目标。一次询问缺少的用户名和地址、是否自定义设备 ID，已明确的选择无需重问。安装成功后，从安装结果或第 2 步终端输出取得实际设备 ID，返回设备 ID、WS 地址和完整的第 2 条命令。使用 BotLab 提示词中的实际来源，仅接受 HTTPS 或本机回环 HTTP 来源，保留协议、主机和非默认端口。若来源缺失或无效，请用户从网页复制第 2 条命令。不要猜测设备 ID 或来源，也不要读取凭据文件。安装和连接无需运行项目或授权启停步骤。
 
 ### 常见问题
 

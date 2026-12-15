@@ -1,7 +1,7 @@
 """BotLab project Sim2Real manifests.
 
 A manifest is the contract between a project's robot adapter and the core. It
-follows the section list in ``docs/s1-config-and-lifecycle.md`` 2.1. All
+follows the section list in ``docs/sim2real.md`` 2.1. All
 required fields must be present. Omitting the optional joint_command
 effort_mode preserves the original feedforward convention. An unverified
 required value is written ``null``. Pending fields are retained for inspection.

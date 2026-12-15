@@ -83,7 +83,7 @@ my-robot-project/
    （`Model(...)` 调用 + `.clip(...).action()`）→ output（`PolicyController`）。
    `target=` 走位置 PD，`control=` 提供原生 MuJoCo 执行器输入，二者恰选其一。
    网页 HIL 沿用项目的选择，网页在每个物理子步应用控制。离线 `omo sim` 的
-   执行器限制见[网页 HIL 与离线仿真](s1-config-and-lifecycle.md#网页-hil-与离线仿真)。
+   执行器限制见[网页 HIL 与离线仿真](hil.md#网页-hil-与离线仿真)。
 
 6. **抽离声明数据**：超过几个键的声明进 `config/*.yaml`，源码只留结构与连线。
    命令轴在 `robot.commands(...)` 调用点声明一次；`keyboard.yaml` 只放绑定表。

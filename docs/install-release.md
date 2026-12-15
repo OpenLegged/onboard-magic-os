@@ -4,13 +4,13 @@
 
 请先按[板卡安装与配对指南](hil-assistant.md)操作。两步都在打开网页的电脑上执行，板卡无需访问外网。
 
-**第 1 步安装或升级。** 电脑下载 [OMO 官方仓库](https://github.com/OpenLegged/onboard-magic-os) `main` 的 [install_board.py](../scripts/install_board.py) 并运行。安装器预检板卡环境，下载同一分支的源码和依赖，传到板卡离线安装，并配置设备和 `omo-hil.target` 下的 systemd 用户单元。首次安装不启动服务，也不启用登录自启。升级保留原自启设置，不会停止运行中的服务。旧版需按[升级流程](#由板卡安装器管理的服务)重做一次本步以更新连接脚本。
+**第 1 步安装或升级。** 电脑从 [OMO 官方仓库](https://github.com/OpenLegged/onboard-magic-os) 的 `main` 分支下载并运行 [install_board.py](https://github.com/OpenLegged/onboard-magic-os/blob/main/scripts/install_board.py)。安装器通过 SSH 预检板卡，在电脑上构建 OMO wheel、下载板端依赖，再传到板卡离线安装，并配置设备和 `omo-hil.target` 下的 systemd 用户单元。首次安装不启动服务，也不启用登录自启。安装器保留原自启设置，需替换运行中服务时会中止。已有设备请先看[升级与回退](#由板卡安装器管理的服务)。
 
-首次安装默认生成设备 ID（`omo-` 后接 16 个随机十六进制字符）。可在安装命令末尾追加 `--device ID`，设备 ID 限 1–64 个 ASCII 字母、数字、下划线或连字符，不能以 `-` 开头。内部凭据由板卡自动生成和保留，不写入 BotLab 项目。
+首次安装默认生成设备 ID（`omo-` 后接 16 个随机十六进制字符）。可在手动安装区填写自定义 ID，或在 Python 调用的 SSH 地址后加 `--device ID`。设备 ID 限 1–64 个 ASCII 字母、数字、下划线或连字符，不能以 `-` 开头。内部凭据由板卡自动生成和保留，不写入 BotLab 项目。
 
 **第 2 步按需启动服务并连接。** 在「硬件 → 添加设备 → 安装引导」的手动安装区填入 SSH 地址。引导将当前网页来源填入 `board_services.py connect --origin`。复制第 2 条命令到电脑终端运行。SSH 建立端口转发，脚本检查并按需启动 OMO 服务，确认网关就绪后授权网页。它不会重启已有服务或启动项目。
 
-回到「添加设备」，只填终端显示的设备 ID 和网关地址（默认 `ws://127.0.0.1:50060`），保存后点「连接」。保持 SSH 会话即可在刷新同一网站后重连。按 Ctrl+C 结束转发并撤销本次网页连接授权，不主动停止服务。若服务已停止，下次连接只需重做第 2 步。
+核对终端显示的网页来源，回到「添加设备」，只填设备 ID 和网关地址（默认 `ws://127.0.0.1:50060`），保存后点「连接」。保持 SSH 会话即可在刷新同一网站后重连。断开前在网页停止项目并等设备确认，再按 Ctrl+C 结束转发。此操作撤销本次网页连接授权，服务可继续运行。若服务已停止，下次连接只需重做第 2 步。
 
 来源由协议、主机和端口确定。更换来源后，先关闭旧隧道，再用新网站生成的第 2 条命令授权。来源校验可以阻止其他网站的浏览器请求，但电脑或板卡上的本地进程可以伪造 `Origin`。只在可信电脑和板卡上使用。
 
@@ -18,20 +18,26 @@
 
 ## 进阶使用环境
 
-电脑与板卡使用同一个 `onboard-magic-os` 发行包。BotLab 在检测到 `omo` 管道后自动使用板端完整控制器。未提供该管道的旧设备仍可按[旧模型 Agent 手册](hil.md)维护，其模型项目不提供 OMO 运行目标。
+网页用户只需在板卡安装 `onboard-magic-os`。电脑如需[本地 SDK 和 CLI](sdk-cli.md)，可安装同一个发行包。BotLab 在已配对设备上检测到 `omo` 管道后启用[完整控制器 HIL](hil.md)。既有部署可查阅[旧模型 Agent 手册](archive/model-service.md)或[分机调试记录](archive/model-service.md#分机调试)。
 
-| 入口 | 本机软件 | 物理仿真 |
+以下入口共用 Python 3.10+ 和 OMO 的 `runtime` 依赖。
+
+| 入口 | 用途 | 板内通信 |
 | --- | --- | --- |
-| `omo serve`（无设备 ID） | Python 3.10+ 和 OMO 的 `runtime` 依赖，使用本地进程通道 | BotLab 网页 |
-| `omo serve --device ID` | 同一发行包，优先用 ROS 2。未配置 ROS 的电脑使用本地进程通道 | BotLab 网页 |
-| `omo ros serve` | OMO 的 `runtime` 依赖及匹配同一 Python ABI 的 ROS 2、`rclpy` 和 `std_msgs` | BotLab 网页 |
-| `omo sim PROJECT --seconds 1` | Python 3.10+ 和 OMO 的 `runtime` 依赖 | 本机原生 MuJoCo |
+| `omo serve --device ID` | 安装器托管的配对服务，默认监听 `127.0.0.1:50060` | 优先使用 ROS 2，未安装 ROS 时使用本地进程通道 |
+| `omo serve`（无设备 ID） | 供外部 Agent 接入的管道，默认监听 `127.0.0.1:8766` | 本地进程通道 |
+| `omo ros serve`（无设备 ID） | 供外部 Agent 接入的 ROS 管道，默认监听 `127.0.0.1:8766` | 必须有匹配 Python ABI 的 ROS 2、`rclpy` 和 `std_msgs` |
+| `omo sim PROJECT --seconds 1` | 用本机 MuJoCo 离线验证项目 | 无需配对或 ROS 2 |
+
+带 `--device` 的服务需要板端内部凭据 `BOTLAB_HIL_GATEWAY_TOKEN`。两步安装由 systemd 从私有的 `~/.omo/runtime/board.env` 注入，用户无需查看或填写。按第 2 步启动即可。单独运行无设备 ID 的管道不会创建配对网关或授权网页。
 
 配对服务先尝试导入 `rclpy`。找不到时，依次检查板端指定的 `OMO_ROS_SETUP`、`ROS_DISTRO` 对应的安装目录或唯一的 `/opt/ros/*/setup.bash`。已配置的环境加载失败或存在多个无法区分的安装时，服务会报错。自定义路径见[板端依赖](real-ros-port.md#板端依赖)。
 
 普通 HIL 的 ROS 话题使用 `std_msgs/String`，无需原厂消息包。真机调试或带有真机阻尼步骤的 HIL 还需要对应的原厂接口。安装器不安装 ROS 或原厂消息包。
 
-`omo --version` 显示发行版本。`botlab --version` 显示与网页运行时归档匹配的版本。项目部署版本由 HIL 的 `build_id` 标识。已有 `from botlab import ...` 项目可沿用原入口。旧版 `botlab-python` 与 OMO 都提供 `botlab/`，必须放在独立虚拟环境中。
+`omo --version` 显示发行版本。核对板卡实际安装内容时，查看 `~/.omo/runtime/current/release.json` 的 `id`，它由 Python ABI、wheel 摘要和依赖集合摘要决定。同一个版本号可以对应多次构建。`botlab --version` 用于匹配本地网页运行时归档。板卡上的项目以 `project_id` 分组，`build_id` 标识每个部署版本。
+
+已有 `from botlab import ...` 项目可沿用原入口。旧版 `botlab-python` 与 OMO 都提供 `botlab/`，必须放在独立虚拟环境中。
 
 ## 执行内核
 
@@ -91,7 +97,9 @@ python3 bundle/install_release.py digest bundle/wheels
 
 ## 手动安装离线包（进阶）
 
-在 `bundle/` 中运行。把环境变量 `OMO_SHA256` 和 `DEPS_SHA256` 分别设为构建时保存的 wheel 摘要和依赖目录摘要。使用与目标 ROS 匹配的 Python。安装器只读取本地 wheel，过滤目录中旧的 `botlab_python` 和其他 OMO 版本，校验所选 wheel、依赖摘要、安装文件及四个 CLI，成功后切换 `current`。Linux 和 macOS 支持这种版本目录安装。
+以下为自管发行包的安装步骤，支持 Linux 和 macOS。**已有安装器托管服务的板卡先按[托管服务升级流程](#由板卡安装器管理的服务)停止服务。** 单独运行 `install_release.py` 会切换 `current`，不会更新服务绑定的发行目录。
+
+在 `bundle/` 中运行。把环境变量 `OMO_SHA256` 和 `DEPS_SHA256` 分别设为构建时保存的 wheel 摘要和依赖目录摘要。使用与目标 ROS 匹配的 Python。安装器只读取本地 wheel，过滤依赖目录中旧的 `botlab_python` 和其他 OMO 版本，校验所选 wheel、依赖摘要、安装文件及四个 CLI，成功后切换 `current`。
 
 ```bash
 python3 install_release.py --root ~/.omo/runtime install onboard_magic_os-*.whl \
@@ -108,7 +116,7 @@ botlab-agent connect --help
 
 使用自动安装时，直接执行[连接指南](hil-assistant.md)中的第 2 步。以下命令仅用于手动安装上述离线包、支持 systemd 用户服务的 Linux 板卡。
 
-确认板卡回环端口 50060 没有被其他服务占用。若已有网关或 Agent，先核对服务归属和版本，避免重复实例。在板卡的 `bundle/` 目录执行以下命令。
+确认板卡回环端口 50060 没有被其他服务占用。若已有网关或 Agent，先核对服务归属和版本，避免重复实例。在板卡的 `bundle/` 目录执行以下命令。首次配置需要自定义设备 ID 时，可在命令末尾加 `--device ID`。
 
 ```bash
 python3 -I board_services.py install
@@ -118,53 +126,38 @@ python3 -I board_services.py install
 
 ## 部署与切换版本
 
-运行目标默认选中「HIL」。板卡计算控制指令，网页运行仿真。通过顶栏的[真机调试](real-ros-port.md)进入数据采集和实机运行。仅运行可信项目，项目启动时会在设备上执行 Python 代码。
+在编辑或演示模式下，配对 OMO 后默认使用[网页 HIL](hil.md)。启动按钮可能显示「运行」或「实时仿真」。板卡计算控制指令，网页运行仿真。通过顶栏的[真机调试](real-ros-port.md)进入数据采集、标定和「真机运行」。仅运行可信项目，项目启动时会在设备上执行 Python 代码。
 
-- 单独配置外部 Agent 时，`botlab-agent connect` 与 `omo serve` 或 `omo ros serve` 默认共用 `~/botlab`。已有自定义目录时，给两者指定相同的绝对 `--root`。首次共用前，先停止使用该目录的旧版 Agent 并升级到同一个 OMO 包，避免旧进程清理新进程的分块上传。不同机器或不同根目录的历史各自保留，SSH 转发只提供连接。
 - 每个项目只有一个「当前版本」。重开同一内置示例沿用同一部署 ID。旧版生成的随机 ID 仍分开显示，避免合并同名的独立项目。
 - 在「已部署项目」中点「部署当前项目」会编译工作区的最新内容，部署并将该构建设为当前版本。相同内容复用已有版本。也可点「选择此版本」切换到历史控制器。两种操作都不会启动控制器。
 - 顶部运行菜单的「编译」只编译工作区。「部署」编译并部署，不启动控制器。
-- 项目可在 `config/sim2real.yaml` 的 `lifecycle` 声明[启停步骤](s1-config-and-lifecycle.md#板端控制权交接)。首次运行或配置变更时，在 BotLab 核对设备、版本、命令及参数。勾选同意并点「保存授权」后，再点一次「运行」才会启动。**HIL 也可能影响真机支撑和使能状态。** 配置阻尼后需通过真机输出检查，正常结束并确认仿真停止后会向真机关节发布阻尼指令。
-- 点击「运行」会自动编译、部署，等设备确认版本和场景就绪后再启动。工作区有修改或构建首次部署时，该构建成为当前版本。工作区未改且构建已部署时，沿用所选的当前版本。历史控制器仍使用网页当前场景，请确认二者匹配。编译失败不会部署或启动。
-- 启动时按钮保持转圈，首个物理步完成后才显示「暂停」。暂停会保留控制器进程和仿真状态。工作区未改时点「继续」沿用本次运行。暂停中修改工作区后，按钮会变回「运行」，点击后结束旧会话并重新编译、部署。
+- 项目可在 `config/sim2real.yaml` 的 `lifecycle` 声明[启停步骤](sim2real.md#板端控制权交接)。首次使用或授权范围变化时，在 BotLab 核对设备、版本、命令及参数。勾选同意并点「保存授权」后，需再次手动启动。授权保存在板卡，关闭 SSH 不会清除它。**HIL 也可能影响真机支撑和使能状态。** 配置阻尼后需通过真机输出检查，正常结束并确认仿真停止后会向真机关节发布阻尼指令。
+- 启动 HIL 时网页自动编译、部署，等设备确认版本和场景就绪后再启动。工作区有修改或构建首次部署时，该构建成为当前版本。工作区未改且构建已部署时，沿用所选的当前版本。历史控制器仍使用网页当前场景，请确认二者匹配。编译失败不会部署或启动。
+- 首个物理步完成后可以暂停。暂停会保留控制器进程和仿真状态。工作区未改时可从原处继续。暂停中修改工作区后，再次启动会结束旧会话并重新编译、部署。
 - 暂停时保持网页与设备连接。网页持续发送暂停心跳，断线或浏览器冻结过久仍会超时。若板端未声明支持暂停，请先停止运行并升级 OMO。
 - 「停止」结束运行并保留画面。「重置」回到初始状态。运行中重置且工作区未改时，用同一构建从头运行。暂停后重置会回到初始状态并等待下一次运行。
 - 点击「停止」并等设备确认后可删除单个版本或整组控制器版本。确认后会从板卡移除对应构建，不影响本地工作区。删除当前版本会选中剩余的最新版本。删除最后一个版本会清理该项目的部署记录。整组删除逐个执行，中途失败可刷新查看剩余版本。
-- 网页按项目控制周期运行，无需设置时长。在「指标」中查看项目指标和推理耗时，右键已连接的设备，选择「设备详情」可查看实际运行的构建。板端日志在「控制台」按运行编号显示。停止后再次点击「运行」会开启新会话。
+- 网页按项目控制周期运行，无需设置时长。在「指标」中查看项目指标和推理耗时，右键已连接的设备，选择「设备详情」可查看实际运行的构建。板端日志在「控制台」按运行编号显示。停止后重新运行会开启新会话。
 - 原 HIL 的 `projects/<id>/releases/<build_id>` 与 `current` 继续使用。早期 OMO 原型在 `~/.omo/serve` 等目录按 tar 摘要保存的项目和 `selected` 文件保留原样。这些记录缺少完整 HIL 清单，请从可信源项目重新部署一次。旧运行日志可在原目录查询。只在显式使用原目录作为 `--root` 时，服务才会读取其中的运行记录。
-
-### 分机调试（进阶）
-
-为复核早期分机实验，可将网关和 Agent 留在电脑上，板卡只运行 OMO 服务。请单独使用此拓扑，避免与自动安装的常驻服务冲突。先在没有加载原厂 ROS 环境的板端终端中启动服务。选择独立且未被占用的 ROS 域和命名空间。以下以 Humble 和域 83 为例。不要把项目运行在有原厂设备写权限的账户中。回环和 ROS 域只能限定通信范围，不能隔离不可信的 Python 代码。
-
-```bash
-source /opt/ros/humble/setup.bash
-export ROS_LOCALHOST_ONLY=1 ROS_DOMAIN_ID=83 PYTHONNOUSERSITE=1
-export OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1
-~/.omo/runtime/current/bin/omo ros serve --listen 127.0.0.1:8766 \
-  --namespace /omo --root "$HOME/.omo/simulation"
-```
-
-在 PC 上建立转发，保持这个终端打开。把 `user@board` 换成本机已核对过的 SSH 目标。
-
-```bash
-ssh -N -o ExitOnForwardFailure=yes -L 127.0.0.1:8766:127.0.0.1:8766 user@board
-```
-
-此时 PC 端 8766 由 SSH 占用，供本机 Agent 的 `omo` 管道使用。此拓扑仅供已有[原生客户端](hil.md#native-clients)调试，不会为当前 BotLab 网页创建来源授权。纯 PC 试跑时退出该转发，在同一端口改用 `omo serve`。仿真服务不对公网监听。
 
 ### 两个可直接打开的项目
 
-在仓库根目录运行原生对照命令，或从 BotLab 网页打开表中对应目录。每个目录只包含项目入口、资源与控制器。网页需要在模块顶层声明模型资源，以便在应用项目时建立资源清单。
+在仓库根目录运行原生对照命令，或从 BotLab 网页打开表中对应目录。网页需要在模块顶层声明模型资源，以便在应用项目时建立资源清单。
 
 | 项目 | 运行 2 秒的对照命令 | 第 100 步结束时的关节值 |
 | --- | --- | --- |
-| [固定基座双关节](../examples/arm) | `omo sim examples/arm --seconds 2` | `joint0=+0.697823 joint1=-1.363218` |
-| [浮动基座与 ONNX](../examples/floating-arm) | `omo sim examples/floating-arm --seconds 2` | `pitch=+0.100000 roll=-1.294686` |
+| [固定基座双关节](https://github.com/OpenLegged/onboard-magic-os/tree/main/examples/arm) | `omo sim examples/arm --seconds 2` | `joint0=+0.697823 joint1=-1.363218` |
+| [浮动基座与 ONNX](https://github.com/OpenLegged/onboard-magic-os/tree/main/examples/floating-arm) | `omo sim examples/floating-arm --seconds 2` | `pitch=+0.100000 roll=-1.294686` |
 
-在「硬件」中连接设备，确认网页已识别 OMO。在「已部署项目」中部署当前项目并核对构建 ID，在顶部点「运行」。检查控制步数、拒绝计数和实际实时倍率。点「停止」后检查设备确认。上表的两秒限时仅用于原生对照命令。网页有新的控制输出才推进下一周期，板端或网络慢时仿真会落后于实际时间。
+在「硬件」中连接设备，确认网页已识别 OMO。在「已部署项目」中部署当前项目并核对构建 ID，再启动 HIL。查看控制频率和推理耗时，停止后检查设备确认。上表的两秒限时仅用于原生对照命令。网页有新的控制输出才推进下一周期，板端或网络慢时仿真会落后于实际时间。
 
-设备管理在场景就绪前也可用。若要让网页读真机检查结果，先在单独的只读采样环境按[项目只读检查说明](s1-config-and-lifecycle.md#22-只读发现采样与回放)生成检查文件，再给仿真服务增加 `--inspection /absolute/path/capture.json`。右键已连接的设备，选择「设备详情」，点击「读取真机检查记录」，网页读取本地文件的摘要和修改时间，显示实际写入者、端点、采样数和时间戳异常。需重新采样才会更新。检查摘要不会显示原始样本、设备代号或标定明细。项目本身可以包含设备标定，分享前请核对。该文件不会被当作仿真反馈。服务只接受 `output_enabled: false` 的检查记录。
+### 实时采集与静态检查记录
+
+**安装器托管的设备**　在[真机调试](real-ros-port.md)的工具箱中启动「数据采集」，通过监控和指标查看实时反馈。托管单元默认不提供静态检查记录。不要修改自动生成的单元或添加 systemd 覆盖文件，连接脚本会拒绝不匹配的配置。
+
+**自管服务的静态记录**　如需查阅历史采样，在独立的只读环境按[项目只读检查说明](sim2real.md#22-只读发现采样与回放)用 `omo adapter inspect PROJECT --json` 生成报告，给自管的 `omo serve` 或 `omo ros serve` 增加 `--inspection /absolute/path/capture.json`。该参数只提供检查摘要，网页仍需配对。服务只接受 `output_enabled: false` 的检查报告。
+
+当设备声明 `inspect` 能力时，可在「设备详情」中读取端点、实际写入者、采样数、时间戳异常和文件修改时间。服务重新读取设备上的文件，更新数据需要重新采样。网页不会收到原始采样，记录也不会用作仿真反馈。项目本身可包含设备标定，分享前请核对。
 
 ## 升级与回退
 
@@ -174,7 +167,7 @@ ssh -N -o ExitOnForwardFailure=yes -L 127.0.0.1:8766:127.0.0.1:8766 user@board
 
 先在网页停止项目、核对结果并断开设备，关闭 SSH 隧道。记录设备 ID、项目和构建 ID，保留原有服务配置、设备凭据及项目目录。在电脑上用 `ssh user@board.local 'systemctl --user stop omo-hil.target'` 停止该板的服务，替换为已确认的 SSH 目标。升级时回到[两步安装指南](hil-assistant.md)，从空目录重新安装并连接。省略 `--device` 即可沿用原设备 ID。板端保留原有内部凭据，安装器拒绝覆盖不同的设备 ID。
 
-需要回退时，先确认 `~/.omo/runtime/previous` 指向要恢复的有效版本。在电脑上从[官方 main](https://github.com/OpenLegged/onboard-magic-os/blob/main/scripts/install_release.py) 获取 `install_release.py`，并从备份或目标版本的源码中取得匹配的 `scripts/board_services.py`。通过 SCP 把两个文件传入板卡的独立工作目录。自动安装完成后会清理上传目录。在板卡工作目录中执行以下命令，服务脚本会沿用该板的设备 ID。
+需要回退时，同样先停止项目、断开设备、关闭隧道并停止 `omo-hil.target`。确认 `~/.omo/runtime/previous` 指向要恢复的有效版本。在电脑上从[官方 main](https://github.com/OpenLegged/onboard-magic-os/blob/main/scripts/install_release.py) 获取 `install_release.py`，并从备份或目标版本的源码中取得匹配的 `scripts/board_services.py`。通过 SCP 把两个文件传入板卡的独立工作目录。自动安装完成后会清理上传目录。在板卡工作目录中执行以下命令，服务脚本会沿用该板的设备 ID。
 
 ```bash
 python3 -I install_release.py --root ~/.omo/runtime rollback &&
@@ -190,13 +183,15 @@ systemd 用户服务绑定具体发行目录。`install_release.py` 校验并恢
 3. 新进程从 `current/bin` 启动。已在运行的进程仍使用原版本，需在停止并确认后重启。服务文件若指向固定解释器路径，需核对该路径并按新环境更新，保留原服务和配置备份。
 4. 若新版本不符合预期，停止新进程并执行 `python3 install_release.py --root ~/.omo/runtime rollback`。命令会先重新验证上个环境。恢复匹配的项目版本及其内嵌标定，再用 `~/.omo/runtime/current/bin/omo --version` 核对并重启。首次从独立旧 SDK 迁移时，旧环境仍在原路径，可切回原服务配置。回退不重新下发任何控制请求。
 
-旧仓库退役前还需核对 BotLab 网页安装提示、发布附件、部署流水线与已有设备均已迁移。保留历史发行物、版本记录和可用的回退路径。
-
 ### 从独立 SDK 迁移常驻 Agent
 
+本节仅供继续维护[旧版外部 Agent](archive/model-service.md)的用户使用。按两步指南安装的 OMO 已内置网关和 Agent，无需另建这些服务。
+
+单独配置外部 Agent 时，`botlab-agent connect` 与 `omo serve` 或 `omo ros serve` 默认使用 `~/botlab`。若两者在同一台机器上共用项目目录，给两者指定相同的绝对 `--root`。首次共用前先停止旧版 Agent 并升级到同一个 OMO 包，避免旧进程清理新进程的分块上传。不同机器或不同根目录的历史各自保留，SSH 转发只提供连接。
+
 1. 记录原来的解释器、服务单元名、设备 ID、网关地址和 Agent 的绝对 `--root`。保留旧虚拟环境，把项目、配置、校准、日志、服务单元及其环境文件留在版本目录之外。对要修改的配置先做带权限的私有备份，标记匹配的发行摘要。令牌文件只允许服务用户读取。
-2. 切换前先停止控制会话。安装器只执行可执行文件的版本或帮助检查，现有进程仍在原环境运行。用 `systemctl --user list-units --all 'botlab-agent-*.service'` 查询用户服务，同时核对有无手动启动、容器或其他服务管理器托管的同设备进程。
-3. 在原服务管理器中停止旧 Agent，确认进程退出、网关不再显示该设备。沿用原来的唯一服务单元、设备 ID、环境文件及存储根路径，更新该单元的解释器到 `~/.omo/runtime/current/bin/python` 对应的绝对路径。完整控制器需要在原有 `-m botlab.hil.agent connect` 参数中加入 `--pipe omo=127.0.0.1:8766`。Linux 用户服务按存储根目录生成单元名，换根目录会生成另一个单元。不要同时运行手动的 `connect` 或重复注册另一个服务。
+2. 切换前先停止控制会话。用 `systemctl --user list-units --all 'botlab-agent-*.service'` 查询用户服务，同时核对有无手动启动、容器或其他服务管理器托管的同设备进程。
+3. 在原服务管理器中停止旧 Agent，确认进程退出、网关不再显示该设备。沿用原来的唯一服务单元、设备 ID、环境文件及存储根路径，更新该单元的解释器到 `~/.omo/runtime/current/bin/python` 对应的绝对路径。只有已另行配置[控制器管道](archive/model-service.md#分机调试)时，才在原有 `-m botlab.hil.agent connect` 参数中加入 `--pipe omo=127.0.0.1:8766`。Linux 用户服务按存储根目录生成单元名，换根目录会生成另一个单元。不要同时运行手动的 `connect` 或重复注册另一个服务。
 4. 对 systemd 用户服务执行 `systemctl --user daemon-reload`，再用 `systemctl --user start "$AGENT_UNIT"` 启动已确认的原单元。检查 `systemctl --user show "$AGENT_UNIT" -p MainPID -p NRestarts`、网关单次注册和设备 ID。反复掉线重连时先停服务排查重复实例。网关会接受同 ID 的新连接，单看在线设备数量无法排除两个进程抢占。
 5. 首次从旧 SDK 迁移后，`rollback` 只认识已安装的 OMO 版本。需要恢复独立 SDK 时先停新 Agent，恢复原单元、旧解释器路径和匹配配置，再启动旧 Agent。禁止将 OMO 版本的 `--pipe` 参数直接交给未支持它的旧版。确认程序版本、设备身份、项目与校准记录匹配后再恢复使用。
 

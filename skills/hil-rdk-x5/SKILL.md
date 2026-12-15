@@ -1,56 +1,45 @@
 ---
 name: hil-rdk-x5
-description: RDK X5（地瓜机器人 / D-Robotics，Sunrise OS）HIL 板卡部署补充——直连默认组网 192.168.127.x、系统 Python 3.10 缺 venv 实测用独立 CPython 3.12、时钟漂移与远端 pkill 自匹配等实测坑
+description: RDK X5（D-Robotics，Sunrise OS）的直连组网、Python 与 systemd 环境检查，以及旧版模型 Agent 的历史记录
 metadata:
   hardware: D-Robotics RDK X5（RDK X5 / RDK X5 Module）
   os: Sunrise OS（Ubuntu 22.04 aarch64 基座）
-  tested: botlab-python feat/control-protocol-core@d9b3bc1（0.3.0）+ websockets 17.3；2026-10-25 首次部署，10-26 升级，11-05 复验
+  tested: 仅旧版 botlab-python 0.3.0（d9b3bc1），2026-10-25 首次部署，10-26 升级，11-05 复验
 ---
 
-# RDK X5 HIL 部署补充
+# RDK X5 板卡补充指南
 
-本 skill 只写 **RDK X5 特有**的事实。通用流程（网关/agent 命令、令牌规则、SSH 隧道、
-离线装骨架、验证标准）一律以仓库 [`docs/hil-assistant.md`](../../docs/hil-assistant.md)
-第 4 步为准，不在此重复。
+当前 OMO 按[板卡安装与配对指南](../../docs/hil-assistant.md)操作。下方现场记录来自旧版模型 Agent，尚未覆盖当前 OMO 在这块板卡上的安装和运行。
 
-## 识别
+## 识别与组网
+
+在已确认的板卡终端查看型号和系统。
 
 ```bash
-cat /proc/device-tree/model                      # RDK X5 家族
-. /etc/os-release && echo "$PRETTY_NAME"         # Sunrise OS（Ubuntu 22.04 基座，aarch64）
+cat /proc/device-tree/model
+cat /etc/os-release
+uname -m
 ```
 
-出厂默认账户 `sunrise`（密码 `sunrise`，D-Robotics 公开默认值，长期使用建议修改），
-sudo 免密。
+- 直连实测的出厂地址为 `192.168.127.10`，用户名为 `sunrise`。电脑有线接口使用同网段且未占用的地址，例如 `192.168.127.100/24`。修改网络前先确认接口和原配置。
+- 接入路由器时使用板卡实际获得的地址。安装前核对用户提供的 SSH 目标和主机指纹。安装器可以使用 SSH 密钥或交互式登录，首次使用应更换出厂密码。
 
-## 组网（网线直连）
+## 安装前检查
 
-- 板卡直连时默认静态 IP `192.168.127.10`（出厂默认，实测值；被改过则以实际为准），
-  主机侧配同段静态 IP（示例 `192.168.127.100/24`）：
-  - macOS：`sudo networksetup -setmanual "<网口服务名>" 192.168.127.100 255.255.255.0`
-  - Linux：`sudo ip addr add 192.168.127.100/24 dev <网口>`
-- 连通判据：`ping -c 2 192.168.127.10` 通、`ssh sunrise@192.168.127.10` 免密可达。
-- 接路由器/局域网（板卡 DHCP）同样适用：把各命令里的地址换成实际 IP 即可，
-  协议不依赖具体网段（`ws://` 只走板卡回环 + SSH 隧道）。
+旧镜像上曾遇到系统 Python 为 3.10、缺少 venv 支持和离线时钟偏差。在板卡的 SSH 登录账户下检查当前环境。
 
-## 与通用流程的差异 / 实测坑
+```bash
+python3 -I -c 'import platform, sys, venv; print(platform.machine(), sys.version, platform.libc_ver())'
+systemctl --user list-units --no-pager 'omo-hil*' 'botlab-*'
+date -u
+```
 
-1. **系统 Python 只有 3.10 且缺 `python3-venv`**——3.10 已满足本包下限（当时
-   实测的版本要求 ≥3.11），但系统缺 `python3-venv`、实测走的是 runbook §4 的
-   独立 CPython 路线（python-build-standalone
-   `cpython-3.12.*-aarch64-install_only.tar.gz`，自带 ensurepip）。不要 apt 升级
-   系统 Python。
-2. **系统时钟可能停在 2000 年**（板卡无外网时不自动对时）。装包/校验前先对时：
-   主机 `date +%s` 取本机 epoch → 板卡 `sudo date -s @<该值>`。
-3. **经 ssh 远程执行 `pkill -f botlab-…` 会匹配到承载命令的 bash 自身**，连接以
-   255 退出。模式里加字符类规避：`pkill -f "botlab-[h]il-gateway"`。
-4. wheel 依赖标签按 runbook §4 的 `pip download` 命令原样适用（aarch64 manylinux，
-   实测装出 websockets 17.3 + onnxruntime，`[target]` extras 可用）。
+- 当前[安装器](../../scripts/install_board.py)使用板卡的 `python3`。标准 CPython 3.10 满足最低版本要求。若 `import venv` 失败，需为该解释器补齐 venv 支持。安装器会从电脑传入 pip wheel，板卡无需预装 pip。
+- 若用户级 systemd 不可用，先核对该账户的登录环境。发现旧服务时，先查明用途、数据目录和迁移安排，见[升级与回退](../../docs/install-release.md#升级与回退)。
+- 若日期明显偏离实际时间，请先与板卡管理员核对时钟设置，避免混淆日志时间。
 
-## 实测环境
+## 历史实测环境
 
-- RDK X5（Sunrise OS，Ubuntu 22.04 aarch64），USB 网卡直连 192.168.127.x
-- botlab-python `feat/control-protocol-core@d9b3bc1`（0.3.0）、websockets 17.3
-- python-build-standalone CPython 3.12 → `~/botlab-venv`，wheel 仓 `~/botlab-pkgs`
-- 网关/agent nohup 常驻（日志 `~/botlab-gateway.log` / `~/botlab-agent.log`）；
-  板卡重启后**不会自启**，按 runbook §4 带 env 令牌重新拉起
+2026 年 10 月至 11 月的测试使用 [旧模型 Agent](../../docs/archive/model-service.md)，版本为 `botlab-python 0.3.0`（`d9b3bc1`）。当时以独立 CPython 3.12、`[target]` 依赖、websockets 17.3 和 ONNX Runtime 运行推理。虚拟环境与离线包分别在 `~/botlab-venv` 和 `~/botlab-pkgs`。网关和 Agent 分开运行，日志为 `~/botlab-gateway.log`、`~/botlab-agent.log`，重启后不会自动恢复。
+
+这些路径仅用于辨认旧安装。当前 OMO 由 `omo-hil.target` 管理配对服务，执行两步指南的第 2 步即可按需启动并授权网页。

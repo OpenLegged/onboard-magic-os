@@ -4,29 +4,34 @@
 
 Run both steps on **the computer running the BotLab web page**. The computer downloads the packages while the board stays offline. You can start without OMO or a source checkout on the computer. Replace `user@board.local` in every command with the board's SSH username and hostname or IPv4 address. Omit passwords and port numbers.
 
-- The computer needs Python 3.10+, pip, ssh and scp.
+- The computer needs Python 3.10+, pip, ssh and scp. The commands use curl on macOS and Linux, or PowerShell and `py -3` on Windows.
 - The board needs SSH access, x86_64 or aarch64 Linux, glibc 2.17+, standard CPython 3.10+, venv and systemd user services.
 
 ## 1. Install OMO on the board
 
-Open a terminal in an **empty directory on your computer** and use the commands for your operating system. The first install generates a device ID starting with `omo-` followed by 16 random hexadecimal characters. For a custom ID, append `--device ID` to the install command. Use 1–64 ASCII letters, digits, underscores or hyphens. The ID cannot start with `-`. Upgrades keep the original ID and reject a conflicting ID.
+Open a terminal in an **empty directory on your computer** and copy the entire block for your operating system. The first install generates a device ID starting with `omo-` followed by 16 random hexadecimal characters. For a custom ID, add `--device ID` after `user@board.local` on the line that runs Python. Use 1–64 ASCII letters, digits, underscores or hyphens. The ID cannot start with `-`. Upgrades keep the original ID and reject a conflicting ID.
+
+The command tries the GitHub Contents API first. If that download fails or times out, it tries the raw URL. A successful download runs the installer once.
 
 **macOS or Linux**
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/OpenLegged/onboard-magic-os/main/scripts/install_board.py -o install_board.py && python3 install_board.py user@board.local
+(curl -fL --connect-timeout 8 --max-time 30 -o install_board.py -H 'Accept: application/vnd.github.raw+json' 'https://api.github.com/repos/OpenLegged/onboard-magic-os/contents/scripts/install_board.py?ref=main' ||
+ curl -fL --connect-timeout 8 --max-time 30 -o install_board.py 'https://raw.githubusercontent.com/OpenLegged/onboard-magic-os/main/scripts/install_board.py') && python3 install_board.py user@board.local
 ```
 
 **Windows PowerShell**
 
-Run one line at a time. Continue only if the first line succeeds.
-
 ```powershell
-Invoke-WebRequest -UseBasicParsing -Uri 'https://raw.githubusercontent.com/OpenLegged/onboard-magic-os/main/scripts/install_board.py' -OutFile install_board.py -ErrorAction Stop
-py -3 install_board.py user@board.local
+& {
+  $params = @{ UseBasicParsing=$true; TimeoutSec=30; OutFile='install_board.py'; ErrorAction='Stop' }
+  try { Invoke-WebRequest @params -Headers @{ Accept='application/vnd.github.raw+json' } -Uri 'https://api.github.com/repos/OpenLegged/onboard-magic-os/contents/scripts/install_board.py?ref=main' }
+  catch { Invoke-WebRequest @params -Uri 'https://raw.githubusercontent.com/OpenLegged/onboard-magic-os/main/scripts/install_board.py' }
+  py -3 install_board.py user@board.local
+}
 ```
 
-The installer checks the board over SSH, downloads the `main` ZIP from the [official OMO repository](https://github.com/OpenLegged/onboard-magic-os) and the dependencies on your computer, then transfers them to the board for offline installation. It configures the device and systemd user units. A fresh install leaves the services stopped and login autostart disabled. Upgrades preserve existing autostart settings and never stop running services. Continue when you see `OMO installed`.
+The installer checks the board over SSH, downloads the `main` ZIP from the [official OMO repository](https://github.com/OpenLegged/onboard-magic-os) and the dependencies on your computer, then transfers them to the board for offline installation. It configures the device and systemd user units and builds native extensions when the board has the corresponding toolchains. A fresh install leaves the services stopped and login autostart disabled. Upgrades preserve existing autostart settings and ask you to stop active services before replacing them. Continue when you see `OMO installed`.
 
 ## 2. Start the required services and connect BotLab
 
@@ -38,15 +43,19 @@ ssh -t -o ExitOnForwardFailure=yes -o ServerAliveInterval=15 -L 127.0.0.1:50060:
 
 The command sets up SSH forwarding. The board starts OMO if needed and waits for its gateway to be ready before authorizing the website. It never restarts a running service or launches a project.
 
-Return to **Add device** and enter the `Device ID` and `Gateway` shown in the terminal. The default gateway is `ws://127.0.0.1:50060`. Save and click **Connect**. While this SSH session stays open, you can reconnect after refreshing the same website.
+Check that the `BotLab` origin in the terminal matches the current page. Return to **Add device** and enter only the `Device ID` and `Gateway` shown in the terminal. The default gateway is `ws://127.0.0.1:50060`. Save and click **Connect**. While this SSH session stays open, you can reconnect after refreshing the same website.
+
+### After connecting
 
 **HIL can move a physical robot.** The board runs the project's `lifecycle.on_start` and `on_stop` steps in the listed order. A damping step requires physical output checks, even in HIL. After normal completion or an explicit stop, the board sends damping commands to the robot only once simulation stop is confirmed.
 
-Open a trusted project and click **Run**. BotLab compiles and deploys the workspace, then starts the current version. The board executes the project's Python code and the browser simulates the physics. After the first physics step, click **Pause** to hold the simulation. Keep the page connected. **Resume** continues the same run if the workspace is unchanged. Choose **Stop** in the run menu to end the session. Under **Deployed projects**, select a version or click **Deploy current project** to compile and deploy edits without starting a run. Wait for **Stop** to finish before switching or deleting versions. Keep Edit or Presentation mode for HIL. In [Robot Debug](real-ros-port.md), running a project can move the physical robot.
+- **Deploy only** — Under **Deployed projects**, deploy the current project or select a version. Neither operation starts the controller.
+- **[Web HIL](hil.md)** — In Edit or Presentation mode, choose **Run** or **Real-time simulation**. BotLab compiles and deploys the workspace, then starts the current version. The board runs the project's Python code and the browser simulates the physics. Stay connected while paused. Stop and wait for confirmation before switching or deleting versions.
+- **[Robot Debug](real-ros-port.md)** — Both hardware calibration and **Run on robot** can move the motors.
 
 **Project approval**
 
-On first use or after the plan changes, review the device, build, commands and damping settings in BotLab. Only approve a trusted project. Select the checkbox and click **Save approval**. The board keeps this approval across SSH sessions. Saving leaves the project stopped. Click **Run** again only when the robot can safely perform the listed actions.
+Only approve a trusted project. On first use of a project's [lifecycle steps](sim2real.md#板端控制权交接) or after the approval scope changes, review the device, build, commands and damping settings in BotLab. Select the checkbox and click **Save approval**. Saving leaves the project stopped. Start it manually only when the robot can safely perform the listed actions. The board keeps this approval across SSH sessions.
 
 **Trust boundary**
 
@@ -54,7 +63,7 @@ Use only a trusted computer, board and website. Scripts on the paired origin can
 
 **For AI assistants**
 
-Use only the SSH target supplied by the user. Ask for any missing username or address and whether the user wants a custom device ID in one message. Skip choices the user has already made. Return the complete second command using the actual web origin from the BotLab prompt. Accept only HTTPS or loopback HTTP origins, including just the scheme, host and nondefault port. If the origin is missing or invalid, direct the user to copy the second command from the web page. Never guess the origin or read credential files.
+Use only the SSH target supplied by the user. Ask for any missing username or address and whether the user wants a custom device ID in one message. Skip choices the user has already made. After installation, return the actual device ID from the installation result or step 2 output, the WebSocket URL and the complete second command. Use the actual web origin from the BotLab prompt. Accept only HTTPS or loopback HTTP origins, including just the scheme, host and nondefault port. If the origin is missing or invalid, direct the user to copy the second command from the web page. Never guess an ID or origin, or read credential files. Installation and pairing require no project execution or lifecycle approval.
 
 ### Troubleshooting
 

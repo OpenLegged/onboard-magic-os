@@ -1,634 +1,168 @@
-# Hardware-in-the-loop (HIL)
+# BotLab 网页 HIL
 
-For a new OMO board, follow the [two-step setup](hil-assistant.en.md)
-([中文](hil-assistant.md)). The board runs the complete controller and the
-browser runs physics. Enter the device ID and gateway URL in **Hardware → Add
-device**, save and click **Connect**. The SSH session authorizes the web
-origin. See [browser access](#browser-access-over-ssh) for the protocol.
+网页 HIL 把完整控制器交给 OMO。**板卡运行项目 Python、控制图与模型推理，BotLab 网页负责场景、物理步进和显示。** 网页等到本周期的控制输出才推进仿真。网络或板卡变慢时，完成同一个动作需要更长的实际时间。
 
-`omo serve --device ID` uses ROS 2 when available. On a PC without ROS it
-uses a local process connection. Each paired ROS run gets a separate
-namespace for the generic simulation node and controller. The browser waits
-for one command per control period. Pause and in-place reset keep the same
-controller process and do not repeat project startup or shutdown steps.
+首次使用请看[两步安装指南](hil-assistant.md)或 [English guide](hil-assistant.en.md)。开发者可直接查看[连接与授权](#browser-access-over-ssh)、[部署协议](#项目身份与部署协议)和[同步步进](#时钟与调度)。
 
-**HIL can affect a physical robot.** Review the project's [startup and shutdown
-steps](hil-assistant.en.md) before running. A configured damping step requires
-the vendor ROS interfaces and physical output checks. It can send joint
-commands to the robot after a confirmed simulation stop. The simulation
-node itself needs no vendor message packages.
+## 选择运行方式
 
-## Compatibility with model-service targets
+| 要验证的内容 | 控制器 | 物理与反馈 |
+| --- | --- | --- |
+| 普通网页仿真 | BotLab 网页，无需安装 OMO | 网页 MuJoCo |
+| 在电脑上验证 OMO 网页 HIL | 同一台电脑上的 OMO 配对服务 | 网页 MuJoCo |
+| 在板卡上运行网页 HIL | 开发板上的 OMO 配对服务 | 网页 MuJoCo |
+| [离线仿真](#网页-hil-与离线仿真) | 本机 `omo sim` | 本机 MuJoCo 关节适配器 |
+| [真机调试](real-ros-port.md) | 机载 OMO | 按项目 YAML 读取设备反馈，授权输出时驱动真机 |
 
-BotLab can run a project's ONNX models on a Linux target while the browser runs
-MuJoCo, the signal graph, project Python and keyboard controls. Project `Model`
-declarations are reused; neither a robot-specific network service nor a desktop
-is required on the target.
+普通 HIL 无需实体机器人、原厂 ROS 消息包或机型清单。电脑上验证配对流程时，也需要为浏览器来源建立有效授权。单独运行 `omo serve` 只提供本地管道。各入口依赖和安装方式见[安装与运行环境](install-release.md)。
 
-The legacy **model-service** path provides target preparation, versioned model
-deployment and synchronous inference. The following target-manager and CLI
-instructions apply to that path. Use matching SDK and browser-runtime builds.
+**HIL 可能使真机运动。** 仿真策略的控制指令只发给网页。项目如果在 `config/sim2real.yaml` 中另行声明了启停命令或停止阻尼，板端还会操作实际设备。运行前请检查[项目启停与授权](#项目启停与授权)。
 
-## Prepare a target from a clean system
+## 连接、部署和运行
 
-The built-in adapter supports Linux `aarch64` and `x86_64`, glibc 2.17 or later,
-Python 3.10 or later, and an available SSH server. Compatible binary NumPy and
-ONNX Runtime wheels must exist for the detected Python/glibc/architecture
-combination. The Mac downloads these wheels; the board does not need Internet,
-pip, virtualenv, BotLab, or project programs preinstalled.
+1. 在 BotLab 的编辑或演示模式打开「硬件 → 添加设备 → 安装引导」。使用支持 `omo` 管道和网页 HIL 协议 v3 的前端。首次安装或升级时，在电脑终端运行第 1 条命令。电脑准备安装包和依赖，板卡通过 SSH 离线安装。首次安装后服务保持停止。
+2. 在打开网页的电脑上执行引导中的第 2 条命令，保持终端打开。它建立 SSH 转发，按需启动 OMO，等待网关就绪后授权当前网页。将终端显示的设备 ID 和网关地址（通常为 `ws://127.0.0.1:50060`）填入网页，保存并点「连接」。连接成功后可以查看已部署的项目和最近一次运行记录。
+3. 打开可信项目并点「运行」或「实时仿真」。网页编译、部署并确认实际构建，场景就绪后启动板端控制器。控制器按项目的控制周期持续运行，直到用户停止、项目完成、通信超时或故障。首个物理步完成后按钮变为「暂停」。
+4. 在「监控」和「指标」中查看项目数据、决策状态和[耗时](#监控与指标)。需要结束运行时点「停止」，等设备返回结果再切换版本或断开设备。用 Ctrl+C 结束 SSH 转发会撤销本次网页授权，不会主动停止常驻服务。
 
-Ubuntu alone is not a compatibility specification. Inspection reports the OS,
-architecture, Python, glibc, storage, memory, network interfaces and available
-network-management capability. The RDK X5 profile only adds factory-address
-hints to discovery; it does not change the project protocol or inference backend.
+### 选择构建版本
 
-In a project directory, start `botlab run` and open **Target manager** from the
-compact HIL toolbar. The manager has three pages: **Target settings**, **Deployed
-projects**, and **Network settings**. It manages configuration and deployed
-projects; target connection is controlled from the main toolbar.
-
-1. On **Target settings**, add a target and enter its name, hostname/address and
-   SSH username. You can enter the SSH password to the right of the username,
-   then click **Save target**. The password is remembered by the current
-   `botlab run` host process and is not written to the target configuration or
-   returned to the browser. Leaving it blank preserves a password already
-   remembered for the same connection. Restarting `botlab run` clears this cache.
-   For key-based login, set the identity-file path under **Advanced**. SSH is the
-   default; Advanced also contains the port (22),
-   installation root (`~/botlab`), backend (`onnxruntime`) and the existing-Agent
-   TCP connection option. There is no board type to select: inspection detects
-   the architecture and compatible environment.
-2. Close the manager and click **Connect** in the main toolbar. For the first SSH
-   connection, the connection dialog automatically checks the target using the
-   saved session credentials or SSH key and displays its result. If no usable
-   credentials are available or SSH authentication fails, a password dialog lets
-   you enter a password and retry the current operation. A wrong password keeps
-   the dialog open for another attempt; **Cancel** ends that operation. This
-   prompt also applies to SSH management actions such as scanning projects and
-   reading target network interfaces. Network failures and host-key errors are
-   reported separately rather than requesting a password. For a new SSH host,
-   verify the displayed fingerprint against a trusted source such as the board's
-   console, then accept the verified key; inspection continues automatically.
-   Existing trusted keys are also supported.
-3. Review the check result. The dialog offers **Cancel** and **Connect**; when
-   the Agent is missing, the latter becomes **Install and connect**. Installation
-   uploads the Agent and matching Linux dependencies into the chosen BotLab root
-   and connects afterward. A successful connection does not require changing
-   network settings.
-4. Choose **Run on Target** in the main toolbar. Its separate-operation menu
-   also provides separate build, deploy, load, run and unload actions. After
-   building and deploying to the connected target, **Load project** directly
-   connects that exact build. **Run** in this menu starts the connected version
-   without rebuilding, deploying or selecting another version.
-   In the manager's **Deployed projects** page, choose a target on the left to
-   automatically scan its projects. **Scan projects** refreshes the list;
-   expanding a project shows each version's deployment time, short build ID,
-   and loaded status. **Load version** selects an existing version of that
-   project, or switches to a version of another project, on the connected target.
-   Stop the running session before switching; selecting a version does not build
-   or deploy. **Delete version** removes only that deployment; deleting its last
-   version also removes the project. **Delete project** removes all its versions.
-   Both deletion actions require confirmation. Stop and unload the loaded version
-   before deleting it or its project; other inactive versions and projects can
-   be deleted while a version remains loaded. Browsing a target does not change
-   the main toolbar's selected target or active project. Connect the browsed
-   target from the main toolbar before loading one of its versions.
-
-Operation progress, completion and errors appear in the main **Output** terminal.
-The manager does not repeat logs or completion banners. A failed connection shows
-**Connection failed** on the main page; the Output terminal opens automatically
-if hidden so the detailed error is visible.
-
-If the address is unknown or SSH is unreachable, use **Network settings** as
-described below, then return to **Target settings**.
-
-Initialization uses the installed SDK's Python source and Linux dependency
-wheels. It never copies the Mac's native modules or reuses an old robot-specific
-`.deps` directory. Agent execution uses `python -S` with its own source and
-dependency paths, excluding global Python site packages. Dependency import
-checks complete before switching the active Agent release.
-
-The Agent binds `127.0.0.1:50052` on the target. The SDK opens an authenticated SSH
-forward and holds a remote login session for the connection lifetime. Connecting
-starts the already-installed Agent if needed and waits for an actual Agent hello
-through the tunnel before reporting success. Only SSH needs to be reachable from
-the host.
-
-### Network setup
-
-Skip this page if the target already connects. Its three sections act on different
-things:
-
-- **Find a device** is read-only: list the Mac interfaces, select the USB/Ethernet
-  interface connected to the board, then discover SSH neighbors on that link and
-  choose an address. It does not change either device's IP or scan an entire subnet.
-- **Mac network settings** changes the selected Mac network service's IPv4 mode
-  to DHCP or a static address. macOS presents its own administrator authorization
-  dialog; BotLab does not collect that password. Only the selected service is
-  changed. A USB/Ethernet link may need a host address in the board's factory subnet
-  before discovery can find it. This does not change the board's address.
-- **Target network settings** changes the board's network. It requires SSH to be
-  reachable first. Use **Read target network interfaces** in this section;
-  BotLab uses saved session credentials or SSH keys, asks for a password when
-  needed, and requires verification of a new host fingerprint. You can also
-  enter the password in **Target settings** beforehand. Change the address only
-  when the result reports supported NetworkManager capability. It cannot repair
-  a device that has no usable SSH path.
-
-Both network-setting sections are advanced, collapsible operations. Choose DHCP
-or static explicitly before applying a change. Remote changes also require an
-active NetworkManager-managed connection and either a root SSH account or
-passwordless sudo. Other network managers are rejected before modifying the
-configuration. For a static target address, leaving the gateway empty clears the
-existing gateway; enter the gateway explicitly if it must be retained.
-
-A target network change creates a 90-second NetworkManager checkpoint and applies
-temporary settings. Reconnect through the new address and explicitly confirm to
-make them persistent. Without confirmation, NetworkManager rolls back even if
-the SSH session closes. For DHCP, discover and supply the new address before
-confirming. Keep the SDK process alive while confirming; an expired transaction
-must be retried from the restored address.
-
-BotLab still needs a physical and management path to the device. Flashing an OS,
-serial-console bootstrap, Wi-Fi credential setup and vendor-specific USB drivers
-are not implemented. The CLI's optional `--profile` discovery hints remain
-supported; hiding board type in the manager does not remove that compatibility.
-
-### Command-line workflow
-
-Install the matching development artifacts on the host:
-
-```bash
-pip install /path/to/onboard_magic_os-<omo-version>-py3-none-any.whl
-botlab ui fetch --archive /path/to/botlab-browser-runtime-<sdk-version>.zip
-```
-
-Stop and restart any existing `botlab run` process after updating the SDK so the
-new host-side credential and project-management behavior is loaded. Reload the
-browser after installing its matching runtime.
-
-Register and inspect a target. Replace placeholders with the actual SSH account,
-address and host key; there is no built-in board password or automatic trust:
-
-```bash
-# Show local adapters, then discover neighbors on the chosen adapter.
-botlab target discover
-botlab target discover --interface <adapter-name> --profile generic-linux
-# For an RDK X5, --profile rdk-x5 adds its factory-address hints.
-
-botlab target add my-board --ssh-host <address-or-hostname> --user <login-user>
-botlab target identity my-board
-
-# After independently verifying the displayed SHA256 fingerprint, save it.
-botlab target add my-board --ssh-host <address-or-hostname> --user <login-user> \
-  --host-key 'SHA256:<verified-fingerprint>'
-
-botlab target inspect my-board --ask-password
-botlab target provision my-board --ask-password
-botlab target list
-```
-
-For key-based login, add `--identity-file /path/to/private-key` when registering
-the target and omit `--ask-password`. Standard SSH-agent/configuration behavior
-is available. Passwords are requested through a terminal prompt, not a command
-argument, and are not saved in target profiles. Each separate CLI invocation
-needs credentials again unless SSH key authentication is available.
-
-Deploy without running, inspect deployed projects, or launch the editor:
-
-```bash
-botlab deploy /path/to/my-project --target my-board --ask-password
-botlab target projects my-board --ask-password
-cd /path/to/my-project
-botlab run --hil my-board
-```
-
-`botlab deploy` builds and installs the current model-service artifact. The
-existing `botlab build` command still writes the ordinary browser project
-archive (`project.botlab.zip`); it is not a separate HIL compile command. Use **Build** in the HIL run menu to
-build without deploying.
-
-`botlab run --hil my-board` preselects the target. It does not immediately execute
-or install anything. Connect from the main toolbar; optionally enter and save
-an SSH password in **Target settings** first, or supply it when prompted. A normal
-`botlab run` starts with local simulation selected and also provides the target
-manager.
-
-```bash
-# Remove only the local saved target; does not delete board files.
-botlab target remove my-board
-```
-
-Target settings live in `~/.config/botlab/targets.json`; `BOTLAB_TARGETS_FILE`
-overrides this location. They contain connection settings and accepted public
-host-key fingerprints, never passwords. Deleting a deployed project and all its
-versions is a separate, confirmed action in Target manager.
-
-Password caching lasts for the current host process, including browser reloads,
-not across `botlab run` restarts. Long-term **Remember password** storage is not
-implemented. A future OS credential-store integration could offer a similar user
-experience to a browser password manager, but the current implementation does
-not use macOS Keychain, Windows Credential Manager or a Linux secret service.
-
-The SSH helper currently writes a password into a permission-restricted `0600`
-file in a temporary directory for `SSH_ASKPASS`. Ordinary SSH commands clean up
-that directory when they finish; an SSH tunnel retains it until the tunnel closes.
-This is temporary file-based authentication, not a guarantee that passwords never
-touch disk. The password is excluded from target profiles and operation logs.
-
-## One-click and separate operations
-
-After preparing a target, **Run on Target** connects when necessary, builds the
-current project, deploys it, loads that exact revision, and starts inference.
-The Agent verifies and reuses an already-deployed revision. The current transport
-still sends the artifact during deployment; it does not yet implement a
-missing-file-only transfer protocol.
-
-| Action | Effect |
+| 操作 | 板卡执行的动作 |
 | --- | --- |
-| Connect target | Open SSH forwarding and the Agent management connection. |
-| Build | Validate the local project and package its declared models and manifest. |
-| Deploy | Install the last successful build as an immutable target release without rebuilding or executing it. Requires a completed build and a connected target. |
-| Load project | Directly load the last successful local build on the connected target and acquire its management ownership. That exact build must already be deployed there. Models load as the browser requests them during execution. |
-| Run on Target | Build/deploy/load the current editor project and start the inference session. |
-| Run (separate-operation menu) | Start only the currently loaded project/version, after checking that the local source and models match it. No build, deployment or project switch occurs. |
-| Stop | End inference and release model execution resources; deployed files remain and project selection stays loaded. |
-| Unload project | Release project ownership after stopping; the target connection remains. |
-| Disconnect target | Close the connection and release its runtime/project ownership; deployed files remain. |
-| Load version (Target manager) | Select an existing version on the connected target after stopping. May switch within one project or to another project; never builds or deploys. |
-| Delete version | From Target manager, remove one inactive deployed version after confirmation. Deleting the last version also removes its project. Stop and unload first if this is the loaded version. |
-| Delete project | From Target manager, remove the entire deployed project and all its versions after confirmation. Stop and unload first if this is the loaded project. |
+| 已部署项目 → 部署当前项目 | 部署本次编译的工作区构建并选为当前版本，等待启动 |
+| 已部署项目 → 选择历史版本 | 更换该项目的当前构建，网页场景保持原样 |
+| 运行 | 工作区有变化或构建尚未部署时，使用本次工作区构建。工作区未改且该构建已部署时，沿用所选的当前版本 |
+| 删除版本 | 确认后删除板端指定构建。删除当前版本会选中剩余的最新版本，删除最后一个版本会清理该项目的部署记录。本地工作区保留 |
 
-For step-by-step execution, choose **Build → Deploy → Load project → Run**
-in the run menu. Deploy remains disabled until a build succeeds. It
-sends that build even if local files subsequently change; choose Build again to
-include those edits. Build artifacts live in the current host process, so
-restarting `botlab run` requires another build before deploying.
+运行历史控制器前，核对当前网页场景、模型、控制周期和所选构建是否匹配。编译失败时，网页不会部署或启动。运行记录中的 `build_id` 标识实际启动的版本。
 
-The run menu's **Load project** directly connects the current host process's
-last successful build. Connect the target, then build and deploy that version
-before loading it. Load project remains disabled until that exact version is
-available on the connected target. If you build a newer version, deploy it before
-loading again; this action does not fall back to an older deployment.
+### 项目启停与授权
 
-To choose another project or a historical version, open Target manager's
-**Deployed projects** tab, expand a project and choose **Load version** for that
-exact deployment. Browsing or expanding a project does not connect it or change
-the local editor files. The toolbar shows the connected project and its version.
+网页的临时访问授权和项目的启停授权各有用途。SSH 允许当前网站连接设备。带启停动作的项目还需要在 BotLab 中确认设备、构建、命令和参数。首次使用或授权范围变更时，核对后点「保存授权」，再手动启动。保存授权不会启动项目，授权保留在板卡上。只运行可信项目，控制器子进程沿用服务账号的系统权限。详见[板端控制权交接](sim2real.md#板端控制权交接)。
 
-Several projects and versions can remain deployed, but only one project/session
-can own execution at a time. The manager provides independent target browsing,
-project scanning, version details, version/project switching, and deletion of a
-single version or an entire project. Switching requires the browsed target to
-be the connected target, and rejects stale target settings or deleted versions
-without changing the current selection. Deletion refreshes both the manager and
-the connected target's project inventory. Viewing or loading a deployed version
-does not change the local editor source: **Run on Target** always prepares the current editor project.
-**Run** in the separate-operation menu preserves the chosen version and requires matching
-local source and model files; a mismatch leaves that selection intact and asks
-you to open the corresponding local project revision. To reproduce an older
-controller/model combination, restore the matching local project revision first.
+- 未配置启停动作时，常规 HIL 直接运行仿真。只配置命令时，管理服务在控制器启动前依次执行 `on_start`，全部成功后才启动宿主。启动中途失败时不自动回滚。启动列表完成后，即使宿主启动失败或异常退出，也会执行命令型停止列表。
+- 若 `on_stop` 首项为 `action: damping`，启动前还要检查真机接口和权限。只有自然结束或网页主动停止、仿真已确认停止且配对连接仍有效时，板端才会向真机发送阻尼。停止步骤失败后不继续执行后续命令。发布成功不能证明设备已经停机。
+- 进入「真机调试」后，数据采集只订阅反馈。真机标定和项目输出另有设备、会话及本次动作确认。具体规则见[机型配置](sim2real.md)和[调试任务生命周期](real-ros-port.md#调试任务生命周期)。
 
-Model execution occurs in a separate worker process so a stalled native backend
-can be terminated while the management Agent remains available. Timeouts are
-failure bounds, not real-time scheduling guarantees. A disconnect stops the
-session; this model-service mode does not continue a standalone controller on
-the board.
+### 暂停、重置与停止
 
-## Target files and project identity
+- **暂停**保留控制进程和仿真状态。网页可保留一条待执行指令，持续发送匹配的暂停心跳。「继续」只执行这条指令一次。暂停期间修改工作区后重新点「运行」，网页会结束旧会话再编译和部署。
+- **原地重置**保留进程、项目构建和本次 ROS 命名空间。宿主重置控制器历史，与网页重新同步场景代次和起始状态。暂停和原地重置均不重复项目的启停步骤。
+- **停止**等待仿真停止回执和项目停止步骤。在网页中主动断开设备时，也会先请求停止。断网、进程被强行终止或设备掉电可能打断确认流程。重新连接后先查看运行记录，不会自动重放启动请求。
 
-The default root is `~/botlab`; set another dedicated root when adding the target
-with `--root`. Do not use a symlink or a general-purpose system directory.
+### 故障排查
 
-```text
-~/botlab/
-├── agent/
-│   ├── releases/<agent-content-id>/
-│   │   ├── package/botlab/          # SDK Python source
-│   │   ├── deps/                    # Matching Linux binary/pure-Python wheels
-│   │   └── manifest.json
-│   ├── current -> releases/<id>
-│   ├── start-agent.py
-│   ├── agent.pid
-│   └── agent.log
-├── projects/<project-id>/
-│   ├── project.json
-│   ├── current                      # Selected build ID, stored as JSON
-│   ├── releases/<build-id>/
-│   │   ├── manifest.json
-│   │   └── .deployment.json
-│   └── runs/<session-id>.jsonl       # Run lifecycle events
-├── objects/<sha256>.bin             # Shared payloads, including controller archives
-├── runs/                            # OMO controller run records and logs
-├── staging/                         # Incomplete uploads
-├── cache/models/                    # Legacy direct-model session cache
-└── environments/                    # Reserved; per-project environments not implemented
-```
+| 现象 | 检查位置 |
+| --- | --- |
+| 无法连接、提示授权结束 | 核对第 2 步终端是否仍在运行，以及网页来源和设备 ID。服务重启或来源改变后，从当前网页重新执行第 2 步 |
+| 提示设备忙 | 一个设备同一时刻只接受一个控制连接。核对其他标签页或客户端是否仍占用设备 |
+| 连上后只有模型推理入口 | 检查配套网页是否识别设备声明的 `omo` 管道。旧模型 Agent 的操作见[兼容手册](archive/model-service.md) |
+| 部署成功但无法开始 | 核对所选构建、网页场景、协议版本、时钟和必需的观测通道。若弹出启停授权窗口，先核对步骤再确认 |
+| 停止未确认或启停步骤失败 | 保留控制台中的运行编号，查看[回执与会话](#远端回执与会话)。涉及真机时，先确认现场状态和已完成的步骤，避免直接重试 |
 
-The project's ID is the one in the local project's `botlab.identity.json` —
-the same file every project package carries (see "Runtime model" in the
-README). The first HIL build mints it if the project does not have it yet,
-exactly as `botlab run` / `botlab build` do, so a deployment is grouped under
-the same ID whichever machine builds the project. Preserve this file when
-updating that project; it distinguishes same-name projects, and the browser
-sources sent at start are compared against the project on disk, this file
-included. Releases are content-addressed and checked before loading.
-Deployment stages files, verifies their hashes and embedded weights, then
-atomically creates the release directory. Failed uploads leave previous releases
-available. Project deletion and local target removal are independent.
+板端默认在 `~/botlab/runs/` 下保留最近 20 次运行的 `<编号>.json` 和 `<编号>.log`。运行记录包含项目、构建、版本、依赖信息、命名空间、退出原因和停止结果。设备详情中的「读取真机检查记录」仅在服务配置了 `--inspection` 时读取预先生成的摘要。实时数据需在真机调试工具箱中启动采集。
 
-OMO controller deployments use this same store when the Agent and OMO
-service share a root. Both default to `~/botlab`. The browser uses the same
-staging and version selection operations over the dedicated OMO pipe once
-opened. The HIL build ID covers the deployment manifest, including its
-project digest and resource hashes. A controller release has one project
-archive. Its hash identifies the blob. The OMO host starts only an explicit
-controller build from a private copy and records that build with the run.
-Selecting a model-service build does not implicitly select a controller.
+## 监控与指标
 
-All deployed model-service projects currently share the provisioned Agent's
-fixed ONNX Runtime environment. Arbitrary project requirements and independent
-per-project dependency environments are not yet supported. The `environments`
-directory does not imply those features are available. Run event logs and Agent
-logs are stored on disk. The main Output terminal shows host operation logs;
-it does not tail the target Agent log file.
+控制帧附带的 `telemetry` 提供项目指标、控制输入回读、决策状态及板端耗时。网页按完成的控制周期和物理子步统计实际频率，实时倍率为仿真时间增量除以实际经过时间。主动限速计入实际频率和实时倍率，闭环耗时排除这段等待。首帧没有上一条指令的回执，闭环和通信估算也要等下一帧才能提供。网页定期刷新指标。网页 HIL 的板端控制器不保存逐步耗时历史。
 
-If an existing systemd user manager is available, initialization installs and
-enables a `botlab-agent-<root-id>.service` user unit. It starts at user login;
-startup at boot without a login requires user lingering to already be enabled.
-BotLab reports `autostart` accurately and does not enable lingering implicitly.
-Without lingering, the persistent SSH login keeps the user service alive while
-BotLab is connected; it may stop after the last login ends. Reconnecting starts
-the installed service again, without reinstalling or changing system permissions.
-When the user manager is unavailable, provisioning starts a detached managed
-process and reports `autostart: false`; a later connection can start the installed
-launcher after reboot. A running Agent is reused and is not restarted by another
-connection. Neither service mode automatically starts a deployed project.
+网页仿真与 OMO 共用一套监控变量和指标面板。可用 `project(panels=...)` 指定要显示的通道，也可在「自定义指标」里选择。回执与通信估算只在有远程控制器时提供，面板声明不改变控制图。
 
-## Architecture and protocol
+| 变量 | 含义 |
+| --- | --- |
+| `runtime:inferenceCalls` | 本次运行累计成功的模型推理次数 |
+| `runtime:inferenceMs` | 最近一次成功的模型推理耗时（毫秒） |
+| `runtime:computeMs` | 当前控制器处理观测、运行控制图与组装指令的总耗时，含所有推理（毫秒） |
+| `runtime:receiptMs` | 板端从发送上一帧到处理对应回执的耗时（毫秒），首帧无此值 |
+| `runtime:targetControlHz` | 项目目标控制频率（Hz） |
+| `runtime:controlFrequency` | 最近统计窗口中实际完成的控制周期数除以经过的秒数（Hz） |
+| `runtime:physicsFrequency` | 实际完成的物理子步数除以经过的秒数（Hz） |
+| `runtime:realtimeFactor` | 仿真时间增量除以实际经过时间 |
+| `runtime:loopMs` | 从状态就绪到本步物理和传感器采样完成的耗时，含控制计算和必要的传输，排除主动限速（毫秒） |
+| `runtime:overheadMs` | 网页从上一步状态准备发送到接受本条指令的耗时减去本次板端计算耗时，含编解码、传输和调度（毫秒，估算值） |
+| `runtime:controlP95` | 最近统计窗口内控制计算耗时的第 95 百分位（毫秒） |
+| `runtime:deadlineMiss` | 本次运行中控制计算耗时大于目标周期的测量帧占比（%） |
+| `runtime:loopDeadlineMiss` | 本次运行中闭环耗时大于目标周期的有效样本占比（%），排除主动限速等待 |
+
+`overheadMs` 包含浏览器、SSH、网络和板内调度等耗时。要定位瓶颈，可先对照同一项目的 `computeMs` 与 `loopMs`，再用电脑本机与板端运行作对照。网页 HIL 的通信估算无法单独量出真机 ROS 延迟。[历史验证记录](archive/validation-history.md)列出了不同版本、项目和测试环境下的结果。
+
+## 开发协议
+
+### Browser access over SSH
+
+[板卡连接脚本](https://github.com/OpenLegged/onboard-magic-os/blob/main/scripts/board_services.py)和[配对网关](https://github.com/OpenLegged/onboard-magic-os/blob/main/src/botlab/hil/gateway.py)使用两条各有用途的连接。
+
+1. SSH 第 2 步将本机 `127.0.0.1:50060` 转发到板卡回环端口，并在板上运行 `board_services.py connect --origin`。脚本用板端内部凭据连接 `/session/<device>`，发送一个精确的网页来源，收到 `ready` 后保持该连接。来源由协议、主机和非默认端口组成，只接受 HTTPS 或回环 HTTP，不能含路径、查询或片段。
+2. 网页连接 `/device/<device>`，网关按设备和浏览器的 `Origin` 检查当前授权。首帧为二进制 HIL `hello`。网页发现 `omo` 后发送 `{"op":"pipe.open","name":"omo"}`。成功后，部署管理和仿真复用这条连接。浏览器无需板端凭据。此次来源授权不能用于注册 Agent 或授权其他来源。
+
+同一来源刷新后可重连。某设备和来源的最后一个授权会话结束时，网关撤销该授权并关闭依赖它的连接。仅有 SSH 端口转发无法授权网页。授权覆盖同源网页，同机原生进程可以伪造 `Origin`，请使用可信的电脑、板卡和网站。
+
+### 项目身份与部署协议
+
+- [版本库](https://github.com/OpenLegged/onboard-magic-os/blob/main/src/botlab/hil/artifacts.py)按 `project_id` 归组。保留项目的 `botlab.identity.json`。配套网页优先采用 `botlab.yaml` 中显式声明的 ID，内置示例可另有稳定的 `deploymentId`。部署 ID 由 1 至 80 个英文字母、数字、下划线或连字符组成。
+- 清单声明 `execution_kind=controller`、`backend=omo`。`build_id` 是对去除自身字段后的规范化清单计算的 SHA-256，覆盖 `project_digest` 和资源摘要。控制器构建带一个项目归档，归档 SHA-256 用于对象校验和去重。归档上限为 512 MiB、4096 个文件，根目录须有 `main.py` 和 `controller.py`。
+- [管理服务](https://github.com/OpenLegged/onboard-magic-os/blob/main/src/omo/manage.py)处理 `projects.stage`。缺少的对象通过 `blob.put` 分块上传，再用 `projects.commit` 提交，取消使用 `projects.cancel`。无论已部署还是新上传，网页都通过 `projects.load` 确认所选版本，以设备返回的 `current_build_id` 为准。每个项目只有一个当前版本。
+- 网页 HIL 以 `project_id` 和 `build_id` 发出 `start`，省略 `seconds`。服务核验清单和归档，在本次运行的私有临时目录中展开项目并启动控制器，结束后清理。命令行可用 `--seconds` 做定长对照。真实设备输出另走绑定设备与采集会话的启动请求。
+
+### 统一状态与指令
+
+板卡安装器配置的 `omo-hil-controller.service` 运行 `omo serve --device ID`。[服务进程](https://github.com/OpenLegged/onboard-magic-os/blob/main/src/omo/ros/serve.py)包含网关、内置 Agent、部署管理和通用仿真节点。每次 HIL 项目启动时，服务创建独立的控制器进程。网页与 OMO 间使用网页 HIL 协议 v3，离线关节后端使用 v2。网关初始握手沿用 HIL v1，打开管道后再由仿真端点核对 v3。
+
+- 配对服务优先使用 ROS 2。[仿真节点](https://github.com/OpenLegged/onboard-magic-os/blob/main/src/omo/ros/managed.py) `omo_web_sim` 与宿主 `omo_host` 在同机通信，每次运行分配新命名空间 `/omo/sim/run_<随机值>`，`--namespace` 可替换前缀 `/omo`。仿真和真机共用 [RosEndpoints](https://github.com/OpenLegged/onboard-magic-os/blob/main/src/omo/ros/endpoints.py)。已构建的 ROS 扩展负责 C++ 收发。未构建时使用 Python ROS 2 路径，已有扩展加载失败时报告错误。真机话题和字段取自项目 YAML。
+- [未配置 ROS 2 的环境](https://github.com/OpenLegged/onboard-magic-os/blob/main/src/omo/ros/runtime.py)使用[本地进程通道](https://github.com/OpenLegged/onboard-magic-os/blob/main/src/omo/local.py)，通过私有套接字对传输数据。已配置的 ROS 环境无法加载或存在多个无法区分的安装时，服务报错。显式运行 `omo ros serve` 必须有 ROS 2。
+
+配对 ROS 2 路径的[七个话题](https://github.com/OpenLegged/onboard-magic-os/blob/main/src/omo/ros/bus.py)均使用 `std_msgs/String`、可靠传输和深度 1。`info` 和 `state` 保留最新值，其他话题首次发布前等待接收方。前五个话题承载 [JSON 消息](https://github.com/OpenLegged/onboard-magic-os/blob/main/src/omo/transport.py)，最后两个只在板内用于原地重置。
+
+| 话题 | 方向 | 用途 |
+| --- | --- | --- |
+| `info` | 仿真节点 → 宿主 | 模型维度、时钟、目标和协议 |
+| `state` | 仿真节点 → 宿主 | 代次、会话、步号、模拟时间、`qpos`、`qvel` 和项目订阅的观测与输入 |
+| `command` | 宿主 → 仿真节点 | 绑定目标、代次、会话和序号的控制帧或停止帧。控制帧带 `output` 和 `telemetry` |
+| `receipt` | 仿真节点 → 宿主 | 网页是否接受、原因、帧类型、匹配标识和时间戳 |
+| `reset` | 宿主 → 仿真节点 | 发给网页的重置请求，包含输入绑定和观测订阅 |
+| `restart` | 仿真节点 → 宿主 | 原地重置请求标识，宿主在控制回执后的步进边界处理 |
+| `restarted` | 宿主 → 仿真节点 | 完成重置后返回相同标识 |
+
+### 网页 HIL 与离线仿真
+
+**网页 HIL**　[网页仿真端点](https://github.com/OpenLegged/onboard-magic-os/blob/main/src/omo/web_sim.py)只使用 `botlab` 控制模式。启动时核对 `nq`、`nv`、`nu`、控制周期和物理步长。只要项目能提供所需观测和有效的控制输出，就不要求具名关节、单自由度关节或关节与执行器一一对应。网页沿用普通仿真的物理步进，在完成约定的子步后回传下一帧快照。板卡不另算力矩。
+
+每次启动时，[订阅逻辑](https://github.com/OpenLegged/onboard-magic-os/blob/main/src/omo/hil_subscription.py)从编译后的观测节点取得名称、类型、配置和输出维度，随重置请求发给网页。网页恢复初始姿态，注册项目的按键绑定，随状态快照回传按键、手柄、触屏输入和声明的参数值。项目切换或动作重置时重新订阅，使用新代次的首帧计算，旧状态与旧指令随即失效。
+
+网页的观测读取器能访问当前合成场景。需要指定物体、传感器或接触信息的观测直接返回节点的输出。网页保留场景物体的自由关节，回传的机器人坐标按项目模型的 `nq`、`nv` 取值。板上按节点和输出槽接收结果，只进行一次缩放或切片。历史、策略推理和控制决策仍由板端执行。独立的场景效果模块在网页上随物理周期运行。
+
+相机、帧龄、扫描和具名观测输出采用小端 float32，按槽做 Base64 编码。网页到通用仿真节点使用有序连接，同一代中未变的槽或参数表可引用上一帧。仿真节点先还原完整样本再发布，各 ROS 订阅方可独立解码收到的帧。跨代引用、缺项、非有限值和维度不符都会报错。网页 HIL 的 [WireBus](https://github.com/OpenLegged/onboard-magic-os/blob/main/src/omo/wire/bus.py) 帧上限与网关一致，为 48 MiB，含 4 字节长度前缀和 JSON 封装。通过 WireBus 转发的完整样本在还原引用后也须满足这一上限。
+
+| 项目输出 | `output` 字段 | 网页如何执行 |
+| --- | --- | --- |
+| `control=` | `ctrl` | 一次写入执行器的原生控制值，含义由模型定义 |
+| `target=` | `substepPd` | 传递位置目标、当拍增益、输出上下限和索引，网页每个物理子步计算一次 PD |
+| 混合控制器组 | 两者 | 先应用 `ctrl`，每个物理子步只更新 `substepPd` 对应的执行器 |
+
+**离线仿真**　`omo sim` 的[关节指令映射](https://github.com/OpenLegged/onboard-magic-os/blob/main/src/omo/output.py)要求每个执行器直接关联一个具名的单自由度关节（`hinge` 或 `slide`），每个受控关节只对应一个执行器。[本机 MuJoCo 适配器](https://github.com/OpenLegged/onboard-magic-os/blob/main/src/omo/sim/mujoco_adapter.py)保留机型接口验证路径。所有执行器均为单位增益、单位传动比、无偏置和内部动态的直接驱动时，`control=` 使用 `effort`，`target=` 使用 `position_pd`。后者由适配器每个物理子步计算一次，再用 `tau_min` 和 `tau_max` 限制总力矩。
 
 ```text
-Browser: physics + controller graph
-    ↕ local authenticated HTTP
-Mac: onboard-magic-os Host, build/deploy, target inventory
-    ↕ verified SSH tunnel
-Linux: BotLab Agent, project store, isolated inference worker
-    ↕
-ONNX Runtime CPU
+tau = kp × (q_des − q) + kd × (dq_des − dq) + tau_ff
 ```
 
-- `botlab.hil.devices`: SSH trust/authentication, discovery, system inspection,
-  provisioning, network adapters and local forwarding.
-- `botlab.hil.host`: local HTTP coordination, operations, sessions and metrics.
-- `botlab.hil.artifacts`: deterministic builds, persistent releases and validation.
-- `botlab.hil.agent` / `worker`: target management and bounded inference execution.
-- `botlab.hil.backends`: model execution backend interface.
-- Browser toolbar/runtime: source lives in the BotLab engine repository and is
-  exported as the SDK's separately installed runtime archive.
+离线模型中只要有一个执行器不满足上述条件，例如含位置伺服、速度伺服或非单位传动比，整个模型就只接受 `control=`，通过 `mujoco_ctrl` 交给本机 MuJoCo 处理。这项限制仅适用于离线适配器。真机可用的指令模式见[机型配置](sim2real.md)。
 
-The underlying wire format remains length-prefixed JSON protocol version 1,
-with capabilities negotiated separately for project management. The Host and
-updated Agent advertise `deploymentVersions: 1`; manager version switching and
-individual version deletion require this Agent capability and otherwise ask you
-to update the Agent first.
-Whole-project deletion remains available with older project-management Agents.
-A rejected project selection preserves its existing lease when the updated
-Agent explicitly confirms that validation made no changes. Transport failures
-and other operation errors retain the existing disconnect behavior. Models and
-builds use SHA-256 identities. Named tensors carry dtype, shape and data; session and
-sequence IDs reject stale inference results. Errors never silently switch to
-local inference. Metrics measure real successful backend calls and latency.
+### 时钟与调度
 
-The generic Linux adapter can be reused across compatible boards. A new
-accelerator requires a compatible build/conversion path and execution backend,
-not just another IP address. The existing direct-agent backend interface is:
+[控制宿主](https://github.com/OpenLegged/onboard-magic-os/blob/main/src/omo/host.py)与[网页仿真端点](https://github.com/OpenLegged/onboard-magic-os/blob/main/src/omo/web_sim.py)按模拟时间同步步进。
 
-```python
-describe()  # {backend, provider, dtypes, ...}
-load(path)  # (handle, input_ports, output_ports)
-infer(handle, inputs)  # named wire tensors
-close(handle)
-```
+- 网页重置后发送第 0 帧状态。板端收到第 n 帧状态后计算第 n+1 条指令。网页核对代次、会话、序号和模拟时间上的有效期，接受指令后立即回执。回执仅确认接收。
+- 网页用这条指令推进一个控制周期，采集并发出第 n+1 帧状态。板端收到匹配回执和该状态后才能继续，最后一条控制也需完成步进才停止。重复心跳不会推进仿真或触发下一次计算。
+- 例如控制 50 Hz、物理 200 Hz 的项目，每条有效控制指令对应四个 5 ms 物理子步。网页对提前完成的周期限速到约 1 倍，闭环慢时不额外等待、不跳步、不沿用上一条指令。通信超时仍由本机单调时钟判定。
 
-Factories can be supplied to a manually installed Agent as
-`--backend vendor_module:create_backend`. Automatic provisioning and the current
-persistent deployment format only support `onnxruntime`; custom accelerator
-build/dependency plugins are not implemented by that extension point alone.
+暂停时，只有与待执行指令匹配、带 `paused: true` 的心跳能延长等待下一步状态的时间。普通心跳不能延长该等待，控制回执有独立超时。连接中断或浏览器冻结过久仍会超时。
 
-### Compatibility with direct TCP targets
+### 远端回执与会话
 
-Existing manually prepared targets still work:
+[远端适配器](https://github.com/OpenLegged/onboard-magic-os/blob/main/src/omo/remote.py)拒绝目标、代次、会话不匹配的状态和逆序帧。重复样本不会刷新有效期。停止帧可复用最后一个控制序号，只有帧类型为 `stop` 且其余标识全部匹配的成功回执才能确认停止。运行结果的 `stop_confirmed` 和 `released` 分别表示仿真停止确认与会话解绑，项目启停结果单独记录在 `lifecycle`。远端仿真在收到停止帧后保留会话，重置后才解除绑定。因此，仿真结果中的 `stop_confirmed=true` 与 `released=false` 可以同时出现。
 
-```bash
-# On the target, with a matching SDK build and its [target] dependencies installed:
-botlab agent serve --host <trusted-development-interface> --port 50052 --root ~/botlab
-# On the host:
-botlab target add legacy-board --endpoint <target-address>:50052
-```
+仿真服务收到停止请求后封锁该代次的后续控制帧。若没有确认停止，不接受宿主重置请求。若在首条控制发出前由网页取消启动，服务核对后可记录 `cancelled_before_control`。进程退出、失联或缺失回执均不能当作停止确认。项目的 `lifecycle.on_start` 和 `lifecycle.on_stop` 记录各自已完成的步骤数，`lifecycle.failed` 给出失败原因。即使网页已确认仿真停止，停止步骤仍可能失败。
 
-Direct TCP does not provide authentication or encryption. Use it only on a
-trusted isolated development link; the SSH route is the standard onboarding path.
-Direct targets cannot use SSH inspection, provisioning or network-management
-operations. Older Agents without project capabilities retain direct model-session
-behavior rather than gaining persistence automatically.
+### Native clients
 
-### Gateway targets (outbound device link)
-
-#### Browser access over SSH
-
-Step 1 installs or upgrades OMO and configures the device and systemd user
-units. A fresh install leaves services stopped and login autostart disabled.
-Upgrades keep the existing autostart setting and never stop running services.
-On older installations, follow the [upgrade procedure](hil-assistant.en.md#troubleshooting)
-to repeat step 1 once and update the connection helper.
-
-In **Add device → Setup guide**, enter the SSH address and run the second
-command on the computer. BotLab fills in the origin for the current site.
-The terminal reports the device ID and gateway URL, normally
-`ws://127.0.0.1:50060`. These are the only fields needed to add a device.
-
-- The SSH command forwards local port 50060 and runs
-  `board_services.py connect --origin` on the board. The helper starts OMO if needed and
-  waits for the board service to own the gateway listener. It never restarts a running service or
-  launches a project. The helper authenticates
-  to `/session/<device>` with the board's internal credential, sends one
-  exact origin and holds the WebSocket open. The gateway accepts HTTPS
-  origins and loopback HTTP origins. The origin includes the scheme, host
-  and any nondefault port, with no path, query or fragment.
-- A browser on the authorized origin connects to `/device/<device>` and
-  starts with the ordinary binary HIL `hello`. The gateway checks the
-  browser's `Origin` header against a live authorization for that device.
-  This permission cannot enroll an Agent or authorize another origin.
-  No hardware credential goes into the browser or project.
-- While the SSH command remains active, a page reload on the same origin
-  can reconnect. When the last authorizing session for that device and
-  origin ends, the gateway revokes access and closes connections using it.
-  Ctrl+C ends the tunnel and its authorization without stopping the services.
-  If services stop, repeat step 2 to reconnect. A port forward alone does
-  not grant browser access.
-
-Use trusted computers and boards. Origin checks block other websites in
-the browser, but local processes can forge the header. Authorization covers
-the entire origin, including other pages on that origin.
-
-The installer runs `omo serve --device <id>` as one service. The gateway
-hands the authorized connection to the built-in Agent. After `pipe.open`,
-the simulation and deployment service uses that same stream. Each running
-project still has its own controller process.
-
-#### Native clients
-
-The following examples assume existing native service environments with
-matching credentials. OMO's two-step setup manages the services itself.
-Avoid starting a second gateway or Agent on an installer-managed board.
-
-The resident board agent connects to a device gateway on the same board over
-loopback `ws://`. The user's computer reaches that gateway through SSH local
-port forwarding; only SSH needs to be reachable across machines. For a local
-trial, the gateway, agent and native coordinator all run on the same computer. The gateway
-relays opaque HIL v1 frames, and the inference path carries no receipts or
-retry semantics.
-
-```bash
-# Native service environments supply BOTLAB_HIL_GATEWAY_TOKEN for the
-# gateway and BOTLAB_HIL_TOKEN for the Agent and native coordinator.
-botlab-hil-gateway --host 127.0.0.1 --port 50060
-
-# On the board, foreground trial: the resident agent registers and redials
-# after link loss:
-botlab-agent connect \
-  --gateway ws://127.0.0.1:50060 --device rdk-x5-desk \
-  --backend onnxruntime --root ~/botlab
-
-# On the user's computer, keep this SSH tunnel running in a separate terminal:
-ssh -N -o ExitOnForwardFailure=yes -o ServerAliveInterval=15 \
-  -L 127.0.0.1:50060:127.0.0.1:50060 <user>@<board>
-
-# In another local terminal, connect through the forwarded loopback endpoint:
-botlab target add desk-x5 --gateway ws://127.0.0.1:50060 --device rdk-x5-desk
-botlab run --hil desk-x5
-```
-
-#### Boot autostart (systemd user service)
-
-Both resident processes install on the board as systemd user services. With
-user lingering enabled, they start after a reboot without an open board
-terminal. The user's computer still needs the SSH tunnel above:
-
-```bash
-# Existing native service environments provide credentials for both units.
-botlab-hil-gateway install \
-  --host 127.0.0.1 --port 50060
-
-botlab-agent install \
-  --gateway ws://127.0.0.1:50060 --device rdk-x5-desk --root ~/botlab \
-  --enable-linger
-
-botlab-hil-gateway uninstall
-botlab-agent uninstall [--root ~/botlab]
-```
-
-- Units live in `~/.config/systemd/user/`: `botlab-hil-gateway.service` and
-  `botlab-agent-<root-id>.service`. The agent unit uses the same root-keyed
-  name SSH provisioning writes, so installing or provisioning the same root
-  takes the existing unit over — one agent service per root.
-- A user unit starts at login. Boot without a login additionally needs user
-  lingering: pass `--enable-linger` to run `loginctl enable-linger` for the
-  installing user (it may require sudo; the install prints the exact command
-  on failure and reports `autostart` honestly, never implying it). Without a
-  systemd user manager the install fails loudly instead of pretending.
-- Logs go to the journal: `journalctl --user -u <unit> -f`. Uninstall removes
-  the unit and the token file; deployed projects under the root remain.
-
-#### Byte pipes
-
-A service on the board that speaks a protocol of its own — a control
-host's wire relay, which the BotLab page opens as the pipe `omo`, for one —
-is reached through the resident agent, which carries its bytes without
-reading them. Name the service where the agent is configured; its address
-must be on the board's loopback, like the gateway's:
-
-```bash
-botlab-agent connect \
-  --gateway ws://127.0.0.1:50060 --device rdk-x5-desk \
-  --backend onnxruntime --root ~/botlab \
-  --pipe omo=127.0.0.1:8766
-```
-
-`install` takes the same `--pipe` and writes it into the unit. The device
-description lists the names offered (`pipes`). A coordinator opens one with
-the JSON request `{"op": "pipe.open", "name": "omo"}` and receives
-`{"ok": true, "pipe": "omo"}`; a name the device does not offer, or a
-service that does not answer, is refused with `{"ok": false, "error": ...,
-"lease_preserved": true}` and the connection stays as it was. From the reply
-on, the connection carries the service's bytes in both directions, unframed —
-each read goes out as it came — until either end closes. Then the
-coordinator's channel is closed with it (`device agent disconnected`) and the
-agent dials the gateway again at once, as after a coordinator's normal
-goodbye. A service that stops reading for five seconds ends its pipe.
-
-Gateway listeners and endpoints use loopback `ws://` only. Cross-machine
-traffic passes through SSH local port forwarding. Native clients retain
-bearer authentication through the `Authorization` header. Service credentials
-stay in owner-only files outside projects and target settings. The current
-BotLab page uses the SSH authorization above and sends a binary first frame.
-
-Each device can have one agent and one coordinator. A new agent registration
-closes the old pairing. A second coordinator receives `device busy`. If either
-side disconnects, the HIL lease ends. A clean coordinator disconnect signals
-the agent to redial immediately. After an abnormal drop, the agent waits for
-its `--retry-interval` (default 5 s).
-
-Latency acceptance has two tiers: functional (the model executes correctly
-through the gateway — `tests/test_hil_gateway.py`) and real-time (wall-clock
-loop rate at the project's `control_hz`). Measure the latter with:
-
-```bash
-botlab target bench desk-x5 \
-  --model policy.onnx --iterations 200 --budget-ms 20
-```
-
-which reports RTT percentiles, effective Hz and whether the serial inference
-loop fits the 20 ms budget of a 50 Hz project.
-
-Browser runs default to `127.0.0.1`. Explicit `--host 0.0.0.0` serves ordinary
-local simulation on the LAN with HIL disabled. `--hil` requires loopback binding
-and cannot be combined with native/headless/export/custom-adapter modes. The
-local bridge uses a per-process token plus Host/Origin validation.
-
-## Current limits
-
-- Supported automatic target setup: Linux aarch64/x86_64 + glibc + Python 3.10+
-  + SSH + compatible ONNX Runtime CPU wheels. No MCU/RTOS support or OS flashing.
-- Static positive tensor dimensions, float32, named multi-input/output models.
-  Dynamic shapes, rank-zero graph tensors and ONNX external weight files are
-  unsupported. A dynamic `batch` axis from training-side exports runs fine under
-  plain ONNX Runtime and the browser engine, then fails HIL deployment with
-  `HIL requires static, positive tensor dimensions`; pin the axis when exporting
-  (see `onnx-export.md`, item 4). At most 32 model declarations per deployment;
-  per-resource and aggregate byte totals are uncapped by design — blobs upload
-  in bounded chunks. The legacy single-frame deployment keeps its 32 MiB total
-  artifact cap, and the legacy model cache a separate 256 MiB limit.
-- One active owner/session; all projects use the same provisioned runtime
-  dependencies. No arbitrary target-side project Python or `requirements.txt`.
-- No BPU conversion, TensorRT build, full-controller deployment, hardware actuator
-  output, synchronized hardware clock or hard real-time deadline guarantee.
-- Network changes support macOS host services and NetworkManager targets only;
-  fresh devices still need a reachable bootstrap channel and valid credentials.
-
-## Updating the browser engine
-
-After changing the HIL UI or browser model execution, build the engine, export
-and install its runtime together with the matching SDK build:
-
-```bash
-# In the engine checkout:
-npm run build:dev
-# With the updated SDK installed:
-botlab ui export --botlab /path/to/BotLab --out /tmp/botlab-browser-runtime.zip
-botlab ui fetch --archive /tmp/botlab-browser-runtime.zip
-```
-
-The archive contains `botlab-capabilities.json` with `hilProtocol: 1`. The CLI
-rejects `--hil` with incompatible cached runtimes. Installing a Python wheel alone
-does not update the browser code. No online BotLab deployment is needed.
+旧版 `model-service` 只在设备上执行模型推理。它的目标管理、独立网关及 Agent、原生客户端和分机实验见[旧版模型推理服务与分机原型](archive/model-service.md#native-clients)。完整运行架构见[OMO 架构](architecture.md)。

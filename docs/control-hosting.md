@@ -1,5 +1,10 @@
 # Hosting the Control API (Route A, milestone M0)
 
+This page covers the CLI Control API and its original H1 model-service
+integration. For the paired OMO service, which embeds the Agent and runs the
+full project controller, see [OMO architecture](architecture.md) and
+[web HIL](hil.md).
+
 This document freezes the contract decisions every later hosting milestone
 (M1 remote control, M2 accounts, H1 web HIL, M3 platform) implements against.
 It records *decisions*, not aspirations: each one is enforced by a named test
@@ -14,7 +19,7 @@ Two independent chains, deliberately not merged:
   one-shot CLI / external agent → HTTPS → cloud control service ← outbound
   WSS ← the BotLab page (physics, signal graph, project Python stay in the
   user's browser).
-- **HIL chain** (in-loop inference, separate acceptance): page → local
+- **Legacy model-service chain** (in-loop inference, separate acceptance): page → local
   loopback WS endpoint → SSH tunnel → board loopback device gateway ←
   loopback WS ← resident board agent running ONNX. The user's machine keeps
   the SSH tunnel running alongside the browser and optional CLI.
@@ -117,7 +122,7 @@ Explicitly **not** in M1: accounts and remote discovery (M2), instance pools
 and isolation (M3), web HIL (H1 — separate chain, never rides these
 semantics).
 
-## H1: web HIL device chain (implemented)
+## H1 device chain for the legacy model service
 
 HIL inference rides its own chain and inherits **no** Control-command
 semantics: no receipts, no retry, no task table on the inference path. H1
@@ -141,7 +146,7 @@ reachable across machines:
   registers, serves the same dispatch loop as TCP mode, and redials after
   lease termination or link loss (`--retry-interval`, default 5 s). The token
   arrives via `BOTLAB_HIL_TOKEN` or a hidden prompt — never argv.
-- **Byte pipes** (`--pipe NAME=HOST:PORT`, loopback only; `hil.md`): the
+- **Byte pipes** (`--pipe NAME=HOST:PORT`, [loopback only](archive/model-service.md#byte-pipes)): the
   agent also hands the device channel to a service on the board that speaks
   a protocol of its own. The coordinator sends
   `{"op": "pipe.open", "name": NAME}`; from the reply on, the connection

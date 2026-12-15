@@ -1,7 +1,9 @@
 # 将本模板复制到 BotLab 项目的 config/sim2real.yaml，在 robot.model 填写机型。
 # 用 omo adapter check <项目目录> 查看整份清单的待填项。
 # BotLab 按操作判断可用性。填完清单不会自动授权或启用输出。
-# 参见 docs/real-ros-port.md、docs/s1-config-and-lifecycle.md 和虚构示例 examples/arm。
+# 参见 docs/sim2real.md、docs/real-ros-port.md 和虚构示例 examples/arm。
+# 网页 HIL 可省略本文件。只执行外部命令时，单独提供 lifecycle 即可。
+# HIL 含阻尼时须提供机型清单，因为停止时可能向真机发送全关节指令。
 
 adapter:
   id: null # 稳定的配置标识，使用小写字母、数字、连字符或下划线
@@ -32,7 +34,7 @@ joints:
   transmission_plugin: null # 两者均为 joint 时使用 identity
 
 limits:
-  # 绑定预设后可省略 position。策略沿用预设规则，真机关节标定忽略模型角度范围。
+  # 绑定含 jointPositionLimits 的预设时可省略 position。真机关节标定忽略模型角度范围。
   # 角度使用弧度。标定只检查此处显式填写的范围，保留 null 表示待填。
   # 显式声明的设备限位始终有效，越界会被拒绝，即使 limitPdTargetToJointRange 为 false。
   position: null # 逐关节填写 [最小值, 最大值]，velocity 和 effort 同理
@@ -70,22 +72,27 @@ io:
   joint_command: null
   # command_hz 是设备发送频率。已绑定预设时仅需填写此项，例如 {command_hz: 500}。
   rates: null # 未绑定预设时还需填写 control_hz
-  # 以话题角色为键。网页真机调试可自动发现输入 QoS，但输出需要明确的 joint_command。
-  # 例如 {joint_command: {reliability: reliable, durability: volatile, depth: 1}}
+  # 只读采集与真机输出可自动发现输入 QoS。输出须填写 joint_command。
+  # HIL 阻尼须显式填写 joint_state 和 joint_command。请按实际端点调整以下示例。
+  # qos:
+  #   joint_state: {reliability: best_effort, durability: volatile, depth: 1}
+  #   joint_command: {reliability: reliable, durability: volatile, depth: 1}
   qos: null
-  # 以下真机默认值在整项省略或为 null 时生效。T = 1 / control_hz，单位为秒。
+  # 以下默认值仅用于网页发起的真机策略与关节标定。T = 1 / control_hz，单位为秒。
   # 默认按板端单调时钟的接收时间判断时效，不能确认采样到接收的延迟。
   clocks: null # 共用已同步的 ROS 时钟时可设为 {joint_state: ros, imu: ros}
   # max_age_s 为 0 时关闭关节和 IMU 的年龄上限，仍检查时序和双路偏差。
   freshness: null # 默认 max_age_s 为 2T、max_skew_s 为 T
 
-# 板端 HIL、真机关节标定与策略运行共用以下有序步骤。首次使用或更改后在 BotLab 授权。
+# 板端 HIL、真机关节标定与策略运行共用以下有序步骤。只读采集不执行这些步骤。
+# 非空步骤首次使用或有效配置更改后在 BotLab 授权。每次真机输出还需确认本次动作。
 # command 为程序名和参数列表，不经过 shell。OMO 不判断原厂控制器之前是否在运行。
 # 命令应可重复执行，已处于预期状态时也应返回 0。
-# 两个空列表表示没有交接步骤，HIL 无需授权。真机输出须显式声明 lifecycle。
+# 两个空列表表示没有交接步骤，无需启停授权。真机输出须显式声明 lifecycle。
+# on_start 中途失败不会自动回滚，也不会执行 on_stop。
 # 真机未配置阻尼时，需要独立停机服务、停机回执配置和关节反馈中的 stopped 字段。
 lifecycle:
-  command_timeout_s: 25 # 可选，每条命令的超时秒数
+  command_timeout_s: 25 # 可选，每条外部命令的超时秒数。也限制整个 HIL 阻尼子进程
   on_start: []
   on_stop: []
 # 仅支持 position_pd 的设备可参考以下结构替换上面的列表，参数为虚构示例。
@@ -94,7 +101,7 @@ lifecycle:
 #   on_stop:
 #     - {action: damping, kd: 1.0, duration_s: 0.25}
 #     - command: [/path/to/service-tool, start, example-controller]
-# 阻尼只能放在 on_stop 首项，即使在 HIL 中也会控制全部真机关节。
+# 阻尼只能放在 on_stop 首项。duration_s 至少覆盖两个发送周期且不超过 command_timeout_s。
 # 可用 limits.gains.safe_damping 指定仅供阻尼使用的固定 kd，否则按各关节 kd 范围校验。
 # 真机异常中断且未确认停机时，不执行恢复命令。发送进程或板卡失效时无法保证阻尼送达。
 
@@ -107,7 +114,7 @@ protection:
 
 selfcheck: null # 只读自检列表，网页真机标定与策略运行不执行
 
-# 真机策略需要完整的本机标定。关节标定可在标定不完整时使用当前设备的传感器坐标。
+# 真机策略需要完整标定，必须填写 device_id。只读采集和关节标定可使用传感器坐标。
 # 如指定 device_id，必须与输出设备一致。每个规范关节都需要一条方向和零位记录。
 calibration: null
 # calibration:
