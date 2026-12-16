@@ -45,6 +45,9 @@ jobs:
           mkdir -p tmp
           uv run --no-sync pytest --basetemp=tmp/pytest
 
+      - name: Verify native processor parity with frozen browser traces
+        run: uv run --no-sync pytest tests/omo/test_golden_replay.py
+
       - name: Verify non-editable source wheel contract (not a release gate)
         run: |
           uv build --wheel --out-dir tmp/source-wheel
