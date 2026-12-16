@@ -52,8 +52,7 @@ def test_complete_manifest_is_ready_and_types_its_lifecycle():
 @pytest.mark.parametrize("path", [
     "adapter.id", "robot.model_asset", "io.joint_command", "lifecycle.on_start",
     "lifecycle.on_stop", "calibration.schema",
-    "calibration.device_id", "calibration.joints", "calibration.joints.hip.direction",
-    "calibration.joints.knee.zero_rad", "calibration.imu", "calibration.imu.gyro_bias_rad_s",
+    "calibration.device_id",
 ])
 def test_removed_field_is_an_error_not_pending(path):
     document = complete_document()
@@ -371,7 +370,7 @@ def test_pending_calibration_is_unavailable_but_other_sections_remain_usable(pat
     ("calibration.version", True, "non-empty string"),
     ("calibration.device_id", " ", "non-empty string"),
     ("calibration.joints", [], "non-empty mapping"),
-    ("calibration.joints.hip", None, "must be a mapping"),
+    ("calibration.joints.hip", False, "must be a mapping"),
     ("calibration.joints.hip.sign", 1, "unknown field 'sign'"),
     ("calibration.joints.hip.direction", True, "must be +1 or -1"),
     ("calibration.joints.knee.direction", 0, "must be +1 or -1"),
@@ -394,13 +393,37 @@ def test_rejects_invalid_calibration_even_with_other_fields_pending(path, value,
         validate_manifest(document)
 
 
-@pytest.mark.parametrize("extra", [False, True])
-def test_calibration_requires_exact_joint_coverage(extra):
+def test_calibration_rejects_unknown_joint_names():
     document = complete_document()
     joints = document["calibration"]["joints"]
-    if extra:
-        joints["toe"] = joints["hip"]
-    else:
-        del joints["knee"]
+    joints["toe"] = joints["hip"]
     with pytest.raises(ManifestError, match="calibration.joints: must cover exactly"):
         validate_manifest(document)
+
+
+@pytest.mark.parametrize("path", [
+    "calibration.joints", "calibration.joints.hip.direction", "calibration.joints.knee.zero_rad",
+    "calibration.imu", "calibration.imu.gyro_bias_rad_s",
+])
+def test_omitted_calibration_field_stays_pending_for_policy(path):
+    document = complete_document()
+    remove_field(document, path)
+    manifest = validate_manifest(document)
+    assert manifest.calibration is None
+    assert any(k == path or k.startswith(path + ".") for k in manifest.output_pending)
+    assert not manifest.for_live(document["calibration"]["device_id"], calibration=True).output_pending
+
+
+def test_omitted_joint_is_identity_without_overwriting_other_joints():
+    document = complete_document()
+    cal = document["calibration"]
+    del cal["joints"]["knee"]
+    cal["joints"]["hip"] = {"direction": -1, "zero_rad": .5}
+    manifest = validate_manifest(document)
+    effective = manifest.for_live(cal["device_id"], calibration=True)
+    assert effective.live_corrections.joint_coordinates == "partial"
+    assert effective.calibration["joints"]["hip"] == cal["joints"]["hip"]
+    assert effective.calibration["joints"]["knee"] == {"direction": 1, "zero_rad": 0.}
+    assert "knee" not in cal["joints"]
+    assert all(v is None for v in manifest.document["calibration"]["joints"]["knee"].values())
+    assert manifest.calibration is None

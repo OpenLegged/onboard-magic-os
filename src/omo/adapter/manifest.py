@@ -117,6 +117,33 @@ class ProjectControl:
 
 
 @dataclass(frozen=True)
+class DeviceCalibration:
+    """Conversions for one matched device, distinct from policy readiness."""
+
+    joint_coordinates: str = "sensor"
+    joint_profile: dict | None = None
+    imu: dict | None = None
+    complete: bool = False
+
+
+def _resolve_imu(fields):
+    if not fields:
+        return None
+    # A rotation is indivisible. Bias components are specified in sensor axes
+    # and can be subtracted independently, even without a known mounting.
+    rotation = fields.get("sensor_to_body_wxyz")
+    if rotation and None in rotation:
+        rotation = None
+    biases = ("gyro_bias_rad_s", "accel_bias_m_s2")
+    if not rotation and not any(v is not None for k in biases for v in fields.get(k) or ()):
+        return None
+    result = {"sensor_to_body_wxyz": rotation or [1., 0., 0., 0.]}
+    for key in biases:
+        result[key] = [v if v is not None else 0. for v in fields.get(key) or (None,) * 3]
+    return result
+
+
+@dataclass(frozen=True)
 class Manifest:
     path: Path | None
     document: dict[str, Any]
@@ -125,6 +152,32 @@ class Manifest:
     lifecycle: Lifecycle | None = None
     live_mode: str | None = None
     live_device: str | None = None
+    live_corrections: DeviceCalibration | None = None
+
+    def corrections_for(self, device: str) -> DeviceCalibration:
+        """Bind each known correction once without changing the declared values."""
+        if self.live_corrections is not None and device == self.live_device:
+            return self.live_corrections
+        declared = self.document.get("calibration")
+        if (not device or not declared or declared.get("device_id") != device
+                or declared.get("schema") != CALIBRATION_SCHEMA or not declared.get("version")):
+            return DeviceCalibration()
+        fields = declared.get("joints") or {}
+        joints = {}
+        known = 0
+        for name in self.document["joints"]["canonical_order"] or ():
+            row = fields.get(name) or {}
+            sign, zero = row.get("direction"), row.get("zero_rad")
+            known += (sign is not None) + (zero is not None)
+            joints[name] = {"direction": sign if sign is not None else 1,
+                            "zero_rad": zero if zero is not None else 0.}
+        mode = "sensor"
+        profile = None
+        if known:
+            mode = "calibrated" if known == 2 * len(joints) else "partial"
+            profile = {**declared, "joints": joints}
+        return DeviceCalibration(mode, profile, _resolve_imu(declared.get("imu")),
+                                 self.calibration is not None)
 
     def for_live(self, device: str, *, calibration=False) -> Manifest:
         """Derive timing once per session, leaving unconfigured hardware facts unknown."""
@@ -152,7 +205,8 @@ class Manifest:
                 doc["protection"]["sender_watchdog"] = {
                     "ttl_s": 2 * period, "health_s": 2 * period, **(watchdog or {}),
                 }
-        return replace(self, document=doc, live_mode=mode, live_device=device)
+        return replace(self, document=doc, live_mode=mode, live_device=device,
+                       live_corrections=self.corrections_for(device))
 
     @property
     def sensor_coordinates(self) -> bool:
@@ -225,7 +279,9 @@ class Manifest:
 
     @property
     def calibration(self) -> dict[str, Any] | None:
-        """Device calibration, with model and adapter identity supplied by the manifest."""
+        """Only a joint calibration run may use an incomplete joint profile."""
+        if self.live_mode == "calibration" and self.live_corrections is not None:
+            return self.live_corrections.joint_profile
         if any(item == "calibration" or item.startswith("calibration.") for item in self.pending):
             return None
         return self.document["calibration"]
@@ -457,6 +513,27 @@ def _normalize_defaults(document: dict) -> None:
             except (TypeError, ValueError, RecursionError) as exc:
                 raise _fail("calibration", f"cannot fingerprint calibration: {exc}") from exc
             calibration["version"] = hashlib.sha256(canonical.encode()).hexdigest()
+        # Keep omitted fields pending. Never fill neutral values into YAML or
+        # pass them off as measured calibration in policy preflight.
+        joints = calibration.setdefault("joints", None)
+        order = document.get("joints")
+        names = order.get("canonical_order") if isinstance(order, dict) else None
+        if isinstance(joints, dict) and isinstance(names, list) and all(map(_text, names)):
+            for name in names:
+                if joints.get(name) is None:
+                    joints[name] = {}
+                if isinstance(joints[name], dict):
+                    for key in _JOINT_CALIBRATION:
+                        joints[name].setdefault(key, None)
+        _normalize_imu(calibration)
+
+
+def _normalize_imu(calibration):
+    if calibration.get("imu") is None:
+        calibration["imu"] = {}
+    if isinstance(calibration["imu"], dict):
+        for key in _CALIBRATION["imu"]:
+            calibration["imu"].setdefault(key, None)
 
 
 def validate_manifest(document: Any, *, path: Path | None = None) -> Manifest:

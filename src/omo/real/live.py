@@ -33,9 +33,10 @@ from .supervisor import MotionConsent, Supervisor
 from .worker import compute_worker, open_policy
 
 
-def packet(state, calibrated=True, warnings=(), available=True):
+def packet(state, calibrated=True, warnings=(), available=True, joint_coordinates=None):
     return {
         "time": state.stamp, "calibrated": calibrated, "warnings": warnings, "available": available,
+        "joint_coordinates": joint_coordinates or ("calibrated" if calibrated else "sensor"),
         "joints": {j.name: {"position": j.position, "velocity": j.velocity, "effort": j.effort}
                    for j in state.joints},
         "imu": asdict(state.imu) if state.imu is not None else None,
@@ -121,7 +122,8 @@ class _Display:
     first: bool
 
     def render(self, manifest, report):
-        sample = packet(self.state, calibrated=not manifest.sensor_coordinates)
+        corrections = manifest.corrections_for(self.state.target_id)
+        sample = packet(self.state, calibrated=corrections.complete, joint_coordinates=corrections.joint_coordinates)
         sample["command"] = shadow(self.sent, manifest, self.elapsed, self.period_s)
         if self.reference is not None:
             for name, value in self.reference.targets:
@@ -456,7 +458,7 @@ def main(args):
         with RosPort(manifest, device) as port:
             while alive():
                 read = port.read()
-                sample = packet(read.state, read.calibrated, read.warnings, read.available)
+                sample = packet(read.state, read.calibrated, read.warnings, read.available, read.joint_coordinates)
                 sample["_observed"] = time.monotonic()
                 print("omo-live: " + _encode(sample), flush=True)
                 time.sleep(1 / 30)

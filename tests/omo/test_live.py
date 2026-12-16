@@ -511,6 +511,31 @@ def test_first_calibration_uses_only_measured_joints_and_no_fake_calibration(ros
     assert board.running == set(BOTH)
 
 
+@pytest.mark.parametrize("coordinates", ["calibrated", "partial"])
+def test_monitor_keeps_joint_origin_without_imu_calibration(local, monkeypatch, coordinates):
+    page, launched = local
+    monkeypatch.setattr(page.bus, "paired_browser", lambda conn: page.bus.is_current(conn))
+    doc = _profile().document
+    doc["behaviors"]["hold"] = _first_calibration()["behaviors"]["hold"]
+    doc["calibration"]["imu"] = None
+    if coordinates == "partial":
+        del doc["calibration"]["joints"]["joint0"]["zero_rad"]
+    fake = OBSERVER.replace("calibrated=True", f"calibrated=False, joint_coordinates={coordinates!r}")
+    monkeypatch.setattr(sys.modules[__name__], "OBSERVER", fake)
+    args = deploy(page, doc, True)
+    args.pop("seconds")
+    response = page.ask("robot.observe", stream=STREAM, **args)
+    assert response["calibration_coordinates"] == coordinates
+    assert response["calibration_version"] == doc["calibration"]["version"]
+    assert response["calibration_motion"] == "ready", response["calibration_blocked"]
+    assert response["motion"] == "unsupported"
+    sample = page.hear("robot.sample")["sample"]
+    assert sample["joint_coordinates"] == coordinates and not sample["calibrated"]
+    observer = page.keeper._monitor
+    assert observer.last_joint[1] == {"joint0": .1, "joint1": .3}
+    assert observer.last is None and launched == [None]
+
+
 def test_calibration_confirmation_independent_of_policy_readiness(local, monkeypatch):
     page, launched = local
     monkeypatch.setattr(page.bus, "paired_browser", lambda conn: page.bus.is_current(conn))

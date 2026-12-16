@@ -114,8 +114,9 @@ protection:
 
 selfcheck: null # 只读自检列表，网页真机标定与策略运行不执行
 
-# 真机策略需要完整标定，必须填写 device_id。只读采集和关节标定可使用传感器坐标。
-# 如指定 device_id，必须与输出设备一致。每个规范关节都需要一条方向和零位记录。
+# 真机策略需要设备 ID，以及项目所用关节和 IMU 的完整标定。指定的 device_id 须与输出设备一致。
+# 只读采集和关节标定仅应用匹配设备的已填项。可省略未标定的关节、direction 或 zero_rad。
+# 缺方向时按 +1、缺零位时按 0 rad 换算。IMU 四元数需四项齐全才旋转，零偏可逐轴填写。
 calibration: null
 # calibration:
 #   schema: omo.calibration.v1

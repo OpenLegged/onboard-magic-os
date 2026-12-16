@@ -116,6 +116,7 @@ class Reading:
     calibrated: bool
     warnings: tuple[str, ...]
     available: bool = True
+    joint_coordinates: str = "sensor"
 
 
 def _discover_publishers(node, topic, deadline):
@@ -168,6 +169,7 @@ class RosPort:
         elif output:
             manifest = require_output(manifest, device_id, calibration=manifest.live_mode == "calibration")
         self.manifest, self.device_id = manifest, device_id
+        self._corrections = manifest.corrections_for(device_id)
         self.io = manifest.document["io"]
         self.output, self.timeout = output or damping_only, timeout
         self.publish_attempted = False
@@ -378,24 +380,31 @@ class RosPort:
         return status.get("device_ok"), status.get("manual_takeover")
 
     def read(self) -> Reading:
-        """Monitor independent of takeover. Unknown calibration stays in sensor coordinates."""
+        """Use the same per-field conversion as the measured-origin calibration run."""
         latest, raw = self._snapshot(after=0.0)
         now = time.monotonic()
         configured = (self.io["freshness"] or {}).get("max_age_s", self.timeout)
         age = _nonnegative(configured, "io.freshness.max_age_s") or math.inf
         if not 0 <= now - latest["joint_state"][0] <= age:
             raise AdapterError("stale or future joint_state")
-        doc, calibration = self.manifest.document, self.manifest.calibration
-        calibrated = bool(calibration and calibration["device_id"] == self.device_id)
+        doc, corrections = self.manifest.document, self._corrections
+        profile = corrections.joint_profile
         warnings = list(self.warnings)
-        if not calibrated:
-            warnings.append("Uncalibrated measurements in sensor coordinates")
+        if profile is None:
+            warnings.append("Uncalibrated joints in sensor coordinates")
+        elif corrections.joint_coordinates == "partial":
+            warnings.append("Partial joint calibration. Only configured directions and zero offsets are applied.")
+        if "imu" in self._inputs and not corrections.complete:
+            if corrections.imu is None:
+                warnings.append("Uncalibrated IMU in sensor coordinates")
+            elif any(k.startswith("calibration.imu.") for k in self.manifest.pending):
+                warnings.append("Partial IMU calibration. Only configured rotation and biases are applied.")
         clocks = self.io["clocks"] or {}
         if not self.io["freshness"] or any(clocks.get(k) != "ros" for k in self._inputs):
             warnings.append("Measurement clock or freshness unverified")
         try:
             joints = _joints(raw["joint_state"], self.io["joint_state"], doc["joints"],
-                             calibration["joints"] if calibrated else None, raw=not calibrated)
+                             profile["joints"] if profile else None, raw=profile is None)
             stamp = _timestamp(raw["joint_state"], self.io["joint_state"]["fields"])
         except (KeyError, TypeError, ValueError, OverflowError, AttributeError) as error:
             raise AdapterError(f"io.joint_state: invalid mapping: {error}") from error
@@ -426,15 +435,14 @@ class RosPort:
                         raise AdapterError("stale or future measurement")
                     if clocks.get("joint_state") == "ros" and skew is not None and abs(stamp - imu_stamp) > skew:
                         raise AdapterError("excessive sensor skew")
-                imu = _imu(raw["imu"], self.io["imu"], calibration["imu"] if calibrated else None,
-                           raw=not calibrated)
+                imu = _imu(raw["imu"], self.io["imu"], corrections.imu, raw=corrections.imu is None)
             except (AdapterError, KeyError, TypeError, ValueError, OverflowError, AttributeError) as exc:
                 warnings.append(f"imu: {exc}")
         elif "imu" in self._inputs:
             warnings.append("imu: waiting for sensor measurement")
         inputs = (InputStatus("joint_state", True), InputStatus("imu", imu is not None))
         state = RobotState(self.device_id, 1, latest["joint_state"][3], stamp, IDLE, joints, inputs, imu)
-        return Reading(state, calibrated, tuple(warnings), available)
+        return Reading(state, corrections.complete, tuple(warnings), available, corrections.joint_coordinates)
 
     def inspect_health(self):
         """Called by Supervisor after takeover, before arming. No command is sent."""
