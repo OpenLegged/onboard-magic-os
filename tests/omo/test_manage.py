@@ -19,13 +19,14 @@ import time
 from pathlib import Path
 
 import pytest
-
 from botlab._project import python_release_project_digest
-from botlab.hil.artifacts import ProjectStore, build_digest
+from botlab.hil.artifacts import build_digest
+
 from omo import manage
 from omo._errors import OmoError
 from omo._kernel import native
 from omo.bus import COMMAND, STATE
+from omo.hil.store import ControllerStore
 from omo.manage import CHUNK, EVENT, REPLY, REQUEST, Keeper, Refused, pack_archive, unpack_archive
 from omo.wire import WireBus
 
@@ -935,7 +936,7 @@ def test_cached_version_survives_restart_and_host_inherits_namespace(managed, tm
     assert selected["current_build_id"] == first["current_build_id"]
     assert selected["releases"] == second["releases"]
     root = tmp_path / "serve"
-    assert ProjectStore(root).list() == [selected]
+    assert ControllerStore(root).list() == [selected]
 
     # An explicit B launch reads B's bytes, with A still selected.
     run = managed.ask("start", **reference(other), seconds=0.5)["run"]
@@ -963,7 +964,7 @@ def test_cached_blob_is_shared_until_its_last_release_is_removed(managed):
     assert begun["missing"] == []
     assert managed.ask("projects.commit", staging=begun["staging"])["ok"]
     assert managed.ask("projects.load", **reference(renamed))["project"]["name"] == "Renamed arm"
-    store = ProjectStore(Path(managed.ask("status")["root"]))
+    store = ControllerStore(Path(managed.ask("status")["root"]))
     assert list(store.objects.iterdir()) == [store.object_path(SHA)]
     assert managed.ask("projects.remove", **reference(renamed))["removed"]
     assert store.current(PROJECT["id"]) == START["build_id"]
@@ -986,7 +987,7 @@ def test_run_completion_does_not_remove_current_upload(managed):
 
 def test_tampering_is_detected_on_commit_load_cache_hit_and_launch(managed):
     ask = managed.ask
-    store = ProjectStore(Path(ask("status")["root"]))
+    store = ControllerStore(Path(ask("status")["root"]))
     staging = ask("projects.stage", manifest=MANIFEST)["staging"]
     assert put(ask, staging, pack_archive(ARM))["complete"]
     # Substitution with another valid manifest, even when its blob is available.
@@ -1012,7 +1013,7 @@ def test_tampering_is_detected_on_commit_load_cache_hit_and_launch(managed):
 
 def test_model_releases_share_the_list_but_are_never_executed_or_removed_as_controllers(managed):
     ask = managed.ask
-    store = ProjectStore(Path(ask("status")["root"]))
+    store = ControllerStore(Path(ask("status")["root"]))
     model = b"\x08\x08\x3a\x00"  # protobuf with an empty embedded graph
     manifest = controller_manifest(data=model)
     manifest.update(execution_kind="model-service", backend="onnxruntime")

@@ -64,6 +64,28 @@ def test_combined_bounds_report_the_violated_source_range(value, error):
         replay._check(frame, gate, 0, sources=(first, second))
 
 
+def test_output_layout_matches_pd_indices_against_full_model_coordinates():
+    """With a free ball ahead of the robot, the plan's absolute PD coordinates
+    (qpos 7, qvel 6) are accepted; robot-local/truncated indices are refused."""
+    import mujoco
+
+    from omo.output import OutputLayout
+    from tests.omo.test_torque_speed_physics import BALL_AND_HINGE_XML
+
+    model = mujoco.MjModel.from_xml_string(BALL_AND_HINGE_XML)
+    payload = (None, {
+        "target": [0.0], "kps": [10.0], "kds": [1.0],
+        "effort_min": [-1.0], "effort_max": [1.0],
+        "qpos_indices": [7], "qvel_indices": [6], "ctrl_indices": [0],
+    })
+    layout = OutputLayout(model, payload)
+    assert list(layout.targets(*payload))
+    for key in ("qpos_indices", "qvel_indices"):
+        wrong = {**payload[1], key: [0]}
+        with pytest.raises(AdapterError, match="wrong model indices"):
+            layout.targets(None, wrong)
+
+
 def test_cached_actuator_plan_reuses_indices_but_reads_current_columns(monkeypatch):
     pytest.importorskip("mujoco")
     pytest.importorskip("onnxruntime")

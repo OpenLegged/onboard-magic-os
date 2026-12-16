@@ -145,7 +145,6 @@ def test_projected_gravity_uses_the_body_orientation_sampled_by_mj_step(tmp_path
     mujoco = pytest.importorskip("mujoco")
     pytest.importorskip("onnxruntime")
     import numpy as np
-
     from botlab._runtime._observations._kinematics import projected_gravity_from_quaternion
 
     source = ARM_CONTROLLER.replace(

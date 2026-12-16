@@ -6,17 +6,19 @@ import socket
 import threading
 
 import pytest
-
-from botlab.hil import agent, worker
+from botlab.hil import worker
+from botlab.hil.agent import serve_stream
 from botlab.hil.protocol import receive, send
 from botlab.hil.wsstream import WebSocketStream
+
 from omo import transport, wire
 from omo._errors import OmoError
 from omo.bus import INFO, STATE
+from omo.hil import agent
 from omo.manage import REPLY, REQUEST, Keeper
 from omo.ros import serve
+from tests.omo.gateway_support import DEVICE, TOKEN, browser_socket, expect_close, session_socket
 from tests.omo.test_web_sim import BROWSER, INITIAL
-from tests.test_hil_gateway import DEVICE, TOKEN, browser_socket, expect_close, session_socket
 
 
 def test_board_gateway_requires_local_authorization(monkeypatch, tmp_path):
@@ -198,11 +200,11 @@ def test_local_pipe_failure_never_sends_agent_errors_after_handover(tmp_path):
     def broken(_):
         raise KeyError("unexpected payload")
 
-    state = agent.AgentState(tmp_path / "models", object(), pipes={"omo": broken})
+    state = agent.BoardAgent(tmp_path / "models", object(), root=tmp_path, pipes={"omo": broken})
     page, server = socket.socketpair()
     with page, server:
         send(page, {"op": "pipe.open", "name": "omo"})
-        assert agent.serve_stream(state, server) == agent.PIPE_ENDED
+        assert serve_stream(state, server) == agent.PIPE_ENDED
         assert receive(page)["ok"]
         server.close()
         assert page.recv(1) == b""

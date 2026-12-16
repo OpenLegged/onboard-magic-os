@@ -216,7 +216,6 @@ def native(project, steps=40):
     """What the native runner produces: state and torque after each step.
     Everything OMO runs the same project through is compared with this."""
     import numpy as np
-
     from botlab import open_headless
 
     records = []

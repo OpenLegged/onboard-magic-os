@@ -1,14 +1,19 @@
 """Join device-only declarations to the same BotLab inputs used by simulation."""
+import io
+import json
+import zipfile
 from shutil import copytree
 
 import pytest
 import yaml
+from botlab._project import load_project
+from botlab._release import WORKSPACE_ARCHIVE_MANIFEST, create_project_archive
 
 from omo._errors import AdapterError, ManifestError
 from omo.adapter import load_manifest, validate_manifest
 from omo.adapter.manifest import read_yaml
 from omo.replay import ReplayController
-from tests.omo.conftest import EXAMPLE, profile_path
+from tests.omo.conftest import EXAMPLE, MAIN, profile_path
 
 
 @pytest.fixture
@@ -145,3 +150,21 @@ def test_retained_profile_must_match_the_compiled_range_switch(project):
     edit(project / "config/runtime.yaml", limit_pd_target_to_joint_range=False)
     with pytest.raises(AdapterError, match="PD target range"):
         ReplayController(project, manifest=manifest)
+
+
+def test_project_archive_keeps_the_profile_and_versions_the_calibration(project):
+    """botlab-python's project archive carries OMO's device profile untouched,
+    and the project digest follows the calibration the profile declares."""
+    # The packager takes the standard entry point; the example imports in another order.
+    (project / "main.py").write_text(MAIN)
+    before = load_project(project)
+    declared = ("arm.preset.yaml", "config/runtime.yaml", "config/sim2real.yaml")
+    with zipfile.ZipFile(io.BytesIO(create_project_archive(before))) as archive:
+        workspace = json.loads(archive.read(WORKSPACE_ARCHIVE_MANIFEST))
+        for name in declared:
+            assert name in workspace["files"]
+            assert archive.read(name) == (project / name).read_bytes()
+    assert load_manifest(project).calibration["device_id"] == "demo"
+    profile = profile_path(project)
+    profile.write_text(profile.read_text().replace("device_id: demo", "device_id: other"))
+    assert load_project(project).project_digest != before.project_digest

@@ -12,8 +12,8 @@ from unittest.mock import Mock
 
 import numpy as np
 import pytest
-
 from botlab.hil.protocol import MAX_FRAME_BYTES
+
 from omo import transport
 from omo._errors import OmoError
 from omo.botlab_project import CompiledProject
