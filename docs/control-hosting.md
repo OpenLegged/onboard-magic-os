@@ -111,7 +111,7 @@ developer credentials** (the middleware token, shared out of band):
   origin in the descriptor, `--print-token` for the operator channel. The
   browser panel connects to `wss://<public>/runtime` with the same token.
 
-Acceptance for M1 is encoded in `tests/test_control_remote.py`: enrollment,
+Acceptance for M1 is encoded in `tests/omo/test_control_remote.py`: enrollment,
 pinned-identity control, restart refusal until re-enrollment, identity-pin
 mismatch, self-signed rejection without the CA, and multi-instance selection —
 all over real TLS with a generated dev CA. Genuine cross-machine acceptance
@@ -130,7 +130,7 @@ connects the resident board agent to its local gateway over loopback `ws://`.
 The user's computer forwards that gateway with SSH; only SSH needs to be
 reachable across machines:
 
-- **Gateway** (`botlab-hil-gateway`, `botlab.hil.gateway`): relays opaque HIL
+- **Gateway** (`python -m omo.hil.gateway`, botlab-python's `botlab.hil.gateway` plus SSH session grants; standalone botlab-python exposes `botlab-hil-gateway` without session support): relays opaque HIL
   v1 frames between a coordinator (`/device/<id>`) and a resident agent that
   dialed out (`/agent/<id>`). Native clients, including the SSH helper, use
   bearer authentication in the `Authorization` header. The helper grants the
@@ -142,7 +142,7 @@ reachable across machines:
   The gateway listens on loopback only. Cross-machine access uses SSH local
   port forwarding.
   Compression is off and links dial directly (no ambient system proxy).
-- **Agent** (`botlab-agent connect --gateway ws://127.0.0.1:50060 --device <id>`):
+- **Agent** (`python -m omo.hil.agent connect --gateway ws://127.0.0.1:50060 --device <id>`; botlab-python's `botlab-agent` serves the same protocol without byte pipes):
   registers, serves the same dispatch loop as TCP mode, and redials after
   lease termination or link loss (`--retry-interval`, default 5 s). The token
   arrives via `BOTLAB_HIL_TOKEN` or a hidden prompt — never argv.
@@ -165,7 +165,7 @@ reachable across machines:
   sessions are refused by the agent and the rejection terminates the lease;
   nothing is replayed.
 
-**Acceptance is two tiers** (`tests/test_hil_gateway.py` covers the first):
+**Acceptance is two tiers** (`tests/omo/test_hil_gateway.py` covers the first):
 functional — the model executes correctly through the gateway, exclusive
 pairing, takeover and stale-result rejection over loopback `ws://`, plus
 endpoint restrictions; real-time — wall-clock loop rate at the
@@ -180,13 +180,13 @@ tenant routing, and any receipt/retry semantics on the inference path.
 
 ## Frozen by these suites
 
-- `tests/test_control_protocol.py` — frozen constants, envelope validation,
+- `tests/omo/test_control_protocol.py` — frozen constants, envelope validation,
   extension surface, `project_key`.
-- `tests/test_control_cli.py` — client identity, retry and restart refusal
+- `tests/omo/test_control_cli.py` — client identity, retry and restart refusal
   semantics (dedup, eviction, control generation, unsafe discovery).
-- `tests/test_hil_gateway.py` — H1 functional tier: relay transparency,
+- `tests/omo/test_hil_gateway.py` — H1 functional tier: relay transparency,
   exclusive pairing, takeover, SSH authorization and revocation, stale-session rejection and loopback endpoint rules.
-- `tests/test_hil_pipe.py` — byte pipes: bytes carried unframed both ways, a
+- `tests/omo/test_hil_pipe.py` — byte pipes: bytes carried unframed both ways, a
   refused open keeps the connection, a pipe's end closes the coordinator and
   the agent redials at once, pipe configuration.
 - microduck-project `tests/test_control_api.py`, `tests/test_control_service.py`

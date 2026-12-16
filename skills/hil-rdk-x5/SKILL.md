@@ -9,7 +9,7 @@ metadata:
 
 # RDK X5 板卡补充指南
 
-当前 OMO 按[板卡安装与配对指南](../../docs/hil-assistant.md)操作。下方现场记录来自旧版模型 Agent，尚未覆盖当前 OMO 在这块板卡上的安装和运行。
+当前 OMO 按[板卡安装与配对指南](../../docs/hil-assistant.md)操作。当前的依赖基线是固定提交的 `botlab-python 0.4.1`（`0249e887`），配对服务 `omo serve` 内置 OMO 自己的 Agent（带 byte pipe 的 `python -I -m omo.hil.agent`；botlab-python 自带的 `botlab-agent` 不带 `--pipe`）。下方现场记录来自旧版模型 Agent，尚未覆盖当前 OMO 在这块板卡上的安装和运行。
 
 ## 识别与组网
 

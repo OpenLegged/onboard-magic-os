@@ -1,6 +1,8 @@
 # BotLab Python SDK and CLI
 
-OMO includes the BotLab Python SDK and command-line tools. Declare robot projects with
+The BotLab Python SDK and command-line tools come from `botlab-python`, which OMO depends on
+at a pinned Git commit. OMO adds its own `omo` CLI for simulation, deployment and robot I/O.
+Declare robot projects with
 `project()`, `Robot`, `Model`, `Sensor`, `Motion`, and `Scene` in
 `controller.py`, express control logic as composable signals, and run them
 in the browser with one command — MuJoCo WASM physics and ONNX Runtime Web
@@ -8,7 +10,9 @@ inference. Native CPython execution is available with `--native`.
 
 ```bash
 # In a clean Python 3.10+ virtual environment on the computer
-python -m pip install "onboard-magic-os @ https://github.com/OpenLegged/onboard-magic-os/archive/refs/heads/main.zip"
+python -m pip install \
+  "onboard-magic-os @ https://github.com/OpenLegged/onboard-magic-os/archive/refs/heads/main.zip" \
+  "botlab-python @ git+https://github.com/OpenLegged/botlab-python@0249e8873de14e759253bd8a16840229e5e81ecd"
 # Prepare the matching browser runtime as described under Browser runtime.
 cd my-robot-project
 botlab run
@@ -272,7 +276,9 @@ smoke tests, no runtime archive needed).
 
 ```bash
 # In a clean Python 3.10+ virtual environment on the computer
-python -m pip install "onboard-magic-os[runtime] @ https://github.com/OpenLegged/onboard-magic-os/archive/refs/heads/main.zip"
+python -m pip install \
+  "onboard-magic-os[runtime] @ https://github.com/OpenLegged/onboard-magic-os/archive/refs/heads/main.zip" \
+  "botlab-python[runtime] @ git+https://github.com/OpenLegged/botlab-python@0249e8873de14e759253bd8a16840229e5e81ecd"
 BOTLAB_STEPS=500 botlab run my-robot-project --headless
 ```
 
@@ -308,10 +314,10 @@ command nodes, claimed keys, current command readback). Upstream:
 commands. The runner owns the clock (it holds until the browser plays and
 paces the control rate); the socket validates browser origins, limits frame
 sizes, and closes on any other message. The wire format is pinned by
-`tests/fixtures/display-protocol.json`, mirrored from BotLab. The page
-forwards raw device state; the runner computes each command node's vector
-(`src/botlab/_runtime/_command_input.py`, a mirror of the browser's keyboard
-/ gamepad / observation pipeline), pinned step by step by
+botlab-python's `tests/fixtures/display-protocol.json`, mirrored from BotLab.
+The page forwards raw device state; the runner computes each command node's
+vector (`botlab._runtime._command_input`, a mirror of the browser's keyboard /
+gamepad / observation pipeline), pinned step by step by botlab-python's
 `tests/fixtures/command-input.json`, which both repositories replay.
 
 The process belongs to the CLI: `_native.py`'s `NativeRunner` supervises the
@@ -350,9 +356,10 @@ come up (the editor shows the reason and the stderr tail).
   — error messages, causes, and fixes.
 - [ONNX export guide](onnx-export.md)
   — exporting policy networks to the single-file ONNX the browser runtime loads.
-- The same documents ship inside the wheel as `botlab/docs/`, so local AI
-  coding agents can read them straight after `pip install`; `botlab docs`
-  prints where they are.
+- The same documents ship inside the botlab-python wheel as `botlab/docs/`,
+  so local AI coding agents can read them straight after `pip install`;
+  `botlab docs` prints where they are. OMO's own documentation ships in the
+  `onboard-magic-os` wheel as `omo/docs/`.
 - The BotLab repository's `docs/api/` and `docs/examples/` directories contain
   the complete API semantics and tutorials.
 
@@ -517,16 +524,15 @@ Editable installs ship no UI either. Build the full frontend with
 to cache the runtime. Only commands that open the editor or export a site
 acquire it.
 
-`src/botlab/sdk/` mirrors only the flat Python SDK modules from BotLab's
-`src/domain/python/botlab/`. Review changes in both copies before running
-`python scripts/sync_sdk.py --botlab <BotLab checkout>`. The script replaces
-the mirrored SDK files and rejects unexpected upstream subdirectories.
-Review the diff and run the compatibility tests after syncing. The native runner and its tests are
-maintained in this repository under `src/botlab/_runtime/` and `tests/`;
-SDK synchronization never replaces them. `_host.py` is the CPython
-counterpart of the browser's JavaScript bridge; the native runtime installs
-its session into it via `set_runtime_session` before a project's `main.py`
-runs.
+The `botlab` package (SDK, native runtime, HIL Agent/Gateway and the
+`botlab`/`botlab-agent`/`botlab-hil-gateway` commands) is maintained in
+[botlab-python](https://github.com/OpenLegged/botlab-python). OMO no longer
+mirrors the SDK or runs a sync script; `src/omo` is the only package source in
+this repository and imports botlab-python's public interfaces. Send SDK and
+runtime changes to botlab-python first, then update OMO's pinned commit:
+`pyproject.toml`, `BOTLAB_COMMIT`/`BOTLAB_VERSION`/`BOTLAB_SOURCE_SHA256` in
+`src/omo/_pin.py`, and `uv.lock`. The full bump procedure is in
+[installation and release](install-release.md#升级-botlab-python-版本).
 
 ## Candidate wheel acceptance
 
@@ -542,8 +548,12 @@ python scripts/verify_wheel.py dist/release-<omo-version>/onboard_magic_os-<omo-
 ```
 
 Use a new output directory for each run. The command installs that wheel with
-`[runtime]` into a fresh isolated venv, checks the installed docs, the absence of
-any UI snapshot and all four command entry points, then runs `omo sim`, `botlab docs`,
+`[runtime]` into a fresh isolated venv; uv fetches the pinned botlab-python
+commit from git, so the machine needs network access and git. It checks that
+botlab-python matches the pin, the absence of any bundled `botlab/` or UI
+snapshot, the docs under `omo/docs/` and `botlab/docs/`, and the command entry
+points (`omo`, `botlab`, `botlab-agent`, `botlab-hil-gateway` and
+`python -m omo.hil.agent`), then runs `omo sim`, `botlab docs`,
 `ui status`, `validate`, a bounded real native `run --headless` simulation and
 `build`; candidate mode additionally imports the runtime archive, drives a real
 `run --native --no-browser --port 0` (the served page is the editor carrying the

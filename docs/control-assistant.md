@@ -11,7 +11,7 @@
 ## 0. 链路与前提
 
 - 用户已有浏览器页面，浏览器侧**无需安装任何东西**；本地要安装的只有
-  `onboard-magic-os`（提供 `botlab` CLI 与通用中间件）。
+  `botlab-python`（提供 `botlab` CLI 与通用中间件）。
 - 中间件是**通用的**：`botlab control serve` 一条命令启动，不含任何项目代码。
   项目的能力声明（capabilities）、动作表与控制经验由**页面在配对时上报**，
   中间件按描述符构建——因此**不需要检出被控制项目的源码**。
@@ -28,13 +28,13 @@
 
 ## 2. 安装 CLI 和中间件
 
-始终从 [OMO 官方 GitHub 仓库](https://github.com/OpenLegged/onboard-magic-os) 的 `main` 分支安装。`[serve]` 包含中间件所需的 aiohttp。使用独立虚拟环境，无需激活、下载项目源码或安装浏览器运行时归档。
+从 [botlab-python 官方 GitHub 仓库](https://github.com/OpenLegged/botlab-python) 的 `main` 分支安装 `botlab-python[serve]`（`[serve]` 包含中间件所需的 aiohttp），无需安装 OMO 或下载浏览器运行时归档。使用独立虚拟环境，本机需 Python 3.10+ 与 git。
 
 **macOS 或 Linux**
 
 ```bash
 python3 -m venv .venv
-.venv/bin/python -m pip install "onboard-magic-os[serve] @ https://github.com/OpenLegged/onboard-magic-os/archive/refs/heads/main.zip"
+.venv/bin/python -m pip install "botlab-python[serve] @ git+https://github.com/OpenLegged/botlab-python.git@main"
 .venv/bin/botlab control --help
 ```
 
@@ -42,7 +42,7 @@ python3 -m venv .venv
 
 ```powershell
 py -3 -m venv .venv
-.\.venv\Scripts\python.exe -m pip install "onboard-magic-os[serve] @ https://github.com/OpenLegged/onboard-magic-os/archive/refs/heads/main.zip"
+.\.venv\Scripts\python.exe -m pip install "botlab-python[serve] @ git+https://github.com/OpenLegged/botlab-python.git@main"
 .\.venv\Scripts\botlab.exe control --help
 ```
 

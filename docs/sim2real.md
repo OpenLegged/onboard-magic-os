@@ -211,7 +211,7 @@ torqueSpeed:
 2. 每个策略帧，Q1 控制器用当前关节角、角速度和增益，把转速与力矩曲线（T-N 曲线）给出的允许力矩区间换算为目标角区间，限制过渡后的目标。其他项目如需这一步，须在自己的控制图中实现。
 3. 设备侧沿用控制图输出的 `q_des`。发送器即使收到更新的速度采样，重发时也保留原帧的 PD 目标、前馈和到期时间。直接力矩模式 `effort` 则按最新转速和预设曲线限矩。
 
-**执行端限矩**　原生 [BotLab](https://github.com/OpenLegged/onboard-magic-os/blob/main/src/botlab/_runtime/_physics.py) 和 [OMO](https://github.com/OpenLegged/onboard-magic-os/blob/main/src/omo/sim/mujoco_adapter.py) 在每次 `mj_step` 前根据当前关节速度和[同一条曲线](https://github.com/OpenLegged/onboard-magic-os/blob/main/src/omo/torque_speed.py)计算力矩范围，并保留模型与 PD 静态约束。配置曲线要求直接力矩驱动。网页 HIL 的物理子步由浏览器处理。即使策略帧的目标角一致，仍需单独核实硬件执行端在两个策略帧之间如何限制实际力矩。
+**执行端限矩**　OMO 通过 `botlab-python` 的物理子步限幅钩子（`set_substep_limiter`）挂载[限矩实现](https://github.com/OpenLegged/onboard-magic-os/blob/main/src/omo/sim/limits.py)和[仿真适配器](https://github.com/OpenLegged/onboard-magic-os/blob/main/src/omo/sim/mujoco_adapter.py)，在每次 `mj_step` 前根据当前关节速度和[同一条曲线](https://github.com/OpenLegged/onboard-magic-os/blob/main/src/omo/torque_speed.py)计算力矩范围，并保留模型与 PD 静态约束。`botlab-python` 自身的命令行运行不自动施加转速限矩曲线。配置曲线要求直接力矩驱动。网页 HIL 的物理子步由浏览器处理。即使策略帧的目标角一致，仍需单独核实硬件执行端在两个策略帧之间如何限制实际力矩。
 
 **PD 目标角范围**　OMO 仿真与绑定预设的实测回放共用这一开关。预设的 `limitPdTargetToJointRange` 默认为 `true`，要求目标角落在模型关节范围内。允许参考角超出机械行程时，可设为 `false`。项目也可在 `config/runtime.yaml` 顶层覆盖预设值。
 
@@ -256,7 +256,7 @@ limit_pd_target_to_joint_range: false
 
 [设备管理服务](https://github.com/OpenLegged/onboard-magic-os/blob/main/src/omo/manage.py)用 `project_id` 和 `build_id` 标识本次运行。选择部署版本不会启动控制。启动时服务校验清单和对象，在独立临时目录展开可信项目，退出后清理。运行记录保存项目、构建、内容摘要、运行环境和启停结果。默认启动 HIL。网页真机请求还要绑定当前采集会话、目标设备和本次动作确认。
 
-[控制宿主](https://github.com/OpenLegged/onboard-magic-os/blob/main/src/omo/host.py)与[离线回放](https://github.com/OpenLegged/onboard-magic-os/blob/main/src/omo/replay.py)共用[项目运行时](https://github.com/OpenLegged/onboard-magic-os/blob/main/src/omo/botlab_project.py)。[单步控制器](https://github.com/OpenLegged/onboard-magic-os/blob/main/src/botlab/_control.py)读取同一拍的观测、参数和命令。运行结束时，仿真回执、真机停机确认和启停命令完成是不同的结果。断线后查看运行记录，不能把进程退出或连接消失当作停机确认。
+[控制宿主](https://github.com/OpenLegged/onboard-magic-os/blob/main/src/omo/host.py)与[离线回放](https://github.com/OpenLegged/onboard-magic-os/blob/main/src/omo/replay.py)共用[项目运行时](https://github.com/OpenLegged/onboard-magic-os/blob/main/src/omo/botlab_project.py)。[单步控制接口](https://github.com/OpenLegged/botlab-python/blob/main/src/botlab/_control.py)读取同一拍的观测、参数和命令。运行结束时，仿真回执、真机停机确认和启停命令完成是不同的结果。断线后查看运行记录，不能把进程退出或连接消失当作停机确认。
 
 ### 4.2 时钟与调度
 

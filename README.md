@@ -44,7 +44,7 @@ ssh -t -o ExitOnForwardFailure=yes -o ServerAliveInterval=15 -L 127.0.0.1:50060:
 | 创建项目、运行本机仿真或控制网页 | [项目搭建](docs/project-setup.md) · [SDK 与 CLI](docs/sdk-cli.md) · [网页控制](docs/control-assistant.md) |
 | 查询旧版推理服务、历史计划和性能对照 | [文档归档](docs/archive/README.md) |
 
-OMO 发行包已包含 `botlab` SDK。已有项目可以继续使用 `from botlab import ...`。请使用独立的 Python 3.10+ 环境，避免与旧的 `botlab-python` 同时写入 `botlab/`。安装后可运行 `botlab docs` 查找随包文档。
+OMO 不再自带 `botlab` 包，而是依赖固定提交的 [botlab-python](https://github.com/OpenLegged/botlab-python)（当前 `0.4.1`，`0249e887`）：SDK、原生运行时、HIL Agent/Gateway 以及 `botlab`、`botlab-agent`、`botlab-hil-gateway` 命令都由它提供。已有项目可以继续使用 `from botlab import ...`。请使用独立的 Python 3.10+ 环境；安装 OMO 时 pip 会按固定提交获取 botlab-python。安装后可运行 `botlab docs` 查找 botlab-python 随包文档，OMO 自身文档位于 `omo/docs/`。
 
 ## License
 

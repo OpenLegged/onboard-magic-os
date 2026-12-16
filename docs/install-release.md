@@ -4,7 +4,7 @@
 
 请先按[板卡安装与配对指南](hil-assistant.md)操作。两步都在打开网页的电脑上执行，板卡无需访问外网。
 
-**第 1 步安装或升级。** 电脑从 [OMO 官方仓库](https://github.com/OpenLegged/onboard-magic-os) 的 `main` 分支下载并运行 [install_board.py](https://github.com/OpenLegged/onboard-magic-os/blob/main/scripts/install_board.py)。安装器通过 SSH 预检板卡，在电脑上构建 OMO wheel、下载板端依赖，再传到板卡离线安装，并配置设备和 `omo-hil.target` 下的 systemd 用户单元。首次安装不启动服务，也不启用登录自启。安装器保留原自启设置，需替换运行中服务时会中止。已有设备请先看[升级与回退](#由板卡安装器管理的服务)。
+**第 1 步安装或升级。** 电脑从 [OMO 官方仓库](https://github.com/OpenLegged/onboard-magic-os) 的 `main` 分支下载并运行 [install_board.py](https://github.com/OpenLegged/onboard-magic-os/blob/main/scripts/install_board.py)。安装器通过 SSH 预检板卡，在电脑上构建 OMO wheel 与固定提交的 botlab-python wheel、下载板端依赖，再传到板卡离线安装，并配置设备和 `omo-hil.target` 下的 systemd 用户单元。首次安装不启动服务，也不启用登录自启。安装器保留原自启设置，需替换运行中服务时会中止。已有设备请先看[升级与回退](#由板卡安装器管理的服务)。
 
 首次安装默认生成设备 ID（`omo-` 后接 16 个随机十六进制字符）。可在手动安装区填写自定义 ID，或在 Python 调用的 SSH 地址后加 `--device ID`。设备 ID 限 1–64 个 ASCII 字母、数字、下划线或连字符，不能以 `-` 开头。内部凭据由板卡自动生成和保留，不写入 BotLab 项目。
 
@@ -37,7 +37,7 @@
 
 `omo --version` 显示发行版本。核对板卡实际安装内容时，查看 `~/.omo/runtime/current/release.json` 的 `id`，它由 Python ABI、wheel 摘要和依赖集合摘要决定。同一个版本号可以对应多次构建。`botlab --version` 用于匹配本地网页运行时归档。板卡上的项目以 `project_id` 分组，`build_id` 标识每个部署版本。
 
-已有 `from botlab import ...` 项目可沿用原入口。旧版 `botlab-python` 与 OMO 都提供 `botlab/`，必须放在独立虚拟环境中。
+已有 `from botlab import ...` 项目可沿用原入口。`botlab` 包（SDK、原生运行时、HIL Agent/Gateway 与 `botlab`/`botlab-agent`/`botlab-hil-gateway` 命令）由 botlab-python 提供；OMO 固定依赖它的一个提交（当前 `0.4.1`，`0249e887`）。请使用独立虚拟环境，不要在同一环境中另装不同版本的 `botlab-python`。
 
 ## 执行内核
 
@@ -60,9 +60,14 @@
 
 ```bash
 python3 -m venv ~/omo-hil-venv
-~/omo-hil-venv/bin/python -m pip install "onboard-magic-os[runtime] @ https://github.com/OpenLegged/onboard-magic-os/archive/refs/heads/main.zip"
+~/omo-hil-venv/bin/python -m pip install \
+  "onboard-magic-os[runtime] @ https://github.com/OpenLegged/onboard-magic-os/archive/refs/heads/main.zip" \
+  "botlab-python[runtime] @ git+https://github.com/OpenLegged/botlab-python@0249e8873de14e759253bd8a16840229e5e81ecd"
 ~/omo-hil-venv/bin/omo --version
+~/omo-hil-venv/bin/botlab --version
 ```
+
+安装 OMO 时 pip 会按 `pyproject.toml` 中固定的 Git 提交获取 botlab-python。`botlab`、`botlab-agent` 与 `botlab-hil-gateway` 来自 botlab-python；OMO 板端的配对 Agent 带 byte pipe，入口是 `python -I -m omo.hil.agent`（见 `src/omo/hil/`）。
 
 直接用 pip 安装后默认走 Python 路径。要在这个独立环境启用 C++，执行 `~/omo-hil-venv/bin/python -m omo._build_native`，然后重新启动程序。源码开发时用 `PYTHONPATH=src python -m omo._build_native`。上述显式构建命令会报告编译错误。
 
@@ -77,29 +82,37 @@ git clone --branch main --single-branch https://github.com/OpenLegged/onboard-ma
 cd onboard-magic-os
 ```
 
-构建电脑需要 Python 3.10+、pip 和 uv。以下命令使用新的目录，并假设目标为 Ubuntu 22.04、aarch64、CPython 3.10。其他目标请按实际解释器和平台调整。电脑本机验证可以省略全部 `--python-version`、`--abi`、`--implementation` 和 `--platform` 参数。
+构建电脑需要 Python 3.10+、pip、uv 和 git。以下命令使用新的目录，并假设目标为 Ubuntu 22.04、aarch64、CPython 3.10。其他目标请按实际解释器和平台调整。电脑本机验证可以省略全部 `--python-version`、`--abi`、`--implementation` 和 `--platform` 参数。
+
+除了 OMO 源码，还要同一固定提交的 botlab-python 源码。OMO wheel 的 METADATA 声明 `Requires-Dist: botlab-python @ git+https://github.com/OpenLegged/botlab-python@0249e8873de14e759253bd8a16840229e5e81ecd`；板卡离线安装器需要依赖目录中恰好有一个 `botlab_python-*.whl`。直接对 OMO wheel 执行 `pip download` 会把该 Git 依赖解析成源码归档，因此先单独构建 botlab-python wheel，再用它下载带 `runtime` extra 的依赖。
 
 ```bash
-mkdir -p bundle/wheels
+mkdir -p bundle/wheels botlab-python
 uv build --wheel --out-dir bundle
-cp scripts/install_release.py scripts/board_services.py bundle/
 wheel=$(echo bundle/onboard_magic_os-*.whl)
+cp scripts/install_release.py scripts/board_services.py bundle/
+curl -fL -o botlab-python.zip https://github.com/OpenLegged/botlab-python/archive/0249e8873de14e759253bd8a16840229e5e81ecd.zip
+unzip -q botlab-python.zip -d botlab-python
+uv build --wheel --out-dir bundle/wheels botlab-python/botlab-python-0249e8873de14e759253bd8a16840229e5e81ecd
+botlab_wheel=$(echo bundle/wheels/botlab_python-*.whl)
 python3 -m pip download --dest bundle/wheels --only-binary=:all: \
   --python-version 3.10 --abi cp310 --implementation cp \
   --platform manylinux2014_aarch64 --platform manylinux_2_17_aarch64 \
   --platform manylinux_2_27_aarch64 --platform manylinux_2_28_aarch64 \
-  "${wheel}[runtime]" pip
+  "botlab-python[runtime] @ file://$(cd bundle/wheels && pwd)/$(basename "$botlab_wheel")" pip
 shasum -a 256 "$wheel"
 python3 bundle/install_release.py digest bundle/wheels
 ```
 
-保存最后两行输出中的两个摘要，随版本记录单独保管。通过可信渠道把 `bundle/` 传到目标。在跨平台下载时，部分依赖的环境标记可能按下载机解释器求值。应在目标 Python 上运行下面的离线安装确认依赖完整。ROS 2 包由目标环境提供。
+`digest` 覆盖依赖目录中的全部 wheel，包括 `botlab_python-*.whl`（仅忽略目录中旧的 OMO wheel）。`pip download` 可能把本地输入的 botlab-python wheel 再复制一份，完成后应确保目录中只有一个 `botlab_python-*.whl`。
+
+保存最后两行输出中的两个摘要，随版本记录单独保管。通过可信渠道把 `bundle/` 传到目标。在跨平台下载时，部分依赖的环境标记可能按下载机解释器求值。应在目标 Python 上运行下面的离线安装确认依赖完整。ROS 2 包由目标环境提供。OMO 自己的文档在 `omo/docs/`，botlab-python 的文档在 `botlab/docs/`。
 
 ## 手动安装离线包（进阶）
 
 以下为自管发行包的安装步骤，支持 Linux 和 macOS。**已有安装器托管服务的板卡先按[托管服务升级流程](#由板卡安装器管理的服务)停止服务。** 单独运行 `install_release.py` 会切换 `current`，不会更新服务绑定的发行目录。
 
-在 `bundle/` 中运行。把环境变量 `OMO_SHA256` 和 `DEPS_SHA256` 分别设为构建时保存的 wheel 摘要和依赖目录摘要。使用与目标 ROS 匹配的 Python。安装器只读取本地 wheel，过滤依赖目录中旧的 `botlab_python` 和其他 OMO 版本，校验所选 wheel、依赖摘要、安装文件及四个 CLI，成功后切换 `current`。
+在 `bundle/` 中运行。把环境变量 `OMO_SHA256` 和 `DEPS_SHA256` 分别设为构建时保存的 wheel 摘要和依赖目录摘要。使用与目标 ROS 匹配的 Python。安装器只读取本地 wheel，要求依赖目录中恰好有一个 `botlab_python-*.whl` 并忽略旧的 OMO wheel：它先以 `botlab-python[runtime] @ file://<botlab wheel>` 离线安装 botlab-python 及其依赖，再以 `--no-deps` 安装 OMO，随后校验所选 wheel、依赖摘要、固定版本的 botlab-python（版本、提交与源码摘要）、安装文件及命令入口，成功后切换 `current`。
 
 ```bash
 python3 install_release.py --root ~/.omo/runtime install onboard_magic_os-*.whl \
@@ -107,7 +120,8 @@ python3 install_release.py --root ~/.omo/runtime install onboard_magic_os-*.whl 
 export PATH="$HOME/.omo/runtime/current/bin:$PATH"
 omo --version
 botlab --version
-botlab-agent connect --help
+python -I -m omo.hil.agent connect --help
+python -I -c 'from omo._pin import verify; print(verify()["source_sha256"])'
 ```
 
 系统缺少 `ensurepip` 时，可在安装命令末尾加 `--pip wheels/pip-*.whl`，直接使用已核验的 pip wheel。目标上已有 uv 时也可加 `--uv "$(command -v uv)"`。两个选项任选一个。默认安装方式需要 Python 的 `venv` 和 `ensurepip` 模块。安装器不会写入系统 Python、原厂 ROS 目录、项目及其标定数据或服务配置。
@@ -161,6 +175,19 @@ python3 -I board_services.py install
 
 ## 升级与回退
 
+### 升级 botlab-python 版本
+
+`botlab` 包只在 [botlab-python](https://github.com/OpenLegged/botlab-python) 维护。OMO 固定一个精确提交而不是版本范围，因为 botlab-python 的分支会在保持同一版本号（当前 `0.4.1`）时继续移动，而语言包版本还必须与 BotLab 网页使用的浏览器 runtime 版本一致（runtime 缓存目录和 manifest 校验都取 `botlab.__version__`）。升级时按以下顺序进行：
+
+1. 在 botlab-python 选定提交，确认其 `botlab.__version__` 对应的 BotLab 浏览器 runtime 已发布并可用；BotLab 已通过 submodule 引用 botlab-python。
+2. 同步更新 OMO 中所有引用该提交的位置：`pyproject.toml` 的 `botlab-python @ git+...`、`src/omo/_pin.py` 的 `BOTLAB_COMMIT`、`BOTLAB_VERSION` 和 `BOTLAB_SOURCE_SHA256`（以及 `REQUIREMENT` 自动派生值）。源码摘要计算方式为 `omo._pin.source_sha256(<botlab-python>/src/botlab)`，覆盖 `botlab` 包下所有 `.py` 与 `.py.typed`；`tests/omo/test_verify_wheel.py` 会核对 `pyproject.toml` 与 `_pin.py` 一致。
+3. 运行 `uv lock` 更新 `uv.lock`，确认 `uv sync --locked --extra dev` 可用。
+4. 在支持的最低 Python（3.10）和最新版本上运行 ruff 与 `tests/omo`；修改了公开接口或私有 import 时同步更新 `src/omo` 中的调用点和报告中的私有依赖清单。
+5. 检查 OMO 是否仍能从 botlab-python 的公共接口完成构建；若使用了新的私有模块，评估是否可以上游补齐公共扩展点。
+6. 刷新说明和安装文档中的版本号（`README.md`、`docs/install-release.md` 等），并按[候选 wheel 验收](sdk-cli.md#candidate-wheel-acceptance)流程重新验证。板卡安装器会从 OMO wheel 的 METADATA 解析固定提交并自动构建对应 botlab-python wheel，手动离线流程见[手动准备离线包](#手动准备离线包进阶)。
+
+`_pin.verify()` 允许离线安装的 botlab-python wheel 没有 `direct_url.json` 的 commit 字段，但仍强制核对版本与源码摘要；从 git 安装时会同时核对提交。
+
 ### 由板卡安装器管理的服务
 
 安装器在切换发行版本前预检服务配置和运行状态。若需替换运行中服务的配置，预检会提示 `OMO is active` 并中止安装。
@@ -187,13 +214,13 @@ systemd 用户服务绑定具体发行目录。`install_release.py` 校验并恢
 
 本节仅供继续维护[旧版外部 Agent](archive/model-service.md)的用户使用。按两步指南安装的 OMO 已内置网关和 Agent，无需另建这些服务。
 
-单独配置外部 Agent 时，`botlab-agent connect` 与 `omo serve` 或 `omo ros serve` 默认使用 `~/botlab`。若两者在同一台机器上共用项目目录，给两者指定相同的绝对 `--root`。首次共用前先停止旧版 Agent 并升级到同一个 OMO 包，避免旧进程清理新进程的分块上传。不同机器或不同根目录的历史各自保留，SSH 转发只提供连接。
+单独配置外部 Agent 时，`python -I -m omo.hil.agent connect`（旧版为 `botlab-agent connect`）与 `omo serve` 或 `omo ros serve` 默认使用 `~/botlab`。若两者在同一台机器上共用项目目录，给两者指定相同的绝对 `--root`。首次共用前先停止旧版 Agent 并升级到同一个 OMO 包，避免旧进程清理新进程的分块上传。不同机器或不同根目录的历史各自保留，SSH 转发只提供连接。
 
 1. 记录原来的解释器、服务单元名、设备 ID、网关地址和 Agent 的绝对 `--root`。保留旧虚拟环境，把项目、配置、校准、日志、服务单元及其环境文件留在版本目录之外。对要修改的配置先做带权限的私有备份，标记匹配的发行摘要。令牌文件只允许服务用户读取。
 2. 切换前先停止控制会话。用 `systemctl --user list-units --all 'botlab-agent-*.service'` 查询用户服务，同时核对有无手动启动、容器或其他服务管理器托管的同设备进程。
-3. 在原服务管理器中停止旧 Agent，确认进程退出、网关不再显示该设备。沿用原来的唯一服务单元、设备 ID、环境文件及存储根路径，更新该单元的解释器到 `~/.omo/runtime/current/bin/python` 对应的绝对路径。只有已另行配置[控制器管道](archive/model-service.md#分机调试)时，才在原有 `-m botlab.hil.agent connect` 参数中加入 `--pipe omo=127.0.0.1:8766`。Linux 用户服务按存储根目录生成单元名，换根目录会生成另一个单元。不要同时运行手动的 `connect` 或重复注册另一个服务。
+3. 在原服务管理器中停止旧 Agent，确认进程退出、网关不再显示该设备。沿用原来的唯一服务单元、设备 ID、环境文件及存储根路径，更新该单元的解释器到 `~/.omo/runtime/current/bin/python` 对应的绝对路径。带 byte pipe 的板端 Agent 是 OMO 的 `python -I -m omo.hil.agent connect`（botlab-python 自带的 `botlab-agent` 不提供 `--pipe`）；只有已另行配置[控制器管道](archive/model-service.md#分机调试)时，才在该命令中加入 `--pipe omo=127.0.0.1:8766`。Linux 用户服务按存储根目录生成单元名，换根目录会生成另一个单元。不要同时运行手动的 `connect` 或重复注册另一个服务。
 4. 对 systemd 用户服务执行 `systemctl --user daemon-reload`，再用 `systemctl --user start "$AGENT_UNIT"` 启动已确认的原单元。检查 `systemctl --user show "$AGENT_UNIT" -p MainPID -p NRestarts`、网关单次注册和设备 ID。反复掉线重连时先停服务排查重复实例。网关会接受同 ID 的新连接，单看在线设备数量无法排除两个进程抢占。
-5. 首次从旧 SDK 迁移后，`rollback` 只认识已安装的 OMO 版本。需要恢复独立 SDK 时先停新 Agent，恢复原单元、旧解释器路径和匹配配置，再启动旧 Agent。禁止将 OMO 版本的 `--pipe` 参数直接交给未支持它的旧版。确认程序版本、设备身份、项目与校准记录匹配后再恢复使用。
+5. 首次从旧 SDK 迁移后，`rollback` 只认识已安装的 OMO 版本。需要恢复独立 SDK 时先停新 Agent，恢复原单元、旧解释器路径和匹配配置，再启动旧 Agent。禁止将 OMO 版本的 `--pipe` 参数直接交给不支持它的旧版 `botlab-agent`。确认程序版本、设备身份、项目与校准记录匹配后再恢复使用。
 
 ### 本机离线迁移验收
 
@@ -204,7 +231,7 @@ export OMO_TEST_LEGACY=/path/to/botlab_python-0.4.1-py3-none-any.whl
 export OMO_TEST_PREVIOUS=/previous/onboard_magic_os-0.1.0a1-py3-none-any.whl
 export OMO_TEST_WHEEL=/candidate/onboard_magic_os-0.1.0a1-py3-none-any.whl
 export OMO_TEST_WHEELHOUSE=/path/to/wheels
-python -m pytest tests/test_install_release.py tests/test_install_release_migration.py -rs
+python -m pytest tests/omo/test_install_release.py tests/omo/test_install_release_migration.py -rs
 ```
 
-测试在临时目录安装旧包和两个摘要不同的 OMO 包，经本机回环网关检查 Agent 切换、重启、重复安装、摘要错误、回退及原文件保留。它只重启测试进程，不调用 systemd、不连接板卡。目标机开机自启和真实用户配置迁移需另行验收。
+依赖目录需包含固定提交的 `botlab_python-*.whl` 以及当前 Python ABI 的依赖。测试在临时目录安装旧包和两个摘要不同的 OMO 包，经本机回环网关检查 Agent 切换、重启、重复安装、摘要错误、回退及原文件保留。它只重启测试进程，不调用 systemd、不连接板卡。目标机开机自启和真实用户配置迁移需另行验收。

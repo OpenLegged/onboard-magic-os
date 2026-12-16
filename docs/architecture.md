@@ -66,7 +66,7 @@ flowchart TB
 2. 控制器返回 `ctrl`、`substepPd` 或两者的组合，连同监控、指标、决策和场景事件交给网页。OMO 不用本地物理引擎重建这一拍，也不额外转换项目输出的力矩。
 3. 网页接受指令后先发接收回执，再用普通仿真的步进函数执行该周期的全部物理子步，完成后发回下一拍状态。等待控制输出期间，仿真时间保持不变。暂停和原地重置保留本次进程，重置后使用新代次的首帧。重新运行才创建新进程。
 
-同步步进规定了采样和步进顺序。网络、板端计算、调度和网页物理耗时都会影响实际控制频率。比较数值时还需固定输入、模型和初始状态。部分[交互输入渐变](https://github.com/OpenLegged/onboard-magic-os/blob/main/src/botlab/_runtime/_command_input.py)依赖主机单调时钟，见 [#9](https://github.com/OpenLegged/onboard-magic-os/issues/9)。各项计时的范围见[监控与指标](hil.md#监控与指标)。
+同步步进规定了采样和步进顺序。网络、板端计算、调度和网页物理耗时都会影响实际控制频率。比较数值时还需固定输入、模型和初始状态。部分[交互输入渐变](https://github.com/OpenLegged/botlab-python/blob/main/src/botlab/_runtime/_command_input.py)由 botlab-python 按状态时钟（`now_seconds`）计算，重置输入状态时清空手柄渐变。各项计时的范围见[监控与指标](hil.md#监控与指标)。
 
 ### 真机采集、标定与策略运行
 
@@ -100,13 +100,13 @@ HIL 由管理器监督启停。若项目要求在 HIL 结束时向真机发阻�
 
 ## 通用执行内核
 
-[CompiledProject](https://github.com/OpenLegged/onboard-magic-os/blob/main/src/omo/botlab_project.py) 加载项目模型并解析布局。OMO 与 BotLab 原生运行时复用 [`compute_control`](https://github.com/OpenLegged/onboard-magic-os/blob/main/src/botlab/_runtime/_host_runtime.py)。网页 HIL 支持控制图和只依赖观测快照的 `Controller.step`。真机和 `omo sim` 需要能静态解析的关节输出。网页可执行的项目仍需核对[关节后端要求](hil.md#网页-hil-与离线仿真)。
+[CompiledProject](https://github.com/OpenLegged/onboard-magic-os/blob/main/src/omo/botlab_project.py) 加载项目模型并解析布局。OMO 与 BotLab 原生运行时复用 [`compute_control`](https://github.com/OpenLegged/botlab-python/blob/main/src/botlab/_runtime/_host_runtime.py)。网页 HIL 支持控制图和只依赖观测快照的 `Controller.step`。真机和 `omo sim` 需要能静态解析的关节输出。网页可执行的项目仍需核对[关节后端要求](hil.md#网页-hil-与离线仿真)。
 
 Python 负责项目加载、依赖排序、会话与资源管理。安装时可按环境编译 [C++17 控制内核](https://github.com/OpenLegged/onboard-magic-os/blob/main/src/omo/native/module.cpp)和 [ROS 2 收发扩展](https://github.com/OpenLegged/onboard-magic-os/blob/main/src/omo/native/ros.cpp)，分别在使用它们的进程内加载。运行时无需编译或启动额外的常驻服务。核对方法见[执行内核](install-release.md#执行内核)。
 
 - **真机收发**　原生扩展按 YAML 加载 ROS 生成的[字段描述](https://github.com/OpenLegged/onboard-magic-os/blob/main/src/omo/native/ros_fields.hpp)。[关节反馈](https://github.com/OpenLegged/onboard-magic-os/blob/main/src/omo/native/joint_state.cpp)按项目顺序还原单位、方向和零偏。[指令组装](https://github.com/OpenLegged/onboard-magic-os/blob/main/src/omo/native/joints.cpp)按设备顺序写入逐关节记录或并列数组。发送进程一次只把一个可重复发布的策略目标交给 [C++ 发送线程](https://github.com/OpenLegged/onboard-magic-os/blob/main/src/omo/native/ros_stream.hpp)。接收线程更新反馈缓存，发送线程按板端单调时钟调度，重发时复用已校验目标并更新消息头。动态限矩和标定按各自的节拍生成指令。
-- **控制图**　[算子描述](https://github.com/OpenLegged/onboard-magic-os/blob/main/src/botlab/_runtime/_static_plan.py)标识内置处理器、参数和运行前提。[C++ 执行计划](https://github.com/OpenLegged/onboard-magic-os/blob/main/src/omo/native/graph.cpp)在图编译时一次性解析指令、连线和输入输出槽位。每个控制周期调用一次计划，直接执行可识别的静态算子。模型节点沿用原处理器、ONNX Runtime 会话、控制分频和推理统计。
-- **观测**　项目准备阶段解析[观测绑定](https://github.com/OpenLegged/onboard-magic-os/blob/main/src/botlab/_runtime/_observations/_prepared.py)和静态变换。常用浮动基座观测、关节量和上一拍动作由 [C++ 批量填充](https://github.com/OpenLegged/onboard-magic-os/blob/main/src/omo/native/observations.cpp)，整组完成后才交换输出。每个观测有两个备用数组，有外部引用的快照不会被覆盖。遇到独立传感器样本、动态回调、配置改变或没有空闲数组时，沿用逐项读取逻辑。网页传来的传感器样本始终优先。
+- **控制图**　[算子描述](https://github.com/OpenLegged/botlab-python/blob/main/src/botlab/_runtime/_plan_description.py)标识内置处理器、参数和运行前提。[C++ 执行计划](https://github.com/OpenLegged/onboard-magic-os/blob/main/src/omo/native/graph.cpp)在图编译时一次性解析指令、连线和输入输出槽位。每个控制周期调用一次计划，直接执行可识别的静态算子。模型节点沿用原处理器、ONNX Runtime 会话、控制分频和推理统计。
+- **观测**　项目准备阶段解析[观测绑定](https://github.com/OpenLegged/onboard-magic-os/blob/main/src/omo/_prepared.py)和静态变换。常用浮动基座观测、关节量和上一拍动作由 [C++ 批量填充](https://github.com/OpenLegged/onboard-magic-os/blob/main/src/omo/native/observations.cpp)，整组完成后才交换输出。每个观测有两个备用数组，有外部引用的快照不会被覆盖。遇到独立传感器样本、动态回调、配置改变或没有空闲数组时，沿用逐项读取逻辑。网页传来的传感器样本始终优先。
 - **数值算子**　[原生算子](https://github.com/OpenLegged/onboard-magic-os/blob/main/src/omo/native/math.cpp)直接读写连续数组，处理仿射变换、向量算术、拼接和项目已有的位置 PD 节点。计算图可直接执行标量仿射与连续列的最近帧采样。遇到特殊数值、别名、非常规布局或追踪请求，保留原处理器的语义和诊断。网页仍负责按子步执行项目输出。
 - **网页通信**　[传输处理](https://github.com/OpenLegged/onboard-magic-os/blob/main/src/omo/native/wire.cpp)直接读取单个完整的网页状态或回执帧。分片、粘包、额外字段和特殊转义交给通用解码器。[数值列处理](https://github.com/OpenLegged/onboard-magic-os/blob/main/src/omo/native/columns.cpp)一次校验位置 PD 的五列数值和三列索引，无法确认有效时使用原校验器给出具体原因。两条路径都经过同一套会话、序号、时钟和输出校验。
 
@@ -134,4 +134,4 @@ Python 负责项目加载、依赖排序、会话与资源管理。安装时可�
 
 配置的校验顺序和兼容范围以 [Sim2Real](sim2real.md) 为准。设备连接地址和内部凭据由部署环境管理。
 
-`onboard-magic-os` 同时提供 `src/omo` 和 `src/botlab`，保留 `from botlab import ...`，无需另外安装 `botlab-python`。网页 SDK 与内置 SDK 的同步仍需跨仓验证，见 [SDK 开发说明](sdk-cli.md#development) 和 [#18](https://github.com/OpenLegged/onboard-magic-os/issues/18)。独立旧仓的退役属于迁移计划。旧版 [model-service](archive/model-service.md) 只把模型推理放到设备，验收完整控制器时请使用[网页 HIL](hil.md)。
+`onboard-magic-os` 只提供 `src/omo`。`botlab` 包（SDK、原生运行时、HIL Agent 与 Gateway）由 [botlab-python](https://github.com/OpenLegged/botlab-python) 提供，OMO 在 `pyproject.toml` 和 `src/omo/_pin.py` 中固定其 Git 提交（当前 `0.4.1`，`0249e887`），并由 `omo._pin.verify()` 核对安装版本与打包源码摘要。升级步骤见[安装与发行](install-release.md#升级-botlab-python-版本)，开发约定见 [SDK 开发说明](sdk-cli.md#development)。旧版 [model-service](archive/model-service.md) 只把模型推理放到设备，验收完整控制器时请使用[网页 HIL](hil.md)。
