@@ -298,8 +298,9 @@ def connect_browser(root: Path, origin: str) -> None:
     """Keep this SSH terminal and one device-specific browser grant alive together."""
     import fcntl
 
-    from botlab.hil.gateway import valid_browser_origin
     from botlab.hil.wsstream import connect_gateway
+
+    from omo.hil.gateway import valid_browser_origin
 
     if not valid_browser_origin(origin):
         raise ValueError("Expected an exact HTTPS origin or loopback HTTP origin without a path")

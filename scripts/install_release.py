@@ -15,6 +15,8 @@ import subprocess
 import sys
 import tempfile
 import venv
+import zipfile
+from email.parser import Parser
 from pathlib import Path
 
 CHECK = """
@@ -53,7 +55,7 @@ if "native_sha256" in extra:
                "valid_indices", "encode_json", "decode_json")
     if "omo/native/observations.cpp" in files:
         methods += ("mux", "position_pd", "observation_unchanged", "finite_coordinates")
-    if "botlab/_runtime/_static_plan.py" in files:
+    if "botlab/_runtime/_static_plan.py" in files or "omo/_plan_kernel.py" in files:
         methods += ("Plan",)
     if "omo/native/joints.cpp" in files:
         methods += ("joint_command",)
@@ -61,24 +63,62 @@ if "native_sha256" in extra:
         methods += ("joint_state",)
     if native is not None and not all(callable(getattr(native, name, None)) for name in methods):
         raise RuntimeError("Missing OMO kernel methods")
-import botlab, omo, mujoco, numpy, onnxruntime, websockets, yaml
+import botlab, omo, mujoco, numpy, onnxruntime, rfc8785, websockets, yaml
 if d.version != omo.__version__:
     raise RuntimeError("OMO version mismatch")
-for module in (botlab, omo):
-    actual = pathlib.Path(module.__file__).resolve()
-    expected = pathlib.Path(d.locate_file(module.__name__ + "/__init__.py")).resolve()
-    if actual != expected or not actual.is_relative_to(pathlib.Path(sys.prefix).resolve()):
-        raise RuntimeError(f"Unexpected package path {actual}")
-try:
-    metadata.distribution("botlab-python")
-except metadata.PackageNotFoundError:
-    pass
+prefix = pathlib.Path(sys.prefix).resolve()
+omo_init = pathlib.Path(d.locate_file("omo/__init__.py")).resolve()
+actual_omo = pathlib.Path(omo.__file__).resolve()
+if actual_omo != omo_init or not actual_omo.is_relative_to(prefix):
+    raise RuntimeError(f"Unexpected package path {actual_omo}")
+if "omo/_pin.py" in files:
+    # Pinned schema: botlab comes from its own distribution at the pinned commit
+    # or the wheelhouse wheel whose sources match the pin.
+    from omo._pin import BOTLAB_VERSION, REQUIREMENT, verify
+    requirements = list(d.requires or ())
+    if REQUIREMENT not in requirements:
+        raise RuntimeError(f"OMO metadata does not require {REQUIREMENT}")
+    if any(str(file) == "botlab" or str(file).startswith("botlab/") for file in files):
+        raise RuntimeError("OMO wheel must not bundle botlab/")
+    pinned = verify()
+    try:
+        botlab_dist = metadata.distribution("botlab-python")
+    except metadata.PackageNotFoundError as error:
+        raise RuntimeError("Missing botlab-python distribution") from error
+    if botlab_dist.version != BOTLAB_VERSION or pinned["version"] != botlab.__version__:
+        raise RuntimeError("botlab-python version mismatch")
+    botlab_root = pathlib.Path(botlab.__file__).resolve().parent
+    botlab_init = pathlib.Path(botlab_dist.locate_file("botlab/__init__.py")).resolve()
+    if botlab_root != botlab_init.parent or not botlab_root.is_relative_to(prefix):
+        raise RuntimeError(f"Unexpected botlab package path {botlab_root}")
+    if botlab_root == omo_init.parent:
+        raise RuntimeError("botlab must not come from the OMO distribution")
+    scripts = {item.name: item.value for item in d.entry_points if item.group == "console_scripts"}
+    if scripts != {"omo": "omo._cli:main"}:
+        raise RuntimeError(f"Unexpected OMO console scripts: {scripts}")
+    botlab_scripts = {item.name: item.value for item in botlab_dist.entry_points
+                      if item.group == "console_scripts"}
+    expected = {"botlab": "botlab._cli:main", "botlab-agent": "botlab.hil.agent:main",
+                "botlab-hil-gateway": "botlab.hil.gateway:main"}
+    if botlab_scripts != expected:
+        raise RuntimeError(f"Unexpected botlab-python console scripts: {botlab_scripts}")
 else:
-    raise RuntimeError("Conflicting botlab-python distribution")
+    # Unmigrated release: botlab was bundled in the OMO wheel. Kept strictly so
+    # rollback can verify a release installed before the botlab-python dependency.
+    for module in (botlab, omo):
+        actual = pathlib.Path(module.__file__).resolve()
+        expected = pathlib.Path(d.locate_file(module.__name__ + "/__init__.py")).resolve()
+        if actual != expected or not actual.is_relative_to(prefix):
+            raise RuntimeError(f"Unexpected package path {actual}")
+    try:
+        metadata.distribution("botlab-python")
+    except metadata.PackageNotFoundError:
+        pass
+    else:
+        raise RuntimeError("Conflicting botlab-python distribution")
 print(json.dumps({"version": d.version, "botlab": botlab.__version__, **extra,
                   "packages": {p.name: p.version for p in metadata.distributions()}}))
 """
-
 
 def sha256(path: Path) -> str:
     digest = hashlib.sha256()
@@ -89,10 +129,11 @@ def sha256(path: Path) -> str:
 
 
 def dependencies(folder: Path) -> list[Path]:
-    """Keep unrelated old BotLab and OMO releases out of the resolver's inputs."""
+    """Dependency wheels of one release: OMO is passed separately, old OMO
+    releases stay out, and botlab-python is a dependency like any other."""
     wheels = []
     for path in sorted(folder.glob("*.whl")):
-        if path.name.partition("-")[0].lower() in {"botlab_python", "onboard_magic_os"}:
+        if path.name.partition("-")[0].lower() == "onboard_magic_os":
             continue
         if path.is_symlink() or not path.is_file():
             raise ValueError(f"Expected a regular wheel: {path}")
@@ -100,6 +141,33 @@ def dependencies(folder: Path) -> list[Path]:
     if not wheels:
         raise ValueError(f"No dependency wheels found under {folder}")
     return wheels
+
+
+def botlab_wheel(links: Path) -> Path:
+    """The one botlab-python wheel the offline install uses."""
+    matches = sorted(links.glob("botlab_python-*.whl"))
+    if len(matches) != 1:
+        raise ValueError(
+            f"Expected exactly one botlab_python wheel in {links}, found {len(matches)}"
+        )
+    return matches[0]
+
+
+def pinned_botlab_wheel(wheel: Path) -> bool:
+    """Whether this OMO wheel declares the pinned botlab-python dependency."""
+    with zipfile.ZipFile(wheel) as archive:
+        names = [
+            name for name in archive.namelist()
+            if name.count("/") == 1 and name.startswith("onboard_magic_os-")
+            and name.endswith(".dist-info/METADATA")
+        ]
+        if len(names) != 1:
+            raise ValueError(f"Expected one OMO METADATA in {wheel}")
+        metadata = Parser().parsestr(archive.read(names[0]).decode("utf-8"))
+    return any(
+        requirement.startswith("botlab-python @ ")
+        for requirement in metadata.get_all("Requires-Dist") or ()
+    )
 
 
 def manifest(wheels: list[Path]) -> str:
@@ -127,10 +195,26 @@ def verify(release: Path) -> dict:
     result = json.loads(output([binaries / "python", "-I", "-c", CHECK]))
     if output([binaries / "omo", "--version"]).strip() != "omo " + result["version"]:
         raise ValueError("OMO CLI version mismatch")
-    if "--pipe" not in output([binaries / "botlab-agent", "--help"]):
-        raise ValueError("The installed Agent lacks OMO pipe support")
-    for name in ("botlab", "botlab-hil-gateway"):
-        output([binaries / name, "--help"])
+    pinned = output([
+        binaries / "python", "-I", "-c",
+        "from importlib import metadata; "
+        "print('omo/_pin.py' in {str(f) for f in (metadata.distribution('onboard-magic-os').files or ())})",
+    ]).strip()
+    if pinned == "True":
+        # OMO's board agent carries the byte pipes; botlab-agent is botlab-python's.
+        if "--pipe" not in output(
+            [binaries / "python", "-I", "-m", "omo.hil.agent", "connect", "--help"]
+        ):
+            raise ValueError("The installed OMO Agent lacks pipe support")
+        output([binaries / "python", "-I", "-m", "omo.hil.gateway", "--help"])
+        for name in ("botlab", "botlab-agent", "botlab-hil-gateway"):
+            output([binaries / name, "--help"])
+    else:
+        # Release installed before botlab-python became a dependency.
+        if "--pipe" not in output([binaries / "botlab-agent", "--help"]):
+            raise ValueError("The installed Agent lacks OMO pipe support")
+        for name in ("botlab", "botlab-hil-gateway"):
+            output([binaries / name, "--help"])
     return result
 
 
@@ -150,10 +234,29 @@ def populate(release: Path, wheel: Path, links: Path, args: argparse.Namespace) 
         else:
             install = [python, "-I", "-m", "pip"]
         install += ["--disable-pip-version-check", "--no-cache-dir", "install"]
-    subprocess.run(
-        [*install, "--no-index", "--only-binary=:all:", "--find-links", links, f"{wheel}[runtime]"],
-        env=env, cwd=release, check=True, stdout=sys.stderr,
-    )
+    if pinned_botlab_wheel(wheel):
+        botlab = botlab_wheel(links).resolve()
+        offline = [*install, "--no-index", "--find-links", links]
+        # OMO's metadata pins botlab-python to a git commit, which neither pip
+        # nor an offline wheelhouse can resolve from a wheel. Install the
+        # wheelhouse's botlab-python (with the runtime extras OMO's runtime
+        # extra names) first, then OMO without resolving that requirement;
+        # verify() checks the pinned sources after installation.
+        subprocess.run(
+            [*offline, "--only-binary=:all:", f"botlab-python[runtime] @ {botlab.as_uri()}"],
+            env=env, cwd=release, check=True, stdout=sys.stderr,
+        )
+        subprocess.run(
+            [*offline, "--no-deps", f"onboard-magic-os @ {wheel.resolve().as_uri()}"],
+            env=env, cwd=release, check=True, stdout=sys.stderr,
+        )
+    else:
+        # Unmigrated wheel: botlab was bundled; resolve its dependencies directly.
+        subprocess.run(
+            [*install, "--no-index", "--only-binary=:all:", "--find-links", links,
+             f"{wheel}[runtime]"],
+            env=env, cwd=release, check=True, stdout=sys.stderr,
+        )
     # Old wheels also remain installable for migration and rollback tests.
     build = """
 from importlib import import_module, util
