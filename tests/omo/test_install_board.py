@@ -44,7 +44,7 @@ def test_probe_uses_target_tags():
 def _omo_wheel(path: Path, requirement: str | None = None) -> None:
     requirement = requirement or (
         "botlab-python @ git+https://github.com/OpenLegged/botlab-python@"
-        + "4cafcbceca3a3041502e9e2f878782502bde82bb"
+        + "914d231be928be6392fe8f6c2e12f3365a257cc5"
     )
     with zipfile.ZipFile(path, "w") as archive:
         archive.writestr(
@@ -59,7 +59,7 @@ def test_botlab_source_reads_the_pinned_commit(tmp_path):
     _omo_wheel(wheel)
     assert board.botlab_source(wheel) == (
         "https://github.com/OpenLegged/botlab-python/archive/"
-        "4cafcbceca3a3041502e9e2f878782502bde82bb.zip"
+        "914d231be928be6392fe8f6c2e12f3365a257cc5.zip"
     )
     _omo_wheel(wheel, "botlab-python>=0.4.1")
     with pytest.raises(ValueError, match="pin exactly one botlab-python"):
@@ -81,7 +81,7 @@ def test_download_and_stage_from_main(monkeypatch, tmp_path, device):
             return source.open("rb")
         assert url == (
             "https://github.com/OpenLegged/botlab-python/archive/"
-            "4cafcbceca3a3041502e9e2f878782502bde82bb.zip"
+            "914d231be928be6392fe8f6c2e12f3365a257cc5.zip"
         )
         return botlab.open("rb")
 

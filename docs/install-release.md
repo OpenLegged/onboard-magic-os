@@ -37,7 +37,7 @@
 
 `omo --version` 显示发行版本。核对板卡实际安装内容时，查看 `~/.omo/runtime/current/release.json` 的 `id`，它由 Python ABI、wheel 摘要和依赖集合摘要决定。同一个版本号可以对应多次构建。`botlab --version` 用于匹配本地网页运行时归档。板卡上的项目以 `project_id` 分组，`build_id` 标识每个部署版本。
 
-已有 `from botlab import ...` 项目可沿用原入口。`botlab` 包（SDK、原生运行时、HIL Agent/Gateway 与 `botlab`/`botlab-agent`/`botlab-hil-gateway` 命令）由 botlab-python 提供；OMO 固定依赖它的一个提交（当前 `0.4.1`，`4cafcbce`）。请使用独立虚拟环境，不要在同一环境中另装不同版本的 `botlab-python`。
+已有 `from botlab import ...` 项目可沿用原入口。`botlab` 包（SDK、原生运行时、HIL Agent/Gateway 与 `botlab`/`botlab-agent`/`botlab-hil-gateway` 命令）由 botlab-python 提供；OMO 固定依赖它的一个提交（当前 `0.4.1`，`914d231b`）。请使用独立虚拟环境，不要在同一环境中另装不同版本的 `botlab-python`。
 
 ## 执行内核
 
@@ -62,7 +62,7 @@
 python3 -m venv ~/omo-hil-venv
 ~/omo-hil-venv/bin/python -m pip install \
   "onboard-magic-os[runtime] @ https://github.com/OpenLegged/onboard-magic-os/archive/refs/heads/main.zip" \
-  "botlab-python[runtime] @ git+https://github.com/OpenLegged/botlab-python@4cafcbceca3a3041502e9e2f878782502bde82bb"
+  "botlab-python[runtime] @ git+https://github.com/OpenLegged/botlab-python@914d231be928be6392fe8f6c2e12f3365a257cc5"
 ~/omo-hil-venv/bin/omo --version
 ~/omo-hil-venv/bin/botlab --version
 ```
@@ -84,16 +84,16 @@ cd onboard-magic-os
 
 构建电脑需要 Python 3.10+、pip、uv 和 git。以下命令使用新的目录，并假设目标为 Ubuntu 22.04、aarch64、CPython 3.10。其他目标请按实际解释器和平台调整。电脑本机验证可以省略全部 `--python-version`、`--abi`、`--implementation` 和 `--platform` 参数。
 
-除了 OMO 源码，还要同一固定提交的 botlab-python 源码。OMO wheel 的 METADATA 声明 `Requires-Dist: botlab-python @ git+https://github.com/OpenLegged/botlab-python@4cafcbceca3a3041502e9e2f878782502bde82bb`；板卡离线安装器需要依赖目录中恰好有一个 `botlab_python-*.whl`。直接对 OMO wheel 执行 `pip download` 会把该 Git 依赖解析成源码归档，因此先单独构建 botlab-python wheel，再用它下载带 `runtime` extra 的依赖。
+除了 OMO 源码，还要同一固定提交的 botlab-python 源码。OMO wheel 的 METADATA 声明 `Requires-Dist: botlab-python @ git+https://github.com/OpenLegged/botlab-python@914d231be928be6392fe8f6c2e12f3365a257cc5`；板卡离线安装器需要依赖目录中恰好有一个 `botlab_python-*.whl`。直接对 OMO wheel 执行 `pip download` 会把该 Git 依赖解析成源码归档，因此先单独构建 botlab-python wheel，再用它下载带 `runtime` extra 的依赖。
 
 ```bash
 mkdir -p bundle/wheels botlab-python
 uv build --wheel --out-dir bundle
 wheel=$(echo bundle/onboard_magic_os-*.whl)
 cp scripts/install_release.py scripts/board_services.py bundle/
-curl -fL -o botlab-python.zip https://github.com/OpenLegged/botlab-python/archive/4cafcbceca3a3041502e9e2f878782502bde82bb.zip
+curl -fL -o botlab-python.zip https://github.com/OpenLegged/botlab-python/archive/914d231be928be6392fe8f6c2e12f3365a257cc5.zip
 unzip -q botlab-python.zip -d botlab-python
-uv build --wheel --out-dir bundle/wheels botlab-python/botlab-python-4cafcbceca3a3041502e9e2f878782502bde82bb
+uv build --wheel --out-dir bundle/wheels botlab-python/botlab-python-914d231be928be6392fe8f6c2e12f3365a257cc5
 botlab_wheel=$(echo bundle/wheels/botlab_python-*.whl)
 python3 -m pip download --dest bundle/wheels --only-binary=:all: \
   --python-version 3.10 --abi cp310 --implementation cp \

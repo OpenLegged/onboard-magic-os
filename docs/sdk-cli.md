@@ -12,7 +12,7 @@ inference. Native CPython execution is available with `--native`.
 # In a clean Python 3.10+ virtual environment on the computer
 python -m pip install \
   "onboard-magic-os @ https://github.com/OpenLegged/onboard-magic-os/archive/refs/heads/main.zip" \
-  "botlab-python @ git+https://github.com/OpenLegged/botlab-python@4cafcbceca3a3041502e9e2f878782502bde82bb"
+  "botlab-python @ git+https://github.com/OpenLegged/botlab-python@914d231be928be6392fe8f6c2e12f3365a257cc5"
 # Prepare the matching browser runtime as described under Browser runtime.
 cd my-robot-project
 botlab run
@@ -278,7 +278,7 @@ smoke tests, no runtime archive needed).
 # In a clean Python 3.10+ virtual environment on the computer
 python -m pip install \
   "onboard-magic-os[runtime] @ https://github.com/OpenLegged/onboard-magic-os/archive/refs/heads/main.zip" \
-  "botlab-python[runtime] @ git+https://github.com/OpenLegged/botlab-python@4cafcbceca3a3041502e9e2f878782502bde82bb"
+  "botlab-python[runtime] @ git+https://github.com/OpenLegged/botlab-python@914d231be928be6392fe8f6c2e12f3365a257cc5"
 BOTLAB_STEPS=500 botlab run my-robot-project --headless
 ```
 
