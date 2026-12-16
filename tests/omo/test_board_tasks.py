@@ -23,7 +23,7 @@ print('omo-result: ' + sys.argv[1], flush=True)
 def args(root, **changes):
     return SimpleNamespace(**{
         "action": "run", "root": root, "project_id": "duck",
-        "build_id": "a" * 64, "device": "test", "seconds": 15,
+        "build_id": "a" * 64, "device": "test", "seconds": None,
         "confirm_motion": True, **changes,
     })
 
@@ -85,14 +85,40 @@ def test_separate_operator_pauses_and_reconfirms_the_pinned_build(task, tmp_path
         assert not worker.is_alive()
 
 
-def test_start_requires_local_motion_confirmation_and_deadline(tmp_path):
+def test_start_requires_local_motion_confirmation(tmp_path):
     parser = build_parser()
     with pytest.raises(SystemExit):
         parser.parse_args(["task", "run", "--project-id", "duck", "--device", "test",
                            "--root", str(tmp_path), "--seconds", "10", "--build-id", "a" * 64])
-    for bad in (-1, 0, float("nan"), float("inf"), tasks.MAX_SECONDS + 1):
-        with pytest.raises(OmoError):
-            tasks.BoardTask(tmp_path, args(tmp_path, seconds=bad))
+    with pytest.raises(OmoError, match="confirmation"):
+        tasks.BoardTask(tmp_path, args(tmp_path, confirm_motion=False))
+
+
+@pytest.mark.parametrize("seconds", [None, 72 * 3600])
+def test_local_task_has_no_implicit_deadline_or_duration_cap(tmp_path, monkeypatch, seconds):
+    argv = ["task", "run", "--project-id", "duck", "--device", "test", "--root", str(tmp_path),
+            "--build-id", "a" * 64, "--confirm-motion"]
+    if seconds is not None:
+        argv.extend(["--seconds", str(seconds)])
+    options = build_parser().parse_args(argv)
+    now = 100
+    monkeypatch.setattr(tasks, "time", SimpleNamespace(monotonic=lambda: now, time=time.time))
+    task = tasks.BoardTask(tasks._directory(tmp_path), options)
+    task.phase("running")
+    assert json.loads((task.directory / "current.json").read_text())["seconds"] == seconds
+    now += 48 * 3600
+    assert not task.stopping()
+    now += 24 * 3600
+    if seconds is None:
+        assert not task.stopping()
+        task.cancelled.set()
+    assert task.stopping()
+
+
+@pytest.mark.parametrize("bad", [-1, 0, float("nan"), float("inf")])
+def test_explicit_duration_must_be_positive_and_finite(tmp_path, bad):
+    with pytest.raises(OmoError, match="--seconds"):
+        tasks.BoardTask(tmp_path, args(tmp_path, seconds=bad))
 
 
 def test_refuses_changed_build_before_sender_launch(task, monkeypatch):

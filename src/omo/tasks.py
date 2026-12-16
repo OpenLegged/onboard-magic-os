@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import fcntl
 import json
+import math
 import os
 import secrets
 import signal
@@ -19,13 +20,13 @@ from botlab.hil.protocol import HilError
 
 from ._errors import OmoError
 from .adapter.manifest import MANIFEST_PATH, project_lifecycle
-from .manage import MAX_SECONDS, _check_archive, _controller, _host_environment
+from .manage import _check_archive, _controller, _host_environment
 from .ownership_approval import require_approved
 from .real.monitor import Monitor, command, heartbeat
 
 
 def register(commands):
-    parser = commands.add_parser("task", help="supervise one local, time-bounded board task")
+    parser = commands.add_parser("task", help="supervise one local board task")
     actions = parser.add_subparsers(dest="action", required=True)
     for action in ("run", "status", "pause", "resume", "stop"):
         sub = actions.add_parser(action)
@@ -34,7 +35,10 @@ def register(commands):
         if action == "run":
             sub.add_argument("--project-id", required=True)
             sub.add_argument("--device", required=True)
-            sub.add_argument("--seconds", type=float, required=True, help="deadline includes pauses")
+            sub.add_argument(
+                "--seconds", type=float,
+                help="optional run time including startup and pauses (default: no time limit)",
+            )
         if action in ("run", "resume"):
             sub.add_argument("--build-id", required=True)
             sub.add_argument("--confirm-motion", action="store_true", required=True)
@@ -100,12 +104,14 @@ class BoardTask:
     """One explicit local authorization. Pause releases hardware and never freezes a sender."""
 
     def __init__(self, directory, args):
-        if not args.confirm_motion or not args.build_id or not 0 < args.seconds <= MAX_SECONDS:
-            raise OmoError("Explicit motion confirmation, build and a bounded duration are required")
+        if not args.confirm_motion or not args.build_id:
+            raise OmoError("Explicit motion confirmation and a build are required")
+        if args.seconds is not None and (not math.isfinite(args.seconds) or args.seconds <= 0):
+            raise OmoError("--seconds must be a finite positive duration")
         self.directory = directory
         self.store = ProjectStore(args.root.resolve())
         self.project, self.build, self.device = args.project_id, args.build_id, args.device
-        self.deadline = time.monotonic() + args.seconds
+        self.deadline = None if args.seconds is None else time.monotonic() + args.seconds
         self.cancelled = threading.Event()
         self.operator_stop = False
         self.state = {"id": secrets.token_hex(12), "project": self.project, "build_id": self.build,
@@ -128,7 +134,7 @@ class BoardTask:
         if self.requested("stop"):
             self.operator_stop = True
             self.cancelled.set()
-        return self.cancelled.is_set() or time.monotonic() >= self.deadline
+        return self.cancelled.is_set() or (self.deadline is not None and time.monotonic() >= self.deadline)
 
     def unpack(self, folder):
         with self.store.transaction():
