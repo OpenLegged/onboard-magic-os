@@ -312,12 +312,12 @@ class Simulation:
     def on_substep(self, callback):
         """Register a read-only observer called after every physics substep.
 
-        The callback receives ``Frame(dt, time, index)`` at physics rate.
-        Bound robot observations are sampled once per control step and
-        delivered to ``Controller.step``. Raising inside this observer aborts
-        the run with the error pointing at the hook.
+        The callback receives ``Frame(dt, time, index)`` at physics rate and
+        may read live state through ``robot.read(...)``. It is an evaluation
+        channel, not a control channel: it cannot write state, and raising
+        inside it aborts the run with the error pointing at the hook.
 
-        Local OMO runtime only — the browser editor and published
+        Local botlab-python runtime only — the browser editor and published
         packages have no per-substep Python path, so declaring a substep
         observer there fails at declaration time instead of being silently
         dropped.
@@ -328,7 +328,7 @@ class Simulation:
         if register is None:
             raise RuntimeError(
                 "[botlab] on_substep is only supported by the local "
-                "OMO runtime (botlab run); the browser editor and "
+                "botlab-python runtime (botlab run); the browser editor and "
                 "published packages do not run Python per physics substep"
             )
         register(callback)

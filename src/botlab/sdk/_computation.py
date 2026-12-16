@@ -1,4 +1,5 @@
 """Typed Python computation nodes in the same graph as observations and models."""
+import asyncio
 import inspect
 
 import botlab_host
@@ -14,8 +15,10 @@ def compute(name, *, inputs, outputs, run, reset=None):
     """Connect named input Signals to a stateful vector operation.
 
     run(values, frame) receives local copies and returns {output: vector}.
-    The node is shared by all consumers in a control period. Its synchronous
-    reset, if supplied, initializes node-owned state at the start of an episode.
+    The node is shared by all consumers in a control period: run executes
+    once per control step however many branches read its outputs, and every
+    consumer of that step receives the same result. Its synchronous reset,
+    if supplied, initializes node-owned state at the start of an episode.
     """
     name = _non_empty_string(name, "compute name")
     if not callable(run) or (reset is not None and not callable(reset)):
@@ -33,6 +36,10 @@ def compute(name, *, inputs, outputs, run, reset=None):
     previous = None
     result = None
     ready = False
+    # [index, future] of an async run that was started and has not finished.
+    # A consumer of that index waits for the same run instead of calling run
+    # again; the future is created on the loop once a consumer awaits.
+    in_flight = None
 
     def restart():
         nonlocal previous, result, ready
@@ -55,12 +62,41 @@ def compute(name, *, inputs, outputs, run, reset=None):
         previous = index
         return result
 
-    async def finish(pending, index):
-        return pack(await pending, index)
+    def shared(marker):
+        if marker[1] is None:
+            marker[1] = asyncio.get_running_loop().create_future()
+        return marker[1]
+
+    async def wait(marker):
+        return await shared(marker)
+
+    async def finish(pending, index, marker):
+        nonlocal in_flight
+        future = shared(marker)
+        try:
+            packed = pack(await pending, index)
+        except BaseException as error:
+            if in_flight is marker:
+                in_flight = None
+            if isinstance(error, Exception):
+                future.set_exception(error)
+                # The consumer that started the run re-raises below; a run
+                # nobody shared must not also log an unretrieved exception.
+                future.exception()
+            else:
+                future.cancel()
+            raise
+        if in_flight is marker:
+            in_flight = None
+        future.set_result(packed)
+        return packed
 
     def execute(vectors, dt, time, index):
+        nonlocal in_flight
         if previous == index:
             return result
+        if in_flight is not None and in_flight[0] == index:
+            return wait(in_flight)
         vectors = _host_value(vectors)
         if len(vectors) != len(keys):
             raise ValueError(f"wrong input count for {name}")
@@ -70,7 +106,8 @@ def compute(name, *, inputs, outputs, run, reset=None):
                   for key, vector in zip(keys, vectors)}
         outputs = run(values, Frame(dt, time, index))
         if inspect.isawaitable(outputs):
-            return finish(outputs, index)
+            marker = in_flight = [index, None]
+            return finish(outputs, index, marker)
         return pack(outputs, index)
 
     if create_proxy is None:

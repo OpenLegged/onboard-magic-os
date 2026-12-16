@@ -179,3 +179,34 @@ def test_single_plan_cannot_silently_read_a_foreign_robot_at_offset_zero(tmp_pat
     )
     with pytest.raises(RuntimeError, match='references robot "second", which has no scene offsets'):
         CompiledProject(_project(tmp_path, source))
+
+
+def test_custom_group_hil_reads_one_scene_and_the_correct_robot_slice(tmp_path):
+    source = CONTROLLER.split("def create_controller")[0] + '''
+from botlab import Controller
+
+class Probe(Controller):
+    def step(self, observation, frame):
+        assert self.robot.observe() == observation
+        assert observation["scene_qpos"] == observation["qpos"]
+        assert observation["scene_qvel"] == observation["qvel"]
+        assert len(observation["scene_qpos"]) == 16
+        assert len(observation["scene_qvel"]) == 14
+        assert observation["qpos"][0] == 0.5 and observation["qvel"][0] == 0.25
+        assert observation["robot_qpos"][:3] == observation["base_position"]
+        assert observation["robot_qvel"][:6] == observation["base_velocity"]
+        return [observation["robot_qpos"][0] + observation["robot_qvel"][0]]
+
+def create_controller(sim):
+    return [Probe(second), Probe(first)]
+'''
+    with closing(CompiledProject(_project(tmp_path, source))) as project:
+        sim = _sim(project)
+        sample = browser_state(sim.snapshot(fields=project.observations.sim_fields))
+        # Override the local data on the wire to prove both scopes use the same web frame.
+        pos, vel = list(sample.qpos), list(sample.qvel)
+        pos[0], pos[8] = 0.5, 1.25
+        vel[0], vel[7] = 0.25, 0.5
+        state = replace(sample, qpos=tuple(pos), qvel=tuple(vel), parameters={"bias": 0.25})
+        result = project.compute(state, simulation=True)
+        assert list(result.control) == [0.75, 1.75]

@@ -74,7 +74,7 @@ flowchart TB
 - **接管**　输出请求绑定当前采集会话、设备和构建。前置检查失败时可以保留采集。进入启动流程后，管理器关闭采集，启动[发送进程](https://github.com/OpenLegged/onboard-magic-os/blob/main/src/omo/real/live.py)。发送进程执行已授权的启动步骤，核对实际端点和接管后的新反馈。此时失败可能已经改变原厂程序状态，不能假定采集或原厂控制器自动恢复。
 - **标定**　发送进程直接生成选中关节的正弦位置目标，其他关节保持接管时的角度。此路径无需启动策略计算子进程。
 - **策略**　[ROS 端口](https://github.com/OpenLegged/onboard-magic-os/blob/main/src/omo/real/ros_port.py)缓存实测反馈，映射后的观测和新目标通过[定长二进制帧](https://github.com/OpenLegged/onboard-magic-os/blob/main/src/omo/real/step_wire.py)在发送进程与[策略子进程](https://github.com/OpenLegged/onboard-magic-os/blob/main/src/omo/real/worker.py)之间传递。策略按控制周期计算，发送器按配置的指令频率发布。推理、首发和重复发布的计时范围见[真机输出的时钟与超时](real-ros-port.md#真机输出的时钟与超时)。
-- **显示与会话**　策略的决策详情和指标走独立通道。发送进程另用线程处理网页显示，有界队列满时可丢弃普通显示帧。网页不参与逐拍控制，仍需通过 `robot.alive` 维持会话。配对断开或续租超时后进入停止流程。当前在线流程不支持关闭网页后无人值守地持续控制。
+- **显示与会话**　策略的决策详情和指标走独立通道。发送进程另用线程处理网页显示，有界队列满时可丢弃普通显示帧。网页不参与逐拍控制，仍需通过 `robot.alive` 维持会话。配对断开或续租超时后进入停止流程。网页在线调试始终要求续租。[独立机载任务](control-plan.md#板端独立任务)由板端进程单独启动和管理。
 
 ### 启停与停止结果
 
@@ -134,4 +134,4 @@ Python 负责项目加载、依赖排序、会话与资源管理。安装时可�
 
 配置的校验顺序和兼容范围以 [Sim2Real](sim2real.md) 为准。设备连接地址和内部凭据由部署环境管理。
 
-`onboard-magic-os` 同时提供 `src/omo` 和 `src/botlab`，保留 `from botlab import ...`，无需另外安装 `botlab-python`。网页 SDK 与内置 SDK 的同步仍需跨仓验证，见 [SDK 开发说明](sdk-cli.md#development) 和 [#18](https://github.com/OpenLegged/onboard-magic-os/issues/18)。独立旧仓的退役属于迁移计划。旧版 [model-service](archive/model-service.md) 只把模型推理放到设备，验收完整控制器时请使用[网页 HIL](hil.md)。
+`onboard-magic-os` 同时提供 `src/omo` 和 `src/botlab`，保留 `from botlab import ...`，无需另外安装 `botlab-python`。公共 SDK 来自 botlab-python，板端执行器由 OMO 维护。版本、能力与部署约定见[控制计划](control-plan.md)。旧版 [model-service](archive/model-service.md) 只把模型推理放到设备，验收完整控制器时请使用[网页 HIL](hil.md)。

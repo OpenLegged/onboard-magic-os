@@ -66,6 +66,7 @@ def _control_plan(robot_id, sink, pd_signal=None, control_signal=None, metrics=N
     edges = []
     for signal in ordered:
         node_id = node_ids[id(signal)]
+        # A fresh plan value: writing the robot reference never touches the Signal.
         data = _plan_value(signal._data, f'control plan node "{node_id}" data')
         if signal._robot_id is not None and signal._robot_id != robot_id:
             if signal._type == "obs-actions":

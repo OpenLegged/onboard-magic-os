@@ -92,6 +92,8 @@ EXPECTED_OBS_NODE_TYPES = [
     "obs-camera",
     "obs-mujoco-query",
     "obs-height-scan",
+    "obs-ray-scan",
+    "obs-sensor-samples",
 ]
 
 HALF_SQRT2 = math.sqrt(2) / 2

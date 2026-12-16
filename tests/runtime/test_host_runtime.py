@@ -213,7 +213,8 @@ class HostThreeStateTest(unittest.TestCase):
             botlab_host.observe("robot-1")
         botlab_host.applyAction("robot-1", [9.0])
         self.assertEqual(session._physics.applied, [[9.0]])
-        self.assertFalse(hasattr(botlab_host, "readMujoco"))
+        session._physics.read_mujoco = lambda robot, query, *args, sample: [robot, query, sample]
+        self.assertEqual(botlab_host.readMujoco("robot-1", "qpos"), ["robot-1", "qpos", None])
 
     def test_offline_registration_behavior_is_unchanged(self):
         plan = simple_plan()

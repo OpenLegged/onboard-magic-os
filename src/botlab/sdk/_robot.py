@@ -81,8 +81,10 @@ def _reusable_pd_vector(values, size):
     )
 
 
+# observe() 的基础字段：bind_observations 的具名字段不得覆盖它们。
 _RESERVED_OBSERVATIONS = frozenset({
-    "qpos", "qvel", "joint_position", "joint_velocity", "joint_torque",
+    "qpos", "qvel", "scene_qpos", "scene_qvel", "robot_qpos", "robot_qvel",
+    "joint_position", "joint_velocity", "joint_torque",
     "base_position", "base_quaternion", "base_velocity",
     "__proto__", "constructor", "prototype",
 })
@@ -107,6 +109,7 @@ class Robot:
     # -- raw state, for controllers that run their own Python step ----------
 
     def _observation(self, kind, label, data):
+        """An observation Signal that reads this robot, whoever's plan uses it."""
         signal = Signal(kind, label, data)
         signal._robot_id = self.id
         return signal
@@ -117,7 +120,9 @@ class Robot:
         In create_controller, bind direct MuJoCo signals, for example
         robot.bind_observations(pelvis_xquat=robot.body_quaternion("pelvis")).
         Every step receives observation["pelvis_xquat"] as a list sampled
-        alongside the built-in fields, also available from robot.observe().
+        alongside the built-in fields, also available from robot.observe()
+        inside the step (the frame frozen at the step's start). Outside a step
+        observe() keeps reading the live state, the bound fields included.
         """
         if not named_signals:
             raise ValueError("bind_observations requires at least one named signal")
@@ -132,6 +137,11 @@ class Robot:
         botlab_host.registerObservations(self.id, bindings)
 
     def observe(self):
+        """Read one snapshot. qpos/qvel alias the complete scene_qpos/scene_qvel.
+
+        robot_qpos/robot_qvel start at this robot's root and stop after its joints.
+        The Signal methods qpos(indices) and qvel(indices) also use robot-local indices.
+        """
         return _host_snapshot(botlab_host.observe(self.id))
 
     def action_dimension(self):
@@ -324,6 +334,30 @@ class Robot:
         return self.mujoco("sensor.data", _positive_integer(size, "sensor_data size"),
                            target=_non_empty_string(name, "sensor_data name"))
 
+    def sensor_samples(self, name, *, size):
+        """One row of a named MJCF sensor per physics substep, oldest first.
+
+        The signal is ``substeps * size`` wide, laid out row by row, where ``substeps`` is
+        the project's ``physics_hz / control_hz``: the runtime reads it off ``project()``
+        and writes it into the plan. It is the sensor reading between control steps, at the
+        physics rate and never interpolated or padded. ``size`` is the sensor's own width and
+        has to match it.
+
+        MuJoCo computes sensor data before it integrates, so the last row is what
+        ``sensor_data(name, size=size)`` reads on this control step and the rows before it
+        are the physics steps that led up to it. The first control step of a run, and the
+        first one after a reset, has no physics step behind it yet: every row then holds the
+        reading of the current state.
+        """
+        return self._observation(
+            "obs-sensor-samples",
+            "sensor-samples",
+            {
+                "target": _non_empty_string(name, "sensor_samples name"),
+                "size": _positive_integer(size, "sensor_samples size"),
+            },
+        )
+
     def contact(self, targets, *, kind="body"):
         """World net forces, touching flags and physics-step contact timing signals."""
         if kind not in ("body", "geom"):
@@ -467,6 +501,108 @@ class Robot:
             "height-scan",
             _observation_data(data, scale=scale),
         )
+
+    def ray_scan(
+        self,
+        directions,
+        *,
+        body,
+        offset=(0.0, 0.0, 0.0),
+        max_distance,
+        geom_groups=None,
+        exclude_tree=None,
+        sweep_steps=1,
+        scale=None,
+    ):
+        """Distance to the first geom along each ray, in metres.
+
+        Each direction is cast from `offset` out of `body` -- the sensor mount -- and
+        reports how far the ray travels before it hits a geom. `directions` are unit
+        vectors in the body frame and are used as given: one whose norm is not 1 is an
+        error, never quietly normalised. Nothing within `max_distance` reads as
+        `max_distance`, which keeps the signal a fixed-width vector.
+
+        Ranges are raw distances: turn them into what the policy was trained against in
+        project code, for example points `offset + direction * range`.
+
+        Geoms of `body` itself are skipped. `exclude_tree` names a body whose whole tree is
+        skipped as well -- its own geoms and those of every body below it -- which is how a
+        scan on a robot avoids its own links. `geom_groups` is the 6-flag MuJoCo group
+        filter that keeps a scan on the geoms it should see.
+
+        `sweep_steps` spreads one sweep of the rays over that many control steps, in the
+        order of `directions`: the first step casts every ray, each later step casts one
+        segment and the other rays keep their last reading. The signal is always the full
+        width. That gives a scan rate of control frequency / `sweep_steps` and the motion
+        distortion of a real sweep, and divides the casting work by `sweep_steps`. The
+        default 1 casts every ray on every step.
+        """
+        flat = []
+        for index, direction in enumerate(directions):
+            vector = list(direction)
+            if len(vector) != 3:
+                raise ValueError(f"ray_scan direction {index} must be an (x, y, z) unit vector")
+            values = _finite_values(vector, f"ray_scan direction {index}")
+            norm = math.sqrt(sum(value * value for value in values))
+            if abs(norm - 1.0) > 1e-6:
+                raise ValueError(
+                    f"ray_scan direction {index} must be a unit vector (norm {norm:.6g}); "
+                    "normalise the pattern explicitly"
+                )
+            flat.extend(values)
+        if not flat:
+            raise ValueError("ray_scan directions must not be empty")
+        dim = len(flat) // 3
+        if dim > 4096:
+            raise ValueError(f"ray_scan supports at most 4096 directions, got {dim}")
+        offset_values = _finite_values(list(offset), "ray_scan offset")
+        if len(offset_values) != 3:
+            raise ValueError("ray_scan offset must contain exactly 3 numbers")
+        data = {
+            "dim": dim,
+            "directions": flat,
+            "body": _non_empty_string(str(body), "ray_scan body"),
+            "offset": offset_values,
+            "maxDistance": _finite_number(max_distance, "ray_scan max_distance"),
+        }
+        if data["maxDistance"] <= 0:
+            raise ValueError("ray_scan max_distance must be positive")
+        if geom_groups is not None:
+            groups = [int(value) for value in geom_groups]
+            if len(groups) != 6 or any(value not in (0, 1) for value in groups):
+                raise ValueError("ray_scan geom_groups must be six 0/1 flags")
+            data["geomGroups"] = groups
+        if exclude_tree is not None:
+            data["excludeTree"] = _non_empty_string(str(exclude_tree), "ray_scan exclude_tree")
+        # Always written: the plan carries the sweep layout, a plan parser does not guess it.
+        steps = _positive_integer(sweep_steps, "ray_scan sweep_steps")
+        if dim < steps:
+            raise ValueError(
+                f"ray_scan sweep_steps {steps} needs at least {steps} directions, got {dim}"
+            )
+        data["sweepSteps"] = steps
+        return self._observation(
+            "obs-ray-scan",
+            "ray-scan",
+            _observation_data(data, scale=scale),
+        )
+
+    def read(self, query, *, target=None, start=None, length=None):
+        """Read a MuJoCo model/data query inside `Controller.step`.
+
+        Same query names as the `mujoco()` observation signal -- "sensordata",
+        "site.xpos", "joint.qfrc_actuator", "actuator.force" and the rest -- but
+        returned as plain numbers for Python control code instead of a Signal.
+        Named entities take `target`; `start` and `length` slice the result.
+        """
+        values = botlab_host.readMujoco(
+            self.id,
+            _non_empty_string(query, "read query"),
+            None if target is None else _non_empty_string(str(target), "read target"),
+            None if start is None else _non_negative_integer(start, "read start"),
+            None if length is None else _positive_integer(length, "read length"),
+        )
+        return _host_list(values)
 
     def last_action(self):
         """The previous frame's Signal.action() value."""

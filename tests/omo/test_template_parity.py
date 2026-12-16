@@ -223,7 +223,16 @@ def _check_web_protocol(info, messages, pd_nodes):
 @pytest.mark.skipif(not EXAMPLES, reason="BotLab template checkout unavailable")
 def test_template_sdk_matches_web_sources():
     """Detect additions to the public SDK even before a template uses them."""
+    from omo.plan_contract import SDK_REVISION
+
     web = BOTLAB / "src/domain/python/botlab"
+    if (BOTLAB / ".git").exists():
+        import subprocess
+
+        locked = subprocess.check_output(
+            ["git", "ls-files", "--stage", "vendor/botlab-python"], cwd=BOTLAB, text=True,
+        )
+        assert locked.split()[1] == SDK_REVISION, "BotLab pins another SDK revision"
     embedded = ROOT / "src/botlab/sdk"
     names = {p.name for folder in (web, embedded) for p in folder.glob("*.py")}
     changed = sorted(name for name in names if not (web / name).is_file()

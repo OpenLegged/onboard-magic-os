@@ -30,20 +30,18 @@ def mapped_index(indices, index, source_length, field_name):
 
 def sensor_snapshot(spec, frames, sequence):
     """Package native or received camera slots as one SDK Sensor.observe sample."""
-    from ._observations import read_camera_config
+    from ._observations import camera_output_channels, read_camera_config
 
     config = read_camera_config(spec)
     width, height = config["width"], config["height"]
-    names = ("rgb",) if config["outputMode"] == "rgb" else (
-        ("depth",) if config["outputMode"] == "depth" else ("rgb", "depth")
-    )
+    names = camera_output_channels(config["outputMode"])
     snapshot = {}
     for name, values in zip(names, frames):
         snapshot[name] = {
             "data": np.asarray(values, dtype=np.float32).tolist(),
             "shape": [height, width, 3] if name == "rgb" else [height, width],
             "sequence": sequence,
-            "age_steps": int(frames[-1][0]) if spec.get("includeAgeSteps") else 0,
+            "age_steps": int(frames[len(names)][0]) if spec.get("includeAgeSteps") else 0,
         }
     return snapshot
 
@@ -55,17 +53,23 @@ def robot_snapshot(layout, data):
     qvel_start = layout["qvel_start"]
     joints = layout["qpos_offset"]
     velocities = layout["qvel_offset"]
-    qpos = np.asarray(data.qpos[qpos_start : joints + dimension], dtype=np.float64).tolist()
-    qvel = np.asarray(data.qvel[qvel_start : velocities + dimension], dtype=np.float64).tolist()
+    qpos = np.asarray(data.qpos, dtype=np.float64).tolist()
+    qvel = np.asarray(data.qvel, dtype=np.float64).tolist()
+    robot_qpos = qpos[qpos_start : joints + dimension]
+    robot_qvel = qvel[qvel_start : velocities + dimension]
     return {
         "qpos": qpos,
         "qvel": qvel,
-        "joint_position": qpos[joints - qpos_start:],
-        "joint_velocity": qvel[velocities - qvel_start:],
+        "scene_qpos": qpos,
+        "scene_qvel": qvel,
+        "robot_qpos": robot_qpos,
+        "robot_qvel": robot_qvel,
+        "joint_position": qpos[joints : joints + dimension],
+        "joint_velocity": qvel[velocities : velocities + dimension],
         "joint_torque": np.asarray(data.actuator_force[actuator_start : actuator_start + dimension], dtype=np.float64).tolist(),
-        "base_position": qpos[:3],
-        "base_quaternion": qpos[3:7],
-        "base_velocity": qvel[:6],
+        "base_position": robot_qpos[:3],
+        "base_quaternion": robot_qpos[3:7],
+        "base_velocity": robot_qvel[:6],
     }
 
 

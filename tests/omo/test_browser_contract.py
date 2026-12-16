@@ -78,6 +78,8 @@ def test_web_project_does_not_enter_the_joint_adapter(tmp_path, monkeypatch, kin
     if kind == "callback":
         source = CUSTOM_CONTROLLER.replace("return [0.0, 0.0]", '''
         assert robot.key_pressed("KeyW")
+        assert observation["scene_qpos"] == observation["qpos"] == observation["robot_qpos"]
+        assert observation["scene_qvel"] == observation["qvel"] == observation["robot_qvel"]
         return [observation["joint_position"][0], observation["joint_torque"][1]]''')
     if kind == "modifier":
         source = source.replace(".action()", ".action(modify=lambda values, frame: [v+1 for v in values])")
@@ -118,6 +120,9 @@ def test_web_project_does_not_enter_the_joint_adapter(tmp_path, monkeypatch, kin
         expected = {"callback": [.375, 2.], "modifier": [1.2, .7]}.get(kind, [.2, -.3])
         assert command.output["ctrl"] == pytest.approx(expected)
         if kind == "callback":
+            # A controller callback must never see just a prefix of the browser scene.
+            with pytest.raises(AdapterError, match="full scene"):
+                project.prepare(browser_info(model, extra_qpos=7, extra_qvel=6))
             assert project.web_subscription()["plans"] == []
             _, report = transport.decode_web_command(transport.encode_frame(
                 command, telemetry={**project.telemetry(), "compute_ms": 1.}))

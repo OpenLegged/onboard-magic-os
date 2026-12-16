@@ -24,6 +24,7 @@ from ._physics_ctrl import (
     robot_snapshot,
     sensor_snapshot,
 )
+from ._physics_scans import ScanRuntime, build_scan_declarations
 
 # mujocoWorkerInitialPose.ts resetSimulationData, ``resetPlacement: 'nearby'``:
 # the respawn placement searches a 0.75 m grid (4 rings -> 81 candidates,
@@ -162,6 +163,7 @@ class MujocoPhysics:
         self._drag = None
         self._physics_step_index = 0
         self._sensor_sequences = {}
+        self._scans = ScanRuntime()
         if robot_states is None:
             self._apply_initial_state()
 
@@ -315,7 +317,9 @@ class MujocoPhysics:
         # The page's playing drag holds for exactly this control step's
         # substeps (``dragForce`` in the worker); no new drag means release.
         drag, self._drag = self._drag, None
-        for _ in range(steps):
+        scans = self._scans
+        recorder = scans.begin_step(data, steps, float(data.time), timestep)
+        for step_index in range(steps):
             if prepared is not None:
                 prepared.apply(data.qpos, data.qvel, requested)
             if drives:
@@ -331,6 +335,8 @@ class MujocoPhysics:
                     body_id, data.qfrc_applied,
                 )
             self._mujoco.mj_step(self.model, data)
+            if recorder is not None:
+                recorder.record(step_index)
             self._physics_step_index += 1
             if observer is not None:
                 try:
@@ -341,6 +347,38 @@ class MujocoPhysics:
                         f"{self._physics_step_index}: {error}"
                     ) from error
         self._pending = {}
+        scans.end_step(self.model, data)
+
+    def declare_scans(self, plans, substeps):
+        ray_requests, sample_requests = build_scan_declarations(
+            plans,
+            self.model,
+            lambda robot_id: self._scopes.get(str(robot_id), {}).get("name_prefix", ""),
+        )
+        self._scans.declare(ray_requests, sample_requests, substeps)
+        return ray_requests, sample_requests
+
+    def ray_scan(self, key):
+        """The ranges the ``obs-ray-scan`` node ``key`` last returned, or None
+        before its first cast."""
+        return self._scans.ray_scan(key)
+
+    def ray_scan_segment_times(self, key):
+        """Simulation time each segment of a sweeping ray scan was last cast at,
+        one entry per segment in sweep order, or None before its first cast."""
+        return self._scans.ray_scan_segment_times(key)
+
+    def sensor_samples(self, key):
+        """The rows the ``obs-sensor-samples`` node ``key`` reads this control
+        step — ``substeps * size`` float32 values, oldest row first — or None
+        when it has none."""
+        return self._scans.sensor_samples(key)
+
+    def resume_scans(self):
+        """A run that resumes after a pause: the first sample of every sweeping
+        ray scan is a complete cast from the current state, while the sensor
+        rows of the last physics steps before the pause are kept."""
+        self._scans.resume(self.model, self.data)
 
     def compose_payloads(self, actions):
         """Compose pending per-robot actions (see compose_scoped_actions)."""
@@ -361,6 +399,7 @@ class MujocoPhysics:
         self._drag = None
         self._physics_step_index = 0
         self._apply_initial_state()
+        self._scans.reset(self.model, self.data)
 
     def _has_robot_environment_penetration(self, candidate, robot_root_id):
         """A contact deeper than the tolerance between a robot geom and a
@@ -420,6 +459,7 @@ class MujocoPhysics:
             self._pending = {}
             self._drag = None
             self._physics_step_index = 0
+            self._scans.reset(model, data)
             return
         raise RuntimeError(
             f"[mujocoWorker] Reset could not find a collision-free position near "
@@ -475,7 +515,11 @@ class MujocoPhysics:
             "last_action": last_action,
             "parameters": parameters,
             "height_scan": lambda spec: height_scan(self.model, self.data, spec),
-            "camera_frames": lambda spec: camera_frames(self.model, self.data, spec),
+            "ray_scan": lambda binding: self._scans.ray_scan(binding["nodeId"]),
+            "sensor_samples": lambda binding: self._scans.sensor_samples(binding["nodeId"]),
+            "camera_frames": lambda spec: camera_frames(
+                self.model, self.data, spec, parameters=parameters, sim_time=float(self.data.time),
+            ),
         }
         for binding in bindings:
             fill_observation(binding, context)
@@ -531,8 +575,22 @@ class MujocoPhysics:
             "ctrl_order": config.get("actuatorJointOrder"),
         }
 
+    def sensor_rgb_shape(self, sensor_id):
+        """(height, width, 3) of the camera's RGB frame, or None without an RGB channel."""
+        from ._observations import camera_output_channels, read_camera_config
+
+        resource = self._resource(sensor_id, "sensor")
+        spec = dict(resource.get("config") or {})
+        spec["nodeId"] = f"sensor:{sensor_id}"
+        config = read_camera_config(spec)
+        if "rgb" not in camera_output_channels(config["outputMode"]):
+            return None
+        return (config["height"], config["width"], 3)
+
     def sensor_observation(self, sensor_id, channel=None):
         del channel  # Sensor.observe selects a channel from the returned snapshot.
+        import botlab_host
+
         from ._observations import camera_frames
 
         resource = self._resource(sensor_id, "sensor")
@@ -540,7 +598,8 @@ class MujocoPhysics:
         # The resource config is already resolved by this adapter. Do not send
         # resourceId back through the process-global offline host lookup.
         spec["nodeId"] = f"sensor:{sensor_id}"
-        frames = camera_frames(self.model, self.data, spec)
+        frames = camera_frames(self.model, self.data, spec, parameters=botlab_host.parameter,
+                               sim_time=float(self.data.time))
         sequence = self._sensor_sequences.get(str(sensor_id), 0) + 1
         self._sensor_sequences[str(sensor_id)] = sequence
         return sensor_snapshot(spec, frames, sequence)
@@ -645,6 +704,7 @@ class MujocoPhysics:
         self._mujoco.mj_resetData(self.model, self.data)
         self._pending = {}
         self._apply_initial_state(qpos, qvel)
+        self._scans.reset(self.model, self.data)
         return frame / motion["fps"]
 
     @staticmethod
@@ -689,6 +749,24 @@ class MujocoPhysics:
             [*position.tolist(), *quaternion.tolist(), *joint_qpos],
             [*linear.tolist(), *angular_body.tolist(), *joint_qvel],
         )
+
+    def read_mujoco(self, robot_id, query, target=None, start=None, length=None, *, sample=None):
+        from ._observations import read_mujoco_access_query
+
+        self._robot_resource(robot_id)
+        scope = self._scopes.get(str(robot_id)) or {}
+        context = {"model": self.model, "data": self.data if sample is None else sample}
+        if scope.get("name_prefix"):
+            context["namePrefix"] = scope["name_prefix"]
+        config = {"query": query}
+        if target is not None:
+            config["target"] = target
+        if start is not None:
+            config["start"] = start
+        if length is not None:
+            config["length"] = length
+        values = read_mujoco_access_query(context, config)
+        return np.asarray(values, dtype=np.float64).tolist()
 
     def load_motion(self, motion_id):
         from ._motion import MOTION_REQUIRED_FILES, load_motion_folder, load_motion_npz

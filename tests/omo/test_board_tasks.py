@@ -1,0 +1,143 @@
+"""Supervise real subprocesses on loopback pipes without importing ROS or opening devices."""
+import json
+import sys
+import threading
+import time
+from types import SimpleNamespace
+
+import pytest
+
+from omo import tasks
+from omo._cli import build_parser
+from omo._errors import OmoError
+
+# Read the same timestamped parent pipe as a physical sender. No browser is paired.
+SENDER = """
+import json, sys
+while sys.stdin.buffer.read(8):
+    pass
+print('omo-result: ' + sys.argv[1], flush=True)
+"""
+
+
+def args(root, **changes):
+    return SimpleNamespace(**{
+        "action": "run", "root": root, "project_id": "duck",
+        "build_id": "a" * 64, "device": "test", "seconds": 15,
+        "confirm_motion": True, **changes,
+    })
+
+
+@pytest.fixture
+def task(tmp_path, monkeypatch):
+    local = tasks.BoardTask(tasks._directory(tmp_path), args(tmp_path))
+    monkeypatch.setattr(local.store, "current", lambda project: local.build)
+    monkeypatch.setattr(local, "unpack", lambda folder: None)
+    monkeypatch.setattr(local, "prepare", lambda: ("driver_stop", time.monotonic()))
+    monkeypatch.setattr(tasks, "command", lambda *a: [
+        sys.executable, "-I", "-c", SENDER, json.dumps({"released": True, "stop_confirmed": True}),
+    ])
+    return local
+
+
+def wait_phase(task, expected):
+    until = time.monotonic() + 5
+    record = task.directory / "current.json"
+    while time.monotonic() < until:
+        if record.exists():
+            state = json.loads(record.read_text())
+            if state["phase"] == expected:
+                return state
+            assert state["phase"] != "failed", state
+        time.sleep(.02)
+    pytest.fail(f"did not reach {expected}, observed {task.state}")
+
+
+def test_separate_operator_pauses_and_reconfirms_the_pinned_build(task, tmp_path):
+    def request(action, **fields):
+        options = args(tmp_path, action=action, task_id=task.state["id"], **fields)
+        return tasks.control(task.directory, options)
+
+    with tasks._exclusive(task.directory):
+        worker = threading.Thread(target=task.run)
+        worker.start()
+        try:
+            assert wait_phase(task, "running")["generation"] == 1
+            with pytest.raises(OmoError, match="already"):
+                with tasks._exclusive(task.directory):
+                    pytest.fail("a second supervisor acquired ownership")
+            other = args(tmp_path, action="stop", task_id="previous")
+            with pytest.raises(OmoError, match="identity"):
+                tasks.control(task.directory, other)
+            request("pause")
+            assert wait_phase(task, "paused")["result"]["stop_confirmed"]
+            with pytest.raises(OmoError, match="confirmation"):
+                request("resume", confirm_motion=False)
+            with pytest.raises(OmoError, match="original build"):
+                request("resume", build_id="b" * 64)
+            request("resume")
+            assert wait_phase(task, "running")["generation"] == 2
+            request("stop")
+            assert wait_phase(task, "ended")["result"]["released"]
+        finally:
+            task.cancelled.set()
+            worker.join(5)
+        assert not worker.is_alive()
+
+
+def test_start_requires_local_motion_confirmation_and_deadline(tmp_path):
+    parser = build_parser()
+    with pytest.raises(SystemExit):
+        parser.parse_args(["task", "run", "--project-id", "duck", "--device", "test",
+                           "--root", str(tmp_path), "--seconds", "10", "--build-id", "a" * 64])
+    for bad in (-1, 0, float("nan"), float("inf"), tasks.MAX_SECONDS + 1):
+        with pytest.raises(OmoError):
+            tasks.BoardTask(tmp_path, args(tmp_path, seconds=bad))
+
+
+def test_refuses_changed_build_before_sender_launch(task, monkeypatch):
+    monkeypatch.setattr(task.store, "current", lambda project: "b" * 64)
+    monkeypatch.setattr(tasks, "command", lambda *args: pytest.fail("unexpected launch"))
+    with pytest.raises(OmoError, match="Build changed"):
+        task.run()
+    assert task.state["phase"] == "failed"
+
+
+def test_deadline_is_enforced_by_the_local_owner(task):
+    task.deadline = time.monotonic() + .35
+    result = task.run()
+    assert result["phase"] == "ended"
+    assert result["result"]["stop_confirmed"]
+
+
+@pytest.mark.parametrize("outcome", [
+    {}, {"released": True, "stop_confirmed": False},
+    {"released": False, "stop_confirmed": True},
+    {"released": True, "stop_confirmed": True, "lifecycle": {"failed": "restore"}},
+])
+def test_unconfirmed_shutdown_cannot_transition_to_paused(task, monkeypatch, outcome):
+    monkeypatch.setattr(tasks, "command", lambda *args: [
+        sys.executable, "-I", "-c", 'print("omo-result: " + __import__("sys").argv[1])', json.dumps(outcome),
+    ])
+    with pytest.raises(OmoError):
+        task.run()
+    assert task.state["phase"] == "failed"
+    assert task.state["generation"] == 1
+
+
+def test_damping_reports_release_without_claiming_standstill(task, monkeypatch):
+    monkeypatch.setattr(task, "prepare", lambda: ("damping", time.monotonic()))
+    outcome = {"released": True, "stop_confirmed": False, "damping_sent": True}
+    monkeypatch.setattr(tasks, "command", lambda *args: [
+        sys.executable, "-I", "-c", 'print("omo-result: " + __import__("sys").argv[1])', json.dumps(outcome),
+    ])
+    result = task.run()
+    assert result["phase"] == "ended"
+    assert "unconfirmed" in result["warning"]
+    assert not result["result"]["stop_confirmed"]
+
+
+def test_supervisor_loss_is_never_treated_as_running(task, tmp_path):
+    task.phase("running")
+    state = tasks.control(task.directory, args(tmp_path, action="status"))
+    assert state["phase"] == "interrupted"
