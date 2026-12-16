@@ -113,7 +113,7 @@ def test_pipe_carries_bytes_both_ways_without_reading_them(gateway, tmp_path):
     wait_registered(server_gateway)
     coordinator = dial(endpoint)
     try:
-        assert open_pipe(coordinator, "relay") == {"ok": True, "pipe": "relay", "version": 1}
+        assert open_pipe(coordinator, "relay") == {"ok": True, "pipe": "relay", "version": 2}
         # The service's own frame, arriving in two messages.
         frame = b"\x00\x00\x00\x05hello"
         coordinator.sendall(frame[:3])

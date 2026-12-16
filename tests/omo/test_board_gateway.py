@@ -38,7 +38,7 @@ def open_pipe(ws):
     assert device["backend"] == "onnxruntime"
     assert device["pipes"] == ["omo"]
     send(stream, {"op": "pipe.open", "name": "omo"})
-    assert receive(stream) == {"ok": True, "pipe": "omo", "version": 1}
+    assert receive(stream) == {"ok": True, "pipe": "omo", "version": 2}
 
 
 def status(ws, n):

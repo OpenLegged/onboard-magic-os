@@ -29,9 +29,13 @@ from .protocol import (
     MAX_CHUNK_BYTES,
     MAX_MODEL_BYTES,
     SHA256,
+    VERSION,
     HilError,
+    Message,
+    decode_tensors,
     endpoint_address,
     gateway_endpoint,
+    pack_tensors,
     ports,
     receive,
     send,
@@ -54,6 +58,14 @@ class PipeEnded(Exception):
     """A byte pipe closed on this device's side. The connection goes with it."""
 
 
+class InferReply(dict):
+    """Inference reply header with its ordered binary tensor sections attached."""
+
+    def __init__(self, header: dict, sections: list[bytes]):
+        super().__init__(header)
+        self.sections = sections
+
+
 class AgentState:
     def __init__(self, models_dir: Path, backend, *, root: Path | None = None, pipes=None):
         self.models_dir = Path(models_dir).expanduser().resolve()
@@ -73,7 +85,7 @@ class AgentState:
 
     def device(self):
         return {"hostname": platform.node(), "machine": platform.machine(),
-                "protocol": 1, "calls": self.calls, **self.backend.describe(),
+                "protocol": VERSION, "calls": self.calls, **self.backend.describe(),
                 "capabilities": {"projects": 1, "deploymentVersions": 1, "stagedDeploy": 1},
                 "pipes": sorted(self.pipes),
                 "loaded": self.loaded,
@@ -109,6 +121,8 @@ class AgentState:
     def dispatch(self, owner, request):
         if request.get("op") == "infer":
             return self._infer(owner, request)
+        if isinstance(request, Message) and len(request.binary) > 0:
+            raise HilError("Unexpected binary payload for non-infer operation")
         if request.get("op") == "pipe.open":
             return self._open_pipe(owner, request)
         with self.lock:
@@ -209,7 +223,8 @@ class AgentState:
             if model not in self.models:
                 raise HilError("Model is not loaded in this session")
             handle, inputs, outputs = self.models[model]
-            feed = tensors(request.get("inputs"), inputs)
+            raw = request.binary if isinstance(request, Message) else memoryview(b"")
+            feed = decode_tensors(request.get("inputs"), raw, inputs)
             self.sequence = seq
             session = self.session
         # Native backend execution must never hold the management lock. The CLI
@@ -221,9 +236,10 @@ class AgentState:
             if self.session != session or self.owner is not owner:
                 raise HilError("Inference finished after its session was stopped")
             result = tensors(result, outputs)
+            descriptors, sections = pack_tensors(result, outputs)
             self.calls += 1
-            return {"session": session, "seq": seq, "outputs": result,
-                    "inference_ms": elapsed, "calls": self.calls}
+            return InferReply({"session": session, "seq": seq, "outputs": descriptors,
+                               "inference_ms": elapsed, "calls": self.calls}, sections)
 
     def _open_pipe(self, stream, request):
         """Hand this connection to a byte pipe: a service on this device that
@@ -396,11 +412,20 @@ def serve_stream(state: AgentState, stream) -> str | None:
             # first frame. Transport pings own connection liveness, so a read
             # timeout is not a lease failure — keep waiting for traffic.
             continue
+        except HilError as exc:
+            # Protocol/version failures are terminal; answer once so a newer
+            # coordinator can surface the actionable upgrade hint.
+            try:
+                send(stream, {"ok": False, "error": str(exc)})
+            except OSError:
+                pass
+            return
         if check := getattr(stream, "check_lease", None):
             check()
         try:
             result = state.dispatch(stream, message)
-            send(stream, {"ok": True, **result})
+            sections = getattr(result, "sections", ())
+            send(stream, {"ok": True, **result}, sections=sections)
         except PipeEnded:
             return PIPE_ENDED
         except Exception as exc:
