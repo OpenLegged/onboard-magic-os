@@ -86,6 +86,9 @@ def _reference(directory, patch):
     from botlab._runtime import _command_input
 
     with open_headless(directory) as run:
+        # Headless has no scene module; the controller's scene events are
+        # still recorded on ControllerOutput and compared below.
+        run.session.register_scene_event_receiver(lambda event: None)
         _scene_inputs(run, patch)
         run.reset()
         parameters = {k: v["default"] for k, v in run.manifest["parameters"].items()}
@@ -175,7 +178,7 @@ def _replay(project, info, sub, samples, resets, messages):
 
 def _record_pd(patch):
     """Compare each PD node with BotLab's own independent TypeScript implementation."""
-    from botlab._control import PD_COLUMNS
+    from botlab import PD_COLUMNS
     from botlab._runtime._processors._pd import PDProcessor
 
     nodes = {}
@@ -235,8 +238,6 @@ def template(request, tmp_path):
         pytest.skip(message)
     if example == "g1-wbc":
         pytest.skip("Excluded from HIL parity: models/g1/scene_29dof_soft_floor.xml is outside the project")
-    if example in ("g1-soccer", "g1-soccer-multiplayer"):
-        pytest.skip("Excluded from native HIL parity: controllers read Scene bodies that headless MuJoCo does not compose")
 
     source = TEMPLATES / example
     manifest = json.loads((source / "manifest.json").read_text(encoding="utf-8"))
@@ -251,15 +252,15 @@ def template(request, tmp_path):
 
 @pytest.fixture
 def input_state():
-    from botlab._runtime import _command_input
+    from botlab import command_input
 
-    previous = _command_input.set_input_snapshot(())
+    previous = command_input.set_input_snapshot(())
     rng = random.getstate()
     try:
         yield
     finally:
-        _command_input.restore_input_snapshot(previous)
-        _command_input.reset_input_state()
+        command_input.restore_input_snapshot(previous)
+        command_input.reset_input_state()
         random.setstate(rng)
 
 
