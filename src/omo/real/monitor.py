@@ -14,7 +14,7 @@ from pathlib import Path
 
 from .._errors import OmoError
 from ..adapter import load_manifest
-from .ros_port import MissingStopInterface, require_output, ros_command
+from .ros_port import require_output, ros_command
 
 # An atomic pipe write on the board. Both processes use the same monotonic clock.
 PULSE = struct.Struct("!d")
@@ -41,8 +41,7 @@ def _eligibility(manifest, device, *, calibration):
     try:
         require_output(manifest, device, calibration=calibration)
     except (OmoError, KeyError, ValueError, TypeError) as exc:
-        return ("missing_stop_interface" if isinstance(exc, MissingStopInterface) else "unsupported",
-                str(exc) or "Incomplete device profile")
+        return "unsupported", str(exc) or "Incomplete device profile"
     return "ready", None
 
 
@@ -55,6 +54,7 @@ class Monitor:
         self.closed = False
         folder = Path(workspace.name)
         manifest = load_manifest(folder)
+        # Existing BotLab clients use driver_stop for the non-damping mode.
         self.stop_mode = "damping" if manifest.lifecycle and manifest.lifecycle.damping else "driver_stop"
         self.motion, self.blocked = _eligibility(manifest, device, calibration=False)
         self.calibration_motion, self.calibration_blocked = _eligibility(manifest, device, calibration=True)

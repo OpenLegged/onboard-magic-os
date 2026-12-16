@@ -80,7 +80,7 @@ gravity_guard: {reference: assets/gravity.csv, threshold_deg: 30.0, count_thresh
 | `behaviors` | `standby`、`stop`、`hold`、`stand` 分别描述待机、停止、保持和站立行为 |
 | `io` | `joint_state`、`imu`、`joint_command` 描述输入输出，可选 `services` 列出服务，`rates`、`qos`、`clocks`、`freshness` 描述频率、服务质量、时钟和时效 |
 | `lifecycle` | `on_start`、`on_stop` 分别列出启动和停止步骤。可选 `command_timeout_s` 为单条命令的超时秒数，默认 25 |
-| `protection` | `sender_watchdog`、`hal_or_hardware_watchdog`、`stop_receipt` 描述发送端超时处理、底层独立保护和停止确认 |
+| `protection` | `sender_watchdog` 和 `hal_or_hardware_watchdog` 分别描述发送端超时处理和底层独立保护 |
 | `selfcheck` | 只读自检列表 |
 | `calibration` | `schema` 为 `omo.calibration.v1`，`device_id` 标识目标设备，`version` 为标定版本。型号和适配版本沿用同一文件的 `robot`、`adapter` |
 | `calibration.joints` | 按规范关节名逐一列出 `direction`（+1 或 −1）和 `zero_rad`（弧度），关节集合须与 `joints.canonical_order` 完全一致 |
@@ -134,11 +134,13 @@ lifecycle:
 | HIL 只配置命令 | 宿主结束后执行停止列表，宿主启动失败或异常退出时也会尝试 |
 | HIL 配置阻尼 | 自然结束或页面主动停止、仿真已确认停止、原页面仍配对且未强制终止时，独立进程才检查现场并发送阻尼。缺少确认或阻尼失败时不执行后续命令 |
 | 真机接管检查失败，尚未进入可输出状态 | 仅配置命令时尝试执行停止列表。含阻尼时不发阻尼，也不执行后续命令 |
-| 真机进入可输出状态后 | 正常结束按配置执行阻尼或独立停机。异常停机未确认时不执行后续命令。首帧前撤销、已输出故障等情况见[正常结束与故障停机](real-ros-port.md#正常结束与故障停机) |
+| 真机进入可输出状态后 | 正常结束时停止周期发送，按顺序执行 `on_stop`。执行外部命令前先移除指令发布者。首帧前撤销和异常中断见[正常结束与故障停机](real-ros-port.md#正常结束与故障停机) |
 
 `action: damping` 仅可放在 `on_stop` 首项，须提供正数 `kd` 和 `duration_s`，设备只能声明 `position_pd`。HIL 阻尼使用关节传感器坐标，不需要 IMU 或完整零位标定，须显式填写 `io.qos.joint_state` 和 `io.qos.joint_command`。真机策略和标定允许自动发现输入 QoS。发布阻尼成功不能证明设备已经停机。
 
-**迁移旧配置**　将旧清单移到 `config/sim2real.yaml`，核对型号、配置标识和版本后，将独立标定移到 `calibration`。移除旧的重复身份字段、`ownership` 和 `behaviors.stop.mode: hold_last_target`，改用上面的启停列表。没有实测标定时可写 `calibration: null`，不要用默认姿态或策略偏移推算单机零位。
+**迁移旧配置**　真机停止仅执行 `lifecycle.on_stop` 指定的步骤。`io.services.stop` 不会触发自动服务调用，`protection.stop_receipt` 和 `io.joint_state.fields.stopped` 均可省略。旧项目若依赖停机服务，应把调用及必要的检查写入停止命令。`on_stop: []` 表示停发后无额外动作。
+
+将旧清单移到 `config/sim2real.yaml`，核对型号、配置标识和版本后，将独立标定移到 `calibration`。移除旧的重复身份字段、`ownership` 和 `behaviors.stop.mode: hold_last_target`，改用上面的启停列表。没有实测标定时可写 `calibration: null`，不要用默认姿态或策略偏移推算单机零位。
 
 ### 2.2 只读发现、采样与回放
 
@@ -256,7 +258,7 @@ limit_pd_target_to_joint_range: false
 
 [设备管理服务](https://github.com/OpenLegged/onboard-magic-os/blob/main/src/omo/manage.py)用 `project_id` 和 `build_id` 标识本次运行。选择部署版本不会启动控制。启动时服务校验清单和对象，在独立临时目录展开可信项目，退出后清理。运行记录保存项目、构建、内容摘要、运行环境和启停结果。默认启动 HIL。网页真机请求还要绑定当前采集会话、目标设备和本次动作确认。
 
-[控制宿主](https://github.com/OpenLegged/onboard-magic-os/blob/main/src/omo/host.py)与[离线回放](https://github.com/OpenLegged/onboard-magic-os/blob/main/src/omo/replay.py)共用[项目运行时](https://github.com/OpenLegged/onboard-magic-os/blob/main/src/omo/botlab_project.py)。[单步控制器](https://github.com/OpenLegged/onboard-magic-os/blob/main/src/botlab/_control.py)读取同一拍的观测、参数和命令。运行结束时，仿真回执、真机停机确认和启停命令完成是不同的结果。断线后查看运行记录，不能把进程退出或连接消失当作停机确认。
+[控制宿主](https://github.com/OpenLegged/onboard-magic-os/blob/main/src/omo/host.py)与[离线回放](https://github.com/OpenLegged/onboard-magic-os/blob/main/src/omo/replay.py)共用[项目运行时](https://github.com/OpenLegged/onboard-magic-os/blob/main/src/omo/botlab_project.py)。[单步控制器](https://github.com/OpenLegged/onboard-magic-os/blob/main/src/botlab/_control.py)读取同一拍的观测、参数和命令。运行结束后可在记录中核对仿真停止回执和启停步骤的执行结果。命令执行成功、进程退出或连接断开都不能证明真机已停。
 
 ### 4.2 时钟与调度
 

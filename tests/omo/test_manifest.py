@@ -46,7 +46,7 @@ def test_complete_manifest_is_ready_and_types_its_lifecycle():
         (CommandStep(("up", "policy_runtime")), CommandStep(("up", "mc"))),
     )
     assert manifest.lifecycle.damping is None
-    assert manifest.uses_stop_service
+    assert "stop_receipt" not in manifest.required_protection
 
 
 @pytest.mark.parametrize("path", [
@@ -60,6 +60,20 @@ def test_removed_field_is_an_error_not_pending(path):
     remove_field(document, path)
     with pytest.raises(ManifestError, match=re.escape(f"{path}: missing")):
         validate_manifest(document)
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+def test_adapter_check_ignores_missing_or_pending_stop_settings(legacy):
+    doc = complete_document()
+    if legacy:
+        doc["protection"]["stop_receipt"] = {"verified": False, "timeout_s": None}
+        doc["io"]["services"] = {"stop": {"service": None}}
+        doc["io"]["joint_state"]["fields"] = {"stopped": None}
+    else:
+        del doc["protection"]["stop_receipt"]
+    manifest = validate_manifest(doc)
+    assert manifest.ready and not manifest.pending
+    assert not manifest.output_pending
 
 
 def test_no_steps_need_no_approval(tmp_path):
@@ -77,7 +91,7 @@ def test_no_steps_need_no_approval(tmp_path):
     document["lifecycle"] = {"on_start": [], "on_stop": []}
     path.write_text(yaml.safe_dump(document))
     assert load_manifest(path).lifecycle == Lifecycle(25, (), ())
-    assert load_manifest(path).uses_stop_service
+    assert "stop_receipt" not in load_manifest(path).required_protection
     assert project_lifecycle(path) is None
 
 
@@ -231,13 +245,12 @@ def test_damping_has_same_bound_profile_and_receipt_rules_in_hil_and_real(tmp_pa
     assert plan.damping_topic == "/example/joint_command"
     assert plan.damping_joints == 2
     assert len(plan.damping_profile_sha256) == 64
-    assert not manifest.uses_stop_service
     assert "stop_receipt" not in manifest.required_protection
     assert manifest.output_pending == ()
     doc["io"]["services"] = {"stop": {"service": "/stop"}}
     manifest = validate_manifest(doc)
-    assert manifest.uses_stop_service and "stop_receipt" in manifest.required_protection
-    assert manifest.output_pending == ("protection.stop_receipt",)
+    assert "stop_receipt" not in manifest.required_protection
+    assert not manifest.output_pending
     assert manifest.lifecycle.damping_profile_sha256 != plan.damping_profile_sha256
 
 

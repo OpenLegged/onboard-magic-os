@@ -138,9 +138,7 @@ _RESTORING = object()
 
 
 def _send_loop(guard, port, alive, display, policy=None, sine=None, log=None):
-    port.enable(guard)
-    if policy is not None:
-        policy.log = log
+    sender = None
 
     def publish(frame):
         nonlocal before, after
@@ -169,7 +167,12 @@ def _send_loop(guard, port, alive, display, policy=None, sine=None, log=None):
         display(_Display(state, sent, published_at - guard.first_control_at, sender.period_s,
                          None, sequence, telemetry, True))
 
-    sender = Sender(guard, send_checked=publish if log is not None else port.send, stop=port.stop)
+    def stop(frame):
+        if not guard.manifest.lifecycle.damping:
+            with suppress(Exception):
+                display(_RESTORING)
+        return port.stop(frame)
+
     failure = None
     last_view = None
     last_step = 0
@@ -214,16 +217,17 @@ def _send_loop(guard, port, alive, display, policy=None, sine=None, log=None):
             if guard.phase in ("armed", "active"):
                 guard._request_stop(str(failure) if failure is not None else "sender interrupted")
         if guard.phase == "stopping" and not guard.stop_sent:
-            sender.tick()
-        if guard.phase == "stopping" and guard.stop_sent:
-            receipt, stopped = port.confirm_stop()
-            # A broken or back-pressured pipe cannot delay restoration.
-            with suppress(Exception):
-                display(_RESTORING)
-            guard.confirm_stop(receipt, device_stopped=stopped)
+            if sender is not None:
+                sender.tick()
+            elif not guard.manifest.lifecycle.damping:
+                # Setup failed after takeover, before the first write.
+                guard.finish_commands(guard.pending, port.detach_writer)
 
     try:
+        port.enable(guard)
+        sender = Sender(guard, send_checked=publish if log is not None else port.send, stop=stop)
         if policy is not None:
+            policy.log = log
             stream = sender.delegate(port, policy.wire.mode, alive, log)
             if stream is not None:
                 stream.on_written = on_written
@@ -357,8 +361,7 @@ def _drive(folder, manifest, device, options, alive, log=None):
     watchdog = protection["sender_watchdog"]
     guard = Supervisor(manifest, device, options["generation"], secrets.token_hex(16),
                        ttl_s=watchdog["ttl_s"], health_s=watchdog["health_s"],
-                       confirmation_s=(protection["stop_receipt"]["timeout_s"] if manifest.uses_stop_service
-                                       else watchdog["health_s"]))
+                       confirmation_s=watchdog["health_s"])
     sine = Sine(manifest, options["calibration"]) if "calibration" in options else None
     updates = queue.Queue(maxsize=2)
 
@@ -429,6 +432,8 @@ def _drive(folder, manifest, device, options, alive, log=None):
                 print("omo-timing: " + _encode(summary), flush=True)
         result = {"stop_confirmed": guard.stop_confirmed, "released": guard.released,
                   "lifecycle": guard.lifecycle_report()}
+        if guard.released and not manifest.lifecycle.damping:
+            result["on_stop_completed"] = True
         if port is not None and not guard.released and guard.sent_sequence is None:
             result["control_output"] = "unconfirmed" if port.publish_attempted else "not_attempted"
         if guard.damping_sent:

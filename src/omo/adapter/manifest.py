@@ -57,7 +57,7 @@ SCHEMA: dict[str, Any] = {
         for name in ("joint_state", "imu", "joint_command", "rates", "qos", "clocks", "freshness")
     },
     "protection": {
-        name: "map" for name in ("sender_watchdog", "hal_or_hardware_watchdog", "stop_receipt")
+        name: "map" for name in ("sender_watchdog", "hal_or_hardware_watchdog")
     },
     "selfcheck": "list",
     "calibration": "calibration",
@@ -135,6 +135,13 @@ class Manifest:
             return self
         doc = deepcopy(self.document)
         io = doc["io"]
+        # Old projects may describe a stop RPC and receipt. Only the approved
+        # lifecycle owns shutdown. Never discover or subscribe to legacy gates.
+        if isinstance(io.get("services"), dict):
+            io["services"].pop("stop", None)
+        joint = io.get("joint_state") or {}
+        if isinstance(joint.get("fields"), dict):
+            joint["fields"].pop("stopped", None)
         hz = (io["rates"] or {}).get("control_hz")
         if _finite(hz) and hz > 0:
             period = 1 / hz
@@ -181,16 +188,10 @@ class Manifest:
         return not self.pending
 
     @property
-    def uses_stop_service(self) -> bool:
-        """A configured independent stop path remains available on faults."""
-        return (self.lifecycle is None or self.lifecycle.damping is None
-                or "stop" in (self.document["io"].get("services") or {}))
-
-    @property
     def required_protection(self) -> dict:
         protection = self.document["protection"]
         return {key: value for key, value in protection.items()
-                if (key != "stop_receipt" or self.uses_stop_service)
+                if key != "stop_receipt"
                 and (key != "hal_or_hardware_watchdog" or value is not None)}
 
     @property
@@ -203,7 +204,7 @@ class Manifest:
         """The live sender never runs named poses or a project selfcheck script.
 
         Sine validates the hold behaviour separately before any acquisition.
-        Only a damping profile without a stop service omits the service receipt.
+        Legacy stop service and receipt settings are not part of live output.
         """
         unused = {"behaviors.standby", "behaviors.stand", "behaviors.stop", "behaviors.hold", "selfcheck"}
         unused.update(("limits.slew", "protection.hal_or_hardware_watchdog"))
@@ -215,8 +216,6 @@ class Manifest:
             unused.update(key for key in self.pending if key.split(".")[0] == "calibration"
                           or key.startswith(("io.imu.", "io.qos.imu.")))
             unused.update(("io.imu", "io.qos.imu"))
-        if not self.uses_stop_service:
-            unused.add("protection.stop_receipt")
         return tuple(key for key in self.pending if key not in unused)
 
     @property
@@ -277,8 +276,7 @@ def _parse_lifecycle(document: dict[str, Any]) -> Lifecycle | None:
             end.append(DampingStep("damping", kd, duration))
         else:
             end.append(_command(step, path))
-    # An explicit empty plan is a valid device contract when the driver
-    # supplies its own stop service. Keep it distinct from a missing section.
+    # An explicit empty plan requests no external actions. A missing plan is distinct.
     return Lifecycle(timeout, start, tuple(end))
 
 
@@ -442,7 +440,7 @@ def _normalize_defaults(document: dict) -> None:
     document.setdefault("protection", {})
     for section, keys in (("limits", ("slew",)), ("behaviors", ("hold",)),
                           ("io", ("clocks", "freshness", "imu")),
-                          ("protection", ("sender_watchdog", "hal_or_hardware_watchdog", "stop_receipt"))):
+                          ("protection", ("sender_watchdog", "hal_or_hardware_watchdog"))):
         if isinstance(document.get(section), dict):
             for key in keys:
                 document[section].setdefault(key, None)
@@ -478,6 +476,10 @@ def validate_manifest(document: Any, *, path: Path | None = None) -> Manifest:
         if section in document:
             schema[section] = "map"
     _check_object({key: value for key, value in document.items() if key != "lifecycle"}, schema, "", pending)
+    # Keep legacy settings readable without turning them into requirements
+    # in either adapter check or the live motion preflight.
+    ignored = ("protection.stop_receipt", "io.services.stop", "io.joint_state.fields.stopped")
+    pending = [key for key in pending if not any(key == p or key.startswith(p + ".") for p in ignored)]
     _validate_legacy_simulation(document)
     _cross_check(document)
     if document.get("conditioning") is not None:
@@ -544,6 +546,8 @@ def _check_object(value: Any, schema: dict[str, Any], path: str, pending: list[s
     if path == "io" and "services" in value:
         # Optional for machines whose entire interface consists of topics.
         schema = {**schema, "services": "map"}
+    if path == "protection" and "stop_receipt" in value:
+        schema = {**schema, "stop_receipt": "map"}
     unknown = [key for key in value if key not in schema]
     if unknown:
         raise _fail(path, f"unknown field {unknown[0]!r}")

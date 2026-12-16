@@ -49,6 +49,8 @@ Check that the `BotLab` origin in the terminal matches the current page. Return 
 
 **HIL can move a physical robot.** The board runs the project's `lifecycle.on_start` and `on_stop` steps in the listed order. A damping step requires physical output checks, even in HIL. After normal completion or an explicit stop, the board sends damping commands to the robot only once simulation stop is confirmed.
 
+**Review the stop steps when upgrading a project that controls hardware.** OMO follows `lifecycle.on_stop` and no longer calls `io.services.stop` automatically. If the driver needs an explicit disable command, include it in `on_stop`. A successful command alone cannot confirm that the robot has stopped moving.
+
 - **Deploy only** — Under **Deployed projects**, deploy the current project or select a version. Neither operation starts the controller.
 - **[Web HIL](hil.md)** — In Edit or Presentation mode, choose **Run** or **Real-time simulation**. BotLab compiles and deploys the workspace, then starts the current version. The board runs the project's Python code and the browser simulates the physics. Stay connected while paused. Stop and wait for confirmation before switching or deleting versions.
 - **[Robot Debug](real-ros-port.md)** — Both hardware calibration and **Run on robot** can move the motors.

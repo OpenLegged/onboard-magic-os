@@ -80,7 +80,7 @@ def test_managed_handoff_preflights_before_any_command(managed, invalid):
     elif invalid == "target":
         guard.target = "another"
     elif invalid == "protection":
-        guard.manifest.document["protection"]["stop_receipt"]["verified"] = False
+        guard.manifest.document["protection"]["sender_watchdog"]["verified"] = False
     else:
         guard.manifest.document["limits"]["slew"]["joint1"] = 0
     with pytest.raises(AuthorityError):
@@ -181,7 +181,7 @@ def test_unknown_authority_failed_inspection_or_incomplete_profile_do_not_arm(ri
     if bad == "calibration_version":
         rig.report["calibration_version"] = "another"
     if bad == "protection":
-        rig.guard.manifest.document["protection"]["stop_receipt"]["verified"] = False
+        rig.guard.manifest.document["protection"]["sender_watchdog"]["verified"] = False
     if bad == "other":
         rig.health = replace(rig.health, other_writers=None)
     with pytest.raises(AuthorityError):
