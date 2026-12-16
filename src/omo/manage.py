@@ -52,18 +52,18 @@ from dataclasses import asdict
 from importlib import metadata
 from pathlib import Path
 
-from botlab.hil.artifacts import (
-    MAX_CONTROLLER_BYTES,
-    MAX_CONTROLLER_FILES,
-    UPLOAD_OPS,
-    ProjectStore,
-    dispatch_upload,
-)
 from botlab.hil.protocol import HilError
 
 from . import __version__, authority
 from ._errors import AuthorityError, OmoError
 from .adapter.manifest import MANIFEST_PATH, project_lifecycle
+from .hil.store import (
+    MAX_CONTROLLER_BYTES,
+    MAX_CONTROLLER_FILES,
+    UPLOAD_OPS,
+    ControllerStore,
+    dispatch_upload,
+)
 from .ownership_approval import ApprovalRequired, PendingApproval, require_approved
 
 #: The topic a request travels on, and the two the device answers on.
@@ -275,7 +275,7 @@ def _controller(manifest: dict) -> dict:
     return manifest
 
 
-def _check_archive(store: ProjectStore, manifest: dict, where: Path | None = None) -> None:
+def _check_archive(store: ControllerStore, manifest: dict, where: Path | None = None) -> None:
     entry, = manifest["resources"]
     path = store.object_path(entry["sha256"])
     if not path.is_file() or path.stat().st_size != entry["size"]:
@@ -456,7 +456,7 @@ class Keeper:
         grace: float = GRACE_S,
     ) -> None:
         self._bus = bus
-        self._store = ProjectStore(root.resolve())
+        self._store = ControllerStore(root.resolve())
         self._runs = self._store.root / "runs"
         self._command = command or (
             lambda folder, seconds, wait: host_command(folder, seconds, wait, namespace)

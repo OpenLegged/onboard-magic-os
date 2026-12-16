@@ -41,18 +41,22 @@ def _inspection(path: Path) -> dict:
 
 def _gateway(device, port, root, wire):
     """Serve the paired page on this process, without dialing another agent."""
-    from botlab.hil.agent import AgentState, serve_stream
+    from botlab.hil.agent import serve_stream
     from botlab.hil.backends import OnnxRuntimeBackend
-    from botlab.hil.gateway import Gateway, make_server
     from botlab.hil.worker import WorkerBackend
+
+    from ..hil.agent import BoardAgent
+    from ..hil.gateway import BoardGateway, make_server
 
     if not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_-]{0,63}", device):
         raise OmoError("invalid device ID")
     token = os.environ.pop("BOTLAB_HIL_GATEWAY_TOKEN", None)
     if not token:
         raise OmoError("the board gateway needs BOTLAB_HIL_GATEWAY_TOKEN")
-    backend = WorkerBackend("onnxruntime", metadata=OnnxRuntimeBackend.describe())
-    agent = AgentState(root / "cache" / "models", backend, root=root, pipes={"omo": wire.serve_peer})
+    # botlab-python's describe() is an instance method; the instance is not
+    # kept — the description is what lets the worker stay idle until a request.
+    backend = WorkerBackend("onnxruntime", metadata=OnnxRuntimeBackend().describe())
+    agent = BoardAgent(root / "cache" / "models", backend, root=root, pipes={"omo": wire.serve_peer})
 
     def paired(stream):
         try:
@@ -61,7 +65,7 @@ def _gateway(device, port, root, wire):
             agent.disconnect(stream)
 
     try:
-        return make_server(Gateway(token, local=(device, paired)), "127.0.0.1", port)
+        return make_server(BoardGateway(token, local=(device, paired)), "127.0.0.1", port)
     except OSError as error:
         raise OmoError(f"cannot listen on 127.0.0.1:{port}: {error}") from error
 

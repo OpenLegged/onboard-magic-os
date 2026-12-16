@@ -110,7 +110,7 @@ class Observations:
     def _prepare_readers(self, *, measured):
         if native is None:
             return
-        from botlab._runtime._observations._prepared import prepare_reader
+        from ._prepared import prepare_reader
 
         self._readers = tuple(
             None if b["nodeId"] in self.subscription.sources else
@@ -239,7 +239,10 @@ class Observations:
             )
             for joint, entry in zip(state.joints, self._joint_entries, strict=True):
                 data.qpos[entry.qpos], data.qvel[entry.dof] = joint.position, joint.velocity
-        context = {"model": model, "data": data, "last_action": last_action, "parameters": parameters}
+        context = {
+            "model": model, "data": data, "last_action": last_action,
+            "parameters": parameters, "now_seconds": state.stamp,
+        }
         if samples:
             context["samples"] = samples
         self._fill_bindings(state, context, simulation)

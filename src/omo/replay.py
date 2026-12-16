@@ -84,9 +84,9 @@ def _check_preset(project, manifest):
     native = sorted(indices, key=lambda name: indices[name].qpos)
     if native != names or config.get("jointNames") != names:
         raise AdapterError("preset jointNames must match the model's native joint order")
-    if project.physics.torque_speed != manifest.control.torque_speed:
+    if project.torque_speed != manifest.control.torque_speed:
         raise AdapterError("robot torqueSpeed differs from the loaded device profile")
-    if project.physics.limit_pd_target_to_joint_range != manifest.control.limit_pd_target_to_joint_range:
+    if project.limit_pd_target_to_joint_range != manifest.control.limit_pd_target_to_joint_range:
         raise AdapterError("PD target range setting differs from the loaded device profile")
 
 
@@ -133,7 +133,7 @@ class ReplayController:
         modes = (MUJOCO_CTRL,) if state.qpos is not None and layout.mode == MUJOCO_CTRL else MODES
         model = Gate(state.target_id, state.generation, modes, layout.limits)
         shared = state.qpos is not None or (self.manifest is not None and self.manifest.control is not None)
-        skip_range = shared and not self.project.physics.limit_pd_target_to_joint_range
+        skip_range = shared and not self.project.limit_pd_target_to_joint_range
         self._gate = _without_position(model) if skip_range else model
         if self.manifest is None:
             return
