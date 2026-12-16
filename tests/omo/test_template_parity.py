@@ -249,9 +249,6 @@ def template(request, tmp_path):
         if CHECKOUT or TEMPLATES.exists() or os.environ.get("BOTLAB_REQUIRE_ENGINE_REPO") == "1":
             pytest.fail(message)
         pytest.skip(message)
-    if example == "g1-wbc":
-        pytest.skip("Excluded from HIL parity: models/g1/scene_29dof_soft_floor.xml is outside the project")
-
     source = TEMPLATES / example
     manifest = json.loads((source / "manifest.json").read_text(encoding="utf-8"))
     assert manifest["id"] == example
