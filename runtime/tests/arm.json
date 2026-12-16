@@ -1,0 +1,74 @@
+{
+  "manifest": {
+    "botlab": 1,
+    "project": {"name": "OMO arm", "entry": "main.py"},
+    "runtime": {"language": "python", "simulator": "mujoco", "version": "3", "controlHz": 50, "physicsHz": 200},
+    "resources": [
+      {
+        "id": "assets/robot.xml",
+        "kind": "robot",
+        "source": "assets/robot.xml",
+        "preset": "arm.preset.yaml",
+        "config": {
+          "label": "OMO arm",
+          "actionDimension": 2,
+          "jointQposOffset": 0,
+          "jointQvelOffset": 0,
+          "jointNames": ["joint0", "joint1"],
+          "jointPositionLimits": {"joint0": [-2, 2], "joint1": [-2, 2]},
+          "limitPdTargetToJointRange": true,
+          "policyJointOrder": [0, 1],
+          "motorJointOrder": [0, 1],
+          "defaultJointPositions": [0, 0],
+          "actionScale": 1,
+          "kp": [10, 20],
+          "kd": [0.5, 0.8],
+          "effortLimit": [5, 7]
+        }
+      }
+    ],
+    "parameters": {},
+    "outputs": {"variables": [], "curves": []}
+  },
+  "compiledController": {
+    "kind": "policy-controller-plan",
+    "version": 1,
+    "runtime": {
+      "engine": "botlab-simulation-engine",
+      "abi": 1,
+      "simulator": "mujoco",
+      "requiredNodeTypes": ["obs-constant", "obs-dof-pos", "obs-dof-vel", "out-mujoco", "proc-action-hook", "proc-pd"]
+    },
+    "projectDigest": "79aae1adc9c411d168111d697d0281e67a9388fd47011ad48bb245b5e5135590",
+    "plan": {
+      "version": 1,
+      "robot": "assets/robot.xml",
+      "nodes": [
+        {"id": "constant", "type": "obs-constant", "data": {"dim": 2, "values": [0.9, -1.4]}},
+        {"id": "action", "type": "proc-action-hook", "data": {}},
+        {"id": "pd-joint-position", "type": "obs-dof-pos", "data": {"dim": 2}},
+        {"id": "pd-joint-velocity", "type": "obs-dof-vel", "data": {"dim": 2}},
+        {
+          "id": "position-pd",
+          "type": "proc-pd",
+          "data": {
+            "pdType": "position",
+            "kps": {"$botlab": "resource-config", "resource": "assets/robot.xml", "field": "kp"},
+            "kds": {"$botlab": "resource-config", "resource": "assets/robot.xml", "field": "kd"},
+            "effortLimit": {"$botlab": "resource-config", "resource": "assets/robot.xml", "field": "effortLimit"},
+            "ctrlIndices": {"$botlab": "optional-resource-config", "resource": "assets/robot.xml", "field": "actuatorJointOrder"}
+          }
+        },
+        {"id": "controller", "type": "out-mujoco", "data": {}}
+      ],
+      "edges": [
+        {"id": "edge-1", "source": "constant", "target": "action", "sourcePort": "out-0", "targetPort": "in-0"},
+        {"id": "edge-2", "source": "action", "target": "position-pd", "sourcePort": "out-0", "targetPort": "in-0"},
+        {"id": "edge-3", "source": "pd-joint-position", "target": "position-pd", "sourcePort": "out-0", "targetPort": "in-1"},
+        {"id": "edge-4", "source": "pd-joint-velocity", "target": "position-pd", "sourcePort": "out-0", "targetPort": "in-2"},
+        {"id": "edge-5", "source": "position-pd", "target": "controller", "sourcePort": "out-0", "targetPort": "in-0"}
+      ],
+      "output": {"policyActionNodeId": "action", "pdNodeId": "position-pd"}
+    }
+  }
+}

@@ -89,6 +89,8 @@ include = [
   "src",
   "tests",
   "examples/arm",
+  "examples/floating-arm",
+  "runtime",
   "scripts",
   "docs",
   "README.md",
