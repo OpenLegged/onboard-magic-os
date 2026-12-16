@@ -201,9 +201,9 @@ class SimAdapter:
             raise AdapterError(f"unknown simulation fields: {sorted(unknown)}")
         velocities = {}
         if any(name.startswith("body_") for name in requested):
-            from botlab._runtime._observations._queries import _derived_body_velocities
+            from botlab.observations import derived_body_velocities
 
-            velocities = _derived_body_velocities(self.model, self.data)
+            velocities = derived_body_velocities(self.model, self.data)
         return dataclasses.replace(
             self.state(),
             qpos=tuple(float(x) for x in self.data.qpos),

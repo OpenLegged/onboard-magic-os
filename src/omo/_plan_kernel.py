@@ -4,7 +4,7 @@ The native runtime behind ``botlab`` executes a project's control graph with
 Python processors. OMO's C++17 kernel (``omo/native``) runs the same graph
 faster. It used to reach into the processors to learn what a step computes;
 botlab-python now publishes that as data — the plan description
-(:mod:`botlab._runtime._plan_description`, a versioned contract its own tests
+(:mod:`botlab.plan_description`, a versioned contract its own tests
 lock) — and takes alternative executors, *plan kernels*, through
 ``register_plan_kernel``. This module is that kernel: it translates each
 described step into the operation record the extension's ``Plan`` takes and
@@ -29,8 +29,7 @@ from __future__ import annotations
 import weakref
 
 import numpy as np
-from botlab._runtime._executor import PlanKernelUnsupported
-from botlab._runtime._plan_description import (
+from botlab.plan_description import (
     PLAN_DESCRIPTION_VERSION,
     AffineOp,
     ClampOp,
@@ -46,6 +45,7 @@ from botlab._runtime._plan_description import (
     ScalarOp,
     VectorMathOp,
 )
+from botlab.plan_kernel import PlanKernelUnsupported
 
 
 def _operation(step):

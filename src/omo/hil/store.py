@@ -27,22 +27,23 @@ from contextlib import ExitStack
 from functools import wraps
 from pathlib import Path
 
-from botlab.hil import artifacts as _bp
-from botlab.hil._onnx import require_embedded_tensors
 from botlab.hil.artifacts import (
     MODEL_KINDS,
     PROJECT_ID,
     STAGING_ID,
+    UPLOAD_OPS,
     ProjectStore,
-    _atomic_json,
-    _exclusive,
-    _hash_file,
-    _regular,
-    _safe_iterdir,
+    atomic_json,
     build_digest,
+    directory_entries,
     dispatch_upload,
+    exclusive_lock,
+    file_sha256,
+    regular_path,
     resources_of,
 )
+from botlab.hil.artifacts import validate_manifest as botlab_validate_manifest
+from botlab.hil.onnx import require_embedded_tensors
 from botlab.hil.protocol import SHA256, HilError
 
 #: What a controller deployment may hold: one archive of the project.
@@ -51,7 +52,6 @@ MAX_CONTROLLER_FILES = 4096
 CONTROLLER = "controller"
 #: The staged-upload operations botlab-python's ``dispatch_upload`` serves;
 #: it works on a :class:`ControllerStore` as it is, through the methods below.
-UPLOAD_OPS = _bp.UPLOAD_OPS
 
 __all__ = [
     "CONTROLLER",
@@ -76,7 +76,7 @@ def validate_manifest(value):
     the archive size cap.
     """
     if not isinstance(value, dict) or value.get("execution_kind") != CONTROLLER:
-        return _bp.validate_manifest(value)
+        return botlab_validate_manifest(value)
     if "models" in value or value.get("backend") != "omo":
         raise HilError("Controller deployments require the omo backend and an archive resource")
     for field in ("control_hz", "physics_hz"):
@@ -96,7 +96,7 @@ def validate_manifest(value):
         if type(entry.get("size")) is int and entry["size"] > MAX_CONTROLLER_BYTES:
             raise HilError("Controller archive exceeds the 512 MiB limit")
     model = {**value, "execution_kind": "model-service", "backend": "onnxruntime"}
-    _bp.validate_manifest({**model, "build_id": build_digest(model)})
+    botlab_validate_manifest({**model, "build_id": build_digest(model)})
     if value.get("build_id") != build_digest(value):
         raise HilError("Deployment build SHA-256 verification failed")
     return value
@@ -162,7 +162,7 @@ class ControllerStore(ProjectStore):
     def manifest(self, project_id, build_id=None, *, verify_files=False):
         build_id = build_id or self.current(project_id)
         release = self.release_path(project_id, build_id)
-        path = _regular(release / "manifest.json")
+        path = regular_path(release / "manifest.json")
         if not path.is_file():
             raise HilError("Project release is not deployed")
         manifest = validate_manifest(json.loads(path.read_text()))
@@ -178,7 +178,7 @@ class ControllerStore(ProjectStore):
                     if hashlib.sha256(content).hexdigest() != entry["sha256"]:
                         raise HilError("Deployed resource SHA-256 verification failed")
                     require_embedded_tensors(content)
-                elif _hash_file(item) != entry["sha256"]:
+                elif file_sha256(item) != entry["sha256"]:
                     raise HilError("Deployed resource SHA-256 verification failed")
         return manifest
 
@@ -200,11 +200,11 @@ class ControllerStore(ProjectStore):
             if not shared.is_file() or shared.stat().st_size != entry["size"]:
                 missing.append({"sha256": digest, "size": entry["size"]})
         staging_id = uuid.uuid4().hex
-        staging = _regular(self.staging / staging_id)
+        staging = regular_path(self.staging / staging_id)
         staging.mkdir()
         with ExitStack() as lease:
-            lease.enter_context(_exclusive(self._leases / staging_id, wait=True))
-            _atomic_json(staging / "manifest.json", manifest)
+            lease.enter_context(exclusive_lock(self._leases / staging_id, wait=True))
+            atomic_json(staging / "manifest.json", manifest)
             self.stagings[staging_id] = {"owner": owner, "manifest": manifest,
                                          "received": {}, "lease": lease.pop_all()}
         return {"staging": staging_id, "missing": missing}
@@ -217,7 +217,7 @@ class ControllerStore(ProjectStore):
             self._write_blob(content, hashlib.sha256(content).hexdigest())
         staging = Path(tempfile.mkdtemp(prefix="deploy-", dir=self.staging))
         try:
-            _atomic_json(staging / "manifest.json", manifest)
+            atomic_json(staging / "manifest.json", manifest)
             already = self.release_path(manifest["project"]["id"], manifest["build_id"]).exists()
             if already:
                 self.manifest(manifest["project"]["id"], manifest["build_id"], verify_files=True)
@@ -233,7 +233,7 @@ class ControllerStore(ProjectStore):
     def staged_manifest(self, staging_id, owner):
         """Return a fresh, validated manifest for this connection's pending upload."""
         record = self._staging_record(staging_id, owner)
-        path = _regular(self.staging / staging_id / "manifest.json")
+        path = regular_path(self.staging / staging_id / "manifest.json")
         manifest = validate_manifest(json.loads(path.read_text(encoding="utf-8")))
         if manifest["build_id"] != record["manifest"]["build_id"]:
             raise HilError("Deployment staging manifest changed during upload")
@@ -247,11 +247,11 @@ class ControllerStore(ProjectStore):
         so a page tells it from a model-service build of the same project."""
         folder = self.project_path(project_id)
         releases = []
-        for release in sorted(_safe_iterdir(folder / "releases")):
+        for release in sorted(directory_entries(folder / "releases")):
             if not SHA256.fullmatch(release.name):
                 continue
             manifest = self.manifest(project_id, release.name)
-            deployed = _regular(release / ".deployment.json")
+            deployed = regular_path(release / ".deployment.json")
             item = {"build_id": release.name, "resources": resources_of(manifest),
                     "created_at": json.loads(deployed.read_text())["created_at"]}
             if manifest["execution_kind"] == CONTROLLER:
@@ -269,7 +269,7 @@ class ControllerStore(ProjectStore):
         for folder in self.projects.iterdir():
             if not PROJECT_ID.fullmatch(folder.name) or not folder.is_dir():
                 continue
-            for release in _safe_iterdir(folder / "releases"):
+            for release in directory_entries(folder / "releases"):
                 manifest = _read_manifest(release)
                 if manifest is not None:
                     referenced.update(item["sha256"] for item in resources_of(manifest))
@@ -283,7 +283,7 @@ class ControllerStore(ProjectStore):
                 manifest = _read_manifest(staging)
                 if manifest is not None:
                     referenced.update(item["sha256"] for item in resources_of(manifest))
-        for blob in _safe_iterdir(self.objects):
+        for blob in directory_entries(self.objects):
             if (blob.is_file() and blob.suffix == ".bin" and SHA256.fullmatch(blob.stem)
                     and blob.stem not in referenced):
                 blob.unlink()

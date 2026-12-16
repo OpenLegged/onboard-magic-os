@@ -45,42 +45,6 @@ def _page_plays_the_scene(event) -> None:
     del event
 
 
-def _scoped_node_id(owner, node_id):
-    """Qualify a group controller's node id with its robot, as BotLab's
-    browser bridge does: controllers compile independently, so their node ids
-    are unique only inside one plan."""
-    if owner is None:
-        return node_id
-    return str(owner).replace("%", "%25").replace(":", "%3A") + ":" + node_id
-
-
-def _scope_group_bindings(session) -> None:
-    """Scope a controller group's observation bindings and command nodes.
-
-    botlab-python compiles each sub-plan with its robot's qpos/qvel scope but
-    keeps the plan-local node ids; OMO's web protocol, readback and command
-    input key per-node state, so every group binding carries its owner's
-    qualified id here, once, before any step runs.
-    """
-    if not session.has_controller_group:
-        return
-    command_ids = []
-    for plan in session.compiled_plans():
-        owner = plan["robot_id"]
-        for binding in plan["executor"].observation_bindings:
-            data = dict(binding["data"])
-            reference = data.get("robot")
-            target = owner if not isinstance(reference, str) or reference in ("", "auto") else reference
-            data["robot"] = target
-            binding["data"] = data
-            binding["nodeId"] = _scoped_node_id(owner, binding["nodeId"])
-            if binding["type"] == "obs-commands":
-                command_ids.append(binding["nodeId"])
-    if command_ids:
-        # Private: the session keeps the ids its command readback queries.
-        session._command_node_ids = tuple(dict.fromkeys(command_ids))
-
-
 class CompiledProject:
     """A BotLab project opened for compute-only stepping.
 
@@ -102,7 +66,6 @@ class CompiledProject:
         self._run = open_headless(directory)
         try:
             self._run.session.register_scene_event_receiver(_page_plays_the_scene)
-            _scope_group_bindings(self._run.session)
             # The preset checks and the torque-speed limiter are OMO's, not the
             # adapter's: they go on the physics botlab-python built.
             self.torque_speed, self.limit_pd_target_to_joint_range = simulation_limits.install(
@@ -181,8 +144,8 @@ class CompiledProject:
             if session.has_custom_controller:
                 raise ProjectNotSupported("a joint backend requires a static controller output")
             # The first control payload's shape before any step: the layout
-            # the joint backend maps. botlab-python has no public name for it.
-            self.output = OutputLayout(model, session._control_payload(), info)
+            # the joint backend maps.
+            self.output = OutputLayout(model, session.control_payload(), info)
         self.observations = Observations(model, self.output, session.observation_bindings(), web=web)
         self.observations.sim_fields.update(session.controller_fields())
 
@@ -223,7 +186,6 @@ class CompiledProject:
             {"owner": plan["owner"], "nodes": [
                 {
                     **node,
-                    "id": _scoped_node_id(plan["owner"], node["id"]),
                     # The step writes its evaluated command vector into the
                     # binding declaration; that runtime value is not part of
                     # the page's subscription.

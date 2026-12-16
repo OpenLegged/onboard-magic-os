@@ -239,7 +239,7 @@ def decode_info(text: str) -> AdapterInfo:
 
 @cache
 def _input_parser():
-    from botlab._runtime._display import parse_input_snapshot
+    from botlab.display import parse_input_snapshot
 
     return parse_input_snapshot
 

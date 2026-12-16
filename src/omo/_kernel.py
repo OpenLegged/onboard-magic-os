@@ -43,7 +43,7 @@ def install():
     botlab-python's own executor runs the plans ("no plan kernel registered").
     """
     global _kernel
-    from botlab._runtime._executor import register_plan_kernel
+    from botlab.plan_kernel import register_plan_kernel
 
     if native is None:
         return None
@@ -65,7 +65,7 @@ def plan_reports(session) -> list[dict]:
     compiled = session.compiled_plans()
     if not compiled:
         return []
-    from botlab._runtime._executor import registered_plan_kernel
+    from botlab.plan_kernel import registered_plan_kernel
 
     kernel = registered_plan_kernel()
     reports = []

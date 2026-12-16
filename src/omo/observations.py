@@ -123,7 +123,7 @@ class Observations:
     def validate_controls(self, controls, *, simulation):
         if not simulation:
             raise AdapterError("browser controls require a simulation state")
-        from botlab._runtime._display import parse_input_snapshot
+        from botlab.display import parse_input_snapshot
 
         try:
             parse_input_snapshot(controls)
@@ -250,7 +250,7 @@ class Observations:
 
     def release_controls(self):
         if self._browser_input:
-            from botlab._runtime._command_input import release_command_node
+            from botlab.command_input import release_command_node
 
             for binding in self.bindings:
                 if binding["type"] == "obs-commands":
@@ -270,9 +270,11 @@ class Observations:
             ):
                 return
 
-        from botlab._runtime._observations import fill_observation
-        from botlab._runtime._observations._kinematics import projected_gravity_from_quaternion
-        from botlab._runtime._observations._values import transform_vector
+        from botlab.observations import (
+            fill_observation,
+            projected_gravity_from_quaternion,
+            transform_vector,
+        )
 
         for index, binding in enumerate(self.bindings):
             source = self.subscription.sources.get(binding["nodeId"])

@@ -173,7 +173,7 @@ PyObject* fill_observations(PyObject*, PyObject* args) {
         Py_RETURN_FALSE;
     }
     Ref buffers(PyUnicode_InternFromString("output_buffers")), base(PyUnicode_InternFromString("base"));
-    Ref setter(PyUnicode_InternFromString("set_data")), assign(PyUnicode_InternFromString("_set_output_data"));
+    Ref setter(PyUnicode_InternFromString("set_data")), assign(PyUnicode_InternFromString("set_output_data"));
     if (!buffers || !base || !setter || !assign) return nullptr;
     struct Pending { Ref outputs, staged; };
     constexpr Py_ssize_t small = 16;

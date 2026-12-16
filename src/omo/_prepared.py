@@ -8,8 +8,7 @@ the offsets a binding carries.
 """
 
 import numpy as np
-from botlab._runtime._observations._kinematics import projected_gravity_from_quaternion
-from botlab._runtime._observations._values import _mapping
+from botlab.observations import observation_mapping, projected_gravity_from_quaternion
 
 from ._kernel import native
 
@@ -93,7 +92,7 @@ def prepare_reader(binding, model, roots, *, measured=False):
         fields.append((key, value))
     try:
         with np.errstate(over="raise", under="raise", invalid="raise"):
-            gather, defaults, scale = _mapping(
+            gather, defaults, scale = observation_mapping(
                 dim, config.get("indices"), config.get("defaultAngles"), config.get("scale"),
             )
     except (ValueError, TypeError, OverflowError, FloatingPointError):
@@ -120,13 +119,17 @@ def prepare_reader(binding, model, roots, *, measured=False):
 
     # Retained snapshots must never change. The batch uses the spare only
     # when the previous consumer has released every reference to that array.
-    from botlab._runtime._observations import _SET_DATA, _SET_OUTPUT_DATA, ObservationProcessor
+    from botlab.observations import (
+        SET_DATA,
+        SET_OUTPUT_DATA,
+        ObservationProcessor,
+    )
 
     cls = type(processor)
     if (gather is None and cls is ObservationProcessor
-            and cls.set_data is _SET_DATA and cls._set_output_data is _SET_OUTPUT_DATA):
+            and cls.set_data is SET_DATA and cls.set_output_data is SET_OUTPUT_DATA):
         fill.batch = (
-            saved, config, fields, processor, _SET_DATA, _SET_OUTPUT_DATA,
+            saved, config, fields, processor, SET_DATA, SET_OUTPUT_DATA,
             source, start, dim, _coefficients(defaults), _coefficients(scale),
             np.empty(dim, np.float32), np.empty(dim, np.float32), cls,
         )
