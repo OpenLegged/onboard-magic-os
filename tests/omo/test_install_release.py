@@ -126,7 +126,7 @@ def test_populate_installs_botlab_with_runtime_extras_then_omo_without_deps(
     links.mkdir()
     wheel = links / "onboard_magic_os-0.1.0a1-py3-none-any.whl"
     _omo_stub_wheel(wheel, "botlab-python @ git+https://github.com/OpenLegged/botlab-python@"
-                           + "0249e8873de14e759253bd8a16840229e5e81ecd")
+                           + "4cafcbceca3a3041502e9e2f878782502bde82bb")
     botlab = links / "botlab_python-0.4.1-py3-none-any.whl"
     botlab.write_bytes(b"botlab")
     args = argparse.Namespace(uv=None, pip=None)
