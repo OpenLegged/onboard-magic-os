@@ -11,7 +11,7 @@ import weakref
 from collections import UserDict
 
 import pytest
-from botlab._runtime import _executor
+from botlab.plan_kernel import PlanExecutor, register_plan_kernel, registered_plan_kernel
 
 from omo import _kernel
 
@@ -19,8 +19,6 @@ from omo import _kernel
 @pytest.fixture(params=("python", "native"))
 def scheduler(request):
     """Run a test once on Python, once through the C++ kernel when it is built."""
-    from botlab._runtime._executor import register_plan_kernel, registered_plan_kernel
-
     previous = registered_plan_kernel()
     if request.param == "python":
         register_plan_kernel(None)
@@ -52,8 +50,6 @@ class Processor:
 @pytest.fixture
 def native_kernel():
     """The C++ kernel attached for a test that is about what it executes."""
-    from botlab._runtime._executor import register_plan_kernel, registered_plan_kernel
-
     if _kernel.native is None:
         pytest.skip("build the optional OMO extension to test native dispatch")
     previous = registered_plan_kernel()
@@ -63,7 +59,7 @@ def native_kernel():
 
 
 def compile_graph():
-    return _executor.PlanExecutor({"source": Processor, "out-scope": Processor})
+    return PlanExecutor({"source": Processor, "out-scope": Processor})
 
 
 @pytest.fixture
@@ -180,7 +176,7 @@ def signal(native_kernel):
     from botlab._runtime._processors._math import MathProcessor
     from botlab._runtime._processors._motion_reference import MotionSampleProcessor
 
-    plan = _executor.PlanExecutor({
+    plan = PlanExecutor({
         "src": Processor, "proc-math": MathProcessor, "proc-motion-sample": MotionSampleProcessor,
     })
     data = {

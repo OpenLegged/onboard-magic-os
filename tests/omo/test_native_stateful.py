@@ -7,9 +7,9 @@ processor in the state its Python ``compute`` would have.
 
 import numpy as np
 import pytest
-from botlab._runtime._executor import PlanExecutor
 from botlab._runtime._processors._pd import PDProcessor
 from botlab._runtime._processors._temporal import HistoryProcessor
+from botlab.plan_kernel import PlanExecutor
 
 from omo._kernel import native
 

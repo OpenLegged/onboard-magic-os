@@ -1,6 +1,6 @@
 """OMO's plan kernel on botlab-python's plan description.
 
-The description (``botlab._runtime._plan_description``) is the contract: what
+The description (:mod:`botlab.plan_description`) is the contract: what
 a step computes, as data. The kernel's side of it is
 ``omo._plan_kernel._operation`` — the record the C++ ``Plan`` takes — and
 ``NativeKernel.compile``. botlab-python's own tests lock what each built-in
@@ -14,8 +14,13 @@ from functools import wraps
 
 import numpy as np
 import pytest
-from botlab._runtime._executor import PlanExecutor, PlanKernelUnsupported, register_plan_kernel
-from botlab._runtime._plan_description import (
+from botlab import Frame
+
+# These have no public replacement: tests inspect built-in processors and
+# their description builder directly.
+from botlab._runtime._plan_description import describe_step
+from botlab._runtime._processors import build_registry
+from botlab.plan_description import (
     PLAN_DESCRIPTION_VERSION,
     AffineOp,
     ClampOp,
@@ -28,10 +33,8 @@ from botlab._runtime._plan_description import (
     ReorderOp,
     ScalarOp,
     VectorMathOp,
-    describe_step,
 )
-from botlab._runtime._processors import build_registry
-from botlab.sdk._runtime_types import Frame
+from botlab.plan_kernel import PlanExecutor, PlanKernelUnsupported, register_plan_kernel
 
 from omo import _kernel
 from omo._plan_kernel import NativeKernel, _operation

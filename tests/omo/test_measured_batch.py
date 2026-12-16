@@ -16,7 +16,7 @@ mujoco = pytest.importorskip("mujoco")
 
 
 def binding(kind, dim, **config):
-    from botlab._runtime._observations import ObservationProcessor
+    from botlab.observations import ObservationProcessor
 
     processor = ObservationProcessor()
     processor.init({"dim": dim})
