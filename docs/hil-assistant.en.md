@@ -39,6 +39,8 @@ The command tries the GitHub Contents API first. If that download fails or times
 
 The installer checks the board over SSH, downloads the selected revision (default `main`) of the [official OMO repository](https://github.com/OpenLegged/onboard-magic-os) and the runtime dependencies (including `cryptography`) on your computer, then transfers them to the board for offline installation. The board builds and verifies the required C++ compute kernel before the installer configures the device and systemd user units. The ROS 1 and ROS 2 transport extensions are optional. A fresh install leaves the services stopped and login autostart disabled. Upgrades preserve existing autostart settings and ask you to stop active services before replacing them. Continue when you see `OMO installed`.
 
+The installer links `~/.local/bin/omo` to `~/.omo/runtime/current/bin/omo` on the board and leaves your shell configuration unchanged. Use `omo` in a new login session. If your shell cannot find it, use the full path, for example `~/.local/bin/omo status`, or run `export PATH="$HOME/.local/bin:$PATH"` in the current terminal.
+
 ## 2. Choose a connection
 
 Open **Hardware → Add device → Setup guide**. Both methods start the same service if needed and reuse it if running. Neither command changes autostart settings or launches a project.
@@ -57,14 +59,16 @@ Check that the `BotLab` origin in the terminal matches the current page. Return 
 
 ### Direct (LAN / USB)
 
-Run this command in a **private interactive terminal on the board**. Plain `start` shows the device ID, candidate addresses and credential path. Only `--show-token` reveals the token. Skip this command if OMO is already running and you have the connection details.
+Run this command on the board to start OMO if needed and see the device ID and candidate addresses. Running it again reuses the active service. Skip this command if OMO is already running and you have the connection details.
 
 ```bash
-~/.omo/runtime/current/bin/python -I ~/.omo/runtime/board_services.py start --show-token
+omo start
 ```
 
+To check the service status, device ID and addresses without starting OMO, run `omo status`. Neither `omo start` nor `omo status` displays the token.
+
 1. Under `Direct gateway candidates`, choose a private IPv4 address reachable from your computer, such as `ws://192.168.1.20:50060`. USB must provide a network interface. OMO automatically picks up new network addresses while running.
-2. In **Add device**, enter the `Device ID`, the selected WS address and the full `Direct token` starting with `omo1.`. Save and click **Connect**. Allow local network access when prompted. You need no SSH tunnel or Linux password. The page keeps the token in memory. Enter it again after reloading.
+2. In a **private interactive terminal on the board**, run `omo token`. It shows the device ID and existing direct token without starting the service. In **Add device**, enter the `Device ID`, the selected WS address and the full `Direct token` starting with `omo1.`. Save and click **Connect**. Allow local network access when prompted. You need no SSH tunnel or Linux password. The page keeps the token in memory. Enter it again after reloading.
 3. Use the token only on a trusted BotLab page with the [new direct connection](board-channel.md). BotLab and OMO authenticate and encrypt control messages at the application layer over `ws://`. They do not use WSS or send the token. Older clients may send credentials in plain text. Keep the token out of legacy connections, chats, logs and AI tools.
 
 ### After connecting
@@ -89,7 +93,7 @@ Use only a trusted computer, board and website. Scripts on the paired origin can
 
 **For AI assistants**
 
-Use only the SSH target supplied by the user. Ask for any missing username or address and whether the user wants a custom device ID in one message. Skip choices the user has already made. After installation, return the actual device ID and connection instructions. For direct access, have the user view and enter the token privately. Never reveal, read or forward the token yourself. For SSH, return the WebSocket URL and the complete SSH command. Use the actual web origin from the BotLab prompt. Accept only HTTPS or loopback HTTP origins, including just the scheme, host and nondefault port. If the origin is missing or invalid, direct the user to copy the second command from the web page. Never guess an ID or origin, or read credential files. Installation and pairing require no project execution or lifecycle approval.
+Use only the SSH target supplied by the user. Ask for any missing username or address and whether the user wants a custom device ID in one message. Skip choices the user has already made. After installation, return the actual device ID and connection instructions. For direct access, you can check the device ID and addresses with `omo status`. Have the user run `omo token` in a private interactive terminal on the board and enter the token in BotLab. Never run that command or read or forward the token yourself. For SSH, return the WebSocket URL and the complete SSH command. Use the actual web origin from the BotLab prompt. Accept only HTTPS or loopback HTTP origins, including just the scheme, host and nondefault port. If the origin is missing or invalid, direct the user to copy the second command from the web page. Never guess an ID or origin, or read credential files. Installation and pairing require no project execution or lifecycle approval.
 
 ### Troubleshooting
 
@@ -97,9 +101,10 @@ Use only the SSH target supplied by the user. Ask for any missing username or ad
 | --- | --- |
 | Download or installation fails | Check that the computer can reach GitHub and the Python package index. For missing wheels, check the board's Python version, architecture and glibc. For SSH or SCP failures, check the target and login permissions. If venv or systemd user services are missing, restore them on the board before retrying. |
 | Kernel build fails | Run `c++ --version` on the board. If `Python.h` is missing, install the development headers for the board's `python3`. For compiler errors about missing floating-point character conversions, upgrade the compiler and standard library. Repeat step 1. |
+| Conflict at `~/.local/bin/omo` | The installer reports conflicts during preflight and leaves the existing file or symlink intact. Check what uses it and resolve the conflict before retrying step 1. |
 | Port 50060 is busy on the computer | Check the existing tunnel. If the board and web origin match, click **Connect**. When switching boards or origins, close your old tunnel first and copy the second command from the new page. Leave unfamiliar processes running. |
 | Port or service conflict on the board | On the board, use `ss -ltnp` to check port 50060 on loopback and private addresses and `systemctl --user list-units --all 'botlab-*' 'omo-hil*'` to identify existing gateway and Agent services. Confirm their purpose and migration plan before making changes. Preserve existing configuration and credentials. |
-| Direct connection fails | Verify the device ID, current token, network route, port and browser permission for local network access. After a network change, rerun `start` and update the WS address. If the browser blocks the connection, use SSH. |
+| Direct connection fails | Verify the device ID, current token, network route, port and browser permission for local network access. After a network change, check `omo status` and update the WS address. If the browser blocks the connection, use SSH. |
 | Legacy `--direct` | Stop the separate legacy service before upgrading. It only supports deployment and simulation. OMO leaves `~/botlab-direct` separate. Redeploy projects from a trusted workspace. |
 | Upgrade or “OMO is active” | Older installations need this one-time update to the connection helper. Stop the project in BotLab, wait for confirmation, disconnect and press Ctrl+C in the tunnel terminal if using SSH. On the computer, run `ssh user@board.local 'systemctl --user stop omo-hil.target'`, then repeat step 1 from an empty directory and connect with step 2. |
 | Disconnect or reconnect | Stop the project, wait for confirmation and disconnect. For SSH, press Ctrl+C in the tunnel terminal to end forwarding and revoke the current website authorization. Disconnecting leaves the service running. If services stop or SSH drops, repeat only step 2 and check the last run's status before starting again. |

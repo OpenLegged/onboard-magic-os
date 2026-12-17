@@ -92,6 +92,13 @@ connection](board-channel.md). Both methods share one device lock, projects
 and permissions. Robot motion still requires ROS, fresh feedback, applicable
 lifecycle approvals and confirmation. Stop and disconnect before switching.
 
+After setup, run these commands on the board. If your shell cannot find
+`omo`, use `~/.local/bin/omo` instead.
+
+- `omo start` starts the service if needed and lists the device ID and candidate addresses.
+- `omo status` shows the service state, device ID and addresses without starting the service.
+- Only `omo token` displays the existing direct token. Run it in a private interactive terminal. It leaves the service state unchanged.
+
 The installer supplies `--direct-token-file` to `omo serve --device ID`.
 Without that file option, a standalone paired gateway listens on loopback
 only. Legacy `--direct` sends data in plain text and supports deployment and

@@ -71,7 +71,7 @@ def test_botlab_source_reads_the_pinned_commit(tmp_path):
 
 @pytest.mark.parametrize("device", [None, "lab-3"])
 @pytest.mark.parametrize("revision", [None, "a" * 40])
-def test_download_and_stage_same_revision(monkeypatch, tmp_path, device, revision):
+def test_download_and_stage_same_revision(monkeypatch, tmp_path, device, revision, capsys):
     source = tmp_path / "source.zip"
     with zipfile.ZipFile(source, "w") as archive:
         for name in ("install_release.py", "board_services.py"):
@@ -135,6 +135,9 @@ def test_download_and_stage_same_revision(monkeypatch, tmp_path, device, revisio
     monkeypatch.setattr(subprocess, "check_output", lambda *a, **k: json.dumps(LINUX))
     monkeypatch.setattr(subprocess, "run", run)
     board.install("run@board.local", device, revision)
+    output = capsys.readouterr().out
+    assert all(part in output for part in ("omo start", "omo status", "omo token", ".local/bin"))
+    assert "board_services.py" not in output and "--show-token" not in output
     assert [c[0] for c in calls] == [sys.executable, sys.executable, sys.executable, "scp", "ssh"]
 
 

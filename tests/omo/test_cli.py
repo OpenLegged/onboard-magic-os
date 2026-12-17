@@ -25,6 +25,38 @@ from tests.omo.conftest import (
 )
 
 
+@pytest.mark.parametrize("action", ["start", "status", "token"])
+def test_board_command_requires_managed_install(tmp_path, monkeypatch, capsys, action):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    assert main([action]) == 1
+    assert "step 1" in capsys.readouterr().err
+    assert not (tmp_path / ".omo").exists()
+
+
+@pytest.mark.skipif(os.name != "posix", reason="managed board installations use symlinks")
+@pytest.mark.parametrize("action", ["start", "status", "token"])
+def test_board_command_uses_installed_interpreter_and_keeps_exit_status(tmp_path, monkeypatch, capfd, action):
+    home = tmp_path / "board home"
+    root = home / ".omo/runtime"
+    python = root / "current/bin/python"
+    python.parent.mkdir(parents=True)
+    python.symlink_to(sys.executable)
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("PYTHONPATH", str(tmp_path))
+    (root / "board_services.py").write_text(
+        "import sys\n"
+        "assert sys.flags.isolated and len(sys.argv) == 2\n"
+        "print(sys.argv[1])\n"
+        "sys.exit(7)\n"
+    )
+    with pytest.raises(SystemExit) as help_exit:
+        main([action, "--help"])
+    assert help_exit.value.code == 0
+    assert f"omo {action}" in capfd.readouterr().out
+    assert main([action]) == 7
+    assert capfd.readouterr().out.strip() == action
+
+
 def write_manifest(directory, document) -> str:
     profile_path(directory).write_text(yaml.safe_dump(document), encoding="utf-8")
     return str(directory)

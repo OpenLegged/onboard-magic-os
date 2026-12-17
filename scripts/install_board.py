@@ -170,8 +170,10 @@ def install(host: str, device: str | None = None, revision: str | None = None) -
         print("Transferring the offline installation bundle…", flush=True)
         subprocess.run(["scp", "-r", folder.name, f"{host}:."], cwd=tmp, check=True)
         subprocess.run([*ssh, command], check=True)
-    print("OMO installed. Use BotLab's SSH command or start the same service on the board with:")
-    print("~/.omo/runtime/current/bin/python -I ~/.omo/runtime/board_services.py start --show-token")
+    print("OMO installed. For SSH, run step 2 of the BotLab guide on this computer.")
+    print("On the board, use 'omo start' to start OMO and 'omo status' to check it.")
+    print("For direct access, run 'omo token' in a private board terminal.")
+    print('If omo is not on PATH, run this on the board first: export PATH="$HOME/.local/bin:$PATH"')
 
 
 def main() -> int:

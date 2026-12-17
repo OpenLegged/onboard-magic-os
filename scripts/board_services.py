@@ -6,6 +6,7 @@ Python. To upgrade a running installation, finish the session first, then run
 systemctl --user stop omo-hil.target and repeat the installation. Installation
 preserves the target's login startup setting. Use start on the board or connect
 in an SSH terminal. Only connect grants temporary SSH browser access.
+Status and token never start the controller or change its configuration.
 """
 from __future__ import annotations
 
@@ -105,17 +106,17 @@ def unit_files(root: Path, release: Path, device: str) -> dict[str, str]:
     return {name: f"# OMO {digest(str(root))} {digest(body)}\n{body}" for name, body in files.items()}
 
 
-def systemctl(*args: str) -> str:
+def systemctl(*args: str, timeout: int = 25) -> str:
     result = subprocess.run(["systemctl", "--user", *args], capture_output=True,
-                            text=True, timeout=25)
+                            text=True, timeout=timeout)
     if result.returncode and not (args[0] == "show" and "LoadState=not-found" in result.stdout):
         raise ValueError(f"systemctl --user {args[0]} failed. Check the systemd user manager.")
     return result.stdout
 
 
-def status(name: str) -> dict:
+def status(name: str, *, timeout: int = 25) -> dict:
     properties = "LoadState,ActiveState,FragmentPath,DropInPaths,UnitFileState,MainPID"
-    text = systemctl("show", name, "--property=" + properties)
+    text = systemctl("show", name, "--property=" + properties, timeout=timeout)
     return dict(line.split("=", 1) for line in text.splitlines() if "=" in line)
 
 
@@ -219,6 +220,23 @@ def ready() -> bool:
         return False  # short-lived fd or a process just restarted
 
 
+def board_launcher(root: Path) -> Path | None:
+    """Check the per-user entry point before changing releases. Never replace another CLI."""
+    home = Path.home()
+    if root != (home / ".omo/runtime").resolve():
+        return None  # A custom root must not take over the default installation.
+    launcher = home / ".local/bin/omo"
+    for folder in (launcher.parent.parent, launcher.parent):
+        if folder.is_symlink() or (folder.exists() and not folder.is_dir()):
+            raise ValueError(f"Cannot install the OMO command in {folder}")
+    if launcher.is_symlink():
+        if os.readlink(launcher) == str(root / "current/bin/omo"):
+            return launcher
+    elif not launcher.exists():
+        return launcher
+    raise ValueError(f"An existing command occupies {launcher}. Move it before installing OMO.")
+
+
 def manage(root: Path, args: argparse.Namespace) -> dict:
     env = root / "board.env"
     direct = root / "direct.token"
@@ -232,6 +250,8 @@ def manage(root: Path, args: argparse.Namespace) -> dict:
         raise ValueError("Invalid OMO runtime or BotLab storage path")
     if entry.is_symlink() or (entry.exists() and not entry.read_text().startswith(HEADER)):
         raise ValueError(f"Refusing to overwrite {entry}")
+    launcher = board_launcher(root)
+    need_link = launcher is not None and not launcher.is_symlink()
     internal = None
     if env.is_symlink() or env.exists():
         stored_device, internal = credentials(env)
@@ -266,7 +286,7 @@ def manage(root: Path, args: argparse.Namespace) -> dict:
     else:
         check_free(PORT)
     report = {"device": device, "gateway": ENDPOINT, "target": TARGET,
-              "release": release.name, "changed": changed}
+              "release": release.name, "changed": changed or need_link}
     if args.op == "preflight":
         return report
     if internal is None:
@@ -290,6 +310,9 @@ def manage(root: Path, args: argparse.Namespace) -> dict:
     if not entry.exists() or entry.read_text(encoding="utf-8") != source:
         atomic_write(entry, source)
         report["changed"] = True
+    if need_link:
+        launcher.parent.mkdir(parents=True, exist_ok=True)
+        launcher.symlink_to(root / "current/bin/omo")
     return {**report, "token_file": str(env), "direct_token_file": str(direct)}
 
 
@@ -332,13 +355,10 @@ def start_service(root: Path) -> tuple[str, str, str]:
         return device, internal, direct
 
 
-def start_board(root: Path, show_token: bool) -> None:
-    """Start or reuse the service without granting a browser an SSH session."""
+def connection_details(device: str) -> None:
+    """Report network candidates even if the service is stopped or still starting."""
     from omo.network import private_addresses
 
-    if show_token and not (sys.stdin.isatty() and sys.stdout.isatty()):
-        raise ValueError("Use start --show-token only in an interactive terminal on the board")
-    device, _, direct = start_service(root)
     print(f"Device ID: {device}\nSSH gateway: {ENDPOINT}")
     try:
         addresses = private_addresses()
@@ -349,12 +369,61 @@ def start_board(root: Path, show_token: bool) -> None:
         for host in addresses:
             print(f"  ws://{host}:{PORT}")
     else:
-        print("No private LAN or USB address detected. Connect the network and rerun start.")
-    print(f"Direct token file: {root / 'direct.token'}")
+        print("No private LAN or USB address detected. Connect the network and run omo status.")
+
+
+def require_terminal() -> None:
+    if not (sys.stdin.isatty() and sys.stdout.isatty()):
+        raise ValueError("Use omo token only in a private interactive terminal on the board")
+
+
+def start_board(root: Path, show_token: bool) -> None:
+    """Start or reuse the service without granting a browser an SSH session."""
     if show_token:
+        require_terminal()
+    device, _, direct = start_service(root)
+    print("OMO: running")
+    connection_details(device)
+    print(f"Direct token file: {root / 'direct.token'}")
+    if show_token:  # Older setup guides use start --show-token.
         print(f"Direct token: {direct}")
     else:
-        print("To view the secret on the board, run start --show-token in a private terminal.")
+        print("To view the direct token, run omo token in a private terminal.")
+
+
+def board_status(root: Path) -> None:
+    """One systemd snapshot, without the install lock, a readiness wait or either credential."""
+    # The generated controller command already contains the public device ID.
+    # Check the whole unit before using that ID, without opening board.env.
+    path = Path.home() / ".config/systemd/user" / CONTROLLER
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, encoding="utf-8") as file:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_nlink != 1:
+            raise ValueError("Expected a user-owned OMO controller unit")
+        unit = file.read(65536)
+    match = re.search(rf' "--device" "({DEVICE})" ', unit)
+    if not match or unit != unit_files(root, installed_release(root), match[1])[CONTROLLER]:
+        raise ValueError("OMO services do not match the installed release. Run step 1 again.")
+    service = status(CONTROLLER, timeout=3)
+    if (service.get("LoadState") != "loaded" or service.get("DropInPaths")
+            or service.get("FragmentPath") != str(path)):
+        raise ValueError("Check the installed OMO controller unit and systemd user manager.")
+    labels = {"active": "running", "inactive": "stopped", "failed": "failed",
+              "activating": "starting", "deactivating": "stopping", "reloading": "reloading"}
+    state = labels.get(service.get("ActiveState"), "unknown")
+    print(f"OMO: {state}")
+    connection_details(match[1])
+    if state in ("stopped", "failed"):
+        print("Run omo start to bring the service online.")
+    print("To view the direct token, run omo token in a private terminal.")
+
+
+def show_board_token(root: Path) -> None:
+    require_terminal()
+    device, internal = credentials(root / "board.env")
+    token = direct_token(root / "direct.token", internal)
+    print(f"Device ID: {device}\nDirect token: {token}")
 
 
 def connect_browser(root: Path, origin: str) -> None:
@@ -401,6 +470,12 @@ def main(argv=None) -> int:
     start = commands.add_parser("start", help="Start OMO as needed and list the board's connection details")
     start.add_argument("--root", type=Path, default=Path("~/.omo/runtime"))
     start.add_argument("--show-token", action="store_true", help="Display the direct token in a private terminal")
+    for name, help_text in (
+        ("status", "Show service state and connection details without starting OMO"),
+        ("token", "Show the existing direct token in a private terminal"),
+    ):
+        cmd = commands.add_parser(name, help=help_text)
+        cmd.add_argument("--root", type=Path, default=Path("~/.omo/runtime"))
     connect = commands.add_parser("connect", help="Start OMO as needed and authorize BotLab for this SSH session")
     connect.add_argument("--root", type=Path, default=Path("~/.omo/runtime"))
     connect.add_argument("--origin", required=True)
@@ -414,6 +489,10 @@ def main(argv=None) -> int:
                 return 0
         elif args.op == "start":
             start_board(root, args.show_token)
+        elif args.op == "status":
+            board_status(root)
+        elif args.op == "token":
+            show_board_token(root)
         elif args.op == "preflight":
             print(json.dumps(manage(root, args)))
         else:
@@ -424,7 +503,7 @@ def main(argv=None) -> int:
                 print(json.dumps(manage(root, args)))
         return 0
     except (ValueError, OSError, KeyError, subprocess.SubprocessError) as exc:
-        if args.op in ("connect", "start"):
+        if args.op in ("connect", "start", "status", "token"):
             parser.exit(1, f"OMO: {exc}\n")
         parser.error(str(exc))
 

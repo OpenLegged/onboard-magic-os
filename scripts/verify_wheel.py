@@ -360,6 +360,8 @@ def main(argv: list[str] | None = None) -> int:
         run("installed", [str(python), "-I", "-c", CHECK_INSTALL, str(wheel)])
         run("omo-version", [str(omo), "--version"])
         run("omo-help", [str(python), "-I", "-m", "omo", "--help"])
+        for action in ("start", "status", "token"):
+            run(f"omo-{action}", [str(omo), action, "--help"])
         run("omo-prepare", [str(omo), "accelerate", "prepare", "--help"])
         run("omo-verify", [str(omo), "accelerate", "verify", "--help"])
         for label, command in (("omo-service", ["serve"]), ("omo-ros-service", ["ros", "serve"])):

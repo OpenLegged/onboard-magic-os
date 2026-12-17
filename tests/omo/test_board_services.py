@@ -37,7 +37,7 @@ def rig(tmp_path, monkeypatch):
     services = {}
     commands, ports = [], []
 
-    def systemctl(op, *args):
+    def systemctl(op, *args, timeout=25):
         if op == "show":
             unit = services.get(args[0], {"LoadState": "not-found", "ActiveState": "inactive"})
             return "".join(f"{key}={value}\n" for key, value in unit.items())
@@ -77,6 +77,57 @@ def rig(tmp_path, monkeypatch):
                            commands=commands, ports=ports, env=root / "board.env",
                            entry=root / "board_services.py", direct=root / "direct.token", ready=original_ready,
                            proc_sockets=proc_sockets)
+
+
+def test_cli_link_follows_current_and_can_be_restored_without_a_restart(rig, capsys):
+    launcher = Path.home() / ".local/bin/omo"
+    assert board.main(PREFLIGHT) == 0
+    assert not launcher.parent.exists()
+    board.main(INSTALL)
+    assert launcher.is_symlink() and launcher.samefile(rig.release / "bin/omo")
+    assert os.readlink(launcher) == str(rig.root / "current/bin/omo")
+    first = launcher.lstat().st_ino
+    board.main(INSTALL)
+    assert launcher.lstat().st_ino == first
+    board.ensure_services(rig.root, "omo-lab")
+    rig.commands.clear()
+    launcher.unlink()
+    capsys.readouterr()
+    board.main(INSTALL)
+    assert json.loads(capsys.readouterr().out)["changed"]
+    assert not rig.commands and launcher.samefile(rig.release / "bin/omo")
+    assert not (Path.home() / ".profile").exists()
+
+
+@pytest.mark.parametrize("conflict", ["file", "dangling", "directory", "parent-link"])
+def test_cli_link_conflict_rejected_before_install(rig, conflict):
+    launcher = Path.home() / ".local/bin/omo"
+    target = Path.home() / "untouched"
+    target.mkdir()
+    if conflict == "parent-link":
+        launcher.parent.parent.mkdir()
+        launcher.parent.symlink_to(target)
+    else:
+        launcher.parent.mkdir(parents=True)
+        if conflict == "dangling":
+            launcher.symlink_to(target / "missing")
+        elif conflict == "directory":
+            launcher.mkdir()
+        else:
+            launcher.write_text("my command")
+    for args in (PREFLIGHT, INSTALL):
+        with pytest.raises(SystemExit):
+            board.main(args)
+        assert not rig.env.exists() and not rig.entry.exists() and not rig.commands
+        assert not list(target.iterdir())
+        if conflict == "file":
+            assert launcher.read_text() == "my command"
+        elif conflict == "dangling":
+            assert os.readlink(launcher) == str(target / "missing")
+
+
+def test_custom_install_root_does_not_claim_login_command(rig):
+    assert board.board_launcher(Path.home() / "staging") is None
 
 
 def test_preflight_then_repeat_install_does_not_restart_or_rotate(rig, capsys):
@@ -342,7 +393,7 @@ def test_readiness_checks_service_socket_owners_without_requesting_a_lease(rig):
 
 
 def test_missing_systemd_reports_error_without_token_or_process_fallback(rig, monkeypatch, capsys):
-    def unavailable(*args):
+    def unavailable(*args, **kwargs):
         raise FileNotFoundError("systemctl missing")
 
     monkeypatch.setattr(board, "systemctl", unavailable)
@@ -512,7 +563,7 @@ def test_existing_ssh_install_gains_direct_credential_without_changing_identity(
 
 
 @pytest.mark.parametrize("issue", ["mode", "hardlink", "symlink", "missing-target", "invalid", "reused"])
-def test_unsafe_direct_credential_never_overwritten_or_disclosed(rig, issue, capsys):
+def test_unsafe_direct_credential_never_overwritten_or_disclosed(rig, issue, capsys, monkeypatch):
     board.main(INSTALL)
     _, internal = board.credentials(rig.env)
     token = board.direct_token(rig.direct, internal)
@@ -527,7 +578,9 @@ def test_unsafe_direct_credential_never_overwritten_or_disclosed(rig, issue, cap
     else:
         rig.direct.write_text(f"omo1.{internal}" if issue == "reused" else token + "!invalid")
     inode = rig.direct.lstat().st_ino
-    for command in (PREFLIGHT, INSTALL, ["start"], CONNECT):
+    monkeypatch.setattr(sys.stdin, "isatty", lambda: True)
+    monkeypatch.setattr(sys.stdout, "isatty", lambda: True)
+    for command in (PREFLIGHT, INSTALL, ["start"], CONNECT, ["token"]):
         with pytest.raises(SystemExit):
             board.main(command)
         assert rig.direct.lstat().st_ino == inode
@@ -552,6 +605,8 @@ def test_start_reuses_one_service_before_and_after_ssh_without_disclosing_secret
     assert f"Device ID: {device}" in output.out and board.ENDPOINT in output.out
     assert "ws://192.168.7.2:50060" in output.out and "ws://169.254.4.5:50060" in output.out
     assert str(rig.direct) in output.out
+    assert "OMO: running" in output.out and "omo token" in output.out
+    assert "--show-token" not in output.out
     assert direct not in output.out + output.err and internal not in output.out + output.err
     assert rig.commands == [("start", board.TARGET, board.CONTROLLER)]
     rig.commands.clear()
@@ -578,7 +633,8 @@ def test_start_reuses_one_service_before_and_after_ssh_without_disclosing_secret
 
 
 @pytest.mark.parametrize(("stdin", "stdout"), [(False, False), (False, True), (True, False), (True, True)])
-def test_show_direct_token_requires_interactive_terminal(rig, monkeypatch, capsys, stdin, stdout):
+@pytest.mark.parametrize("argv", [["start", "--show-token"], ["token"]])
+def test_show_direct_token_requires_interactive_terminal(rig, monkeypatch, capsys, stdin, stdout, argv):
     from omo import network
 
     monkeypatch.setattr(network, "private_addresses", lambda: ("192.168.7.2",))
@@ -589,12 +645,105 @@ def test_show_direct_token_requires_interactive_terminal(rig, monkeypatch, capsy
     monkeypatch.setattr(sys.stdin, "isatty", lambda: stdin)
     monkeypatch.setattr(sys.stdout, "isatty", lambda: stdout)
     if stdin and stdout:
-        assert board.main(["start", "--show-token"]) == 0
+        assert board.main(argv) == 0
     else:
+        monkeypatch.setattr(board, "read_private", lambda *_: pytest.fail("read before terminal check"))
         with pytest.raises(SystemExit):
-            board.main(["start", "--show-token"])
+            board.main(argv)
+    if not (stdin and stdout) or argv == ["token"]:
         assert not rig.commands
     output = capsys.readouterr()
     assert internal not in output.out + output.err
     assert direct not in output.err
     assert output.out.count(direct) == int(stdin and stdout)
+
+
+@pytest.mark.parametrize(("active_state", "label"), [
+    ("inactive", "stopped"), ("active", "running"), ("activating", "starting"),
+    ("deactivating", "stopping"), ("failed", "failed"),
+])
+def test_status_is_one_read_only_snapshot_without_credentials_or_lock(rig, monkeypatch, capsys, active_state, label):
+    from omo import network
+
+    board.main(INSTALL)
+    capsys.readouterr()
+    rig.services[board.CONTROLLER]["ActiveState"] = active_state
+    rig.commands.clear()
+    rig.ports.clear()
+    lock = rig.root / ".install.lock"
+    lock.unlink()
+    # Neither missing credential should prevent looking up the public device ID.
+    rig.direct.unlink()
+    rig.env.unlink()
+    monkeypatch.setattr(board, "read_private", lambda *_: pytest.fail("read credential"))
+    monkeypatch.setattr(board, "ready", lambda: pytest.fail("readiness probe"))
+    monkeypatch.setattr(board.time, "sleep", lambda *_: pytest.fail("unexpected wait"))
+    monkeypatch.setattr(network, "private_addresses", lambda: ("192.168.7.2", "169.254.4.5"))
+    calls = []
+    systemctl = board.systemctl
+
+    def snapshot(*args, timeout):
+        calls.append((args, timeout))
+        return systemctl(*args, timeout=timeout)
+
+    monkeypatch.setattr(board, "systemctl", snapshot)
+    assert board.main(["status"]) == 0
+    output = capsys.readouterr()
+    assert not output.err and f"OMO: {label}" in output.out
+    assert ("omo start" in output.out) == (active_state in ("inactive", "failed"))
+    assert "Device ID: omo-lab" in output.out and board.ENDPOINT in output.out
+    assert "ws://192.168.7.2:50060" in output.out and "ws://169.254.4.5:50060" in output.out
+    assert "omo token" in output.out and "Direct token:" not in output.out
+    assert len(calls) == 1 and calls[0][0][:2] == ("show", board.CONTROLLER) and calls[0][1] <= 3
+    assert not rig.commands and not rig.ports and not lock.exists()
+    assert not rig.direct.exists() and not rig.env.exists()
+
+
+@pytest.mark.parametrize("change", ["external", "modified", "symlink", "hardlink", "fifo"])
+def test_status_refuses_untrusted_units_without_echoing_content(rig, capsys, change):
+    board.main(INSTALL)
+    rig.commands.clear()
+    capsys.readouterr()
+    path = rig.folder / board.CONTROLLER
+    token = rig.direct.read_text().strip()
+    if change == "external":
+        rig.services[board.CONTROLLER]["FragmentPath"] = "/other/" + board.CONTROLLER
+    elif change == "modified":
+        path.write_text(path.read_text() + token)
+    else:
+        path.unlink()
+        if change == "symlink":
+            path.symlink_to(rig.direct)
+        elif change == "hardlink":
+            os.link(rig.direct, path)
+        else:
+            os.mkfifo(path)
+    with pytest.raises(SystemExit):
+        board.main(["status"])
+    output = capsys.readouterr()
+    assert not output.out and token not in output.err and not rig.commands
+
+
+def test_token_works_while_stopped_and_never_starts_or_writes(rig, capsys, monkeypatch):
+    board.main(INSTALL)
+    capsys.readouterr()
+    device, internal = board.credentials(rig.env)
+    token = board.direct_token(rig.direct, internal)
+    rig.commands.clear()
+    lock = rig.root / ".install.lock"
+    lock.unlink()
+    monkeypatch.setattr(sys.stdin, "isatty", lambda: True)
+    monkeypatch.setattr(sys.stdout, "isatty", lambda: True)
+    monkeypatch.setattr(board, "systemctl", lambda *_a, **_kw: pytest.fail("queried service"))
+    before = rig.direct.stat()
+    assert board.main(["token"]) == 0
+    output = capsys.readouterr()
+    assert output.out == f"Device ID: {device}\nDirect token: {token}\n"
+    assert not output.err and internal not in output.out
+    assert not lock.exists() and not rig.commands
+    assert before.st_ino == rig.direct.stat().st_ino and before.st_mtime_ns == rig.direct.stat().st_mtime_ns
+    rig.direct.unlink()
+    with pytest.raises(SystemExit):
+        board.main(["token"])
+    output = capsys.readouterr()
+    assert not rig.direct.exists() and not output.out and internal not in output.err

@@ -22,7 +22,9 @@ OMO 把 BotLab 项目部署到 Linux 板卡上，运行项目的控制器、控�
  curl -fL --connect-timeout 8 --max-time 30 -o install_board.py 'https://raw.githubusercontent.com/OpenLegged/onboard-magic-os/main/scripts/install_board.py') && python3 install_board.py user@board.local
 ```
 
-**2. 按连接方式操作。** 两种命令都会按需启动同一服务。服务已运行时无需重启或设置模式。
+安装器在板卡上创建 `~/.local/bin/omo`。重新登录后可使用 `omo`。若终端找不到命令，可直接使用 `~/.local/bin/omo`，例如 `~/.local/bin/omo status`。
+
+**2. 按连接方式操作。** 两种方式都会按需启动同一服务。服务已运行时无需重启或设置模式。
 
 **SSH 隧道**　在电脑上执行网页生成的连接命令，保持终端打开。命令建立 SSH 转发，等待网关就绪后授权当前网页。`--origin` 应与正在使用的网页来源完全一致。以下以 `https://botlab.enkeebot.com` 为例。
 
@@ -32,11 +34,13 @@ ssh -t -o ExitOnForwardFailure=yes -o ServerAliveInterval=15 -L 127.0.0.1:50060:
 
 回到「添加设备」，只填终端显示的**设备 ID** 和 **WS 地址**（默认 `ws://127.0.0.1:50060`），保存后点「连接」。Ctrl+C 会结束转发并撤销本次网页授权，板端服务可继续运行。
 
-**[局域网或 USB 直连](docs/hil.md#局域网和-usb-直连)**　在板卡的私密交互终端执行以下命令。省略 `--show-token` 可以只启动服务并查看地址及凭据路径。若服务已运行且有连接信息，可直接在网页连接。
+**[局域网或 USB 直连](docs/hil.md#局域网和-usb-直连)**　在板卡终端按需启动服务，查看设备 ID 和候选地址。若服务已运行且有连接信息，可直接在网页连接。
 
 ```bash
-~/.omo/runtime/current/bin/python -I ~/.omo/runtime/board_services.py start --show-token
+omo start
 ```
+
+只想查看服务状态、设备 ID 和地址时，运行 `omo status`。这两条命令都不显示令牌。需要令牌时，请在**板卡的私密交互终端**运行 `omo token`。它会显示设备 ID 和已有的直连令牌，不启动服务。
 
 在新版 BotLab「添加设备」中填写设备 ID、电脑可达的板卡私网地址（如 `ws://192.168.1.20:50060`）和以 `omo1.` 开头的直连令牌，无需输入 Linux 账号密码或保持 SSH 隧道。请按浏览器提示允许访问本地网络。仅在支持应用层加密的新版引导中输入令牌，切勿发给他人或填入旧版客户端。
 
