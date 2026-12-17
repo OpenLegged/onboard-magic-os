@@ -40,7 +40,7 @@ def _inspection(path: Path) -> dict:
     return public
 
 
-def _gateway(device, port, root, wire, *, direct_host=None):
+def _gateway(device, port, root, wire, *, direct_host=None, direct_token_file=None):
     """Both authorized routes lead only to the OMO controller pipe."""
     from botlab.hil.gateway import Gateway, make_server
 
@@ -56,8 +56,26 @@ def _gateway(device, port, root, wire, *, direct_host=None):
     elif not token:
         raise OmoError("the board gateway needs BOTLAB_HIL_GATEWAY_TOKEN")
 
+    # All interfaces feed one wire, including the HIL handshake before attach.
+    # Lock after authentication and release only once the previous peer is gone.
+    owner = threading.Lock()
+
     def paired(stream):
-        serve_controller(stream, wire)
+        if not owner.acquire(blocking=False):
+            stream.websocket.close(1008, "device busy")
+            return
+        try:
+            serve_controller(stream, wire)
+        finally:
+            owner.release()
+
+    if direct_token_file is not None:
+        from ..board_channel import private_server, read_token
+        from ..network import MultiServer
+
+        board_token = read_token(direct_token_file)
+        if secrets.compare_digest(board_token, token) or secrets.compare_digest(board_token[5:], token):
+            raise OmoError("Board pairing and SSH credentials must differ")
 
     host = direct_host if direct else "127.0.0.1"
     gateway = Gateway(token, local=(device, paired), direct=direct)
@@ -73,11 +91,14 @@ def _gateway(device, port, root, wire, *, direct_host=None):
         print(f"Device: {device}", file=sys.stderr, flush=True)
         if generate:
             print(f"Token: {token}", file=sys.stderr, flush=True)
+    if direct_token_file is not None:
+        actual_port = server.socket.getsockname()[1]
+        return MultiServer(server, lambda ip: private_server(ip, actual_port, board_token, device, paired))
     return server
 
 
 def _run_service(bus, wire, root, *, namespace, timeout, inspection, device, port,
-                 managed_ros=False, direct_host=None, **options):
+                 managed_ros=False, direct_host=None, direct_token_file=None, **options):
     if managed_ros:
         from .managed import RosSimulation
 
@@ -95,7 +116,9 @@ def _run_service(bus, wire, root, *, namespace, timeout, inspection, device, por
         device=device, simulation_only=direct_host is not None,
         inspection=(lambda: _inspection(inspection)) if inspection else None, **options,
     )
-    server = _gateway(device, port, root, wire, direct_host=direct_host) if device is not None else None
+    server = None
+    if device is not None:
+        server = _gateway(device, port, root, wire, direct_host=direct_host, direct_token_file=direct_token_file)
     errors = []
 
     def spin():
@@ -165,8 +188,11 @@ def run(
     inspection: Path | None = None,
     device: str | None = None,
     direct: bool = False,
+    direct_token_file: Path | None = None,
 ) -> int:
     """Expose the controller on one authorized device or a local loopback pipe."""
+    if direct_token_file is not None and (not device or direct):
+        raise OmoError("--direct-token-file requires --device and cannot be combined with legacy --direct")
     if direct:
         from botlab.hil.gateway import valid_direct_host
 
@@ -187,7 +213,8 @@ def run(
         print(f"waiting for the adapter on 127.0.0.1:{wire.port}", flush=True)
     try:
         options = dict(namespace=namespace, timeout=timeout, inspection=inspection,
-                       device=device, port=address[1], direct_host=address[0] if direct else None)
+                       device=device, port=address[1], direct_host=address[0] if direct else None,
+                       direct_token_file=direct_token_file)
         if local:
             from ..local import hil_cpus
 

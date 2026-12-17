@@ -60,14 +60,14 @@ omo sim ./project --seconds 2 --accelerator /opt/omo/models/vision-rk
 omo sim ./project --seconds 2 --no-accelerators
 ```
 
-前台服务沿用原来的连接参数，按需追加 `--accelerator /opt/omo/models/vision-rk`。已由安装器托管的 SSH 服务，可以用 `systemctl --user edit omo-hil-controller.service` 在用户服务中设置以下内容。
+前台服务沿用原来的连接参数，按需追加 `--accelerator /opt/omo/models/vision-rk`。自管 systemd 服务可在服务单元中设置以下内容。安装器托管的 `omo-hil-controller.service` 供 SSH 和直连共用，连接脚本会拒绝修改过的单元或附加覆盖文件。请在独立的前台服务或板端任务中测试加速配置。
 
 ```ini
 [Service]
 Environment="OMO_ACCELERATORS=/opt/omo/models/vision-rk"
 ```
 
-停止控制会话后重启服务，使新配置生效。删除该设置并重启即可取消选择。无需改动 SSH 凭据。也可以给单独的板端任务设置环境变量。运行中不会自动切换硬件。
+停止控制会话后重启服务，使新配置生效。删除该设置并重启即可取消选择。无需改动连接凭据。运行中不会自动切换硬件。
 
 设备状态的 `runtime.inference.accelerators` 列出已选择的模型摘要和后端。运行日志中的 `omo-inference` 显示实际加载的后端和精度。用 `calls` 和 `inference_ms` 对照开启前后的控制器耗时。若已匹配的加速产物损坏、驱动不可用或推理失败，控制器会报错，不会改用 CPU 重试。需要 CPU 时请显式停用。
 

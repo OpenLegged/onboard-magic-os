@@ -27,7 +27,7 @@ flowchart TB
         Physics <-->|HIL 状态、指令和回执| Page
     end
     subgraph Board["电脑或板卡上的 OMO"]
-        subgraph Service["常驻服务 omo serve --device ID"]
+        subgraph Service["常驻服务 omo-hil-controller.service"]
             Gateway["控制器网关"]
             Manager["Keeper · 版本、运行、授权、日志"]
             WebSim["通用仿真节点"]
@@ -44,7 +44,7 @@ flowchart TB
         WebSim <-->|通用 ROS 话题或本地通道| Host
         Sender <-->|观测与目标| Worker
     end
-    Page <-->|SSH 转发的单条 WebSocket 连接| Gateway
+    Page <-->|SSH 转发或局域网 / USB 加密直连| Gateway
     Device["真机原厂 ROS 节点"]
     Device -->|反馈| Monitor
     Device <-->|按项目 YAML 映射| Sender
@@ -53,8 +53,8 @@ flowchart TB
 
 ### 配对与部署
 
-1. [安装器](https://github.com/OpenLegged/onboard-magic-os/blob/main/scripts/board_services.py)配置用户服务 `omo-hil-controller.service`。连接脚本按需启动服务。网关监听板端回环地址，默认端口为 `50060`。SSH 连接助手建立临时网页来源授权。网页只需设备 ID 和 WS 地址。
-2. [控制器网关](https://github.com/OpenLegged/onboard-magic-os/blob/main/src/omo/ros/serve.py)在同一进程内处理配对。网页完成 HIL v2 的 `hello` 和 `pipe.open`（`omo`）后，部署管理与网页 HIL v3 消息复用这条连接。网关只接受控制器管道。隔离网络还可用[令牌直连](hil.md#局域网和-usb-直连)，仅开放部署和仿真。
+1. [安装器](https://github.com/OpenLegged/onboard-magic-os/blob/main/scripts/board_services.py)配置一个用户服务 `omo-hil-controller.service`。SSH 脚本的 `connect` 和板卡上的 `omo start` 都按需启动同一个进程。`omo status` 只读服务状态、设备 ID 和地址。`omo token` 仅在交互终端显示已有的直连令牌。网关在 `127.0.0.1:50060` 接受 SSH 转发，自动跟踪局域网和 USB 网卡，在私网 IPv4 地址上使用同一端口。SSH 按网页来源临时授权，私网通过独立令牌建立[应用层加密连接](board-channel.md)。
+2. [控制器网关](https://github.com/OpenLegged/onboard-magic-os/blob/main/src/omo/ros/serve.py)为两个入口共用一个设备 ID、独占锁和 `~/botlab` 目录。认证后，两种连接可使用相同的部署、仿真和真机功能。网页完成 HIL v2 的 `hello` 和 `pipe.open`（`omo`）后，部署管理与网页 HIL v3 消息复用该连接。旧版 [`--direct`](hil.md#从旧版直连迁移) 是独立的仿真入口。
 3. [管理器](https://github.com/OpenLegged/onboard-magic-os/blob/main/src/omo/manage.py)按 `project_id` 和 `build_id` 管理部署，每个项目只有一个当前版本。部署只保存并选择构建。运行时展开指定版本到临时目录，创建本次子进程，保存实际构建、日志和结果。详见[版本选择](hil.md#选择构建版本)。
 4. 项目 Python 在板端服务账号下运行。子进程和环境过滤用于管理运行状态，项目仍拥有该账号的系统权限。请只运行可信项目。网页连接授权、项目启停授权和本次真机动作确认各自独立。
 

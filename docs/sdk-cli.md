@@ -10,10 +10,10 @@ inference. Native CPython execution is available with `--native`.
 
 Every OMO installation requires the C++ compute kernel (`omo._native`).
 Installing from source builds and checks it locally. Use standard CPython 3.8+
-with the GIL enabled, matching development headers and a C++17 toolchain
-with floating-point `std::to_chars` and `std::from_chars`. On Linux and macOS,
-put `c++` on `PATH`. On Windows, install the MSVC C++ build tools and CPython
-import libraries, then run the install from Visual Studio Developer PowerShell
+with the GIL enabled, matching development headers and a C++17 toolchain.
+With libstdc++ 9 or 10, the kernel uses CPython for floating-point conversions.
+On Linux and macOS, put `c++` on `PATH`. On Windows, install the MSVC C++
+build tools and CPython import libraries, then run the install from Visual Studio Developer PowerShell
 with `cl.exe` on `PATH` for your Python architecture. A matching platform wheel
 already includes the kernel. The ROS 1 and ROS 2 transport extensions are optional.
 
@@ -85,10 +85,24 @@ and steps physics in the browser. Check the project's startup and shutdown
 steps before running it. These steps may affect a physical robot, including
 publishing damping commands after the browser confirms a simulation stop.
 
-For a board, use `omo serve --device ID`. The controller handles model
-inference as part of the project. The CLI no longer installs or manages a
-standalone inference agent. See [Web HIL](hil.md) for SSH pairing and the
-optional token-authenticated LAN or USB connection.
+The installer includes `cryptography>=42` with OMO's `runtime` extra and
+configures one controller service. Connect over an SSH tunnel or use the
+board's private IPv4 address and `omo1.` token for an [encrypted LAN or USB
+connection](board-channel.md). Both methods share one device lock, projects
+and permissions. Robot motion still requires ROS, fresh feedback, applicable
+lifecycle approvals and confirmation. Stop and disconnect before switching.
+
+After setup, run these commands on the board. If your shell cannot find
+`omo`, use `~/.local/bin/omo` instead.
+
+- `omo start` starts the service if needed and lists the device ID and candidate addresses.
+- `omo status` shows the service state, device ID and addresses without starting the service.
+- Only `omo token` displays the existing direct token. Run it in a private interactive terminal. It leaves the service state unchanged.
+
+The installer supplies `--direct-token-file` to `omo serve --device ID`.
+Without that file option, a standalone paired gateway listens on loopback
+only. Legacy `--direct` sends data in plain text and supports deployment and
+simulation only. Never enter the new token in a legacy client.
 
 ## Project structure
 

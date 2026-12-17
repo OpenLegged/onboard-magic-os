@@ -17,10 +17,12 @@
   byte stream, so that it drives an adapter that is not on ROS: the
   simulated robot behind ``omo wire sim``, or ``--listen`` to wait for it.
   Needs ROS 1 or ROS 2.
-- ``omo serve --device ID`` — one loopback gateway and web simulation
+- ``omo start``, ``omo status`` and ``omo token`` — start the installed board
+  service, check its state or view its direct credential in a private terminal.
+- ``omo serve --device ID`` — one board gateway and web simulation
   service, with each project running in its own controller process. Uses
   ROS 1 or ROS 2 when available and a local connection on PCs without ROS.
-  Add ``--direct --listen PRIVATE_IPV4:PORT`` for token-authenticated LAN/USB access.
+  Managed boards also listen on private interfaces with their own pairing credential.
 - ``omo ros serve --listen HOST:PORT`` — the device's service for the
   full-controller HIL: that relay's stream, and on it the management of the
   control host's runs (``omo.manage``) — the page deploys a project, starts
@@ -200,6 +202,7 @@ def _cmd_ros_serve(args: argparse.Namespace) -> int:
             _address(args.listen if args.listen is not None else default), args.root,
             namespace=args.namespace, timeout=args.timeout, device=args.device,
             local=not use_ros_for_service(args), inspection=args.inspection, direct=args.direct,
+            direct_token_file=args.direct_token_file,
         )
     except _OPEN_FAILURES as error:
         return _error(error)
@@ -338,10 +341,33 @@ def _run_adapter(args):
     return run(args)
 
 
+def _cmd_board(args: argparse.Namespace) -> int:
+    """Run the installed manager under its paired release, preserving the terminal."""
+    import subprocess
+
+    root = Path.home() / ".omo/runtime"
+    python = root / "current/bin/python"
+    manager = root / "board_services.py"
+    if manager.is_symlink() or not manager.is_file() or not python.is_file():
+        return _error(OmoError("Install or upgrade OMO using step 1 of the BotLab board guide first"))
+    try:
+        # No shell or captured output. The manager checks the actual TTY before showing a token.
+        return subprocess.run([str(python), "-I", str(manager), args.command]).returncode
+    except OSError as exc:
+        return _error(exc)
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="omo", description="Onboard Magic OS device runtime.")
     parser.add_argument("--version", action="version", version=f"omo {__version__}")
     commands = parser.add_subparsers(dest="command", required=True)
+
+    for action, description in (
+        ("start", "start or reuse the installed OMO board service and show connection addresses"),
+        ("status", "show the installed board service state and addresses without starting it"),
+        ("token", "show the board's direct token in a private interactive terminal"),
+    ):
+        commands.add_parser(action, help=description, description=description).set_defaults(func=_cmd_board)
 
     from . import tasks
     tasks.register(commands)
@@ -402,8 +428,10 @@ def build_parser() -> argparse.ArgumentParser:
         service = group.add_parser("serve", help=description, description=description)
         service.add_argument("--device", help="serve this device directly on the authorized BotLab gateway")
         service.add_argument("--listen", metavar="HOST:PORT", help="gateway: 127.0.0.1:50060, local pipe: 127.0.0.1:8766")
+        service.add_argument("--direct-token-file", type=Path,
+                             help="managed board credential for encrypted LAN/USB access alongside SSH")
         service.add_argument("--direct", action="store_true",
-                             help="require a gateway token on a trusted LAN/USB network (unencrypted). "
+                             help="legacy simulation only on a trusted, isolated LAN/USB network (unencrypted). "
                                   "Specify --device and --listen PRIVATE_IPV4:PORT. "
                                   "Set BOTLAB_HIL_GATEWAY_TOKEN or run interactively for a temporary token")
         service.add_argument("--root", type=Path, help="HIL project and run records (default: ~/botlab)")

@@ -242,15 +242,17 @@ def _omo_stub_wheel(path: Path, requires: str | None) -> None:
         )
 
 
+@pytest.mark.parametrize("direct", [False, True])
 def test_populate_installs_botlab_with_runtime_extras_then_omo_without_deps(
-    tmp_path, monkeypatch
+    tmp_path, monkeypatch, direct
 ):
     release = tmp_path / "release"
     release.mkdir()
     links = tmp_path / "links"
     links.mkdir()
     wheel = links / "onboard_magic_os-0.1.0a1-py3-none-any.whl"
-    _omo_stub_wheel(wheel, REQUIREMENT)
+    crypto = "\nRequires-Dist: cryptography>=42; extra == 'runtime'" if direct else ""
+    _omo_stub_wheel(wheel, REQUIREMENT + crypto)
     botlab = links / "botlab_python-0.4.1-py3-none-any.whl"
     botlab.write_bytes(b"botlab")
     args = argparse.Namespace(uv=None, pip=None)
@@ -274,6 +276,7 @@ def test_populate_installs_botlab_with_runtime_extras_then_omo_without_deps(
     botlab_install, omo_install = installs
     assert "--no-deps" not in botlab_install
     assert "--only-binary=:all:" in botlab_install
+    assert ("cryptography>=42" in botlab_install) is direct
     assert f"botlab-python[runtime] @ {botlab.resolve().as_uri()}" in botlab_install
     assert "--no-deps" in omo_install
     assert f"onboard-magic-os @ {wheel.resolve().as_uri()}" in omo_install

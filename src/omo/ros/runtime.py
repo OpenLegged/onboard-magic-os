@@ -198,6 +198,8 @@ def use_ros_for_service(args: Namespace) -> bool:
             "--namespace", args.namespace, "--timeout", repr(args.timeout)]
     if args.direct:
         argv.append("--direct")
+    if args.direct_token_file is not None:
+        argv.extend(("--direct-token-file", str(args.direct_token_file)))
     for option in ("listen", "root", "inspection"):
         value = getattr(args, option)
         if value is not None:

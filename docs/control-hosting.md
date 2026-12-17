@@ -124,9 +124,11 @@ semantics).
 
 ## Device connections
 
-Use the [controller gateway](hil.md) for board deployments. The HIL v2
-handshake opens the `omo` pipe, which carries web HIL v3. The original H1
-relay is documented in the [legacy archive](archive/model-service.md).
+Use the [controller gateway](hil.md) for board deployments. SSH forwarding
+and [encrypted LAN or USB access](board-channel.md) share the same gateway
+service and exclusive device lock. The HIL v2 handshake opens the `omo` pipe,
+which carries web HIL v3. See the [legacy archive](archive/model-service.md)
+for the original H1 relay.
 
 ## Frozen by these suites
 
@@ -134,8 +136,9 @@ relay is documented in the [legacy archive](archive/model-service.md).
   extension surface, `project_key`.
 - `tests/omo/test_control_cli.py` — client identity, retry and restart refusal
   semantics (dedup, eviction, control generation, unsafe discovery).
-- `tests/omo/test_board_gateway.py` and `tests/omo/test_direct_gateway.py`
-  cover the controller handshake, SSH authorization and token access.
+- `tests/omo/test_board_gateway.py`, `tests/omo/test_board_channel.py` and
+  `tests/omo/test_direct_gateway.py` cover the controller handshake, SSH
+  authorization, encrypted direct access and the legacy simulation gateway.
 - `tests/omo/test_hil_gateway.py` — H1 functional tier: relay transparency,
   exclusive pairing, takeover, SSH authorization and revocation, stale-session rejection and loopback endpoint rules.
 - `tests/omo/test_hil_pipe.py` — byte pipes: bytes carried unframed both ways, a
