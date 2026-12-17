@@ -10,7 +10,7 @@ from ._errors import AdapterError
 from .real.measurements import _MEASURED, _requires_simulation
 
 # Embedded at build time so a board can be installed offline.
-SDK_REVISION = "b87fc7bf96c7bbdec6c3ad40d73d68b5cdb927bb"
+SDK_REVISION = "a573996263712ef828b4effd400d62a72d8f56ee"
 
 
 @lru_cache(maxsize=1)

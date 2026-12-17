@@ -15,7 +15,6 @@ import pytest
 
 from botlab.hil import service
 from botlab.hil.agent import main as agent_main
-from botlab.hil.gateway import main as gateway_main
 from botlab.hil.protocol import HilError
 
 GATEWAY = "ws://127.0.0.1:50060"
@@ -187,7 +186,7 @@ def test_uninstall_removes_files_and_reports_missing(fake, monkeypatch, capsys):
 
 def test_gateway_install_pins_token(fake, monkeypatch):
     monkeypatch.setenv("BOTLAB_HIL_GATEWAY_TOKEN", "pinned-1")
-    assert gateway_main(["install", "--host", "127.0.0.1", "--port", "50061"]) == 0
+    assert service.gateway_main(["install", "--host", "127.0.0.1", "--port", "50061"]) == 0
     unit = fake.home / ".config/systemd/user/botlab-hil-gateway.service"
     env = fake.home / ".config/botlab/gateway-token.env"
     body = unit.read_text()
@@ -199,8 +198,8 @@ def test_gateway_install_pins_token(fake, monkeypatch):
 
 def test_gateway_uninstall_removes_pinned_token(fake, monkeypatch):
     monkeypatch.setenv("BOTLAB_HIL_GATEWAY_TOKEN", "pinned-1")
-    assert gateway_main(["install"]) == 0
-    assert gateway_main(["uninstall"]) == 0
+    assert service.gateway_main(["install"]) == 0
+    assert service.gateway_main(["uninstall"]) == 0
     assert not (fake.home / ".config/systemd/user/botlab-hil-gateway.service").exists()
     assert not (fake.home / ".config/botlab/gateway-token.env").exists()
 

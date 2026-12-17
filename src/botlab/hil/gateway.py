@@ -1,4 +1,4 @@
-"""Device gateway for hosted HIL: relays opaque HIL v1 frames between the
+"""Device gateway for hosted HIL: relays opaque HIL frames between the
 local coordinator and resident board agents that dial out.
 
 The gateway never parses HIL frames — pairing and byte relay only — so the
@@ -6,9 +6,10 @@ inference path inherits no Control-command semantics: no receipts, no retry,
 no task table. Native clients use a bearer token in the ``Authorization``
 header. An SSH helper uses that header on ``/session/<device>`` to authorize
 a single browser origin for that device while the helper stays connected.
-Browsers send binary HIL frames from the start. Origin limits
-which web pages can use the tunnel. Local native clients can set arbitrary
-headers, so both ends of the loopback-only SSH forward must be trusted.
+Tunnel clients send binary HIL frames from the start. Local native clients
+can set arbitrary headers, so both ends of the SSH forward must be trusted.
+An explicit LAN/USB listener only serves its built-in device, with a token
+in the first browser message instead of a tunnel grant.
 
 Pairing rules:
 - one agent per device ID: a re-registration takes over and closes the old
@@ -21,20 +22,32 @@ Pairing rules:
 """
 from __future__ import annotations
 
-import argparse
 import ipaddress
-import os
+import json
 import re
 import secrets
-import sys
 import threading
-from pathlib import Path
 
 from .protocol import GATEWAY_LOOPBACK_HOSTS, LEASE_RELEASE_CLOSE_CODE, MAX_FRAME_BYTES, HilError
 from .wsstream import WebSocketStream
 
 RECV_TIMEOUT = 600
 AUTH_TIMEOUT = 5
+_DIRECT_NETWORKS = tuple(ipaddress.IPv4Network(cidr) for cidr in (
+    "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "169.254.0.0/16",
+))
+
+
+def valid_direct_host(host: str) -> bool:
+    """Same private LAN and USB link-local IPv4 ranges as the BotLab page."""
+    try:
+        address = ipaddress.IPv4Address(host)
+    except ValueError:
+        return False
+    return str(address) == host and any(
+        address in network and address not in (network.network_address, network.broadcast_address)
+        for network in _DIRECT_NETWORKS
+    )
 
 
 def valid_browser_origin(origin: str) -> bool:
@@ -113,7 +126,13 @@ class _LocalStream(WebSocketStream):
 class Gateway:
     """Pair with resident agents or one built-in (device_id, serve_stream) handler."""
 
-    def __init__(self, token: str, *, local=None):
+    def __init__(self, token: str, *, local=None, direct=False):
+        if direct:
+            if local is None:
+                raise HilError("Direct access requires a built-in device")
+            if not isinstance(token, str) or not re.fullmatch(r"[!-~]{16,512}", token):
+                raise HilError("Direct gateway token must be 16–512 printable ASCII characters without spaces")
+        self.direct = direct
         self.token = token
         self.lock = threading.Lock()
         self.agents: dict[str, _Agent] = {}
@@ -130,16 +149,21 @@ class Gateway:
             websocket.close(1008, "unknown gateway path")
             return
         channel, device = route
+        if self.direct and (channel != "device" or device != self.local[0]):
+            websocket.close(1008, "unknown gateway path")
+            return
         headers = websocket.request.headers.get_all("Authorization")
         origins = websocket.request.headers.get_all("Origin")
         if len(origins) > 1 or (origins and not valid_browser_origin(origins[0])):
             websocket.close(1008, "invalid browser origin")
             return
         if channel == "device" and not headers:
-            if origins:
-                self._device(websocket, device, origin=origins[0])
-            else:
+            if not origins:
                 websocket.close(1008, "invalid browser origin")
+            elif not self.direct:
+                self._device(websocket, device, origin=origins[0])
+            elif self._authenticate_browser(websocket):
+                self._device(websocket, device)
             return
         if len(headers) != 1 or not secrets.compare_digest(
                 headers[0].encode("utf-8", "surrogatepass"), f"Bearer {self.token}".encode()):
@@ -154,6 +178,27 @@ class Gateway:
             self._agent(websocket, device)
         else:
             self._device(websocket, device)
+
+    def _authenticate_browser(self, websocket) -> bool:
+        """Consume only BotLab's gateway-auth text message, before claiming the device."""
+        try:
+            raw = websocket.recv(timeout=AUTH_TIMEOUT)
+        except TimeoutError:
+            websocket.close(1008, "gateway token timeout")
+            return False
+        except Exception:
+            return False
+        if isinstance(raw, str) and len(raw) <= 2048:
+            try:
+                auth = json.loads(raw)
+            except (ValueError, RecursionError):
+                auth = None
+            if (isinstance(auth, dict) and auth.keys() == {"type", "token"}
+                    and auth["type"] == "gateway-auth" and isinstance(auth["token"], str)
+                    and auth["token"].isascii() and secrets.compare_digest(auth["token"], self.token)):
+                return True
+        websocket.close(1008, "invalid gateway token")
+        return False
 
     def _session(self, websocket, device: str) -> None:
         try:
@@ -346,8 +391,11 @@ class _LocalServer:
 
 
 def make_server(gateway: Gateway, host: str, port: int):
-    """Bind a loopback gateway with the same framing and liveness limits in both modes."""
-    if host not in GATEWAY_LOOPBACK_HOSTS:
+    """Only an explicitly token-authenticated built-in device may bind off loopback."""
+    if gateway.direct:
+        if not valid_direct_host(host):
+            raise HilError("Direct gateway requires a private LAN or USB IPv4 address")
+    elif host not in GATEWAY_LOOPBACK_HOSTS:
         raise HilError("Gateway requires a loopback address; use SSH forwarding for remote clients")
     try:
         from websockets.sync.server import serve
@@ -361,102 +409,5 @@ def make_server(gateway: Gateway, host: str, port: int):
     return _LocalServer(gateway, bind) if gateway.local is not None else bind(gateway.handler)
 
 
-GATEWAY_UNIT = "botlab-hil-gateway.service"
-
-
-def _install(options) -> int:
-    """Install the gateway as a systemd user service with a pinned token.
-
-    A service must not generate a fresh random token per restart — that would
-    silently invalidate every enrolled agent — so the token is pinned from
-    BOTLAB_HIL_GATEWAY_TOKEN or an interactive prompt into a 0600 env file.
-    """
-    import getpass
-
-    from .service import check_env_token, install_service
-
-    token = check_env_token("BOTLAB_HIL_GATEWAY_TOKEN",
-                            os.environ.get("BOTLAB_HIL_GATEWAY_TOKEN")
-                            or getpass.getpass("Gateway token to pin: "))
-    exec_argv = [sys.executable, "-m", "botlab.hil.gateway",
-                 "--host", options.host, "--port", str(options.port)]
-    try:
-        summary = install_service(
-            GATEWAY_UNIT, "BotLab HIL device gateway",
-            exec_argv, Path.home() / ".config/botlab/gateway-token.env",
-            {"BOTLAB_HIL_GATEWAY_TOKEN": token}, enable_linger=options.enable_linger)
-    except HilError as exc:
-        print(f"botlab-hil-gateway install: {exc}", file=sys.stderr)
-        return 1
-    print(f"Installed {summary['unit']} with a pinned token ({summary['env_file']}, 0600)")
-    print(f"  unit:  {summary['unit_file']}")
-    print(f"  starts at login; logs: journalctl --user -u {summary['unit']} -f")
-    if summary["autostart"]:
-        print("  autostart at boot: yes (lingering enabled)")
-    else:
-        print("  autostart at boot: no — a user service only starts at login.")
-        print("  to start at boot without a login, run: sudo loginctl enable-linger $USER")
-    return 0 if summary["linger_error"] is None else 1
-
-
-def _uninstall(options) -> int:
-    from .service import uninstall_service
-
-    try:
-        summary = uninstall_service(GATEWAY_UNIT, Path.home() / ".config/botlab/gateway-token.env")
-    except HilError as exc:
-        print(f"botlab-hil-gateway uninstall: {exc}", file=sys.stderr)
-        return 1
-    print(f"Removed {summary['unit']} and {summary['env_file']}")
-    return 0
-
-
-def main(argv=None) -> int:
-    argv = list(sys.argv[1:] if argv is None else argv)
-    if argv[:1] in (["install"], ["uninstall"]):
-        install = argv[0] == "install"
-        parser = argparse.ArgumentParser(
-            description=("Install" if install else "Remove")
-                      + " the gateway as a systemd user service with a pinned token")
-        parser.add_argument("--host", default="127.0.0.1", choices=GATEWAY_LOOPBACK_HOSTS,
-                            help="loopback bind address; use SSH forwarding for remote clients")
-        parser.add_argument("--port", type=int, default=50060)
-        if install:
-            parser.add_argument("--enable-linger", action="store_true",
-                                help="also enable user lingering so the service starts at "
-                                     "boot without a login (may need sudo)")
-        options = parser.parse_args(argv[1:])
-        return (_install if install else _uninstall)(options)
-    parser = argparse.ArgumentParser(
-        description="Relay HIL device traffic for board agents dialing out")
-    parser.add_argument("--host", default="127.0.0.1", choices=GATEWAY_LOOPBACK_HOSTS,
-                        help="loopback bind address; use SSH forwarding for remote clients")
-    parser.add_argument("--port", type=int, default=50060)
-    parser.add_argument("--print-token", action="store_true",
-                        help="print the shared token at startup (operator channel only)")
-    options = parser.parse_args(argv)
-    token = os.environ.get("BOTLAB_HIL_GATEWAY_TOKEN") or secrets.token_urlsafe(32)
-    gateway = Gateway(token)
-    try:
-        server = make_server(gateway, options.host, options.port)
-    except OSError as error:
-        print(f"Gateway cannot listen on {options.host}:{options.port}: {error}", file=sys.stderr)
-        return 2
-    port = server.socket.getsockname()[1]
-    host = f"[{options.host}]" if ":" in options.host else options.host
-    print(f"BotLab HIL gateway: ws://{host}:{port}", file=sys.stderr, flush=True)
-    print(f"Agent enrollment: botlab-agent connect --gateway ws://{host}:{port} "
-          f"--device <id>", file=sys.stderr, flush=True)
-    if options.print_token:
-        print(f"Token: {token}", file=sys.stderr, flush=True)
-    try:
-        server.serve_forever()
-    except KeyboardInterrupt:
-        pass
-    finally:
-        server.shutdown()
-    return 0
-
-
 if __name__ == "__main__":
-    raise SystemExit(main())
+    raise SystemExit("Use omo serve --device ID for the OMO controller gateway.")

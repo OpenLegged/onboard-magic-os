@@ -18,14 +18,23 @@ import threading
 import time
 from pathlib import Path
 
+import numpy as np
 import pytest
 
 from botlab.hil.agent import AgentState, serve_stream
 from botlab.hil.agent import main as agent_main
 from botlab.hil.gateway import Gateway, valid_browser_origin
-from botlab.hil.gateway import main as gateway_main
 from botlab.hil.host import HilHost
-from botlab.hil.protocol import LEASE_RELEASE_CLOSE_CODE, HilError, gateway_endpoint, receive, send
+from botlab.hil.protocol import (
+    LEASE_RELEASE_CLOSE_CODE,
+    HilError,
+    decode_tensors,
+    encode_tensors,
+    gateway_endpoint,
+    receive,
+    send,
+)
+from botlab.hil.service import gateway_main
 from botlab.hil.targets import save_target
 from botlab.hil.wsstream import WebSocketStream, connect_gateway
 
@@ -53,9 +62,7 @@ class EchoBackend:
         return object(), spec, spec
 
     def infer(self, handle, inputs):
-        return {name: {"dtype": "float32", "shape": v["shape"],
-                       "data": [value * 2 for value in v["data"]]}
-                for name, v in inputs.items()}
+        return {name: value * 2 for name, value in inputs.items()}
 
     def close(self, handle):
         pass
@@ -260,7 +267,7 @@ class AgentReplies:
                 if not isinstance(message, bytes):
                     self.done.set()
                     return
-                payload = json.dumps({"ok": True, "version": 1}).encode()
+                payload = json.dumps({"ok": True, "version": 2}).encode()
                 raw.send(struct.pack("!I", len(payload)) + payload)
 
         threading.Thread(target=run, daemon=True).start()
@@ -549,10 +556,15 @@ def test_gateway_browser_inference_over_ssh_session(board, gateway):
         digest = hashlib.sha256(content).hexdigest()
         send(stream, {"op": "load", "session": session, "sha256": digest,
                       "data": base64.b64encode(content).decode()})
-        assert receive(stream)["ok"] is True
+        loaded = receive(stream)
+        assert loaded["ok"] is True
+        descriptors, sections = encode_tensors(
+            {"x": np.array([1.0, 2.5], dtype=np.float32)}, loaded["inputs"])
         send(stream, {"op": "infer", "session": session, "seq": 0, "model": digest,
-                      "inputs": {"x": {"dtype": "float32", "shape": [2], "data": [1.0, 2.5]}}})
-        assert receive(stream)["outputs"]["x"]["data"] == [2.0, 5.0]
+                      "inputs": descriptors}, sections=sections)
+        reply = receive(stream)
+        outputs = decode_tensors(reply["outputs"], reply.binary, loaded["outputs"])
+        assert outputs["x"].tolist() == [2.0, 5.0]
 
 
 @pytest.mark.parametrize("before_hello", [True, False])
@@ -613,10 +625,12 @@ def test_gateway_device_restart_discards_stale_results(board, gateway, tmp_path)
             digest = hashlib.sha256(content).hexdigest()
             send(stream, {"op": "load", "session": session, "sha256": digest,
                           "data": base64.b64encode(content).decode()})
-            assert receive(stream)["ok"] is True
+            loaded = receive(stream)
+            assert loaded["ok"] is True
+            descriptors, sections = encode_tensors(
+                {"x": np.array([0, 0], dtype=np.float32)}, loaded["inputs"])
             send(stream, {"op": "infer", "session": stale_session, "seq": 99,
-                          "model": digest,
-                          "inputs": {"x": {"dtype": "float32", "shape": [2], "data": [0, 0]}}})
+                          "model": digest, "inputs": descriptors}, sections=sections)
             result = receive(stream)
             assert result["ok"] is False and "Stale" in result["error"]
         finally:
@@ -636,11 +650,15 @@ def test_gateway_device_restart_discards_stale_results(board, gateway, tmp_path)
             digest = hashlib.sha256(content).hexdigest()
             send(stream, {"op": "load", "session": session, "sha256": digest,
                           "data": base64.b64encode(content).decode()})
-            assert receive(stream)["ok"] is True
+            loaded = receive(stream)
+            assert loaded["ok"] is True
+            descriptors, sections = encode_tensors(
+                {"x": np.array([1, 1], dtype=np.float32)}, loaded["inputs"])
             send(stream, {"op": "infer", "session": session, "seq": 0,
-                          "model": digest,
-                          "inputs": {"x": {"dtype": "float32", "shape": [2], "data": [1, 1]}}})
-            assert receive(stream)["outputs"]["x"]["data"] == [2.0, 2.0]
+                          "model": digest, "inputs": descriptors}, sections=sections)
+            reply = receive(stream)
+            outputs = decode_tensors(reply["outputs"], reply.binary, loaded["outputs"])
+            assert outputs["x"].tolist() == [2.0, 2.0]
         finally:
             stream.close()
             fresh.close()

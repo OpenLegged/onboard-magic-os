@@ -73,33 +73,44 @@ def test_valid_post_and_stale_token(server):
         urlopen(Request(base + "/hil/start", data=b"{}", headers=headers))
     assert error.value.code == 403
 
-@pytest.mark.parametrize("option", ["--native", "--headless"])
-def test_hil_requires_live_browser_mode(project_dir, option, capsys):
+
+@pytest.mark.parametrize("argv", [["run", "--hil", "x5"], ["agent", "connect"],
+                                  ["target", "list"], ["deploy", "--target", "cpu"]])
+def test_local_cli_never_starts_an_independent_inference_service(argv):
     from botlab._cli import main
-    assert main(["run", str(project_dir), "--hil", "x5", option]) == 2
-    assert "standard live browser" in capsys.readouterr().err
+
+    with pytest.raises(SystemExit) as error:
+        main(argv)
+    assert error.value.code == 2
 
 
-def test_hil_rejects_old_browser_runtime(project_dir, tmp_path, monkeypatch, capsys):
+def test_editor_does_not_bootstrap_a_model_target(project_dir, tmp_path, monkeypatch):
     from botlab import _cli
-    monkeypatch.setattr(_cli, "ensure_browser_runtime", lambda: tmp_path)
-    assert _cli.main(["run", str(project_dir), "--hil", "x5"]) == 2
-    assert "does not support HIL v1" in capsys.readouterr().err
 
-
-def test_hil_cli_preselects_without_connecting(project_dir, tmp_path, monkeypatch):
-    from botlab import _cli
-    (tmp_path / "botlab-capabilities.json").write_text('{"hilProtocol": 1}')
     monkeypatch.setattr(_cli, "ensure_browser_runtime", lambda: tmp_path)
-    monkeypatch.setenv("BOTLAB_TARGETS_FILE", str(tmp_path / "targets.json"))
+    (tmp_path / "index.html").write_text("<html><head></head><body>editor</body></html>")
     calls = []
-    def serve(*args, **kwargs):
-        state = kwargs["hil"].state()
-        calls.append(state)
-        assert args[1] == "127.0.0.1"
-        assert state["selectedTarget"] == "command-line"
-        assert not state["connected"] and state["session"] is None
-        kwargs["hil"].close()
+
+    def serve(folder, host, port, *, ui_dir, open_browser):
+        httpd, base = start_project_server(folder, host, port, ui_dir=ui_dir)
+        with httpd:
+            thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+            thread.start()
+            try:
+                with urlopen(base, timeout=3) as response:
+                    assert b"window.BOTLAB_HIL" not in response.read()
+                for request, status in [
+                    (Request(base, headers={"Host": "different.example"}), 403),
+                    (Request(base + "/hil/start", data=b"{}"), 404),
+                ]:
+                    with pytest.raises(HTTPError) as error:
+                        urlopen(request, timeout=3)
+                    assert error.value.code == status
+                calls.append(host)
+            finally:
+                httpd.shutdown()
+                thread.join()
+
     monkeypatch.setattr(_cli, "serve_project", serve)
-    assert _cli.main(["run", str(project_dir), "--hil", "127.0.0.1:50052"]) == 0
-    assert len(calls) == 1
+    assert _cli.main(["run", str(project_dir)]) == 0
+    assert calls == ["127.0.0.1"]

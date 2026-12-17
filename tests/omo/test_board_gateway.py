@@ -7,12 +7,13 @@ import threading
 
 import pytest
 
-from botlab.hil import agent, worker
 from botlab.hil.protocol import receive, send
 from botlab.hil.wsstream import WebSocketStream
 from omo import transport, wire
 from omo._errors import OmoError
 from omo.bus import INFO, STATE
+from omo.contract import WEB_PROTOCOL
+from omo.gateway import serve_controller
 from omo.manage import REPLY, REQUEST, Keeper
 from omo.ros import serve
 from tests.omo.test_web_sim import BROWSER, INITIAL
@@ -35,10 +36,14 @@ def open_pipe(ws):
     stream.settimeout(4)
     send(stream, {"op": "hello"})
     device = receive(stream)["device"]
-    assert device["backend"] == "onnxruntime"
+    assert device["backend"] == "omo"
+    assert device["execution_kind"] == "controller"
+    assert device["protocol"] == 2
+    assert device["capabilities"] == {"web_hil": WEB_PROTOCOL}
+    assert "provider" in device
     assert device["pipes"] == ["omo"]
     send(stream, {"op": "pipe.open", "name": "omo"})
-    assert receive(stream) == {"ok": True, "pipe": "omo", "version": 1}
+    assert receive(stream) == {"ok": True, "pipe": "omo", "version": 2}
 
 
 def status(ws, n):
@@ -52,13 +57,11 @@ def status(ws, n):
 
 def test_single_service_keeps_project_management_and_forgets_disconnected_page(tmp_path, monkeypatch):
     monkeypatch.setenv("BOTLAB_HIL_GATEWAY_TOKEN", TOKEN)
-    monkeypatch.setattr(agent, "carry", lambda *_: pytest.fail("local pipe dialed TCP"))
-    monkeypatch.setattr(worker.WorkerBackend, "_start", lambda *_: pytest.fail("unexpected inference worker"))
     started = queue.Queue()
     create = serve._gateway
     released = threading.Event()
 
-    def capture(device, port, root, page):
+    def capture(device, port, root, page, **options):
         handle = page.serve_peer
 
         def paired(stream):
@@ -68,7 +71,7 @@ def test_single_service_keeps_project_management_and_forgets_disconnected_page(t
                 released.set()
 
         page.serve_peer = paired
-        server = create(device, port, root, page)
+        server = create(device, port, root, page, **options)
         started.put(server)
         return server
 
@@ -194,15 +197,53 @@ def test_slow_reply_cannot_follow_reused_request_id_to_another_page(monkeypatch)
             bus.close()
 
 
-def test_local_pipe_failure_never_sends_agent_errors_after_handover(tmp_path):
-    def broken(_):
-        raise KeyError("unexpected payload")
+@pytest.mark.parametrize("operation", [
+    {"op": "start"}, {"op": "infer"}, {"op": "load"}, {"op": "projects.stage"},
+    {"op": "projects.list"}, {"op": "blob.get"}, {"op": "pipe.open", "name": "other"},
+])
+def test_only_the_controller_pipe_is_available_after_hello(operation):
+    page, server = socket.socketpair()
+    with page, server:
+        send(page, {"op": "hello"})
+        send(page, operation)
+        serve_controller(server, None)
+        assert receive(page)["device"]["pipes"] == ["omo"]
+        assert receive(page)["ok"] is False
 
-    state = agent.AgentState(tmp_path / "models", object(), pipes={"omo": broken})
+
+@pytest.mark.parametrize("message", [{"op": "hello"}, {"op": "pipe.open", "name": "omo"}])
+def test_no_tensor_payload_on_control_handshake(message):
+    page, server = socket.socketpair()
+    with page, server:
+        if message["op"] == "pipe.open":
+            send(page, {"op": "hello"})
+        send(page, message, sections=[b"1234"])
+        serve_controller(server, None)
+        if message["op"] == "pipe.open":
+            assert receive(page)["ok"]
+        assert not receive(page)["ok"]
+
+
+def test_pipe_cannot_skip_discovery():
     page, server = socket.socketpair()
     with page, server:
         send(page, {"op": "pipe.open", "name": "omo"})
-        assert agent.serve_stream(state, server) == agent.PIPE_ENDED
+        serve_controller(server, None)
+        assert not receive(page)["ok"]
+
+
+def test_local_pipe_failure_never_sends_gateway_errors_after_handover():
+    class Broken:
+        def serve_peer(self, stream):
+            raise OSError("lost controller")
+
+    page, server = socket.socketpair()
+    with page, server:
+        send(page, {"op": "hello"})
+        send(page, {"op": "pipe.open", "name": "omo"})
+        with pytest.raises(OSError, match="lost controller"):
+            serve_controller(server, Broken())
         assert receive(page)["ok"]
+        assert receive(page)["pipe"] == "omo"
         server.close()
         assert page.recv(1) == b""

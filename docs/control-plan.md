@@ -2,7 +2,7 @@
 
 ## 项目和执行器
 
-公共 SDK 由 [botlab-python](https://github.com/OpenLegged/botlab-python/commit/b87fc7bf96c7bbdec6c3ad40d73d68b5cdb927bb) 维护。OMO 发行包内置该版本的扁平 SDK，可离线安装。控制图执行、模型管理、时钟、设备适配和任务归 OMO。板端独立选择 C++ 加速或 Python 处理器。无需在同一环境安装两个提供 `botlab` 的包。
+公共 SDK 由 [botlab-python](https://github.com/OpenLegged/botlab-python/commit/a573996263712ef828b4effd400d62a72d8f56ee) 维护。OMO 发行包内置该版本的扁平 SDK，可离线安装。控制图执行、模型管理、时钟、设备适配和任务归 OMO。板端独立选择 C++ 加速或 Python 处理器。无需在同一环境安装两个提供 `botlab` 的包。
 
 - Web 仿真和本地开发各自执行计划。网页 HIL 由板端计算控制指令，网页提供同拍观测并推进物理。真机由板端采样和调度。
 - `Controller.step` 的 `qpos` 和 `qvel` 与 `scene_qpos` 和 `scene_qvel` 都是整场快照。旧版 OMO 依赖机器人切片的源码请改用 `robot_qpos`、`robot_qvel`。关节和基座具名字段始终属于当前机器人。信号图 `robot.qpos(indices)` 的索引仍以机器人为起点。

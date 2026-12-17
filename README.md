@@ -3,14 +3,17 @@
 OMO 把 BotLab 项目部署到 Linux 板卡上，运行项目的控制器、控制图和模型。网页和板卡共用一套项目格式。切换到真机时，OMO 按项目的 `config/sim2real.yaml` 连接原厂 ROS 2 接口。
 
 - **[控制计划与板端任务](docs/control-plan.md)**　静态图可直接部署。独立任务由板端显式启动和管理。
-- **[网页 HIL](docs/hil.md)**　板卡计算控制指令，网页收到指令后推进物理仿真。普通 HIL 无需实体机器人，也可以在电脑上验证。
+- **[网页 HIL](docs/hil.md)**　板卡计算控制指令，网页收到指令后推进物理仿真。无 ROS 时走本地进程通道，有 ROS 2 时走 ROS 话题。两种环境都运行完整控制器，模型推理是其中一步。
+- **[可选硬件加速](docs/acceleration.md)**　按模型选择 RKNN、RDK BPU 或 CPU，对照验证后由使用者启用。
 - **[真机调试](docs/real-ros-port.md)**　从工具箱启动数据采集或关节标定，也可以在板卡上运行项目。进入模式本身不会采集数据或启动电机。
 
 [文档索引](docs/README.md) · [当前架构](docs/architecture.md) · [机型配置](docs/sim2real.md) · [English setup](docs/hil-assistant.en.md) · [Python SDK and CLI](docs/sdk-cli.md)
 
 ## 两步连接 BotLab
 
-使用支持 `omo` 管道和网页 HIL 协议 v3 的 BotLab。打开「硬件 → 添加设备 → 安装引导」，在手动安装区填写板卡的 SSH 地址。以下是 macOS 和 Linux 示例，请把 `user@board.local` 换成实际地址。Windows PowerShell、环境要求和排错见[安装指南](docs/hil-assistant.md)。
+使用支持 HIL v2 握手、`omo` 管道和网页 HIL v3 的 BotLab。默认通过 SSH 配对。已装好 OMO 的板卡也可在隔离网络上使用[局域网或 USB 直连](docs/hil.md#局域网和-usb-直连)做仿真。
+
+打开「硬件 → 添加设备 → 安装引导」，在手动安装区填写板卡的 SSH 地址。以下是 macOS 和 Linux 示例，请把 `user@board.local` 换成实际地址。Windows PowerShell、环境要求和排错见[安装指南](docs/hil-assistant.md)。
 
 **1. 在电脑的空目录中执行安装命令。** 电脑从 GitHub `main` 下载并通过 SSH 安装到板卡。首次安装自动生成设备 ID，也可在命令末尾添加 `--device ID`。安装器会在工具链可用时编译 [C++ 扩展](docs/install-release.md#执行内核)。首次安装完成后服务保持停止。
 

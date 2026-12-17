@@ -10,6 +10,27 @@ import pytest
 from scripts import install_release as installer
 
 
+@pytest.mark.parametrize("legacy", [False, True])
+def test_verify_controller_release_and_pre_upgrade_rollback(tmp_path, monkeypatch, legacy):
+    metadata = {"version": "0.1.0a1", "packages": {}}
+    if not legacy:
+        metadata["controller_gateway"] = 2
+    commands = []
+
+    def output(command, **kwargs):
+        command = [command[0].name, *command[1:]]
+        commands.append(command)
+        return {
+            "python": json.dumps(metadata),
+            "omo": "omo 0.1.0a1" if command[1] == "--version" else "serve --device ID",
+            "botlab": "usage: botlab",
+        }[command[0]]
+
+    monkeypatch.setattr(installer.subprocess, "check_output", output)
+    assert installer.verify(tmp_path) == metadata
+    assert (["omo", "serve", "--help"] in commands) == (not legacy)
+
+
 @pytest.fixture()
 def offline(tmp_path, monkeypatch):
     root = tmp_path / "runtime"

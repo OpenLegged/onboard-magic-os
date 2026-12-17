@@ -33,8 +33,6 @@ from tests.test_hil_gateway import DEVICE, TOKEN, browser_socket, session_socket
 @pytest.fixture
 def page(tmp_path, monkeypatch):
     monkeypatch.setenv("BOTLAB_HIL_GATEWAY_TOKEN", TOKEN)
-    # The controller starts in its own working directory.
-    monkeypatch.setenv("PYTHONPATH", str(Path(serve.__file__).resolve().parents[2]))
     started = queue.Queue()
     create = serve._gateway
 
@@ -65,6 +63,12 @@ def page(tmp_path, monkeypatch):
 @pytest.mark.parametrize("handoff", [False, pytest.param(True, marks=pytest.mark.skipif(
     os.name != "posix", reason="board lifecycle requires a POSIX lock"))])
 def test_local_hil_stop_while_paused_and_restart(tmp_path, page, monkeypatch, handoff):
+    check_controller_restart(tmp_path, page, monkeypatch, handoff=handoff)
+
+
+def check_controller_restart(tmp_path, page, monkeypatch, *, handoff=False):
+    # The controller starts in its own working directory for either connection.
+    monkeypatch.setenv("PYTHONPATH", str(Path(serve.__file__).resolve().parents[2]))
     messages = defaultdict(deque)
     for topic in (RESET, COMMAND, REPLY, EVENT):
         page.subscribe(topic, messages[topic].append)

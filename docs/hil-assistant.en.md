@@ -7,6 +7,8 @@ Run both steps on **the computer running the BotLab web page**. The computer dow
 - The computer needs Python 3.10+, pip, ssh and scp. The commands use curl on macOS and Linux, or PowerShell and `py -3` on Windows.
 - The board needs SSH access, x86_64 or aarch64 Linux, glibc 2.17+, standard CPython 3.10+, venv and systemd user services.
 
+Choose the OMO controller setup. The browser must support the HIL v2 handshake and the `omo` pipe. An installed board can also use a [direct LAN or USB link](hil.md#局域网和-usb-直连) for simulation on an isolated network.
+
 ## 1. Install OMO on the board
 
 When BotLab links to this guide at a 40-character commit SHA, use that revision for both downloads. Substitute the SHA for `main` in the API and raw URLs below and append `--revision SHA` to the installer command, using the same SHA.

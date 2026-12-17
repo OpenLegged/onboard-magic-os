@@ -15,14 +15,18 @@ stance as ``BOTLAB_HIL_TOKEN`` handling elsewhere.
 """
 from __future__ import annotations
 
+import argparse
 import hashlib
 import json
 import os
+import secrets
 import shutil
 import subprocess
+import sys
 from pathlib import Path
 
-from .protocol import HilError
+from .gateway import Gateway, make_server
+from .protocol import GATEWAY_LOOPBACK_HOSTS, HilError
 
 UNIT_TARGET = Path.home() / ".config/systemd/user"
 
@@ -146,3 +150,97 @@ def uninstall_service(name: str, env_file: Path | None = None) -> dict:
     if env_file is not None:
         env_file.unlink(missing_ok=True)
     return {"unit": name, "removed": unit_path, "env_file": env_file}
+
+
+# Legacy SDK service fixtures only. OMO wheels ship the controller gateway without this CLI.
+GATEWAY_UNIT = "botlab-hil-gateway.service"
+
+
+def _install_gateway(options) -> int:
+    """Install the gateway as a systemd user service with a pinned token.
+
+    A service must not generate a fresh random token per restart — that would
+    silently invalidate every enrolled agent — so the token is pinned from
+    BOTLAB_HIL_GATEWAY_TOKEN or an interactive prompt into a 0600 env file.
+    """
+    import getpass
+
+    token = check_env_token("BOTLAB_HIL_GATEWAY_TOKEN",
+                            os.environ.get("BOTLAB_HIL_GATEWAY_TOKEN")
+                            or getpass.getpass("Gateway token to pin: "))
+    exec_argv = [sys.executable, "-m", "botlab.hil.gateway",
+                 "--host", options.host, "--port", str(options.port)]
+    try:
+        summary = install_service(
+            GATEWAY_UNIT, "BotLab HIL device gateway",
+            exec_argv, Path.home() / ".config/botlab/gateway-token.env",
+            {"BOTLAB_HIL_GATEWAY_TOKEN": token}, enable_linger=options.enable_linger)
+    except HilError as exc:
+        print(f"botlab-hil-gateway install: {exc}", file=sys.stderr)
+        return 1
+    print(f"Installed {summary['unit']} with a pinned token ({summary['env_file']}, 0600)")
+    print(f"  unit:  {summary['unit_file']}")
+    print(f"  starts at login; logs: journalctl --user -u {summary['unit']} -f")
+    if summary["autostart"]:
+        print("  autostart at boot: yes (lingering enabled)")
+    else:
+        print("  autostart at boot: no — a user service only starts at login.")
+        print("  to start at boot without a login, run: sudo loginctl enable-linger $USER")
+    return 0 if summary["linger_error"] is None else 1
+
+
+def _uninstall_gateway(options) -> int:
+    try:
+        summary = uninstall_service(GATEWAY_UNIT, Path.home() / ".config/botlab/gateway-token.env")
+    except HilError as exc:
+        print(f"botlab-hil-gateway uninstall: {exc}", file=sys.stderr)
+        return 1
+    print(f"Removed {summary['unit']} and {summary['env_file']}")
+    return 0
+
+
+def gateway_main(argv=None) -> int:
+    argv = list(sys.argv[1:] if argv is None else argv)
+    if argv[:1] in (["install"], ["uninstall"]):
+        install = argv[0] == "install"
+        parser = argparse.ArgumentParser(
+            description=("Install" if install else "Remove")
+                      + " the gateway as a systemd user service with a pinned token")
+        parser.add_argument("--host", default="127.0.0.1", choices=GATEWAY_LOOPBACK_HOSTS,
+                            help="loopback bind address; use SSH forwarding for remote clients")
+        parser.add_argument("--port", type=int, default=50060)
+        if install:
+            parser.add_argument("--enable-linger", action="store_true",
+                                help="also enable user lingering so the service starts at "
+                                     "boot without a login (may need sudo)")
+        options = parser.parse_args(argv[1:])
+        return (_install_gateway if install else _uninstall_gateway)(options)
+    parser = argparse.ArgumentParser(
+        description="Relay HIL device traffic for board agents dialing out")
+    parser.add_argument("--host", default="127.0.0.1", choices=GATEWAY_LOOPBACK_HOSTS,
+                        help="loopback bind address; use SSH forwarding for remote clients")
+    parser.add_argument("--port", type=int, default=50060)
+    parser.add_argument("--print-token", action="store_true",
+                        help="print the shared token at startup (operator channel only)")
+    options = parser.parse_args(argv)
+    token = os.environ.get("BOTLAB_HIL_GATEWAY_TOKEN") or secrets.token_urlsafe(32)
+    gateway = Gateway(token)
+    try:
+        server = make_server(gateway, options.host, options.port)
+    except OSError as error:
+        print(f"Gateway cannot listen on {options.host}:{options.port}: {error}", file=sys.stderr)
+        return 2
+    port = server.socket.getsockname()[1]
+    host = f"[{options.host}]" if ":" in options.host else options.host
+    print(f"BotLab HIL gateway: ws://{host}:{port}", file=sys.stderr, flush=True)
+    print(f"Agent enrollment: botlab-agent connect --gateway ws://{host}:{port} "
+          f"--device <id>", file=sys.stderr, flush=True)
+    if options.print_token:
+        print(f"Token: {token}", file=sys.stderr, flush=True)
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        server.shutdown()
+    return 0

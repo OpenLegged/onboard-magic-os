@@ -7,6 +7,8 @@
 - 电脑需要 Python 3.10+、pip、ssh 和 scp。macOS 或 Linux 命令还使用 curl，Windows 命令使用 PowerShell 和 `py -3`。
 - 板卡需支持 SSH，使用 x86_64 或 aarch64 Linux、glibc 2.17+、标准 CPython 3.10+、venv 和 systemd 用户服务。
 
+选择 OMO 控制器安装流程。网页需要支持 HIL v2 握手和 `omo` 管道。已有 OMO 的板卡也可在隔离网络上使用[局域网或 USB 直连](hil.md#局域网和-usb-直连)做仿真。
+
 ## 1. 把 OMO 安装到板卡
 
 如果 BotLab 给出的指南链接含 40 位提交号，使用该提交版本。把下方下载地址中的 `?ref=main` 和 `/main/` 分别替换成 `?ref=提交号` 和 `/提交号/`，调用安装脚本时追加 `--revision 提交号`。下载脚本和安装包必须使用同一提交。
