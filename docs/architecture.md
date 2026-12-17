@@ -117,7 +117,7 @@ flowchart TB
 
 [CompiledProject](https://github.com/OpenLegged/onboard-magic-os/blob/main/src/omo/botlab_project.py) 加载项目模型并解析布局。OMO 与 BotLab 原生运行时复用 [`compute_control`](https://github.com/OpenLegged/onboard-magic-os/blob/main/src/botlab/_runtime/_host_runtime.py)。网页 HIL 支持控制图和只依赖观测快照的 `Controller.step`。真机和 `omo sim` 需要能静态解析的关节输出。网页可执行的项目仍需核对[关节后端要求](hil.md#网页-hil-与离线仿真)。
 
-Python 负责项目加载、依赖排序、会话与资源管理。安装时可按环境分别编译 [C++17 控制内核](https://github.com/OpenLegged/onboard-magic-os/blob/main/src/omo/native/module.cpp)、[ROS 1 收发扩展](https://github.com/OpenLegged/onboard-magic-os/blob/main/src/omo/native/ros1.cpp)和 [ROS 2 收发扩展](https://github.com/OpenLegged/onboard-magic-os/blob/main/src/omo/native/ros.cpp)。扩展由使用它们的进程直接加载。核对方法见[执行内核](install-release.md#执行内核)。
+Python 负责项目加载、依赖排序、会话与资源管理。所有 OMO 安装都需要 [C++17 计算内核](https://github.com/OpenLegged/onboard-magic-os/blob/main/src/omo/native/module.cpp) `omo._native`，包括无 ROS 的本机仿真。内核缺失或加载失败时，运行时会报错。[ROS 1 收发扩展](https://github.com/OpenLegged/onboard-magic-os/blob/main/src/omo/native/ros1.cpp)和 [ROS 2 收发扩展](https://github.com/OpenLegged/onboard-magic-os/blob/main/src/omo/native/ros.cpp) `omo._ros_native` 仍为可选组件。两者都在使用它们的进程内加载，运行时无需编译。核对方法见[执行内核](install-release.md#执行内核)。
 
 - **真机消息映射**　ROS 1 从 `genpy` 生成的消息类[动态读取字段布局](https://github.com/OpenLegged/onboard-magic-os/blob/main/src/omo/ros/ros1_fields.py)，ROS 2 通过[类型内省](https://github.com/OpenLegged/onboard-magic-os/blob/main/src/omo/native/ros_fields.hpp)取得字段描述。两者使用同一套 YAML 映射规则。[关节反馈](https://github.com/OpenLegged/onboard-magic-os/blob/main/src/omo/native/joint_state.cpp)按项目顺序还原单位、方向和零偏。[指令组装](https://github.com/OpenLegged/onboard-magic-os/blob/main/src/omo/native/joints.cpp)按设备顺序写入逐关节记录或并列数组。
 - **真机周期发送**　两个原生扩展共用 C++ [反馈缓存](https://github.com/OpenLegged/onboard-magic-os/blob/main/src/omo/native/ros_feedback.hpp)、[周期调度](https://github.com/OpenLegged/onboard-magic-os/blob/main/src/omo/native/ros_stream.hpp)和[首发确认](https://github.com/OpenLegged/onboard-magic-os/blob/main/src/omo/real/stream.py)。接收线程更新反馈，发送线程按板端单调时钟重发已校验的目标，每次发布都更新映射的序号和时间戳。需要动态限矩或标定时由 Python 调度。ROS 1 在后台核对 Master 的注册信息，检测有时间窗口，详见[真机输出的时钟与超时](real-ros-port.md#真机输出的时钟与超时)。
@@ -132,7 +132,7 @@ Python 负责项目加载、依赖排序、会话与资源管理。安装时可�
 
 - 观测输出是按帧提供的数组。读取方可以保留快照，若需要原地改变数组尺寸，应先复制。执行器持有备用数组的引用，弱引用的存活时间也可能比单帧更长。
 - 编译结果保留处理器和参数的引用，每次执行取实际槽位和当前数组视图。历史、动作与 PD 目标仍属于各自的处理器，重置、动态回调和后续步骤共享同一份状态。计划参与 Python 循环引用回收。
-- 替换处理器方法、改变受检查的配置、遇到未覆盖的算子或不支持的数组布局时，仅该节点调用当前的 `compute`，随后从下一条指令继续。已完成的历史更新、推理和回调不会重放。要求逐节点追踪时，整帧调用原处理器并记录输入输出。未构建扩展的环境保留 Python 执行器。
+- 替换处理器方法、改变受检查的配置、遇到未覆盖的算子或不支持的数组布局时，仅该节点调用当前的 `compute`，随后从下一条指令继续。已完成的历史更新、推理和回调不会重放。要求逐节点追踪时，整帧调用原处理器并记录输入输出。这些逐项处理和追踪功能仍需安装计算内核。
 - 自定义行为应使用项目回调或替换方法对象。原地改写内置函数的 `__code__` 会保留对象身份，执行计划无法识别这种热补丁。
 - 开发时可在成功步进后查看 `executor._plan.stats`。其中 `steps` 是编译节点数，`native` 是本拍由 C++ 处理的节点数，含已由观测层填好的输入槽位。`model` 统计交给现有模型处理器的节点次数，真实推理调用数另由项目记录。`fallback` 统计其余调用原处理器的节点。三个计数相加等于 `steps`，只保留最近成功的一拍。
 

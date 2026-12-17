@@ -407,7 +407,7 @@ def _runtime_record() -> dict:
     from botlab import __version__ as sdk
     from botlab._runtime._inference import controller_inference_info
 
-    from ._kernel import native
+    from ._kernel import KERNEL_NAME
 
     try:
         inference = controller_inference_info()
@@ -421,7 +421,7 @@ def _runtime_record() -> dict:
             continue
     result = {"sdk": sdk, "sdk_revision": plan_contract.SDK_REVISION,
               "python": platform.python_version(), "dependencies": versions, "inference": inference,
-              "kernel": "cpp" if native is not None else "python"}
+              "kernel": KERNEL_NAME}
     # Read the activated venv once. A later upgrade may change the current link.
     path = Path(sys.prefix).resolve() / "release.json"
     if path.is_file():

@@ -15,7 +15,7 @@ OMO 把 BotLab 项目部署到 Linux 板卡上，运行项目的控制器、控�
 
 打开「硬件 → 添加设备 → 安装引导」，在手动安装区填写板卡的 SSH 地址。以下是 macOS 和 Linux 示例，请把 `user@board.local` 换成实际地址。Windows PowerShell、环境要求和排错见[安装指南](docs/hil-assistant.md)。
 
-**1. 在电脑的空目录中执行安装命令。** 电脑从 GitHub `main` 下载并通过 SSH 安装到板卡。首次安装自动生成设备 ID，也可在命令末尾添加 `--device ID`。安装器会在工具链可用时编译 [C++ 扩展](docs/install-release.md#执行内核)。首次安装完成后服务保持停止。
+**1. 在电脑的空目录中执行安装命令。** 电脑从 GitHub `main` 下载并通过 SSH 安装到板卡。首次安装自动生成设备 ID，也可在命令末尾添加 `--device ID`。安装器在板上编译并验证必装的 [C++ 计算内核](docs/install-release.md#执行内核)。请提前准备 C++17 编译器和匹配的 CPython 开发头文件。首次安装完成后服务保持停止。
 
 ```bash
 (curl -fL --connect-timeout 8 --max-time 30 -o install_board.py -H 'Accept: application/vnd.github.raw+json' 'https://api.github.com/repos/OpenLegged/onboard-magic-os/contents/scripts/install_board.py?ref=main' ||

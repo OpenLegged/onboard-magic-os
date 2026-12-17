@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import subprocess
+import sys
 import sysconfig
 from pathlib import Path
 
@@ -10,16 +11,23 @@ import pytest
 from omo import _build_native as builder
 
 
-def test_missing_compiler_is_explicit_and_keeps_portable_wheel_usable(tmp_path, monkeypatch, capsys):
+def test_missing_compiler_fails_for_fresh_and_existing_installs(tmp_path, monkeypatch):
     monkeypatch.setattr(builder, "PACKAGE", tmp_path)
     monkeypatch.setattr(builder.shutil, "which", lambda *_: None)
-    assert builder.build(optional=True) is None
-    assert "Using the Python runtime" in capsys.readouterr().err
     with pytest.raises(RuntimeError, match="compiler"):
         builder.build()
-    (tmp_path / ("_native" + sysconfig.get_config_var("EXT_SUFFIX"))).touch()
+    kernel = tmp_path / ("_native" + sysconfig.get_config_var("EXT_SUFFIX"))
+    kernel.write_bytes(b"previous")
     with pytest.raises(RuntimeError, match="compiler"):
-        builder.build(optional=True)
+        builder.build()
+    assert kernel.read_bytes() == b"previous"
+
+
+def test_matching_python_headers_are_required(tmp_path, monkeypatch):
+    monkeypatch.setattr(builder.shutil, "which", lambda _: "c++")
+    monkeypatch.setattr(sysconfig, "get_path", lambda _: str(tmp_path))
+    with pytest.raises(RuntimeError, match="Python.h"):
+        builder.build()
 
 
 def test_managed_release_cannot_be_recompiled_in_place(tmp_path, monkeypatch):
@@ -27,7 +35,7 @@ def test_managed_release_cannot_be_recompiled_in_place(tmp_path, monkeypatch):
     monkeypatch.setattr(builder.sys, "prefix", str(tmp_path))
     monkeypatch.setattr(builder, "PACKAGE", tmp_path / "omo")
     with pytest.raises(RuntimeError, match="verified environment"):
-        builder.build(optional=True)
+        builder.build()
 
 
 @pytest.mark.parametrize("failure", ["compiler", "load", None])
@@ -72,7 +80,7 @@ def test_only_a_loadable_candidate_replaces_the_previous_build(tmp_path, monkeyp
     assert not Path(commands[0][-1]).parent.exists()
 
 
-def test_missing_float_charconv_in_system_compiler_keeps_a_fresh_install_portable(tmp_path, monkeypatch, capsys):
+def test_compiler_rejection_fails_a_fresh_install(tmp_path, monkeypatch):
     (tmp_path / "Python.h").touch()
     monkeypatch.setattr(builder, "PACKAGE", tmp_path)
     monkeypatch.setattr(builder.shutil, "which", lambda _: "c++")
@@ -84,6 +92,47 @@ def test_missing_float_charconv_in_system_compiler_keeps_a_fresh_install_portabl
         raise subprocess.CalledProcessError(1, argv)
 
     monkeypatch.setattr(subprocess, "run", reject)
-    assert builder.build(optional=True) is None
-    assert "compilation failed" in capsys.readouterr().err
+    with pytest.raises(subprocess.CalledProcessError):
+        builder.build()
     assert not list(tmp_path.glob("*.so"))
+
+
+def test_platform_wheel_build_stages_msvc_binary_outside_checkout(tmp_path, monkeypatch):
+    (tmp_path / "Python.h").touch()
+    out = tmp_path / "wheel"
+    out.mkdir()
+    monkeypatch.setattr(builder, "PACKAGE", tmp_path)
+    monkeypatch.setattr(builder.shutil, "which", lambda name: name)
+    monkeypatch.setattr(sysconfig, "get_path", lambda _: str(tmp_path))
+    monkeypatch.setattr(sysconfig, "get_config_var", {"EXT_SUFFIX": ".test.pyd"}.get)
+    monkeypatch.setattr(sys, "platform", "win32")
+
+    def run(argv, *, check, cwd=None):
+        assert check
+        if cwd is None:
+            assert "-I" in argv and Path(argv[-1]).parent == out
+        else:
+            assert argv[0] == "cl.exe" and "/std:c++17" in argv
+            candidate = Path(argv[-1].removeprefix("/OUT:"))
+            assert candidate.parent == Path(cwd)
+            candidate.write_bytes(b"msvc")
+
+    monkeypatch.setattr(subprocess, "run", run)
+    assert builder.build(output_dir=out) == out / "_native.test.pyd"
+    assert (out / "_native.test.pyd").read_bytes() == b"msvc"
+    assert not list(tmp_path.glob("*.pyd"))
+
+
+def test_missing_kernel_blocks_runtime_but_preserves_build_entrypoint():
+    # Hide just the compiled module in a child, never alter the developer's build.
+    script = """
+import sys
+sys.modules["omo._native"] = None
+from omo import _build_native
+from omo._cli import main
+sys.exit(main(["sim", "unused"]))
+"""
+    result = subprocess.run([sys.executable, "-I", "-c", script], capture_output=True, text=True)
+    assert result.returncode == 1
+    assert "Missing required OMO C++ kernel (omo._native)" in result.stderr
+    assert "Traceback" not in result.stderr

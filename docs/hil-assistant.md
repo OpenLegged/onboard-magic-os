@@ -5,7 +5,8 @@
 两步都在**打开 BotLab 网页的电脑**上执行。电脑联网下载，板卡全程离线。电脑无需安装 OMO 或预先下载源码。把所有命令中的 `user@board.local` 换成板卡的 SSH 用户名和主机名或 IPv4 地址，不要在地址中附加密码或端口。
 
 - 电脑需要 Python 3.8+、pip、ssh 和 scp。macOS 或 Linux 命令还使用 curl，Windows 命令使用 PowerShell 和 `py -3`。
-- 板卡需支持 SSH，使用 x86_64 或 aarch64 Linux、glibc 2.17+、标准 CPython 3.8+、venv 和 systemd 用户服务。
+- 板卡需支持 SSH，使用 x86_64 或 aarch64 Linux、glibc 2.17+、标准 CPython 3.8+（启用 GIL）、venv 和 systemd 用户服务。
+- **板卡上**须提前备好 C++17 编译器 `c++`、支持浮点 `std::to_chars` 和 `std::from_chars` 的标准库，以及与板上 Python 匹配的开发头文件 `Python.h`。本流程无需在电脑上安装编译器。
 - glibc 2.17 是安装器的预检下限。实际要求取决于目标平台可用的二进制依赖包。Python 3.8 的 ARM64 离线包已在 glibc 2.31 对应的平台标签下验证下载。
 
 选择 OMO 控制器安装流程。网页需要支持 HIL v2 握手和 `omo` 管道。已有 OMO 的板卡也可在隔离网络上使用[局域网或 USB 直连](hil.md#局域网和-usb-直连)做仿真。
@@ -36,7 +37,7 @@
 }
 ```
 
-安装器通过 SSH 预检板卡，在电脑上下载 [OMO 官方仓库](https://github.com/OpenLegged/onboard-magic-os) 的 `main` 分支 ZIP 和依赖，传到板卡离线安装，并配置设备和 systemd 用户单元。板卡有对应工具链时会构建[原生扩展](install-release.md#执行内核)。首次安装不启动服务，也不启用登录自启。升级保留原自启设置，遇到正在使用的旧版会提示先停止服务。看到 `OMO installed` 后继续。
+安装器通过 SSH 预检板卡，在电脑上下载 [OMO 官方仓库](https://github.com/OpenLegged/onboard-magic-os) 的 `main` 分支 ZIP 和依赖，传到板卡离线安装。板卡编译并验证必装的 [C++ 计算内核](install-release.md#执行内核)，通过后安装器再配置设备和 systemd 用户单元。ROS 2 收发扩展可选。首次安装不启动服务，也不启用登录自启。升级保留原自启设置，遇到正在使用的旧版会提示先停止服务。看到 `OMO installed` 后继续。
 
 ## 2. 启动所需服务并连接 BotLab
 
@@ -71,6 +72,7 @@ ssh -t -o ExitOnForwardFailure=yes -o ServerAliveInterval=15 -L 127.0.0.1:50060:
 | 情况 | 处理方法 |
 | --- | --- |
 | 下载或安装失败 | 检查电脑能否访问 GitHub 和 Python 包索引。若找不到匹配的依赖包，核对板卡的 Python 版本、架构和 glibc。若 SSH 或 SCP 失败，先核对目标和登录权限。若提示缺少 venv 或 systemd 用户服务，请在板卡上补齐环境后再试。 |
+| 计算内核构建失败 | 在板卡执行 `c++ --version` 核对工具链。找不到 `Python.h` 时补齐与 `python3` 匹配的开发头文件。若编译器报告缺少浮点字符转换支持，请升级 C++ 标准库和编译器，再重试第 1 步。 |
 | 电脑的 50060 端口已占用 | 核对已有隧道。若板卡和网页来源相同，直接点「连接」。若切换板卡或网页来源，先关闭自己原有的隧道，再从新网页复制第 2 条命令。保留未知进程。 |
 | 板卡端口或服务冲突 | 在板卡上用 `ss -ltnp` 核对回环端口 50060，用 `systemctl --user list-units --all 'botlab-*' 'omo-hil*'` 核对旧网关和 Agent。确认原服务用途和迁移安排后再处理，保留原配置和凭据。 |
 | 升级或提示 OMO 正在运行 | 旧版需按此流程重做一次第 1 步以更新连接脚本。先在网页停止项目并确认结束，断开连接，在隧道终端按 Ctrl+C。在电脑运行 `ssh user@board.local 'systemctl --user stop omo-hil.target'`，再从空目录重做第 1 步，按第 2 步连接。 |

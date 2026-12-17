@@ -15,7 +15,9 @@ classifiers = [
   "Development Status :: 3 - Alpha",
   "Intended Audience :: Developers",
   "Intended Audience :: Science/Research",
-  "Operating System :: OS Independent",
+  "Operating System :: POSIX :: Linux",
+  "Operating System :: MacOS :: MacOS X",
+  "Operating System :: Microsoft :: Windows",
   "Programming Language :: Python :: 3",
   "Programming Language :: Python :: 3.8",
   "Programming Language :: Python :: 3.9",
@@ -70,7 +72,7 @@ path = "src/omo/_version.py"
 
 [tool.hatch.build]
 # Never package binaries built by a developer's checkout.
-exclude = ["src/omo/*.so"]
+exclude = ["src/omo/*.so", "src/omo/*.pyd"]
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/omo", "src/botlab"]
@@ -86,6 +88,10 @@ exclude = [
   "src/botlab/hil/targets.py",
   "src/botlab/hil/worker.py",
 ]
+
+[tool.hatch.build.targets.wheel.hooks.custom]
+path = "hatch_build.py"
+
 # The package ships no UI: the editor/WASM runtime is a separate versioned
 # archive cached on demand. docs/ rides along as botlab/docs so local AI
 # agents can read it after pip install.
@@ -102,6 +108,7 @@ include = [
   "scripts",
   "docs",
   "README.md",
+  "hatch_build.py",
   "pyproject.toml",
 ]
 

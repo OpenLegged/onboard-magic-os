@@ -34,11 +34,8 @@ jobs:
       - name: Lint
         run: uv run --no-sync ruff check .
 
-      - name: Check portable execution before compiling the extension
-        run: uv run --no-sync pytest tests/runtime/test_executor.py tests/omo/test_transport.py tests/omo/test_output_numeric.py
-
-      - name: Build C++ control and transport kernels
-        run: uv run --no-sync python -m omo._build_native
+      - name: Verify the editable install built the required kernel
+        run: uv run --no-sync python -I -c "from omo._kernel import native; print(native.__file__)"
 
       - name: Test package and native runtime behavior
         run: |
@@ -48,7 +45,12 @@ jobs:
       - name: Verify native processor parity with frozen browser traces
         run: uv run --no-sync python -m botlab._runtime.golden_check tests/fixtures/processors.json
 
-      - name: Verify non-editable source wheel contract (not a release gate)
+      - name: Verify platform wheel from the source distribution
         run: |
-          uv build --wheel --out-dir tmp/source-wheel
-          uv run --no-sync python scripts/verify_wheel.py tmp/source-wheel/*.whl --source-wheel --out tmp/source-wheel-check
+          uv build --python .venv/bin/python --out-dir tmp/platform-wheel
+          uv run --no-sync python scripts/verify_wheel.py tmp/platform-wheel/*-cp*.whl --source-wheel --out tmp/platform-check
+
+      - name: Verify the offline board bundle builds its kernel on the target
+        run: |
+          OMO_BOARD_BUNDLE=1 uv build --wheel --out-dir tmp/board-wheel
+          uv run --no-sync python scripts/verify_wheel.py tmp/board-wheel/*-none-any.whl --source-wheel --out tmp/board-check

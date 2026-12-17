@@ -2,11 +2,17 @@
 from __future__ import annotations
 
 import argparse
+import base64
+import hashlib
 import json
+import shutil
+import subprocess
+import sys
 from pathlib import Path
 
 import pytest
 
+from omo import _native
 from scripts import install_release as installer
 
 
@@ -50,7 +56,7 @@ def offline(tmp_path, monkeypatch):
         ]
         (release / "content").write_bytes(candidate.read_bytes())
 
-    def verify(release):
+    def verify(release, *, rollback=False):
         if (release / "content").read_bytes() == b"broken":
             raise ValueError("cannot load")
         return {"version": "0.1.0a1", "packages": {}}
@@ -58,6 +64,51 @@ def offline(tmp_path, monkeypatch):
     monkeypatch.setattr(installer, "populate", populate)
     monkeypatch.setattr(installer, "verify", verify)
     return root, args
+
+
+def run_build(root: Path):
+    return subprocess.run([
+        sys.executable, "-I", "-S", "-c",
+        "import sys; sys.path.insert(0, sys.argv[1])\n" + installer.BUILD, str(root),
+    ], capture_output=True, text=True)
+
+
+def test_offline_build_requires_the_kernel_and_keeps_ros_optional(tmp_path):
+    package = tmp_path / "omo"
+    package.mkdir()
+    (package / "__init__.py").touch()
+    (package / "_build_ros.py").write_text("def build(*, optional): assert optional\n")
+    build = package / "_build_native.py"
+    result = run_build(tmp_path)
+    assert result.returncode and "offline builder" in result.stderr
+    build.write_text("def build(): raise RuntimeError('no compiler')\n")
+    result = run_build(tmp_path)
+    assert result.returncode and "no compiler" in result.stderr
+    build.write_text("def build(): return None\n")
+    result = run_build(tmp_path)
+    assert result.returncode and "Missing required OMO C++ kernel" in result.stderr
+    build.write_text("def build(): return 'compiled kernel'\n")
+    result = run_build(tmp_path)
+    assert result.returncode == 0 and "Built compiled kernel" in result.stdout, result.stderr
+
+
+def test_offline_install_preserves_a_platform_wheels_recorded_kernel(tmp_path):
+    package = tmp_path / "omo"
+    package.mkdir()
+    (package / "__init__.py").touch()
+    (package / "_build_native.py").write_text("raise AssertionError('must not rebuild')\n")
+    kernel = Path(shutil.copy2(_native.__file__, package))
+    dist = tmp_path / "onboard_magic_os-1.0.dist-info"
+    dist.mkdir()
+    (dist / "METADATA").write_text("Name: onboard-magic-os\nVersion: 1.0\n")
+    record = dist / "RECORD"
+    record.write_text(f"omo/{kernel.name},,\n")
+    result = run_build(tmp_path)
+    assert result.returncode and "RECORD" in result.stderr
+    digest = base64.urlsafe_b64encode(hashlib.sha256(kernel.read_bytes()).digest()).rstrip(b"=").decode()
+    record.write_text(f"omo/{kernel.name},sha256={digest},{kernel.stat().st_size}\n")
+    result = run_build(tmp_path)
+    assert result.returncode == 0, result.stderr
 
 
 def test_idempotent_and_reversible_even_with_the_same_version(offline, monkeypatch):

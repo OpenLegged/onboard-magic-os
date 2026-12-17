@@ -459,8 +459,8 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: list[str] | None = None) -> int:
-    args = build_parser().parse_args(argv)
     try:
+        args = build_parser().parse_args(argv)
         with acceleration.selection(getattr(args, "accelerators", None)):
             return args.func(args)
     except OmoError as error:

@@ -6,6 +6,15 @@ OMO includes the BotLab Python SDK and command-line tools. Declare robot project
 in the browser with one command — MuJoCo WASM physics and ONNX Runtime Web
 inference. Native CPython execution is available with `--native`.
 
+Every OMO installation requires the C++ compute kernel (`omo._native`).
+Installing from source builds and checks it locally. Use standard CPython 3.10+
+with the GIL enabled, matching development headers and a C++17 toolchain
+with floating-point `std::to_chars` and `std::from_chars`. On Linux and macOS,
+put `c++` on `PATH`. On Windows, install the MSVC C++ build tools and CPython
+import libraries, then run the install from Visual Studio Developer PowerShell
+with `cl.exe` on `PATH` for your Python architecture. A matching platform wheel
+already includes the kernel. The ROS 2 transport extension is optional.
+
 ```bash
 # In a clean Python 3.8+ virtual environment on the computer
 python -m pip install "onboard-magic-os @ https://github.com/OpenLegged/onboard-magic-os/archive/refs/heads/main.zip"
@@ -504,14 +513,14 @@ result therefore does not change the compiled project or add it to the archive.
 Run development and wheel verification commands from the OMO repository root.
 
 ```bash
-uv venv
-uv pip install -e '.[dev]'
-pytest
+uv sync --locked --extra dev
+uv run --no-sync pytest
 ```
 
-`[dev]` includes the `runtime` extras (mujoco, onnxruntime, numpy, websockets)
-so the native runtime tests run; a bare
-`uv pip install -e .` skips them and those tests skip too.
+The editable install compiles and verifies the kernel. After editing C++ sources,
+rebuild with `uv run --no-sync python -m omo._build_native` and restart the process.
+The `dev` extra includes the `runtime` dependencies (mujoco, onnxruntime, numpy,
+websockets) for the native runtime tests.
 
 Editable installs ship no UI either. Build the full frontend with
 `npm run build` in BotLab, then run `botlab ui sync --botlab <BotLab checkout>`
@@ -534,26 +543,34 @@ runs.
 Before uploading a release, verify the **exact wheel to be uploaded** together
 with the separate browser runtime archive it serves and that website assembly
 trims with (candidate acceptance requires `--browser-runtime`). From this
-checkout, with `uv` on PATH:
+checkout, with `uv` on PATH, set `WHEEL` to a single candidate built for the
+test interpreter and `RUNTIME` to the matching browser runtime archive.
 
 ```bash
-python scripts/verify_wheel.py dist/release-<omo-version>/onboard_magic_os-<omo-version>-py3-none-any.whl \
-  --browser-runtime tmp/botlab-browser-runtime-<sdk-version>.zip \
-  --out tmp/wheel-acceptance-<omo-version>
+python scripts/verify_wheel.py "$WHEEL" \
+  --browser-runtime "$RUNTIME" \
+  --out tmp/wheel-acceptance
 ```
 
-Use a new output directory for each run. The command installs that wheel with
-`[runtime]` into a fresh isolated venv, checks the installed docs, the absence of
-any UI snapshot and all four command entry points, then runs `omo sim`, `botlab docs`,
-`ui status`, `validate`, a bounded real native `run --headless` simulation and
-`build`; candidate mode additionally imports the runtime archive, drives a real
-`run --native --no-browser --port 0` (the served page is the editor carrying the
-runner's socket, `embed.html` is 404, Ctrl+C stops the runner with exit 130; on
-Windows, where no SIGINT can reach a child, the process tree is ended and only
-the closed runner socket is checked) and runs `build --site`.
-It uses a generated self-contained `main.py` / `controller.py` project with local
-MJCF; no BotLab checkout, existing venv, fixed machine path, or fixed port is
-required. It does not rebuild, modify, or upload the input wheel.
+The default `uv build --wheel` output includes a freshly built kernel and
+carries Python, ABI and platform tags. For [cross-platform board bundles](install-release.md#手动准备离线包进阶),
+`OMO_BOARD_BUNDLE=1 uv build --wheel` creates an intermediate `py3-none-any` wheel
+containing kernel sources. The board installer compiles the kernel on the target.
+Installing this intermediate wheel with pip alone leaves OMO without a usable kernel.
+
+Use a new output directory for each run. The verifier installs the candidate
+with `[runtime]` into a fresh, isolated venv. For a board bundle, it compiles
+the kernel in that environment. For either wheel, it loads the kernel, checks
+the installed docs, the absence of any UI snapshot and all four command entry
+points, then runs `omo sim`, `botlab docs`, `ui status`, `validate`, a bounded
+native `run --headless` simulation and `build`.
+
+Candidate mode additionally imports the browser archive, exercises
+`run --native --no-browser --port 0` and runs `build --site`. The test checks
+that the server serves the editor, `embed.html` returns 404 and Ctrl+C stops
+the runner with exit code 130. On Windows it ends the process tree and checks
+that the runner socket closed. The test generates a self-contained project
+with local MJCF. It leaves the input wheel unchanged and uploads nothing.
 
 `report.json` records the input wheel and runtime archive SHA-256, each
 command's exit code and the site
@@ -564,8 +581,8 @@ acceptance is a separate required step: serve `site/` using an ordinary static
 server, open it at a nested URL without isolation headers, and verify the robot
 runs and can be dragged. The script deliberately records `browser_verified: false`.
 
-CI additionally runs this command with `--source-wheel` against a non-editable
-wheel built from the checkout. It checks docs, CLI, compilation, OMO simulation
-and headless MuJoCo. Candidate acceptance also requires the browser archive,
-interactive editor and site checks. The wheel bundles `src/` and `docs/`.
-Verification never uploads artifacts.
+CI runs the verifier with `--source-wheel` for both a platform wheel built from
+the source distribution and the portable board bundle. These checks cover
+kernel loading, docs, CLI, compilation, OMO simulation and headless MuJoCo.
+Candidate acceptance also requires the browser archive, interactive editor
+and site checks.

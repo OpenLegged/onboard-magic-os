@@ -29,8 +29,10 @@ generic middleware, then drive the robot simulation in the page via `botlab cont
 ## 1. Check the local environment
 
 This workflow connects the computer's CLI to the browser simulation. It requires no board services
-or local project files. For the first installation, use an internet-connected computer with Python
-3.8 or later. Start in an empty folder and open every subsequent terminal in that folder.
+or local project files. The source installation builds the required OMO C++ kernel.
+Use a computer with internet access, standard CPython 3.8+ with the GIL enabled, matching
+development headers and a C++17 toolchain. On macOS and Linux, make sure `c++` is on `PATH`.
+Start in an empty folder and open every subsequent terminal in that folder.
 
 If this guide already created a `.venv` there, check the platform-specific `botlab control --help`
 command below. Proceed to step 3 to reuse a working installation. For an update, stop the existing
@@ -50,7 +52,10 @@ python3 -m venv .venv
 .venv/bin/botlab control --help
 ```
 
-**Windows PowerShell**
+**Windows Developer PowerShell**
+
+Install the MSVC C++17 build tools and matching CPython headers and import libraries (`libs`).
+Open Visual Studio Developer PowerShell for your Python architecture and check that it can find `cl.exe`.
 
 ```powershell
 py -3 -m venv .venv
