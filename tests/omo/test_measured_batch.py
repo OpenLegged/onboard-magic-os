@@ -41,7 +41,7 @@ def test_measured_batch_matches_general_readers_and_preserves_snapshots(floating
     nodes = [
         binding("obs-dof-pos", 2, defaultAngles=[-.15, .1]),
         binding("obs-dof-vel", 2, scale=.05),
-        binding("obs-actions", 2),
+        dict(binding("obs-actions", 2), owner="arm"),
         binding("obs-base-ang-vel", 3, imuSensors=True),
         binding("obs-projected-gravity", 3),
         binding("obs-imu", 7),

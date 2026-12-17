@@ -71,7 +71,9 @@ def prepare_reader(binding, model, roots, *, measured=False):
         dim = 3
         def read(data, action):
             return projected_gravity_from_quaternion(data.qpos[p + 3:p + 7].astype(np.float32))
-    elif kind == "obs-actions" and not binding.get("owner"):
+    elif kind == "obs-actions":
+        # Single-robot plans also carry an owner. Both fast paths decline
+        # action mappings so the SDK can select the owner's vector for groups.
         source, start = "action", 0
         def read(data, action):
             if (type(action) is np.ndarray and action.shape == (dim,) and action.dtype == np.float32

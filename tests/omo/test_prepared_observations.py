@@ -94,7 +94,7 @@ def test_batch_reuses_only_released_outputs_and_matches_sdk(scene, monkeypatch):
     model, state = scene
     nodes = [
         binding("obs-base-height", 1), binding("obs-base-ang-vel", 3, rootAngularVelocityFrame="body"),
-        binding("obs-projected-gravity", 3), binding("obs-actions", 2),
+        binding("obs-projected-gravity", 3), dict(binding("obs-actions", 2), owner="arm"),
         binding("obs-dof-pos", 2, defaultAngles=[.125, -.125], scale=[1.05, -1.05]),
         binding("obs-dof-vel", 2, scale=.05),
     ]
@@ -128,6 +128,20 @@ def test_batch_reuses_only_released_outputs_and_matches_sdk(scene, monkeypatch):
         held.append(nodes[3]["processor"].output_buffers[0])
     assert calls[-3:] == [True, True, False]
     assert [x.tolist() for x in held] == [[0., 0.], [1., 1.], [2., 2.]]
+
+
+def test_group_actions_are_selected_by_owner_after_a_zero_initial_frame(scene):
+    model, state = scene
+    nodes = [dict(binding("obs-actions", 2), nodeId=name, owner=name) for name in ("left", "right")]
+    reads = Observations(model, None, nodes, web=True)
+    reads.fill(state, None, {}, simulation=True)
+    assert reads.values() == {"left": [0., 0.], "right": [0., 0.]}
+
+    actions = {"right": np.array([3., 4.], np.float32), "left": np.array([1., 2.], np.float32)}
+    reads.fill(state, actions, {}, simulation=True)
+    assert reads.values() == {"left": [1., 2.], "right": [3., 4.]}
+    with pytest.raises(KeyError, match="right"):
+        reads.fill(state, {"left": actions["left"]}, {}, simulation=True)
 
 
 def test_batch_callback_fallback_preserves_order_and_validation(scene):
