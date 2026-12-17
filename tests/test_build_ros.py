@@ -121,7 +121,7 @@ def test_validate_candidate_before_replacing_previous_file(
             else:
                 assert {str(sdk / "include" / sub) for sub in ("rclcpp", "std_msgs")} <= set(argv)
             rpaths = {arg for arg in argv if arg.startswith("-Wl,-rpath,")}
-            if backend is ros1 and platform == "darwin":
+            if platform == "darwin":
                 assert rpaths == {f"-Wl,-rpath,{sdk / 'lib'}", "-Wl,-rpath,/usr/lib"}
             else:
                 assert not rpaths
