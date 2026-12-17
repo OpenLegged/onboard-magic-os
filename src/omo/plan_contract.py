@@ -7,10 +7,11 @@ from functools import lru_cache
 from botlab.control_plan import POLICY_CONTROLLER_PLAN_VERSION, SIMULATION_ENGINE_ABI_VERSION
 
 from ._errors import AdapterError
+from ._pin import BOTLAB_COMMIT
 from .real.measurements import _MEASURED, _requires_simulation
 
-# Browser SDK contract. The full runtime dependency is pinned separately in _pin.
-SDK_REVISION = "a573996263712ef828b4effd400d62a72d8f56ee"
+# The browser SDK and the installed runtime use the same botlab-python revision.
+SDK_REVISION = BOTLAB_COMMIT
 
 
 @lru_cache(maxsize=1)

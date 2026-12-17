@@ -9,6 +9,7 @@ from botlab.hil.artifacts import build_digest
 from botlab.hil.protocol import HilError
 
 from omo._errors import AdapterError
+from omo._pin import BOTLAB_COMMIT
 from omo.manage import Keeper, Refused, pack_archive
 from omo.plan_contract import capabilities, require_target
 
@@ -20,6 +21,7 @@ def document(kind):
 
 def test_targets_check_actual_nodes_before_running():
     caps = capabilities()
+    assert caps["sdk_revision"] == BOTLAB_COMMIT
     assert caps["observation_scope"] == "scene-v1"
     assert "obs-camera" in caps["hil"]["nodes"]
     assert "obs-camera" not in caps["real"]["nodes"]

@@ -14,9 +14,11 @@ import socket
 import time
 
 import pytest
+from botlab.hil import protocol
 from botlab.hil.protocol import decode_tensors, encode_tensors, receive, send
 from botlab.hil.targets import save_target
 
+from omo.hil.agent import BoardAgent
 from omo.hil.gateway import valid_browser_origin
 
 from .gateway_support import (
@@ -24,6 +26,7 @@ from .gateway_support import (
     ORIGIN,
     TOKEN,
     AgentThread,
+    EchoBackend,
     InvalidStatus,
     WebSocketStream,
     browser_socket,
@@ -52,12 +55,15 @@ def test_valid_browser_origin():
 
 
 @pytest.fixture
-def board(tmp_path, monkeypatch, gateway):
+def board(request, tmp_path, monkeypatch, gateway):
     """Registered device plus a gateway target the HilHost can connect to."""
     endpoint, server_gateway = gateway
     monkeypatch.setenv("BOTLAB_TARGETS_FILE", str(tmp_path / "targets.json"))
     monkeypatch.setenv("BOTLAB_HIL_TOKEN", TOKEN)
-    agent = AgentThread(endpoint, DEVICE, tmp_path / "models")
+    # Exercise the same two-argument dispatch override used on the board.
+    monkeypatch.setattr(protocol, "TIMING", getattr(request, "param", False))
+    models = tmp_path / "models"
+    agent = AgentThread(endpoint, DEVICE, models, state=BoardAgent(models, EchoBackend(), root=tmp_path))
     wait_registered(server_gateway)
     save_target({"id": "gw", "name": "Gateway board", "transport": "gateway",
                  "endpoint": endpoint, "device": DEVICE, "backend": "echo"})
@@ -198,6 +204,7 @@ def test_gateway_session_rejects_missing_or_malformed_origin(gateway, monkeypatc
     wait_owners(server, 0)
 
 
+@pytest.mark.parametrize("board", [False, True], indirect=True, ids=["default", "timing"])
 def test_gateway_browser_inference_over_ssh_session(board, gateway):
     """A coordinator BotLab's host management drives, through an authorized browser connection."""
     endpoint, _ = gateway
@@ -218,6 +225,10 @@ def test_gateway_browser_inference_over_ssh_session(board, gateway):
         send(stream, {"op": "infer", "session": session, "seq": 0, "model": digest,
                       "inputs": descriptors}, sections=sections)
         reply = receive(stream)
+        assert reply["ok"], reply.get("error")
+        assert ("timing" in reply) == protocol.TIMING
+        if protocol.TIMING:
+            assert reply["timing"]["ipc_ms"] >= 0
         outputs = decode_tensors(reply["outputs"], reply.binary, loaded["outputs"])
         assert outputs["x"].tolist() == [2.0, 5.0]
 
