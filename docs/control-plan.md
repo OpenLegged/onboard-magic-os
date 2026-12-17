@@ -20,6 +20,8 @@ botlab build ./project --control-plan ./project/control-plan.json
 
 管理器通过 `status.capabilities.control_plan` 报告 SDK 版本、计划版本、ABI、观测约定及 HIL 和真机各自的静态节点、控制器组、场景回调和自定义控制器能力。提交归档和启动所选版本均校验实际计划。设备配置、测量和输出模式还会单独校验。使用历史构建时，以该构建的内容为准。
 
+真机在 `real.optional_metric_nodes` 中单独列出只用于指标时可省略的观测类型。网页和板端分别检查图中每个节点的用途。例如，`robot.base_height()` 仅用于 `metrics` 时，仿真保留高度值，真机缺少高度测量时跳过这项指标及其衍生指标。只要高度还参与动作、控制输出或信号发送，真机就会拒绝该计划。原始计划和摘要保持不变。旧版板端未声明此能力时，网页继续按原有节点清单检查。
+
 有 `control-plan.json` 时，加载器验证声明、摘要、资源和图，直接注册图并执行，跳过项目的 `controller.py` 和 `main.py`。损坏的计划会被拒绝。包含 `compute()`、自定义控制器、动作修改器或场景回调时使用源码路径，要求相应宿主支持。更新源码或资源后须重新构建。已有历史源码项目继续由板端 Python 加载。
 
 升级 SDK 时，按[安装指南](install-release.md)更新 OMO 的 botlab-python 依赖、源码摘要及锁文件。`SDK_REVISION` 直接取自 `omo._pin.BOTLAB_COMMIT`。将 BotLab 的 `vendor/botlab-python` 子模块和 CLI 安装引导固定到同一提交，并将板端安装引导和 CI 指向配套的 OMO 提交。核对网页导出的 `src/domain/python/golden/processors.json` 与 `tests/fixtures/processors.json`，再从 BotLab 执行 `bash scripts/ci/check-omo.sh ../onboard-magic-os`，验证 SDK 文件、处理器回放和模板运行结果。

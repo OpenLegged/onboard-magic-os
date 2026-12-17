@@ -35,6 +35,44 @@ def test_targets_check_actual_nodes_before_running():
         require_target(document("proc-python"), "hil")
 
 
+def test_real_height_is_optional_only_for_metrics():
+    profile = capabilities()["real"]
+    assert "obs-base-height" in profile["optional_metric_nodes"]
+    assert "obs-base-height" not in profile["nodes"]
+    doc = document("obs-base-height")
+    graph = doc["compiledController"]["plan"]
+    graph["nodes"][0]["id"] = "z"
+    graph["nodes"].append({"id": "scaled", "type": "proc-math"})
+    graph["nodes"].append({"id": "action", "type": "proc-action-hook"})
+    graph["output"] = {"policyActionNodeId": "action"}
+    graph["edges"] = [{"source": "z", "target": "scaled"}]
+    graph["metrics"] = {"height": {"nodeId": "scaled", "outputSlot": 0}}
+    require_target(doc, "real")
+    graph["nodes"].append({"id": "other", "type": "obs-base-height"})
+    with pytest.raises(AdapterError, match="obs-base-height"):
+        require_target(doc, "real")
+
+
+@pytest.mark.parametrize("kind, output", [
+    ("proc-action-hook", {}),
+    ("out-mujoco", {}),
+    ("proc-signal-send", {}),
+    ("proc-pd", {"pdNodeId": "end"}),
+    ("proc-math", {"controlNodeId": "end", "kind": "raw"}),
+])
+def test_real_rejects_height_shared_with_control(kind, output):
+    doc = document("obs-base-height")
+    graph = doc["compiledController"]["plan"]
+    graph["nodes"][0]["id"] = "z"
+    graph["nodes"].extend([{"id": "derived", "type": "proc-math"}, {"id": "end", "type": kind}])
+    graph["edges"] = [{"source": "z", "target": "derived"}, {"source": "derived", "target": "end"}]
+    graph["output"] = output
+    graph["metrics"] = {"height": {"nodeId": "z", "outputSlot": 0}}
+    require_target(doc, "hil")
+    with pytest.raises(AdapterError, match="obs-base-height"):
+        require_target(doc, "real")
+
+
 @pytest.mark.parametrize(("kind", "data"), [
     ("obs-commands", {"poseVelocityCommand": True}),
     ("obs-projected-gravity", {"gravityTargetKind": "body"}),
@@ -66,13 +104,15 @@ def plan_archive(tmp_path):
     from tests.controller_sample import CONTROLLER, IDENTITY_ONNX, _pendulum_project
     from tests.omo.test_manage import controller_manifest
 
-    def build(*, simulation_only=False, stale=None, missing=None, **overrides):
+    def build(*, simulation_only=False, height=False, stale=None, missing=None, **overrides):
         folder = _pendulum_project(tmp_path / "project", IDENTITY_ONNX)
         (folder / "botlab.identity.json").write_text('{"id":"sample"}')
+        source = CONTROLLER
         if simulation_only:
-            (folder / "controller.py").write_text(
-                CONTROLLER.replace('robot.commands("gain")', "robot.qpos([0])")
-            )
+            source = source.replace('robot.commands("gain")', "robot.qpos([0])")
+        if height:
+            source = source.replace("control=control)", 'control=control, metrics={"height": robot.base_height()})')
+        (folder / "controller.py").write_text(source)
         project = load_project(folder)
         files = {name: text.encode() for name, text in project.files.items()}
         files.update({name: (folder / name).read_bytes() for name in project.asset_paths})
@@ -108,9 +148,13 @@ def upload(keeper, manifest, archive):
     keeper._upload({"op": "projects.commit", "staging": staging})
 
 
-@pytest.mark.parametrize(("simulation_only", "action"), [(False, 1.0), (True, 0.0)])
-def test_admitted_build_runs_in_hil_and_checks_real_target(tmp_path, keeper, plan_archive, simulation_only, action):
-    manifest, archive = plan_archive(simulation_only=simulation_only)
+@pytest.mark.parametrize(("simulation_only", "height", "action"), [
+    (False, False, 1.0), (True, False, 0.0), (False, True, 1.0), (True, True, 0.0),
+])
+def test_admitted_build_runs_in_hil_and_checks_real_target(
+    tmp_path, keeper, plan_archive, simulation_only, height, action,
+):
+    manifest, archive = plan_archive(simulation_only=simulation_only, height=height)
     upload(keeper, manifest, archive)
     selection = manifest["project"]["id"], manifest["build_id"]
     hil = SimpleNamespace(name=tmp_path / "hil")
