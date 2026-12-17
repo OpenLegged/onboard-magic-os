@@ -182,3 +182,120 @@ def test_unreadable_sensor_payload_invalidates_the_state(sensors):
     doc = json.loads(transport.encode_state(INITIAL))
     bad = transport.decode_state(json.dumps({**doc, "sensors": sensors}))
     assert bad.sensors is None and InputStatus(transport.UNREADABLE, False) in bad.inputs
+
+
+SCANS = """from botlab import PolicyController, Robot, concat, dropout, project, sample_hold
+
+project("Arm scans", control_hz=50, physics_hz=200)
+robot = Robot("robot.xml", config={config!r})
+
+def create_controller(sim):
+    rays = robot.ray_scan([(0, 0, -1), (1, 0, 0)], body="root", offset=(0.1, 0, 0),
+                          max_distance=5, sweep_steps=2)
+    rows = robot.sensor_samples("velocity", size=1)
+    control = concat([sample_hold(rays.at(0), every=2),
+                      dropout(rows.at(3), probability=0, fill=3, seed=7)])
+    return PolicyController(robot, control=control.action())
+"""
+
+
+@pytest.fixture
+def scans(tmp_path):
+    directory = write_arm_project(tmp_path / "scans", controller=SCANS)
+    model = directory / "robot.xml"
+    xml = model.read_text().replace("<worldbody>", '<worldbody><geom type="plane" size="5 5 0.1"/>')
+    model.write_text(xml.replace("</mujoco>",
+                                 '<sensor><jointvel name="velocity" joint="joint0"/></sensor></mujoco>'))
+    return directory
+
+
+def test_native_scans_sample_each_substep_and_reprime_on_reset(scans):
+    from botlab import open_headless
+    from botlab._project import load_project
+
+    plan = load_project(scans).compiled_plan
+    rows = next(n for n in plan["nodes"] if n["type"] == "obs-sensor-samples")
+    assert rows["data"]["substeps"] == rows["data"]["dim"] == 4
+    rays = next(n for n in plan["nodes"] if n["type"] == "obs-ray-scan")
+    with open_headless(scans) as run:
+        run.reset()
+        physics = run.physics
+        assert list(physics.sensor_samples(rows["id"])) == [0] * 4
+        assert list(physics.ray_scan(rays["id"])) == [1, 5]
+        assert list(run.step().control) == [1, 0]
+        samples = physics.sensor_samples(rows["id"])
+        assert samples[0] == 0 and samples[1] < samples[2] < samples[3]
+        assert list(physics.ray_scan_segment_times(rays["id"])) == [0, 0.02]
+        assert list(run.step().control) == [1, samples[3]]
+        run.reset()
+        assert list(physics.sensor_samples(rows["id"])) == [0] * 4
+        assert list(physics.ray_scan_segment_times(rays["id"])) == [0, 0]
+
+
+def test_web_scans_reach_the_graph_without_stepping_board_physics(scans):
+    with closing(CompiledProject(scans)) as project:
+        sim = SimAdapter(project.physics.model, project.physics.data)
+        project.prepare(browser_info(sim.model))
+        project.reset(reset_physics=False)
+        sub = project.web_subscription()
+        assert transport.decode_web_reset(transport.encode_reset(1, project=sub)) == (1, sub)
+        nodes = {n["type"]: n for n in sub["sensors"]}
+        ray, rows = nodes["obs-ray-scan"], nodes["obs-sensor-samples"]
+        assert ray["dims"] == [2] and rows["dims"] == [4]
+        assert rows["data"]["substeps"] == 4 and ray["data"]["sweepSteps"] == 2
+        sample = browser_state(sim.snapshot(fields=sub["fields"]))
+        for i, distance in enumerate((1, 1, 3)):
+            state = replace(sample, stamp=i * 0.02, sequence=i, sensors={
+                ray["id"]: (floats(i + 1, 4),), rows["id"]: (floats(0, 1, 2, i + 3),),
+            })
+            received = transport.decode_state(transport.encode_state(state))
+            assert list(project.compute(received, simulation=True).control) == [distance, i + 3]
+        assert sim.time == 0
+
+
+def test_unmapped_backend_rejects_scans_during_preparation(scans):
+    with closing(CompiledProject(scans)) as project:
+        with pytest.raises(AdapterError, match="external sensor stream"):
+            project.prepare(None)
+
+
+LABELS = """from botlab import PolicyController, Robot, Sensor, concat, project
+
+project("Camera channels", control_hz=50, physics_hz=200,
+        parameters={{"camera_pan": {{"default": 0, "range": [-180, 180], "step": 1}}}})
+robot = Robot("robot.xml", config={config!r})
+classes = Sensor(robot, name="Classes", config={{
+    "outputMode": "semantic", "width": 2, "height": 1,
+    "semanticClasses": [{{"id": 7, "name": "arm", "bodyTrees": ["root"]}}],
+}})
+heat = Sensor(robot, name="Heat", config={{
+    "outputMode": "thermal", "width": 2, "height": 1,
+    "thermalBackground": -5, "thermalAmbient": 20, "thermalSources": [],
+    "gimbal": {{"pan": {{"parameter": "camera_pan", "range": [-180, 180], "maxRate": 90}}}},
+}})
+
+def create_controller(sim):
+    control = concat([classes.semantic().at(1), heat.thermal().at(0) + heat.gimbal_angles().at(0)])
+    return PolicyController(robot, control=control.action())
+"""
+
+
+def test_web_camera_labels_and_gimbal_use_the_declared_output_slots(tmp_path):
+    directory = write_arm_project(tmp_path / "channels", controller=LABELS)
+    with closing(CompiledProject(directory)) as project:
+        sim = SimAdapter(project.physics.model, project.physics.data)
+        project.prepare(browser_info(sim.model))
+        project.reset(reset_physics=False)
+        sub = project.web_subscription()
+        fields = sub["sensors"]
+        assert len(fields) == 3
+        slots = {}
+        for camera in fields:
+            spec = camera["data"]
+            image = floats(0, 7) if spec["outputMode"] == "semantic" else floats(-5, 20)
+            values = (image, floats(0.25, 0)) if spec.get("includeGimbalAngles") else (image,)
+            assert camera["dims"] == [2] * len(values)
+            slots[camera["id"]] = values
+        sample = browser_state(sim.snapshot(fields=sub["fields"]))
+        result = project.compute(replace(sample, sensors=slots, parameters={"camera_pan": 0}), simulation=True)
+        assert list(result.control) == [7, -4.75]

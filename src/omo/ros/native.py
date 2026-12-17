@@ -1,4 +1,4 @@
-"""Bind OMO sessions to the optional board-built ROS 2 transport."""
+"""Shared native endpoints and the board-built ROS 2 transport."""
 from __future__ import annotations
 
 from importlib import import_module
@@ -72,6 +72,9 @@ class NativeNode:
     def _endpoint(self, write, message_type, topic, qos):
         return self.api.endpoint(self.handle, write, message_type, topic, qos.depth,
                                  qos.reliability.name == "RELIABLE", qos.durability.name == "TRANSIENT_LOCAL")
+
+    def check_message(self, kind):
+        self.api.check_message(kind)
 
     def create_publisher(self, message_type, topic, qos):
         return Publisher(self, self._endpoint(True, message_type, topic, qos))

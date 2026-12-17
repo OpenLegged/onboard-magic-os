@@ -44,26 +44,27 @@ import sys
 import tarfile
 import tempfile
 import threading
-import time
 from collections import deque
 from collections.abc import Callable, Iterable
 from contextlib import nullcontext, suppress
 from dataclasses import asdict
+from functools import partial
 from importlib import metadata
 from pathlib import Path
 
-from botlab.hil.artifacts import (
+from botlab.hil.protocol import HilError
+
+from . import __version__, authority, plan_contract
+from . import _clock as time
+from ._errors import AuthorityError, OmoError
+from .adapter.manifest import MANIFEST_PATH, project_lifecycle
+from .hil.store import (
     MAX_CONTROLLER_BYTES,
     MAX_CONTROLLER_FILES,
     UPLOAD_OPS,
-    ProjectStore,
+    ControllerStore,
     dispatch_upload,
 )
-from botlab.hil.protocol import HilError
-
-from . import __version__, authority
-from ._errors import AuthorityError, OmoError
-from .adapter.manifest import MANIFEST_PATH, project_lifecycle
 from .ownership_approval import ApprovalRequired, PendingApproval, require_approved
 
 #: The topic a request travels on, and the two the device answers on.
@@ -113,6 +114,17 @@ _ORPHAN_GUARD = (
 
 class Refused(OmoError):
     """A request the device answers with its reason, and does nothing for."""
+
+
+if sys.version_info >= (3, 10):
+    _Workspace = partial(tempfile.TemporaryDirectory, ignore_cleanup_errors=True)
+else:
+    class _Workspace(tempfile.TemporaryDirectory):
+        """A failed cleanup must not hide the controller's handoff outcome."""
+
+        def cleanup(self) -> None:
+            with suppress(OSError):
+                super().cleanup()
 
 
 # -- the archive ---------------------------------------------------------------
@@ -275,7 +287,8 @@ def _controller(manifest: dict) -> dict:
     return manifest
 
 
-def _check_archive(store: ProjectStore, manifest: dict, where: Path | None = None) -> None:
+def _check_archive(store: ControllerStore, manifest: dict, where: Path | None = None,
+                   *, target: str = "hil") -> None:
     entry, = manifest["resources"]
     path = store.object_path(entry["sha256"])
     if not path.is_file() or path.stat().st_size != entry["size"]:
@@ -286,6 +299,59 @@ def _check_archive(store: ProjectStore, manifest: dict, where: Path | None = Non
         raise Refused("controller file count differs from the deployment manifest")
     if not {"main.py", "controller.py"}.issubset(files):
         raise Refused("controller deployment requires main.py and controller.py")
+    if "control-plan.json" in files:
+        _check_plan(path, manifest, target)
+
+
+def _check_plan(path: Path, deployment: dict, target: str) -> None:
+    """Read only text from a previously checked tar. No project imports during admission."""
+    from botlab.control_plan import (
+        PLAN_FILE,
+        BotLabError,
+        ignored_project_path,
+        is_runtime_result_file,
+        validate_control_plan,
+    )
+
+    paths = set()
+    texts = {}
+    total = 0
+    try:
+        with tarfile.open(path, mode="r:") as archive:
+            for item in archive:
+                paths.add(item.name)
+                if item.name.startswith("assets/") or (
+                    item.name != PLAN_FILE and ignored_project_path(Path(item.name))
+                ):
+                    continue
+                total += item.size
+                if total > 32 * 1024 * 1024:
+                    raise Refused("Control Plan and project text exceed 32 MiB")
+                with archive.extractfile(item) as stream:
+                    if item.name == PLAN_FILE:
+                        raw = stream.read()
+                    else:
+                        text = stream.read().decode("utf-8")
+                        if not is_runtime_result_file(item.name, text):
+                            texts[item.name] = text
+        document = validate_control_plan(raw, texts, expected_digest=deployment["project_digest"])
+        resources = document["manifest"]["resources"]
+        robots = {r["id"] for r in resources if r["kind"] == "robot"}
+        for item in resources:
+            source = item["source"]
+            if item["kind"] == "sensor":
+                if source not in robots:
+                    raise Refused(f"Control Plan sensor references unknown robot {source!r}")
+            elif not source.startswith("procedural://") and source not in paths:
+                if not any(path.startswith(source + "/") for path in paths):
+                    raise Refused(f"Control Plan resource missing from archive: {source!r}")
+        runtime = document["manifest"]["runtime"]
+        if (runtime["controlHz"] != deployment["control_hz"]
+                or runtime["physicsHz"] != deployment["physics_hz"]):
+            raise Refused("Control Plan clock differs from the deployment")
+        plan_contract.require_target(document, target)
+    except (BotLabError, ValueError, KeyError, TypeError) as error:
+        raise Refused(f"Invalid Control Plan: {error}") from error
 
 
 def _build(request: dict) -> tuple[str, str]:
@@ -342,17 +408,23 @@ def _version() -> str:
 def _runtime_record() -> dict:
     """Identify the running environment, even when two builds share a version."""
     from botlab import __version__ as sdk
+    from botlab.inference import controller_inference_info
 
-    from ._kernel import native
+    from ._kernel import KERNEL_NAME
 
+    try:
+        inference = controller_inference_info()
+    except ValueError as exc:
+        raise OmoError(str(exc)) from exc
     versions = {}
     for name in ("numpy", "mujoco", "onnxruntime", "onnxruntime-gpu"):
         try:
             versions[name] = metadata.version(name)
         except metadata.PackageNotFoundError:
             continue
-    result = {"sdk": sdk, "python": platform.python_version(), "dependencies": versions,
-              "kernel": "cpp" if native is not None else "python"}
+    result = {"sdk": sdk, "sdk_revision": plan_contract.SDK_REVISION,
+              "python": platform.python_version(), "dependencies": versions, "inference": inference,
+              "kernel": KERNEL_NAME}
     # Read the activated venv once. A later upgrade may change the current link.
     path = Path(sys.prefix).resolve() / "release.json"
     if path.is_file():
@@ -398,11 +470,15 @@ def _number(request: dict, key: str, least: float, most: float) -> float:
 
 def _host_environment() -> dict[str, str]:
     """Pass only runtime variables, never gateway credentials or SSH sockets."""
+    from .ros.runtime import restore_device_environment
+
     names = {"HOME", "USER", "LANG", "PATH", "TMPDIR", "PYTHONPATH", "LD_LIBRARY_PATH",
              "DYLD_LIBRARY_PATH", "VIRTUAL_ENV", "AMENT_PREFIX_PATH", "COLCON_PREFIX_PATH",
-             "CMAKE_PREFIX_PATH", "CYCLONEDDS_URI", "FASTRTPS_DEFAULT_PROFILES_FILE"}
+             "CMAKE_PREFIX_PATH", "CYCLONEDDS_URI", "FASTRTPS_DEFAULT_PROFILES_FILE",
+             "OMO_ORT_PROVIDER", "OMO_ORT_THREADS", "OMO_ORT_CPU_OPT", "OMO_ACCELERATORS", "OMO_ROS_VERSION"}
     prefixes = ("ROS_", "RMW_", "MUJOCO_", "OMP_", "OPENBLAS_", "LC_")
     env = {k: v for k, v in os.environ.items() if k in names or k.startswith(prefixes)}
+    restore_device_environment(env)
     env["PYTHONUNBUFFERED"] = "1"
     return env
 
@@ -449,6 +525,7 @@ class Keeper:
         simulation=None,
         channel=None,
         device: str | None = None,
+        simulation_only: bool = False,
         inspection: Callable[[], dict] | None = None,
         ros: str | None = None,
         namespace: str = "/omo",
@@ -456,14 +533,15 @@ class Keeper:
         grace: float = GRACE_S,
     ) -> None:
         self._bus = bus
-        self._store = ProjectStore(root.resolve())
+        self._store = ControllerStore(root.resolve())
         self._runs = self._store.root / "runs"
         self._command = command or (
             lambda folder, seconds, wait: host_command(folder, seconds, wait, namespace)
         )
         self._simulation = simulation
         self._channel = channel
-        self._device = device if channel is not None else None
+        self._simulation_only = simulation_only
+        self._device = device if channel is not None and not simulation_only else None
         self._monitor = None
         self._runtime = _runtime_record()
         self._inspection = inspection
@@ -616,6 +694,7 @@ class Keeper:
         return {
             "service": "omo",
             "capabilities": {
+                "control_plan": plan_contract.capabilities(),
                 "simulation": self._simulation is not None,
                 "pause": self._simulation is not None,
                 "inspect": self._inspection is not None,
@@ -719,12 +798,12 @@ class Keeper:
             heartbeat(self._monitor.process)
         return {}
 
-    def _unpack(self, project, build, workspace, *, current=False):
+    def _unpack(self, project, build, workspace, *, current=False, target="hil"):
         with self._store.transaction():
             if current and self._store.summary(project)["current_build_id"] != build:
                 raise Refused("Select the current deployed build before using real hardware")
             deployed = _controller(self._store.manifest(project, build, verify_files=True))
-            _check_archive(self._store, deployed, Path(workspace.name))
+            _check_archive(self._store, deployed, Path(workspace.name), target=target)
             return deployed
 
     def _observe(self, request):
@@ -735,7 +814,7 @@ class Keeper:
         selection = _build(request)
         stream = _text(request, "stream", re.compile(r"[A-Za-z0-9_-]{16,64}"), "stream")
         self._close_monitor()
-        workspace = tempfile.TemporaryDirectory(prefix="observe-", dir=self._runs, ignore_cleanup_errors=True)
+        workspace = _Workspace(prefix="observe-", dir=self._runs)
         try:
             self._unpack(*selection, workspace, current=True)
             self._paired()
@@ -801,14 +880,19 @@ class Keeper:
         if self._simulation is not None and not physical:
             self._simulation.check_ready()
         number = self._next_run_number()
-        workspace = tempfile.TemporaryDirectory(prefix="controller-", dir=self._runs, ignore_cleanup_errors=True)
+        workspace = _Workspace(prefix="controller-", dir=self._runs)
         lock = seat = None
         try:
             # The release remains immutable. A running project never writes
             # back to the store, including Python's generated bytecode.
-            deployed = self._unpack(project, build, workspace, current=bool(physical))
+            deployed = self._unpack(project, build, workspace, current=bool(physical),
+                                    target="real" if physical else "hil")
             lifecycle = project_lifecycle(Path(workspace.name) / MANIFEST_PATH)
             if lifecycle is not None:
+                # HIL itself can run hardware handoff commands. A stored approval
+                # from an earlier SSH session must not authorize a direct link.
+                if self._simulation_only:
+                    raise Refused("Controller handoff requires an SSH-paired connection")
                 require_approved(self._store.root, project, lifecycle)
             if physical:
                 self._physical(request, project, build)
@@ -885,7 +969,9 @@ class Keeper:
                 if isinstance(link, str):
                     namespace = link
                     command = [*host_command(folder, seconds, timeout, namespace), "--managed"]
-                    env["ROS_LOCALHOST_ONLY"] = "1"
+                    from .ros.runtime import configure_managed_host
+
+                    configure_managed_host(env)
                 elif not physical:
                     command = self._command(folder, seconds, timeout)
                     if link is not None:
@@ -980,8 +1066,8 @@ class Keeper:
         if not run.exited.is_set():
             run.ended_by = by
         if run.record["mode"] == "real":
-            # Never kill the only sender while waiting for the physical stop receipt.
-            if user_stop and run.record.get("stop_mode") == "damping":
+            # Let the supervised sender finish on_stop under the device lock.
+            if user_stop:
                 from .real.monitor import heartbeat
                 heartbeat(run.process, user_stop=True)
             run.process.stdin.close()
@@ -1083,7 +1169,7 @@ class Keeper:
         for _, line in reversed(run.tail()):
             if line.startswith("omo-result: "):
                 try:
-                    report = json.loads(line.removeprefix("omo-result: "))
+                    report = json.loads(line[len("omo-result: "):])
                 except (ValueError, RecursionError):
                     continue
                 if isinstance(report, dict):
@@ -1092,6 +1178,14 @@ class Keeper:
                             result[key] = report[key]
                     if physical and isinstance(report.get("lifecycle"), dict):
                         result["lifecycle"] = report["lifecycle"]
+                        lifecycle = result["lifecycle"]
+                        if (code == 0 and run.record.get("stop_mode") == "driver_stop"
+                                and report.get("on_stop_completed") is True
+                                and result["stop_confirmed"] is False and result["released"] is True
+                                and type(lifecycle.get("on_stop")) is int and lifecycle["on_stop"] >= 0
+                                and "failed" in lifecycle and lifecycle["failed"] is None
+                                and not report.get("damping_sent") and not report.get("cancelled_before_control")):
+                            result["on_stop_completed"] = True
                     if physical and result["stop_confirmed"] is False and result["released"] is False:
                         if report.get("damping_sent") is True:
                             if run.record.get("stop_mode") == "damping":
@@ -1120,6 +1214,7 @@ class Keeper:
             reason = "simulation stop unconfirmed"
         elif physical:
             if (not result["released"] or not (result["stop_confirmed"] or result.get("damping_sent")
+                                                or result.get("on_stop_completed")
                                                 or result.get("cancelled_before_control"))):
                 ended = "failed"
                 if result.get("control_output") == "not_attempted":
@@ -1184,7 +1279,7 @@ class Keeper:
             half.write_text(json.dumps(record), encoding="utf-8")
             os.replace(half, path)
             for old in self._runs.glob("*"):
-                number = old.name.removesuffix(".timing.csv") if old.name.endswith(".timing.csv") else old.stem
+                number = old.name[:-len(".timing.csv")] if old.name.endswith(".timing.csv") else old.stem
                 if number.isdigit() and int(number) <= record["id"] - KEPT_RUNS:
                     old.unlink(missing_ok=True)
         except OSError:

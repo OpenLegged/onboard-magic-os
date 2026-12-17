@@ -21,7 +21,8 @@ import base64
 import json
 import math
 from dataclasses import asdict
-from functools import cache
+
+from botlab.compat import cache
 
 from ._errors import AdapterError
 from ._kernel import native
@@ -239,7 +240,7 @@ def decode_info(text: str) -> AdapterInfo:
 
 @cache
 def _input_parser():
-    from botlab._runtime._display import parse_input_snapshot
+    from botlab.display import parse_input_snapshot
 
     return parse_input_snapshot
 

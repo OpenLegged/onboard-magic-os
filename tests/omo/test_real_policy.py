@@ -11,6 +11,7 @@ import yaml
 from omo._errors import AdapterError, AuthorityError, ManifestError
 from omo.adapter import load_manifest, validate_manifest
 from omo.contract import CONTROL, EFFORT, STOP
+from omo.real import describe, inspect_graph
 from omo.real.conditioning import limit_drive_effort
 from omo.real.policy import DevicePolicy
 from omo.real.proposals import compute_proposals
@@ -29,6 +30,7 @@ from tests.omo.conftest import (
 )
 from tests.omo.test_authority import give_back
 from tests.omo.test_host import through_omo
+from tests.omo.test_real_graph import Graph
 from tests.omo.test_real_sender import stamp
 from tests.omo.test_real_supervisor import arm
 from tests.omo.test_real_supervisor import rig as rig
@@ -61,13 +63,16 @@ def project(tmp_path, rig):
     return directory
 
 
-def test_same_joint_curves_apply_in_both_physics_engines(project):
-    a = native(project)
-    b = through_omo(project)
-    assert np.array_equal(a, b)
+def test_project_torque_speed_curves_apply_in_omo_physics(project):
+    bp = native(project)
+    omo = through_omo(project)
+    # botlab-python's own headless runner leaves torqueSpeed to OMO's limiter
+    # (Q2), so the same project differs where the curves clip a request.
+    assert not np.array_equal(bp, omo)
     # Each row is the last substep, by which time velocity has already risen.
-    assert np.all(np.max(np.abs(a[:, -2:]), axis=0) < [2, 3])
-    assert np.all(np.max(np.abs(a[:, -2:]), axis=0) > 0)
+    assert np.all(np.max(np.abs(omo[:, -2:]), axis=0) < [2, 3])
+    assert np.all(np.max(np.abs(omo[:, -2:]), axis=0) > 0)
+    assert np.any(np.abs(bp[:, -2:]) > [2, 3])
 
 
 def test_velocity_derating_and_full_braking_for_direct_effort():
@@ -82,7 +87,13 @@ def test_velocity_derating_and_full_braking_for_direct_effort():
 
 
 def test_project_direct_torque_port_uses_current_speed_without_changing_held_target(project, rig):
+    path = profile_path(project)
+    doc = yaml.safe_load(path.read_text())
+    doc["io"]["joint_command"].update(fields={"effort": "effort"}, units={"effort": "Nm"})
+    del doc["limits"]["gains"]
+    path.write_text(yaml.safe_dump(doc))
     profile = load_manifest(project)
+    assert profile.controller_modes == (EFFORT,)
     state = map_recording(profile, "demo", rig.report)[0]
     command = control(mode=EFFORT)
     limit = limit_drive_effort(profile, command, state)
@@ -131,6 +142,47 @@ def test_replay_preview_matches_command_port_and_requires_confirmed_release(proj
         give_back(rig.board, profile.lifecycle, rig.seat, rig.clock)
         guard.confirm_release(ownership_returned=True)
         assert guard.released
+
+
+@pytest.mark.parametrize("position_only", [False, True])
+def test_position_driver_preserves_policy_and_only_changes_ros_packet(project, rig, position_only):
+    path = profile_path(project)
+    doc = yaml.safe_load(path.read_text())
+    del doc["limits"]["gains"]
+    spec = doc["io"]["joint_command"]
+    spec["type"] = "sensor_msgs/msg/JointState"
+    for key in ("kp", "kd"):
+        del spec["fields"][key], spec["units"][key]
+    del spec["fields"]["sequence"]
+    if position_only:
+        del spec["units"]
+        spec["fields"] = {"position": "position"}
+    path.write_text(yaml.safe_dump(doc))
+    profile = rig.guard.manifest = load_manifest(project)
+    graph = Graph()
+    graph.subscribers[0].topic_type = spec["type"]
+    rig.report.update(describe(profile))
+    inspect_graph(graph, rig.report)
+    states = map_recording(profile, "demo", rig.report)
+    replay = compute_proposals(profile, states, project, recording=rig.report)[0]
+    assert replay["mode"] == "position_pd"
+    assert replay["targets"]["joint0"]["kp"] > 0
+    packet = replay["command_preview"]
+    if position_only:
+        assert set(packet) == {"position"}
+    else:
+        assert set(packet) == {"header", "name", "position", "velocity", "effort"}
+        assert packet["name"] == ["B", "A"]
+    assert packet["position"] == pytest.approx([-FAR[1], FAR[0] + .1])
+    first = {**rig.report, "samples": rig.report["samples"][:1]}
+    with DevicePolicy(project) as policy:
+        guard = arm(rig)
+        policy.bind(guard)
+        send = Mock(return_value=True)
+        sender = Sender(guard, send=send, stop=Mock(return_value=True))
+        proposal = policy.tick(first, stamp=stamp(4))
+        sent = sender.tick(rig.health, recording=first, stamp=stamp(4), frame=proposal)
+        send.assert_called_once_with(sent, packet)
 
 
 def test_inference_cannot_extend_the_lifetime_of_a_measurement(project, rig):

@@ -13,6 +13,8 @@ from dataclasses import dataclass
 from types import MappingProxyType, SimpleNamespace
 from typing import TYPE_CHECKING
 
+from botlab.compat import zip
+
 from ._errors import AdapterError
 from ._kernel import native
 from .contract import ACTIVE, IDLE, MUJOCO_CTRL, SIM_DATA_SHAPES, RobotState
@@ -110,7 +112,7 @@ class Observations:
     def _prepare_readers(self, *, measured):
         if native is None:
             return
-        from botlab._runtime._observations._prepared import prepare_reader
+        from ._prepared import prepare_reader
 
         self._readers = tuple(
             None if b["nodeId"] in self.subscription.sources else
@@ -123,7 +125,7 @@ class Observations:
     def validate_controls(self, controls, *, simulation):
         if not simulation:
             raise AdapterError("browser controls require a simulation state")
-        from botlab._runtime._display import parse_input_snapshot
+        from botlab.display import parse_input_snapshot
 
         try:
             parse_input_snapshot(controls)
@@ -132,6 +134,8 @@ class Observations:
         self._browser_input = True
 
     def validate(self, state: RobotState, *, simulation: bool) -> dict:
+        if simulation and state.measurements is not None:
+            raise AdapterError("hardware measurements require a measured state")
         if not simulation and (self.web or state.sensors is not None or state.parameters is not None):
             raise AdapterError("browser observations require a simulation state")
         samples = self.subscription.read(state.sensors)
@@ -200,13 +204,18 @@ class Observations:
             # The first measured frame selects the available metrics. Reset
             # can select a different binding list (e.g. a recording with IMU).
             if self._measurement_bindings is not self.bindings:
-                from .real.measurements import validate_measurements
+                from .real.measurements import sensor_sizes, validate_measurements
 
                 self._needs_imu = validate_measurements(self.model, self.bindings, layout)
+                self._sensor_sizes = sensor_sizes(self.bindings)
                 self._prepare_readers(measured=True)
                 self._measurement_bindings = self.bindings
             if self._needs_imu and state.imu is None:
                 raise AdapterError("this project requires a measured IMU")
+            if self._sensor_sizes or state.measurements is not None:
+                from .real.measurements import validate_vectors
+
+                validate_vectors(state.measurements, self._sensor_sizes)
         for joint, entry in zip(state.joints, self._joint_entries, strict=True):
             if not (math.isfinite(joint.position) and math.isfinite(joint.velocity) and math.isfinite(joint.effort)):
                 raise AdapterError(f"non-finite sample for joint {joint.name!r}")
@@ -239,7 +248,10 @@ class Observations:
             )
             for joint, entry in zip(state.joints, self._joint_entries, strict=True):
                 data.qpos[entry.qpos], data.qvel[entry.dof] = joint.position, joint.velocity
-        context = {"model": model, "data": data, "last_action": last_action, "parameters": parameters}
+        context = {
+            "model": model, "data": data, "last_action": last_action,
+            "parameters": parameters, "now_seconds": state.stamp,
+        }
         if samples:
             context["samples"] = samples
         self._fill_bindings(state, context, simulation)
@@ -247,7 +259,7 @@ class Observations:
 
     def release_controls(self):
         if self._browser_input:
-            from botlab._runtime._command_input import release_command_node
+            from botlab.command_input import release_command_node
 
             for binding in self.bindings:
                 if binding["type"] == "obs-commands":
@@ -267,9 +279,11 @@ class Observations:
             ):
                 return
 
-        from botlab._runtime._observations import fill_observation
-        from botlab._runtime._observations._kinematics import projected_gravity_from_quaternion
-        from botlab._runtime._observations._values import transform_vector
+        from botlab.observations import (
+            fill_observation,
+            projected_gravity_from_quaternion,
+            transform_vector,
+        )
 
         for index, binding in enumerate(self.bindings):
             source = self.subscription.sources.get(binding["nodeId"])
@@ -281,7 +295,15 @@ class Observations:
             if reader is not None and reader(binding, context["data"], context["last_action"]):
                 continue
             kind = binding["type"]
-            if (state.imu is not None and kind in _IMU and binding["data"].get("targetKind") != "body"
+            if not simulation and kind == "obs-mujoco-query":
+                config = binding["data"]
+                name = config["target"]
+                with np.errstate(over="ignore", invalid="ignore"):
+                    vector = transform_vector(state.measurements[name], config)
+                if not np.isfinite(vector).all():
+                    raise AdapterError(f"non-finite measured sensor.data input for {name!r}")
+                binding["processor"].set_data(vector)
+            elif (state.imu is not None and kind in _IMU and binding["data"].get("targetKind") != "body"
                     and binding["data"].get("gravityTargetKind") != "body"):
                 imu = state.imu
                 if kind == "obs-imu":

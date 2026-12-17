@@ -9,16 +9,16 @@ from unittest.mock import Mock
 
 import pytest
 
-from botlab.hil.artifacts import ProjectStore
 from omo import authority, ownership_approval, wire
 from omo.adapter import validate_manifest
+from omo.hil.store import ControllerStore
 from omo.manage import REPLY, REQUEST, Keeper
 from omo.ownership_approval import fingerprint, require_approved
 from omo.ros import serve
 from tests.omo.conftest import complete_document
+from tests.omo.gateway_support import DEVICE, TOKEN, browser_socket, expect_close, session_socket
 from tests.omo.test_board_gateway import open_pipe
 from tests.omo.test_ownership_approval import ID, deploy
-from tests.test_hil_gateway import DEVICE, TOKEN, browser_socket, expect_close, session_socket
 
 
 @pytest.fixture
@@ -97,7 +97,7 @@ def test_paired_review_confirms_only_the_handoff_and_cannot_be_replayed(page, tm
 ])
 def test_mismatched_confirmation_consumes_review(page, tmp_path, forged):
     fields, _ = review(page, tmp_path)
-    assert not ask(page, "ownership.approve", **(fields | forged))["ok"]
+    assert not ask(page, "ownership.approve", **{**fields, **forged})["ok"]
     assert not ask(page, "ownership.approve", **fields)["ok"]
     assert not (tmp_path / ".ownership-approvals").exists()
 
@@ -173,7 +173,7 @@ def test_revocation_during_archive_verification_prevents_saving(board, tmp_path,
         finally:
             proceed.set()
     # Wait for the transaction to end before checking whether it wrote an approval.
-    with ProjectStore(tmp_path).transaction():
+    with ControllerStore(tmp_path).transaction():
         assert not (tmp_path / ".ownership-approvals").exists()
 
 

@@ -16,11 +16,13 @@ import select
 import signal
 import sys
 import threading
-import time
 from contextlib import suppress
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
+from botlab.compat import SLOTS
+
+from .. import _clock as time
 from .._errors import AuthorityError
 from ..adapter import load_manifest
 from ..contract import CONTROL, EFFORT, CommandFrame, RobotState
@@ -33,24 +35,27 @@ from .supervisor import MotionConsent, Supervisor
 from .worker import compute_worker, open_policy
 
 
-def packet(state, calibrated=True, warnings=(), available=True):
+def packet(state, calibrated=True, warnings=(), available=True, joint_coordinates=None):
     return {
         "time": state.stamp, "calibrated": calibrated, "warnings": warnings, "available": available,
+        "joint_coordinates": joint_coordinates or ("calibrated" if calibrated else "sensor"),
         "joints": {j.name: {"position": j.position, "velocity": j.velocity, "effort": j.effort}
                    for j in state.joints},
         "imu": asdict(state.imu) if state.imu is not None else None,
+        **({"measurements": state.measurements} if state.measurements else {}),
     }
 
 
 def shadow(frame, manifest, elapsed, period):
     targets = {}
+    feedforward = manifest.feedforward_joints
     for name, value in frame.targets:
         if frame.mode == EFFORT:
             targets[name] = {"effort": value.tau}
         else:
             targets[name] = {
                 "position": value.q_des, "velocity": value.dq_des, "kp": value.kp, "kd": value.kd,
-                "effort": 0 if manifest.effort_mode == "zero" else value.tau_ff,
+                "effort": value.tau_ff if name in feedforward else 0,
                 "min": value.tau_min, "max": value.tau_max,
             }
     return {"mode": frame.mode, "time": elapsed, "period": period, "targets": targets}
@@ -107,7 +112,7 @@ class Lease:
             raise AuthorityError("start cancelled during handoff")
 
 
-@dataclass(frozen=True, slots=True)
+@dataclass(frozen=True, **SLOTS)
 class _Display:
     """Immutable references only. Building browser dictionaries belongs to the display thread."""
 
@@ -121,7 +126,8 @@ class _Display:
     first: bool
 
     def render(self, manifest, report):
-        sample = packet(self.state, calibrated=not manifest.sensor_coordinates)
+        corrections = manifest.corrections_for(self.state.target_id)
+        sample = packet(self.state, calibrated=corrections.complete, joint_coordinates=corrections.joint_coordinates)
         sample["command"] = shadow(self.sent, manifest, self.elapsed, self.period_s)
         if self.reference is not None:
             for name, value in self.reference.targets:
@@ -138,9 +144,7 @@ _RESTORING = object()
 
 
 def _send_loop(guard, port, alive, display, policy=None, sine=None, log=None):
-    port.enable(guard)
-    if policy is not None:
-        policy.log = log
+    sender = None
 
     def publish(frame):
         nonlocal before, after
@@ -169,7 +173,12 @@ def _send_loop(guard, port, alive, display, policy=None, sine=None, log=None):
         display(_Display(state, sent, published_at - guard.first_control_at, sender.period_s,
                          None, sequence, telemetry, True))
 
-    sender = Sender(guard, send_checked=publish if log is not None else port.send, stop=port.stop)
+    def stop(frame):
+        if not guard.manifest.lifecycle.damping:
+            with suppress(Exception):
+                display(_RESTORING)
+        return port.stop(frame)
+
     failure = None
     last_view = None
     last_step = 0
@@ -214,16 +223,17 @@ def _send_loop(guard, port, alive, display, policy=None, sine=None, log=None):
             if guard.phase in ("armed", "active"):
                 guard._request_stop(str(failure) if failure is not None else "sender interrupted")
         if guard.phase == "stopping" and not guard.stop_sent:
-            sender.tick()
-        if guard.phase == "stopping" and guard.stop_sent:
-            receipt, stopped = port.confirm_stop()
-            # A broken or back-pressured pipe cannot delay restoration.
-            with suppress(Exception):
-                display(_RESTORING)
-            guard.confirm_stop(receipt, device_stopped=stopped)
+            if sender is not None:
+                sender.tick()
+            elif not guard.manifest.lifecycle.damping:
+                # Setup failed after takeover, before the first write.
+                guard.finish_commands(guard.pending, port.detach_writer)
 
     try:
+        port.enable(guard)
+        sender = Sender(guard, send_checked=publish if log is not None else port.send, stop=stop)
         if policy is not None:
+            policy.log = log
             stream = sender.delegate(port, policy.wire.mode, alive, log)
             if stream is not None:
                 stream.on_written = on_written
@@ -357,8 +367,7 @@ def _drive(folder, manifest, device, options, alive, log=None):
     watchdog = protection["sender_watchdog"]
     guard = Supervisor(manifest, device, options["generation"], secrets.token_hex(16),
                        ttl_s=watchdog["ttl_s"], health_s=watchdog["health_s"],
-                       confirmation_s=(protection["stop_receipt"]["timeout_s"] if manifest.uses_stop_service
-                                       else watchdog["health_s"]))
+                       confirmation_s=watchdog["health_s"])
     sine = Sine(manifest, options["calibration"]) if "calibration" in options else None
     updates = queue.Queue(maxsize=2)
 
@@ -429,6 +438,8 @@ def _drive(folder, manifest, device, options, alive, log=None):
                 print("omo-timing: " + _encode(summary), flush=True)
         result = {"stop_confirmed": guard.stop_confirmed, "released": guard.released,
                   "lifecycle": guard.lifecycle_report()}
+        if guard.released and not manifest.lifecycle.damping:
+            result["on_stop_completed"] = True
         if port is not None and not guard.released and guard.sent_sequence is None:
             result["control_output"] = "unconfirmed" if port.publish_attempted else "not_attempted"
         if guard.damping_sent:
@@ -451,7 +462,7 @@ def main(args):
         with RosPort(manifest, device) as port:
             while alive():
                 read = port.read()
-                sample = packet(read.state, read.calibrated, read.warnings, read.available)
+                sample = packet(read.state, read.calibrated, read.warnings, read.available, read.joint_coordinates)
                 sample["_observed"] = time.monotonic()
                 print("omo-live: " + _encode(sample), flush=True)
                 time.sleep(1 / 30)

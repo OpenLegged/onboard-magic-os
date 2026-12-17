@@ -16,7 +16,7 @@ mujoco = pytest.importorskip("mujoco")
 
 
 def binding(kind, dim, **config):
-    from botlab._runtime._observations import ObservationProcessor
+    from botlab.observations import ObservationProcessor
 
     processor = ObservationProcessor()
     processor.init({"dim": dim})
@@ -152,9 +152,9 @@ def test_batch_callback_fallback_preserves_order_and_validation(scene):
         reads.fill(replace(state, qpos=(*state.qpos[:-1], 1e300)), None, {}, simulation=True)
 
 
-@pytest.mark.parametrize("method", ["set_data", "_set_output_data"])
+@pytest.mark.parametrize("method", ["set_data", "set_output_data"])
 def test_class_wrapper_installed_before_preparation_is_not_skipped(scene, monkeypatch, method):
-    from botlab._runtime._observations import ObservationProcessor
+    from botlab.observations import ObservationProcessor
 
     model, state = scene
     original = getattr(ObservationProcessor, method)

@@ -13,10 +13,11 @@ from collections.abc import Callable
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
-from botlab.hil.artifacts import PROJECT_ID, ProjectStore
+from botlab.hil.artifacts import PROJECT_ID
 
 from ._errors import AuthorityError
 from .adapter.manifest import MANIFEST_PATH, Lifecycle, project_lifecycle
+from .hil.store import ControllerStore
 
 
 class ApprovalRequired(AuthorityError):
@@ -41,7 +42,7 @@ class PendingApproval:
     def issue(cls, error: ApprovalRequired, build_id: str) -> PendingApproval:
         return cls(error.project_id, build_id, fingerprint(error.project_id, error.lifecycle), secrets.token_hex(32))
 
-    def confirm(self, store: ProjectStore, request: dict, check: Callable[[], None]) -> dict:
+    def confirm(self, store: ControllerStore, request: dict, check: Callable[[], None]) -> dict:
         if request != {"op": "ownership.approve", "id": request["id"], **asdict(self)}:
             raise AuthorityError("Review the current lifecycle plan again in BotLab")
         with store.transaction():
@@ -122,7 +123,7 @@ def require_approved(root: Path, project_id: str, lifecycle: Lifecycle) -> None:
     raise ApprovalRequired(root, project_id, lifecycle)
 
 
-def _selected(store: ProjectStore, project_id: str) -> tuple[str, Lifecycle]:
+def _selected(store: ControllerStore, project_id: str) -> tuple[str, Lifecycle]:
     """Read the selected build inside the caller's transaction, without importing project code."""
     from .manage import _check_archive, _controller
 
@@ -138,7 +139,7 @@ def _selected(store: ProjectStore, project_id: str) -> tuple[str, Lifecycle]:
 
 def review(root: Path, project_id: str, *, approve: str | None, revoke: bool) -> None:
     """Inspect the selected immutable deployment without importing or executing project code."""
-    store = ProjectStore(root)
+    store = ControllerStore(root)
     path = _path(store.root, project_id)
     with store.transaction():
         if revoke:

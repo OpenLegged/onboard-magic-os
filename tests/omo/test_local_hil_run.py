@@ -13,8 +13,8 @@ from pathlib import Path
 
 import pytest
 import yaml
-
 from botlab.hil.wsstream import WebSocketStream
+
 from omo import AuthorityError, authority, transport, wire
 from omo.adapter.manifest import project_lifecycle
 from omo.bus import COMMAND, INFO, RECEIPT, RESET, STATE
@@ -23,18 +23,16 @@ from omo.manage import EVENT, REPLY, REQUEST
 from omo.ownership_approval import fingerprint, review
 from omo.ros import serve
 from tests.omo.conftest import ARM_CONTROLLER, write_arm_project
+from tests.omo.gateway_support import DEVICE, TOKEN, browser_socket, session_socket
 from tests.omo.test_board_gateway import open_pipe
 from tests.omo.test_manage import deploy_as_the_page
 from tests.omo.test_web_sim import BROWSER, INITIAL
 from tests.omo.test_wire import spin_until
-from tests.test_hil_gateway import DEVICE, TOKEN, browser_socket, session_socket
 
 
 @pytest.fixture
 def page(tmp_path, monkeypatch):
     monkeypatch.setenv("BOTLAB_HIL_GATEWAY_TOKEN", TOKEN)
-    # The controller starts in its own working directory.
-    monkeypatch.setenv("PYTHONPATH", str(Path(serve.__file__).resolve().parents[2]))
     started = queue.Queue()
     create = serve._gateway
 
@@ -65,6 +63,12 @@ def page(tmp_path, monkeypatch):
 @pytest.mark.parametrize("handoff", [False, pytest.param(True, marks=pytest.mark.skipif(
     os.name != "posix", reason="board lifecycle requires a POSIX lock"))])
 def test_local_hil_stop_while_paused_and_restart(tmp_path, page, monkeypatch, handoff):
+    check_controller_restart(tmp_path, page, monkeypatch, handoff=handoff)
+
+
+def check_controller_restart(tmp_path, page, monkeypatch, *, handoff=False):
+    # The controller starts in its own working directory for either connection.
+    monkeypatch.setenv("PYTHONPATH", str(Path(serve.__file__).resolve().parents[2]))
     messages = defaultdict(deque)
     for topic in (RESET, COMMAND, REPLY, EVENT):
         page.subscribe(topic, messages[topic].append)
@@ -156,7 +160,7 @@ def test_local_hil_stop_while_paused_and_restart(tmp_path, page, monkeypatch, ha
         # session starts at the first control of the next scene generation.
         selection = dict(project_id=run["project"], build_id=run["build_id"])
         for stale in ({"run_id": run_id + 1}, {"build_id": "0" * 64}):
-            request("reset", **(selection | {"run_id": run_id} | stale))
+            request("reset", **{**selection, "run_id": run_id, **stale})
             assert not json.loads(take(REPLY))["ok"]
         pending = request("reset", run_id=run_id, **selection)
         assert transport.decode_web_reset(take(RESET))[0] == state.generation

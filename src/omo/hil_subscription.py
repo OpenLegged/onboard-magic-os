@@ -7,27 +7,30 @@ from __future__ import annotations
 
 import json
 
+from botlab.compat import zip
+
 from ._errors import AdapterError
 from .contract import SIM_DATA_SHAPES
 
+_STREAMS = ("obs-camera", "obs-height-scan", "obs-ray-scan", "obs-sensor-samples")
 SCENE_NODES = (
-    "obs-camera", "obs-height-scan", "obs-mujoco-query", "obs-projected-gravity", "obs-user-input",
+    *_STREAMS, "obs-mujoco-query", "obs-projected-gravity", "obs-user-input",
     "obs-base-height", "obs-base-lin-vel", "obs-base-ang-vel", "obs-imu",
 )
 
 
 def _query_fields(query):
-    from botlab._runtime._observations import _queries as sdk
+    from botlab import observations
 
-    if query in sdk._ROW_QUERIES:
-        field = sdk._ROW_QUERIES[query][1]
-        if field in sdk.SNAPSHOT_FIELDS:
+    if query in observations.ROW_QUERIES:
+        field = observations.ROW_QUERIES[query][1]
+        if field in observations.SNAPSHOT_FIELDS:
             raise AdapterError(f"{query} requires unavailable contact snapshot {field}")
-    elif query in sdk._SENSOR_QUERIES:
+    elif query in observations.SENSOR_QUERIES:
         field = "sensordata"
     else:
-        field = (sdk._RAW_QUERIES.get(query) or sdk._JOINT_QUERIES.get(query)
-                 or sdk._SCALAR_ENTITY_QUERIES.get(query))
+        field = (observations.RAW_QUERIES.get(query) or observations.JOINT_QUERIES.get(query)
+                 or observations.SCALAR_ENTITY_QUERIES.get(query))
     if field in ("qpos", "qvel"):
         return set()
     if field not in SIM_DATA_SHAPES:
@@ -48,10 +51,7 @@ def _sensor(binding):
     if binding.get("namePrefix"):
         data["namePrefix"] = binding["namePrefix"]
     if binding["type"] == "obs-camera":
-        from botlab._runtime._observations._camera_config import (
-            camera_frame_size,
-            camera_output_mode,
-        )
+        from botlab.observations import camera_frame_size, camera_output_mode
 
         width, height = camera_frame_size(data)
         data.update(width=width, height=height, outputMode=camera_output_mode(data))
@@ -71,13 +71,13 @@ class HilSubscription:
             if kind not in SCENE_NODES:
                 continue
             if not web:
-                if kind in ("obs-camera", "obs-height-scan"):
+                if kind in _STREAMS:
                     raise AdapterError(f"{kind} needs an external sensor stream not supplied by this backend")
                 continue
             # Free-base readers already have the robot coordinates. Resolve
             # named entities, contact data and sensor channels in the scene.
             is_free = binding.get("qposOffset", 0) in free_roots
-            if kind not in ("obs-camera", "obs-height-scan", "obs-mujoco-query", "obs-user-input") and is_free:
+            if is_free and kind not in _STREAMS and kind not in ("obs-mujoco-query", "obs-user-input"):
                 if (data.get("targetKind") != "body" and data.get("gravityTargetKind") != "body"
                         and not data.get("imuSensors")):
                     continue
@@ -123,7 +123,8 @@ class HilSubscription:
                     raise AdapterError(f"non-finite sensor output for {node}")
                 outputs.append(vector)
             if spec["type"] == "obs-camera" and spec["data"].get("includeAgeSteps"):
-                age = float(outputs[-1][0])
+                # A depth frame's age follows the image, before any gimbal angles.
+                age = float(outputs[1][0])
                 if not age.is_integer() or not 0 <= age <= spec["data"]["maxAgeSteps"]:
                     raise AdapterError(f"invalid frame age for {node}")
             values[node] = outputs

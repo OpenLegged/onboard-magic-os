@@ -1,7 +1,6 @@
 """The usual envelope and numeric shortcuts keep the portable wire format."""
 
 import json
-import math
 
 import pytest
 
@@ -56,7 +55,7 @@ def test_matching_telemetry_keys_still_require_valid_values(change):
 @pytest.mark.skipif(native is None, reason="optional C++ extension")
 def test_small_whole_values_keep_sign_type_and_decimal_boundaries():
     values = [-0.0, 0.0, 0, 1, -1, 999999999, -999999999.0, 1e9, -1e9,
-              math.nextafter(1e9, 0), math.nextafter(1.0, 0)]
+              999999999.9999999, 0.9999999999999999]
     assert native.encode_json(values) == json.dumps(values, separators=(",", ":"))
     for token in ("-0", "-0.0", "0e0", "-0.0e3", "1e0", "10.01", "10.00", "12.0e-2",
                   "999999999", "-999999999.0", "1000000000", "1.0000000000000002"):

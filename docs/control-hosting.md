@@ -1,7 +1,7 @@
 # Hosting the Control API (Route A, milestone M0)
 
 This page covers the CLI Control API and its original H1 model-service
-integration. For the paired OMO service, which embeds the Agent and runs the
+integration. For the paired OMO service, which runs the
 full project controller, see [OMO architecture](architecture.md) and
 [web HIL](hil.md).
 
@@ -111,7 +111,7 @@ developer credentials** (the middleware token, shared out of band):
   origin in the descriptor, `--print-token` for the operator channel. The
   browser panel connects to `wss://<public>/runtime` with the same token.
 
-Acceptance for M1 is encoded in `tests/test_control_remote.py`: enrollment,
+Acceptance for M1 is encoded in `tests/omo/test_control_remote.py`: enrollment,
 pinned-identity control, restart refusal until re-enrollment, identity-pin
 mismatch, self-signed rejection without the CA, and multi-instance selection —
 all over real TLS with a generated dev CA. Genuine cross-machine acceptance
@@ -122,71 +122,23 @@ Explicitly **not** in M1: accounts and remote discovery (M2), instance pools
 and isolation (M3), web HIL (H1 — separate chain, never rides these
 semantics).
 
-## H1 device chain for the legacy model service
+## Device connections
 
-HIL inference rides its own chain and inherits **no** Control-command
-semantics: no receipts, no retry, no task table on the inference path. H1
-connects the resident board agent to its local gateway over loopback `ws://`.
-The user's computer forwards that gateway with SSH; only SSH needs to be
-reachable across machines:
-
-- **Gateway** (`botlab-hil-gateway`, `botlab.hil.gateway`): relays opaque HIL
-  v1 frames between a coordinator (`/device/<id>`) and a resident agent that
-  dialed out (`/agent/<id>`). Native clients, including the SSH helper, use
-  bearer authentication in the `Authorization` header. The helper grants the
-  current BotLab origin access to a single device over `/session/<id>`.
-  The browser supplies only the device ID and WS address and sends a binary
-  HIL hello. When the last matching SSH session closes, the gateway revokes
-  the grant and closes its browser connections. See
-  [Browser access over SSH](hil.md#browser-access-over-ssh).
-  The gateway listens on loopback only. Cross-machine access uses SSH local
-  port forwarding.
-  Compression is off and links dial directly (no ambient system proxy).
-- **Agent** (`botlab-agent connect --gateway ws://127.0.0.1:50060 --device <id>`):
-  registers, serves the same dispatch loop as TCP mode, and redials after
-  lease termination or link loss (`--retry-interval`, default 5 s). The token
-  arrives via `BOTLAB_HIL_TOKEN` or a hidden prompt — never argv.
-- **Byte pipes** (`--pipe NAME=HOST:PORT`, [loopback only](archive/model-service.md#byte-pipes)): the
-  agent also hands the device channel to a service on the board that speaks
-  a protocol of its own. The coordinator sends
-  `{"op": "pipe.open", "name": NAME}`; from the reply on, the connection
-  carries that service's bytes in both directions, unframed, until either
-  end closes. Neither the agent nor the gateway reads them, so the service's
-  protocol — receipts included — is entirely its business.
-- **Coordinator** (`transport: "gateway"` targets): endpoints accept only
-  loopback `ws://` with an explicit port (`gateway_endpoint` in
-  `botlab.hil.protocol`). For a board, connect to the local end of the SSH
-  tunnel. The token is never stored in target settings; the run server reads
-  `BOTLAB_HIL_TOKEN`.
-- **Pairing semantics**: one agent per device (re-registration takes over and
-  closes the displaced pairing — device restart), one coordinator per device
-  (a second gets `device busy`), and either side disappearing closes the
-  other, which releases the HIL lease exactly like a TCP disconnect. Stale
-  sessions are refused by the agent and the rejection terminates the lease;
-  nothing is replayed.
-
-**Acceptance is two tiers** (`tests/test_hil_gateway.py` covers the first):
-functional — the model executes correctly through the gateway, exclusive
-pairing, takeover and stale-result rejection over loopback `ws://`, plus
-endpoint restrictions; real-time — wall-clock loop rate at the
-project's `control_hz` (50 Hz → 20 ms budget) measured on real hardware via
-`botlab target bench <name> --model policy.onnx --budget-ms 20`, which
-reports RTT percentiles, effective Hz and a budget verdict. Serial
-multi-model inference (one Promise chain in the browser) is the loop shape
-that must fit the budget.
-
-Explicitly **not** in H1: per-device credentials and accounts (M2), multi-
-tenant routing, and any receipt/retry semantics on the inference path.
+Use the [controller gateway](hil.md) for board deployments. The HIL v2
+handshake opens the `omo` pipe, which carries web HIL v3. The original H1
+relay is documented in the [legacy archive](archive/model-service.md).
 
 ## Frozen by these suites
 
-- `tests/test_control_protocol.py` — frozen constants, envelope validation,
+- `tests/omo/test_control_protocol.py` — frozen constants, envelope validation,
   extension surface, `project_key`.
-- `tests/test_control_cli.py` — client identity, retry and restart refusal
+- `tests/omo/test_control_cli.py` — client identity, retry and restart refusal
   semantics (dedup, eviction, control generation, unsafe discovery).
-- `tests/test_hil_gateway.py` — H1 functional tier: relay transparency,
+- `tests/omo/test_board_gateway.py` and `tests/omo/test_direct_gateway.py`
+  cover the controller handshake, SSH authorization and token access.
+- `tests/omo/test_hil_gateway.py` — H1 functional tier: relay transparency,
   exclusive pairing, takeover, SSH authorization and revocation, stale-session rejection and loopback endpoint rules.
-- `tests/test_hil_pipe.py` — byte pipes: bytes carried unframed both ways, a
+- `tests/omo/test_hil_pipe.py` — byte pipes: bytes carried unframed both ways, a
   refused open keeps the connection, a pipe's end closes the coordinator and
   the agent redials at once, pipe configuration.
 - microduck-project `tests/test_control_api.py`, `tests/test_control_service.py`

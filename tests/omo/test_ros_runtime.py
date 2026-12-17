@@ -8,13 +8,14 @@ import pytest
 
 from omo._cli import main
 from omo.ros import runtime, serve
+from tests.omo.conftest import hide_ros
 
 
 @pytest.fixture
 def service(monkeypatch):
-    for key in ("OMO_ROS_SETUP", "ROS_DISTRO", "ROS_VERSION"):
+    hide_ros(monkeypatch)
+    for key in ("OMO_ROS_SETUP", "ROS_DISTRO"):
         monkeypatch.delenv(key, raising=False)
-    monkeypatch.setitem(sys.modules, "rclpy", None)
     monkeypatch.setattr(Path, "glob", lambda *_: iter(()))
     monkeypatch.setattr(runtime.os, "execv", Mock(side_effect=SystemExit(0)))
     run = Mock(return_value=0)
@@ -68,7 +69,7 @@ def test_setup_reenters_explicit_ros_service_once_with_the_parsed_options(
     assert cmd[start:start+5] == [sys.executable, "-m", "omo", "ros", "serve"]
     assert main(cmd[start+3:]) == 0
     service.assert_called_once_with(("localhost", 4580), root, namespace="/sim", timeout=1.25,
-                                    device="test", local=False, inspection=inspection)
+                                    device="test", local=False, inspection=inspection, direct=False)
     runtime.os.execv.assert_called_once()
 
 
@@ -94,7 +95,7 @@ def test_misconfigured_ros_does_not_silently_use_local(service, monkeypatch, cap
 
 
 def test_ros_service_does_not_retry_setup_after_an_unsuccessful_import(monkeypatch, capsys):
-    monkeypatch.setitem(sys.modules, "rclpy", None)
+    hide_ros(monkeypatch)
     monkeypatch.setattr(runtime.os, "execv", Mock(side_effect=AssertionError))
     monkeypatch.setenv("OMO_ROS_SETUP", "/trusted/board/setup.bash")
     assert main(["ros", "serve", "--device", "test"]) == 1

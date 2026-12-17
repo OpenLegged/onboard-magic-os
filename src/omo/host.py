@@ -103,8 +103,8 @@ class ControlHost:
                     self._project.physics.data,
                     target_id=target_id,
                     decimation=self._project.decimation,
-                    torque_speed=self._project.physics.torque_speed,
-                    limit_pd_target_to_joint_range=self._project.physics.limit_pd_target_to_joint_range,
+                    torque_speed=self._project.torque_speed,
+                    limit_pd_target_to_joint_range=self._project.limit_pd_target_to_joint_range,
                 )
             )
             self._reason = self._readiness()
@@ -215,7 +215,7 @@ class ControlHost:
         self._timings.computed()
         self._sequence = frame.sequence
         if self._web_hil:
-            telemetry = self._project.telemetry() | self._timings.latest_ms()
+            telemetry = {**self._project.telemetry(), **self._timings.latest_ms()}
             telemetry["receipt_ms"] = adapter.receipt_ms
             receipt = adapter.command(frame, telemetry=telemetry)
         else:

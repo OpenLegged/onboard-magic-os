@@ -2,7 +2,7 @@
 // Only tuples own the borrowed references in the program. Never retain an
 // address into a mutable list or ndarray across calls (including model.run).
 #define PY_SSIZE_T_CLEAN
-#include <Python.h>
+#include "python_compat.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -46,7 +46,7 @@ struct Instruction {
     Py_ssize_t width = 0, rows = 0, start = 0;
     double factor = 0, bias = 0;
 #if PY_VERSION_HEX < 0x030C0000
-    // CPython 3.10/3.11 expose an invalidation counter for instance dicts.
+    // CPython 3.8 through 3.11 expose an invalidation counter for instance dicts.
     // Later versions simply check the live attributes.
     uint64_t dict_tag = 0;
     unsigned type_tag = 0;

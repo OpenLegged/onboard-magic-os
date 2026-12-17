@@ -250,5 +250,5 @@ WebSocket v1, old HTTP routes and `python -m microduck_cli` entry point. New and
 clients share one task registry. Installing the SDK alone does not upgrade a running
 middleware; deploy the compatibility service first, then install the CLI and verify
 actual feedback.
-The joint-only HTTP fixture in `tests/test_control_cli.py` demonstrates protocol
+The joint-only HTTP fixture in `tests/omo/test_control_cli.py` demonstrates protocol
 independence; it is not a hardware driver or a validated physical robot backend.

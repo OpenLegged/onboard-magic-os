@@ -15,10 +15,43 @@ import subprocess
 import sys
 import tempfile
 import venv
+import zipfile
+from email.parser import Parser
 from pathlib import Path
 
-CHECK = """
+BUILD = """
 from importlib import metadata, util
+from pathlib import Path
+
+# A platform wheel already owns its kernel. Rebuilding would invalidate RECORD.
+# The portable board bundle instead supplies C++ sources and a required builder.
+spec = util.find_spec("omo._native")
+if spec is None:
+    if util.find_spec("omo._build_native") is None:
+        raise RuntimeError("OMO requires a native kernel or its offline builder (omo._build_native)")
+    from omo import _build_native
+    output = _build_native.build()
+    if not output:
+        raise RuntimeError("Missing required OMO C++ kernel after build")
+    print(f"Built {output}")
+else:
+    files = metadata.distribution("onboard-magic-os").files or ()
+    if not any(file.locate() == Path(spec.origin) and file.hash and file.hash.mode == "sha256" for file in files):
+        raise RuntimeError("Prebuilt OMO C++ kernel is missing from wheel RECORD or lacks a SHA-256 digest")
+if util.find_spec("omo._build_ros") is not None:
+    from omo import _build_ros
+    output = _build_ros.build(optional=True)
+    if output:
+        print(f"Built {output}")
+if util.find_spec("omo._build_ros1") is not None:
+    from omo import _build_ros1
+    output = _build_ros1.build(optional=True)
+    if output:
+        print(f"Built {output}")
+"""
+
+CHECK = """
+from importlib import machinery, metadata, util
 import base64, hashlib, json, pathlib, sys
 d = metadata.distribution("onboard-magic-os")
 for file in d.files or ():
@@ -27,56 +60,113 @@ for file in d.files or ():
         if base64.urlsafe_b64encode(digest).rstrip(b"=").decode() != file.hash.value:
             raise RuntimeError(f"Installed file differs from RECORD: {file}")
 # The target-specific extensions are built after pip, outside the wheel's RECORD.
-# Check both before importing the kernel. ROS is loaded only in its own environment.
+# Check all before importing the kernel. ROS is loaded only in its own environment.
 extra = {}
 files = {str(file) for file in d.files or ()}
 record = pathlib.Path(sys.prefix) / "release.json"
 previous = json.loads(record.read_text())["runtime"] if record.exists() else None
-for builder, module in (("_build_native", "_native"), ("_build_ros", "_ros_native")):
-    if f"omo/{builder}.py" not in files:
+# Only an explicit rollback may return to a recorded Python-only release.
+legacy = "--rollback" in sys.argv[1:] and previous is not None and previous.get("native_sha256") is None
+for builder, module in (("_build_native", "_native"), ("_build_ros", "_ros_native"), ("_build_ros1", "_ros1_native")):
+    if f"omo/{builder}.py" not in files and (module != "_native" or legacy):
         continue  # Keep the original manifest shape for older releases.
     spec = util.find_spec(f"omo.{module}")
     digest = None
     if spec is not None:
+        if not isinstance(spec.loader, machinery.ExtensionFileLoader):
+            raise RuntimeError(f"Expected a compiled OMO extension: {module}")
         path = pathlib.Path(spec.origin)
         if path.is_symlink() or path.parent != d.locate_file("omo"):
             raise RuntimeError(f"Unexpected OMO extension location: {module}")
         digest = hashlib.sha256(path.read_bytes()).hexdigest()
+    elif module == "_native" and not legacy:
+        raise RuntimeError("Missing required OMO C++ kernel (omo._native)")
     key = module[1:] + "_sha256"
     extra[key] = digest
     if previous is not None and previous[key] != digest:
         raise RuntimeError(f"Installed OMO extension changed: {module}")
-if "native_sha256" in extra:
+if extra.get("native_sha256"):
     from omo._kernel import native
     # Rollback checks the ABI of the selected release, not the newest wheel.
     methods = ("run_graph", "affine", "vector_math", "clamp", "finite_column", "float_column",
-               "valid_indices", "encode_json", "decode_json")
+               "valid_indices", "encode_json", "decode_json", "decode_envelope", "pd_columns")
     if "omo/native/observations.cpp" in files:
-        methods += ("mux", "position_pd", "observation_unchanged", "finite_coordinates")
-    if "botlab/_runtime/_static_plan.py" in files:
+        methods += ("mux", "position_pd", "fill_observations", "observation_unchanged", "finite_coordinates")
+    if "botlab/_runtime/_static_plan.py" in files or "omo/_plan_kernel.py" in files:
         methods += ("Plan",)
     if "omo/native/joints.cpp" in files:
         methods += ("joint_command",)
     if "omo/native/joint_state.cpp" in files:
         methods += ("joint_state",)
-    if native is not None and not all(callable(getattr(native, name, None)) for name in methods):
+    if not all(callable(getattr(native, name, None)) for name in methods):
         raise RuntimeError("Missing OMO kernel methods")
-import botlab, omo, mujoco, numpy, onnxruntime, websockets, yaml
+import botlab, omo, mujoco, numpy, onnxruntime, rfc8785, websockets, yaml
 if d.version != omo.__version__:
     raise RuntimeError("OMO version mismatch")
-for module in (botlab, omo):
-    actual = pathlib.Path(module.__file__).resolve()
-    expected = pathlib.Path(d.locate_file(module.__name__ + "/__init__.py")).resolve()
-    if actual != expected or not actual.is_relative_to(pathlib.Path(sys.prefix).resolve()):
-        raise RuntimeError(f"Unexpected package path {actual}")
-try:
-    metadata.distribution("botlab-python")
-except metadata.PackageNotFoundError:
-    pass
+# Old releases shipped the standalone Agent. Preserve their recorded metadata
+# for rollback, and verify the built-in controller endpoint on newer releases.
+if "omo/_pin.py" in files or "omo/gateway.py" in files or "botlab/hil/agent.py" not in files:
+    from botlab.hil import gateway, protocol
+    from omo.gateway import serve_controller
+    if protocol.VERSION != 2 or not callable(serve_controller) or not callable(gateway.make_server):
+        raise RuntimeError("Expected an OMO controller gateway with HIL v2")
+    # The pinned dependency supplies its own generic Agent. Only older
+    # self-contained controller wheels must omit that module entirely.
+    if "omo/_pin.py" not in files and util.find_spec("botlab.hil.agent") is not None:
+        raise RuntimeError("Unexpected standalone HIL Agent")
+    extra["controller_gateway"] = protocol.VERSION
+prefix = pathlib.Path(sys.prefix).resolve()
+omo_init = pathlib.Path(d.locate_file("omo/__init__.py")).resolve()
+actual_omo = pathlib.Path(omo.__file__).resolve()
+if actual_omo != omo_init or prefix not in actual_omo.parents:
+    raise RuntimeError(f"Unexpected package path {actual_omo}")
+if "omo/_pin.py" in files:
+    # Pinned schema: botlab comes from its own distribution at the pinned commit
+    # or the wheelhouse wheel whose sources match the pin.
+    from omo._pin import BOTLAB_VERSION, REQUIREMENT, verify
+    requirements = list(d.requires or ())
+    if REQUIREMENT not in requirements:
+        raise RuntimeError(f"OMO metadata does not require {REQUIREMENT}")
+    if any(file == "botlab" or file.startswith("botlab/") for file in files):
+        raise RuntimeError("OMO wheel must not bundle botlab/")
+    pinned = verify()
+    try:
+        botlab_dist = metadata.distribution("botlab-python")
+    except metadata.PackageNotFoundError as error:
+        raise RuntimeError("Missing botlab-python distribution") from error
+    if botlab_dist.version != BOTLAB_VERSION or pinned["version"] != botlab.__version__:
+        raise RuntimeError("botlab-python version mismatch")
+    botlab_root = pathlib.Path(botlab.__file__).resolve().parent
+    botlab_init = pathlib.Path(botlab_dist.locate_file("botlab/__init__.py")).resolve()
+    if botlab_root != botlab_init.parent or prefix not in botlab_root.parents:
+        raise RuntimeError(f"Unexpected botlab package path {botlab_root}")
+    if botlab_root == omo_init.parent:
+        raise RuntimeError("botlab must not come from the OMO distribution")
+    scripts = {item.name: item.value for item in d.entry_points if item.group == "console_scripts"}
+    if scripts != {"omo": "omo._cli:main"}:
+        raise RuntimeError(f"Unexpected OMO console scripts: {scripts}")
+    botlab_scripts = {item.name: item.value for item in botlab_dist.entry_points
+                      if item.group == "console_scripts"}
+    expected = {"botlab": "botlab._cli:main", "botlab-agent": "botlab.hil.agent:main",
+                "botlab-hil-gateway": "botlab.hil.gateway:main"}
+    if botlab_scripts != expected:
+        raise RuntimeError(f"Unexpected botlab-python console scripts: {botlab_scripts}")
 else:
-    raise RuntimeError("Conflicting botlab-python distribution")
+    # Unmigrated release: botlab was bundled in the OMO wheel. Kept strictly so
+    # rollback can verify a release installed before the botlab-python dependency.
+    for module in (botlab, omo):
+        actual = pathlib.Path(module.__file__).resolve()
+        expected = pathlib.Path(d.locate_file(module.__name__ + "/__init__.py")).resolve()
+        if actual != expected or prefix not in actual.parents:
+            raise RuntimeError(f"Unexpected package path {actual}")
+    try:
+        metadata.distribution("botlab-python")
+    except metadata.PackageNotFoundError:
+        pass
+    else:
+        raise RuntimeError("Conflicting botlab-python distribution")
 print(json.dumps({"version": d.version, "botlab": botlab.__version__, **extra,
-                  "packages": {p.name: p.version for p in metadata.distributions()}}))
+                  "packages": {p.metadata["Name"]: p.version for p in metadata.distributions()}}))
 """
 
 
@@ -89,10 +179,11 @@ def sha256(path: Path) -> str:
 
 
 def dependencies(folder: Path) -> list[Path]:
-    """Keep unrelated old BotLab and OMO releases out of the resolver's inputs."""
+    """Dependency wheels of one release: OMO is passed separately, old OMO
+    releases stay out, and botlab-python is a dependency like any other."""
     wheels = []
     for path in sorted(folder.glob("*.whl")):
-        if path.name.partition("-")[0].lower() in {"botlab_python", "onboard_magic_os"}:
+        if path.name.partition("-")[0].lower() == "onboard_magic_os":
             continue
         if path.is_symlink() or not path.is_file():
             raise ValueError(f"Expected a regular wheel: {path}")
@@ -100,6 +191,33 @@ def dependencies(folder: Path) -> list[Path]:
     if not wheels:
         raise ValueError(f"No dependency wheels found under {folder}")
     return wheels
+
+
+def botlab_wheel(links: Path) -> Path:
+    """The one botlab-python wheel the offline install uses."""
+    matches = sorted(links.glob("botlab_python-*.whl"))
+    if len(matches) != 1:
+        raise ValueError(
+            f"Expected exactly one botlab_python wheel in {links}, found {len(matches)}"
+        )
+    return matches[0]
+
+
+def pinned_botlab_wheel(wheel: Path) -> bool:
+    """Whether this OMO wheel declares the pinned botlab-python dependency."""
+    with zipfile.ZipFile(wheel) as archive:
+        names = [
+            name for name in archive.namelist()
+            if name.count("/") == 1 and name.startswith("onboard_magic_os-")
+            and name.endswith(".dist-info/METADATA")
+        ]
+        if len(names) != 1:
+            raise ValueError(f"Expected one OMO METADATA in {wheel}")
+        metadata = Parser().parsestr(archive.read(names[0]).decode("utf-8"))
+    return any(
+        requirement.startswith("botlab-python @ ")
+        for requirement in metadata.get_all("Requires-Dist") or ()
+    )
 
 
 def manifest(wheels: list[Path]) -> str:
@@ -112,25 +230,29 @@ def check_digest(actual: str, expected: str) -> None:
 
 
 def clean_env() -> dict[str, str]:
-    return {
+    env = {
         k: v for k, v in os.environ.items()
         if not k.startswith(("PIP_", "UV_", "PYTHON", "BOTLAB_", "OMO_"))
         and k not in {"VIRTUAL_ENV", "CONDA_PREFIX"}
-    } | {"PIP_CONFIG_FILE": os.devnull, "PYTHONNOUSERSITE": "1"}
+    }
+    env.update(PIP_CONFIG_FILE=os.devnull, PYTHONNOUSERSITE="1")
+    return env
 
 
-def verify(release: Path) -> dict:
+def verify(release: Path, *, rollback: bool = False) -> dict:
     def output(command):
         return subprocess.check_output(command, env=clean_env(), cwd=release, text=True)
 
     binaries = release / "bin"
-    result = json.loads(output([binaries / "python", "-I", "-c", CHECK]))
+    options = ["--rollback"] if rollback else []
+    result = json.loads(output([binaries / "python", "-I", "-c", CHECK, *options]))
     if output([binaries / "omo", "--version"]).strip() != "omo " + result["version"]:
         raise ValueError("OMO CLI version mismatch")
-    if "--pipe" not in output([binaries / "botlab-agent", "--help"]):
-        raise ValueError("The installed Agent lacks OMO pipe support")
-    for name in ("botlab", "botlab-hil-gateway"):
-        output([binaries / name, "--help"])
+    if "controller_gateway" in result:
+        help_text = output([binaries / "omo", "serve", "--help"])
+        if not all(flag in help_text for flag in ("--device", "--direct")):
+            raise ValueError("The installed OMO service lacks controller gateway options")
+    output([binaries / "botlab", "--help"])
     return result
 
 
@@ -142,7 +264,9 @@ def populate(release: Path, wheel: Path, links: Path, args: argparse.Namespace) 
         subprocess.run([*uv, "venv", "--python", sys.executable, release], env=env, check=True)
         install = [*uv, "pip", "install", "--python", python]
     else:
-        venv.EnvBuilder(with_pip=not args.pip).create(release)
+        # macOS standalone builds find libpython relative to the interpreter.
+        # Preserve that location, as python -m venv does on POSIX.
+        venv.EnvBuilder(symlinks=True, with_pip=not args.pip).create(release)
         if args.pip:
             # A trusted local pip wheel also works on minimal Linux without ensurepip.
             boot = "import runpy,sys;sys.path.insert(0,sys.argv.pop(1));runpy.run_module('pip',run_name='__main__')"
@@ -150,20 +274,30 @@ def populate(release: Path, wheel: Path, links: Path, args: argparse.Namespace) 
         else:
             install = [python, "-I", "-m", "pip"]
         install += ["--disable-pip-version-check", "--no-cache-dir", "install"]
-    subprocess.run(
-        [*install, "--no-index", "--only-binary=:all:", "--find-links", links, f"{wheel}[runtime]"],
-        env=env, cwd=release, check=True, stdout=sys.stderr,
-    )
-    # Old wheels also remain installable for migration and rollback tests.
-    build = """
-from importlib import import_module, util
-for name in ("omo._build_native", "omo._build_ros"):
-    if util.find_spec(name) is not None:
-        output = import_module(name).build(optional=True)
-        if output:
-            print(f"Built {output}")
-"""
-    subprocess.run([python, "-I", "-c", build], env=env, cwd=release,
+    if pinned_botlab_wheel(wheel):
+        botlab = botlab_wheel(links).resolve()
+        offline = [*install, "--no-index", "--find-links", links]
+        # OMO's metadata pins botlab-python to a git commit, which neither pip
+        # nor an offline wheelhouse can resolve from a wheel. Install the
+        # wheelhouse's botlab-python (with the runtime extras OMO's runtime
+        # extra names) first, then OMO without resolving that requirement;
+        # verify() checks the pinned sources after installation.
+        subprocess.run(
+            [*offline, "--only-binary=:all:", f"botlab-python[runtime] @ {botlab.as_uri()}"],
+            env=env, cwd=release, check=True, stdout=sys.stderr,
+        )
+        subprocess.run(
+            [*offline, "--no-deps", f"onboard-magic-os @ {wheel.resolve().as_uri()}"],
+            env=env, cwd=release, check=True, stdout=sys.stderr,
+        )
+    else:
+        # Unmigrated wheel: botlab was bundled; resolve its dependencies directly.
+        subprocess.run(
+            [*install, "--no-index", "--only-binary=:all:", "--find-links", links,
+             f"{wheel}[runtime]"],
+            env=env, cwd=release, check=True, stdout=sys.stderr,
+        )
+    subprocess.run([python, "-I", "-c", BUILD], env=env, cwd=release,
                    check=True, stdout=sys.stderr)
 
 
@@ -287,7 +421,7 @@ def main() -> int:
                 previous = target(root, "previous")
                 if previous is None:
                     raise ValueError("No previous release to restore")
-                result = activate(root, previous)
+                result = activate(root, previous, verified=verify(previous, rollback=True))
             else:
                 result = install(root, args)
             print(json.dumps(result))

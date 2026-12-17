@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import re
+import sys
 from pathlib import Path
 
 from omo.contract import CONTROL, EFFORT, POSITION_PD, STOP, CommandFrame, Effort, PositionPd
@@ -14,6 +15,14 @@ BEHAVIORS = ("standby", "stop", "hold", "stand")
 IO = ("joint_state", "imu", "joint_command", "rates", "qos", "clocks", "freshness")
 LIMITS = ("position", "velocity", "effort", "gains", "slew")
 PROTECTION = ("sender_watchdog", "hal_or_hardware_watchdog", "stop_receipt")
+
+
+def hide_ros(monkeypatch):
+    """Keep ROS-free and stand-in tests independent of the current board shell."""
+    for key in ("OMO_ROS_VERSION", "ROS_VERSION"):
+        monkeypatch.delenv(key, raising=False)
+    for name in ("rclpy", "rospy", "omo._ros1_native"):
+        monkeypatch.setitem(sys.modules, name, None)
 
 
 def profile_path(project: Path) -> Path:
@@ -30,7 +39,7 @@ def complete_document() -> dict:
             "hardware_revision": "rev A",
             "model_asset": {"path": "assets/robot.xml", "sha256": "0" * 64},
         },
-        "capabilities": {"command_modes": ["position_pd"], "sensors": ["joint_state", "imu"]},
+        "capabilities": {"sensors": ["joint_state", "imu"]},
         "joints": {
             "canonical_order": ["hip", "knee"],
             "vendor_map": {"hip": "Hip", "knee": "Knee"},
@@ -41,7 +50,13 @@ def complete_document() -> dict:
         },
         "limits": {name: {"hip": [-1.0, 1.0]} for name in LIMITS},
         "behaviors": {name: {"mode": "position_pd"} for name in BEHAVIORS},
-        "io": {name: {"topic": f"/example/{name}"} for name in IO},
+        "io": {
+            **{name: {"topic": f"/example/{name}"} for name in IO},
+            "joint_command": {
+                "topic": "/example/joint_command",
+                "fields": {key: key for key in ("position", "velocity", "effort", "kp", "kd")},
+            },
+        },
         "lifecycle": {
             "command_timeout_s": 2.0,
             "on_start": [{"command": ["down", "mc"]}, {"command": ["down", "policy_runtime"]}],
@@ -216,7 +231,6 @@ def native(project, steps=40):
     """What the native runner produces: state and torque after each step.
     Everything OMO runs the same project through is compared with this."""
     import numpy as np
-
     from botlab import open_headless
 
     records = []

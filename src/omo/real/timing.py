@@ -1,4 +1,5 @@
 """Deadline diagnostics, with all times in seconds on the same clock."""
+from __future__ import annotations
 
 
 def deadline_error(reason: str, started: float | None, now: float, deadline: float) -> str:

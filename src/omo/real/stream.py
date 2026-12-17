@@ -1,37 +1,82 @@
-"""Ownership of a single native periodic writer within one live policy session."""
+"""One periodic sender and one feedback cache per live policy session."""
 
 from __future__ import annotations
 
+from .._errors import AdapterError
 from .commands import _names
 from .samples import _field
 
 
 class CommandStream:
-    """The port stages one ROS image per decision. Only C++ publishes it."""
+    """Stage a set of ROS messages per decision. Only C++ publishes it."""
 
-    def __init__(self, port, guard, lease, log):
+    def __init__(self, port, guard, lease, log, *, mode=None):
         self.port, self.lease, self.log = port, lease, log
         self.api, self.handle = port._node.api, port._node.handle
-        self.index = port._publisher.index
         self.source = port.io["joint_state"]["fields"]
         self.fields = port.io["joint_command"]["fields"]
+        self.mode = mode
+        config = dict(io=port.io, health_s=guard.health_s, background_receive=True,
+                      imu_index=port._subscriptions.get("imu"))
+        if "outputs" in port.io:
+            from .mapped_outputs import output_endpoints
+
+            packets = output_endpoints(port.io)
+            writers = port._publisher.publishers
+            config["writers"] = [(writers[key].index, spec) for key, spec in packets.items()]
+            self.index = config["writers"][0][0]
+            # A device can use different destinations for the same measured
+            # metadata. The receiver must validate it once, at its source.
+            self.fields = {}
+            for spec in packets.values():
+                for key in ("frame_id", "meas_stamp"):
+                    if key in spec["fields"]:
+                        path = self.source.get(key, spec["fields"][key])
+                        if self.fields.setdefault(key, path) != path:
+                            raise AdapterError(f"multiple sources for command {key}")
+            config["io"] = dict(port.io, joint_command={"fields": self.fields})
+            layout = port._encode_command.native_outputs(port.device_id, mode, port._source, packets)
+        else:
+            self.index = port._publisher.index
+            layout = None
         self.order = _names(self.source, port._source).copy()
         self.frame_id = self._frame_id(port._source)
         self.first = 1
         self.guard, self.pending, self.error = guard, None, None
         self.on_written = None
         self.closed = False
-        config = dict(io=port.io, health_s=guard.health_s, order=self.order, frame_id=self.frame_id,
-                      background_receive=True,
-                      joint_index=port._subscriptions["joint_state"], imu_index=port._subscriptions.get("imu"))
-        if port._paired:
+        config.update(order=self.order, frame_id=self.frame_id)
+        if port._mapped:
+            config["sources"] = [
+                (port._subscriptions[key], dict(port._inputs[key], topic=port._inputs[key]["name"]))
+                for key in port._mapped.sources
+            ]
+            config["vendor_map"] = port.manifest.document["joints"]["vendor_map"]
+            if port._physical:
+                config["inspection"] = port._physical
+        else:
+            config["joint_index"] = port._subscriptions["joint_state"]
+        if not port._mapped and port._paired:
             config["inspection"] = port._paired[0]
-        elif port._accepted:
+        elif not port._mapped and port._accepted:
             config["inspection"] = {role: values[0] for role, values in port._accepted.items()}
         self.api.stream_start(self.handle, self.index, config, port.io["rates"]["command_hz"],
                               guard.target_timeout, lease.deadline)
+        if layout is not None:
+            try:
+                self.plan = self.api.bind_outputs(self.handle, *layout)
+                self.fields = None  # each writer owns its prebound header paths
+            except BaseException:
+                self.api.stream_stop(self.handle)
+                raise
+        port._physical = None
         port._paired = None  # only the native cache tracks pairs until close
         guard._periodic = True
+
+    def prepare_outputs(self, frame):
+        if frame.mode != self.mode or len(frame.targets) != len(self.order):
+            raise AdapterError("mapped target layout changed during streaming")
+        return self.api.prepare_outputs(self.handle, self.plan, dict(frame.targets))
 
     def _frame_id(self, raw):
         if "frame_id" in self.fields:
@@ -91,6 +136,9 @@ class CommandStream:
             self.closed = True
             self.port.publish_attempted |= attempted
             self.port.last_stream_sequence = summary[0]
+            if self.error and attempted and "outputs" in self.port.io:
+                # A partial batch may have exposed the following sequence.
+                self.port.last_stream_sequence += 1
             self.port._stream = None
             self.guard._periodic = False
             # Join first. A publish in flight can succeed during cancellation.

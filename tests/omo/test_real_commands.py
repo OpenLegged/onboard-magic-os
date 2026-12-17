@@ -119,6 +119,8 @@ def test_nested_effort_and_custom_header_paths_preserve_zero_measurement(arm):
     )
     arm.state["src"] = {"id": "tool", "measured": {"sec": 0, "nanosec": 0}}
     arm.spec["fields"].update(items="data.rows", effort="motor.tau")
+    for key in ("position", "velocity", "kp", "kd"):
+        del arm.spec["fields"][key], arm.spec["units"][key]
     values = encode(arm)
     assert values["header"]["meas_stamp"] == {"sec": 0, "nanosec": 0}
     assert values["header"]["frame_id"] == "tool"
@@ -189,7 +191,14 @@ def test_cached_layout_rejects_invalid_input_and_recovers(arm, bad):
     ("joints.command_space", "motor", "identity"),
     ("joints.state_space", "motor", "identity"),
     ("joints.transmission_plugin", "unknown", "identity"),
-    ("capabilities.command_modes", ["effort"], "unsupported"),
+])
+def test_invalid_contract_is_not_mapped(arm, field, value, error):
+    set_field(arm.doc, field, value)
+    with pytest.raises(AdapterError, match=error):
+        encode(arm)
+
+
+@pytest.mark.parametrize(("field", "value", "error"), [
     ("io.joint_command.fields.kp", "position", "conflicting"),
     ("io.joint_command.fields.frame_id", "header.stamp.sec", "conflicting"),
     ("io.joint_command.fields.kd", "invalid..path", "field path"),
@@ -201,17 +210,34 @@ def test_cached_layout_rejects_invalid_input_and_recovers(arm, bad):
     ("io.joint_command.units.position", "turns", "unit"),
     ("io.joint_command.units.velocity", "rpm", "unit"),
 ])
-def test_invalid_contract_is_not_mapped(arm, field, value, error):
+def test_invalid_command_layout_fails_during_manifest_validation(arm, field, value, error):
     set_field(arm.doc, field, value)
-    with pytest.raises(AdapterError, match=error):
+    with pytest.raises(ManifestError, match=error):
+        validate_manifest(arm.doc)
+
+
+def test_effort_and_pd_targets_must_match_declared_numeric_fields(arm):
+    frame = arm.frame
+    arm.frame = control(target_id="demo", mode=EFFORT)
+    with pytest.raises(AdapterError, match="unsupported"):
+        encode(arm)
+    arm.frame = frame
+    arm.spec.update(fields={"name": "ids", "effort": "tau"}, units={"effort": "Nm"})
+    with pytest.raises(AdapterError, match="unsupported"):
         encode(arm)
 
 
-@pytest.mark.parametrize("missing", ["name", "effort", "position", "velocity", "kp", "kd"])
-def test_pd_does_not_drop_required_fields(arm, missing):
-    del arm.spec["fields"][missing]
-    with pytest.raises(AdapterError, match="fields"):
-        encode(arm)
+@pytest.mark.parametrize("omitted", ["name", "effort", "position", "velocity", "kp", "kd"])
+def test_pd_sends_only_declared_fields(arm, omitted):
+    expected = encode(arm)
+    path = arm.spec["fields"].pop(omitted)
+    if omitted != "name":
+        with pytest.raises(ManifestError, match="units"):
+            validate_manifest(arm.doc)
+        del arm.spec["units"][omitted]
+    for row in expected["joints"]:
+        del row[path]
+    assert encode(arm) == expected
 
 
 @pytest.mark.parametrize("bad", ["duplicate", "extra", "missing", "wrong_names", "no_measurement"])

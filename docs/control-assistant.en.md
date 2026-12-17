@@ -12,7 +12,7 @@ generic middleware, then drive the robot simulation in the page via `botlab cont
 ## 0. Link and prerequisites
 
 - The user already has the browser page; the browser side **needs nothing installed**. The only
-  local install is `onboard-magic-os` (providing the `botlab` CLI and the generic middleware).
+  local install is `botlab-python` (providing the `botlab` CLI and the generic middleware).
 - The middleware is **generic**: one command, `botlab control serve`, with no project code inside.
   The project's capability declarations (capabilities), action tables, and control experience are
   **reported by the page at pairing time**, and the middleware is built from those descriptors —
@@ -29,8 +29,10 @@ generic middleware, then drive the robot simulation in the page via `botlab cont
 ## 1. Check the local environment
 
 This workflow connects the computer's CLI to the browser simulation. It requires no board services
-or local project files. For the first installation, use an internet-connected computer with Python
-3.10 or later. Start in an empty folder and open every subsequent terminal in that folder.
+or local project files. The source installation builds the required OMO C++ kernel.
+Use a computer with internet access, standard CPython 3.8+ with the GIL enabled, matching
+development headers and a C++17 toolchain. On macOS and Linux, make sure `c++` is on `PATH`.
+Start in an empty folder and open every subsequent terminal in that folder.
 
 If this guide already created a `.venv` there, check the platform-specific `botlab control --help`
 command below. Proceed to step 3 to reuse a working installation. For an update, stop the existing
@@ -38,23 +40,27 @@ service first and install in a fresh folder.
 
 ## 2. Install the CLI and middleware
 
-Always install from the `main` branch of the [official OMO repository](https://github.com/OpenLegged/onboard-magic-os).
-The `[serve]` extra includes aiohttp for the middleware. These commands use an isolated environment
-without requiring activation, a checkout or a browser runtime archive.
+Install `botlab-python[serve]` from the `main` branch of the
+[official botlab-python repository](https://github.com/OpenLegged/botlab-python) (`[serve]` includes
+aiohttp for the middleware). OMO is not needed, and neither is a browser runtime archive. These
+commands use an isolated environment; the machine needs Python 3.10+ and git.
 
 **macOS or Linux**
 
 ```bash
 python3 -m venv .venv
-.venv/bin/python -m pip install "onboard-magic-os[serve] @ https://github.com/OpenLegged/onboard-magic-os/archive/refs/heads/main.zip"
+.venv/bin/python -m pip install "botlab-python[serve] @ git+https://github.com/OpenLegged/botlab-python.git@main"
 .venv/bin/botlab control --help
 ```
 
-**Windows PowerShell**
+**Windows Developer PowerShell**
+
+Install the MSVC C++17 build tools and matching CPython headers and import libraries (`libs`).
+Open Visual Studio Developer PowerShell for your Python architecture and check that it can find `cl.exe`.
 
 ```powershell
 py -3 -m venv .venv
-.\.venv\Scripts\python.exe -m pip install "onboard-magic-os[serve] @ https://github.com/OpenLegged/onboard-magic-os/archive/refs/heads/main.zip"
+.\.venv\Scripts\python.exe -m pip install "botlab-python[serve] @ git+https://github.com/OpenLegged/botlab-python.git@main"
 .\.venv\Scripts\botlab.exe control --help
 ```
 

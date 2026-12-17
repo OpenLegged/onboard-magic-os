@@ -1,4 +1,4 @@
-"""One ROS 2 executor and its typed endpoints, shared by HIL and device I/O."""
+"""One executor and its typed endpoints, shared by HIL and device I/O."""
 
 from __future__ import annotations
 
@@ -14,7 +14,8 @@ class RosEndpoints:
     def __init__(self, node):
         self._node = node
         self.native = isinstance(node, NativeNode)
-        if self.native:
+        self.ros1 = getattr(node, "ros_version", None) == 1
+        if self.native or self.ros1:
             self.executor = node
             self._shutdown = None
             return

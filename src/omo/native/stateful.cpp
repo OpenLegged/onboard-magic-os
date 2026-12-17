@@ -1,6 +1,6 @@
 // Stateful plan nodes. A declined fast path must leave the processor ready
 // for a single, ordinary Python compute() with the same live inputs.
-#include <Python.h>
+#include "python_compat.hpp"
 
 #include <cstdint>
 #include <cstring>

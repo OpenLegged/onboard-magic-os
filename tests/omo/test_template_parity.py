@@ -25,8 +25,9 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 import pytest
-
 from botlab import open_headless
+from botlab._compat import zip
+
 from omo import transport
 from omo.botlab_project import CompiledProject
 from omo.contract import ACTIVE, IDLE, AdapterInfo, Gate, InputStatus, RobotState, check_frame
@@ -42,7 +43,6 @@ def _scene_inputs(run, patch):
     """Supply the scene channels that the standalone robot model lacks."""
     import mujoco
     import numpy as np
-
     from botlab._runtime import _observations
 
     fill = _observations.fill_observation
@@ -83,10 +83,13 @@ def _scene_inputs(run, patch):
     patch.setattr(_observations, "fill_observation", observe)
 
 
-def _reference(directory, patch, clock):
+def _reference(directory, patch):
     from botlab._runtime import _command_input
 
     with open_headless(directory) as run:
+        # Headless has no scene module; the controller's scene events are
+        # still recorded on ControllerOutput and compared below.
+        run.session.register_scene_event_receiver(lambda event: None)
         _scene_inputs(run, patch)
         run.reset()
         parameters = {k: v["default"] for k, v in run.manifest["parameters"].items()}
@@ -120,7 +123,6 @@ def _reference(directory, patch, clock):
         patch.setattr(run.physics, "request_reset", capture_reset)
         for i, keys in enumerate(([], ["KeyW"], ["KeyW"], [], [], [])):
             samples, resets = [], []
-            clock.seconds = i / run.control_hz
             _command_input.set_pressed_keys(keys)
             if i == 3:
                 for name, spec in run.manifest["parameters"].items():
@@ -128,8 +130,9 @@ def _reference(directory, patch, clock):
                     if options:
                         run.set_parameter(name, options[0])
                         parameters[name] = options[0]
-            step = deepcopy(run.step())  # PD buffers are live views.
-            yield samples, resets, step
+            step = run.step()
+            expected = deepcopy(run.last_output)  # PD buffers are live views.
+            yield samples, resets, step, expected
             sequence += 1
             if run.completed:
                 break
@@ -176,7 +179,7 @@ def _replay(project, info, sub, samples, resets, messages):
 
 def _record_pd(patch):
     """Compare each PD node with BotLab's own independent TypeScript implementation."""
-    from botlab._control import _PD_COLUMNS
+    from botlab import PD_COLUMNS
     from botlab._runtime._processors._pd import PDProcessor
 
     nodes = {}
@@ -196,7 +199,7 @@ def _record_pd(patch):
         nodes[node]["steps"].append({
             "inputs": [v.tolist() if v is not None else None for v in inputs],
             "output": node.output_buffers[0].tolist(),
-            "pd": {key: pd[name].tolist() for key, name in _PD_COLUMNS.items() if name in pd} if pd else None,
+            "pd": {key: pd[name].tolist() for key, name in PD_COLUMNS.items() if name in pd} if pd else None,
         })
 
     patch.setattr(PDProcessor, "init", start)
@@ -207,6 +210,12 @@ def _record_pd(patch):
 
 def _check_web_protocol(info, messages, pd_nodes):
     """Have BotLab consume each output and send its own sensor stream back."""
+    controller = BOTLAB / "src/domain/hil/omoController.ts"
+    if not controller.is_file():
+        message = f"BotLab checkout has no OMO browser controller at {controller}"
+        if os.environ.get("BOTLAB_REQUIRE_ENGINE_REPO") == "1":
+            pytest.fail(message)
+        pytest.skip(message)
     result = subprocess.run(
         ["node", Path(__file__).with_name("template_replay.mjs"), BOTLAB / "src/domain/hil"],
         input=json.dumps({"info": json.loads(transport.encode_info(info)), "messages": messages,
@@ -223,13 +232,23 @@ def _check_web_protocol(info, messages, pd_nodes):
 @pytest.mark.skipif(not EXAMPLES, reason="BotLab template checkout unavailable")
 def test_template_sdk_matches_web_sources():
     """Detect additions to the public SDK even before a template uses them."""
+    from omo.plan_contract import SDK_REVISION
+
     web = BOTLAB / "src/domain/python/botlab"
-    embedded = ROOT / "src/botlab/sdk"
+    if (BOTLAB / ".git").exists():
+        import subprocess
+
+        locked = subprocess.check_output(
+            ["git", "ls-files", "--stage", "vendor/botlab-python"], cwd=BOTLAB, text=True,
+        )
+        assert locked.split()[1] == SDK_REVISION, "BotLab pins another SDK revision"
+    from botlab import sdk
+    embedded = Path(sdk.__file__).resolve().parent
     names = {p.name for folder in (web, embedded) for p in folder.glob("*.py")}
     changed = sorted(name for name in names if not (web / name).is_file()
                      or not (embedded / name).is_file()
                      or (web / name).read_bytes() != (embedded / name).read_bytes())
-    assert not changed, f"Sync the BotLab SDK with scripts/sync_sdk.py: {changed}"
+    assert not changed, f"Check the pinned botlab-python SDK: {changed}"
 
 
 @pytest.fixture(params=EXAMPLES or [None])
@@ -240,9 +259,6 @@ def template(request, tmp_path):
         if CHECKOUT or TEMPLATES.exists() or os.environ.get("BOTLAB_REQUIRE_ENGINE_REPO") == "1":
             pytest.fail(message)
         pytest.skip(message)
-    if example == "g1-wbc":
-        pytest.skip("Excluded from HIL parity: models/g1/scene_29dof_soft_floor.xml is outside the project")
-
     source = TEMPLATES / example
     manifest = json.loads((source / "manifest.json").read_text(encoding="utf-8"))
     assert manifest["id"] == example
@@ -255,35 +271,28 @@ def template(request, tmp_path):
 
 
 @pytest.fixture
-def clock():
-    from types import SimpleNamespace
+def input_state():
+    from botlab import command_input
 
-    from botlab._runtime import _command_input
-
-    # Apply identical timestamps to keyboard ramps on both paths.
-    tick = SimpleNamespace(seconds=0.0)
-    previous = _command_input._now_seconds
-    inputs = _command_input.set_input_snapshot(())
+    previous = command_input.set_input_snapshot(())
     rng = random.getstate()
-    _command_input.set_clock(lambda: tick.seconds)
     try:
-        yield tick
+        yield
     finally:
-        _command_input.set_clock(previous)
-        _command_input.restore_input_snapshot(inputs)
+        command_input.restore_input_snapshot(previous)
+        command_input.reset_input_state()
         random.setstate(rng)
 
 
-def test_template_web_hil_matches_native(template, clock, monkeypatch):
+def test_template_web_hil_matches_native(template, input_state, monkeypatch):
     import numpy as np
 
     # The runtime owns global SDK bindings. Close the first session and
     # remove all scene fixtures before opening the independent HIL session.
     random.seed(0)
     with monkeypatch.context() as patch:
-        trace = list(_reference(template, patch, clock))
+        trace = list(_reference(template, patch))
     random.seed(0)
-    clock.seconds = 0.0
     pd_nodes = _record_pd(monkeypatch)
     with closing(CompiledProject(template)) as project:
         model = project.physics.model
@@ -295,10 +304,9 @@ def test_template_web_hil_matches_native(template, clock, monkeypatch):
         initial = transport.encode_reset(0, project=sub)
         messages = [("reset", initial)]
         assert transport.decode_web_reset(initial) == (0, sub)
-        for i, (samples, resets, expected) in enumerate(trace):
-            clock.seconds = i / project.control_hz
+        for i, (samples, resets, record, expected) in enumerate(trace):
             output, display, result = _replay(project, info, sub, samples, resets, messages)
-            assert vars(result.frame) == vars(expected.frame)
+            assert vars(result.frame) == vars(record.frame)
             assert result.completed == expected.completed
             assert output == expected.action_buffers(), f"{template.name} step {i}"
             np.testing.assert_equal(project.action, expected.action)

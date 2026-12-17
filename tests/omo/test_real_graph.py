@@ -10,7 +10,14 @@ import yaml
 from omo._cli import main
 from omo.adapter import load_manifest
 from omo.real import describe, inspect_graph, reader
-from tests.omo.conftest import ARM_CONTROLLER, EXAMPLE, ROOT, profile_path, write_arm_project
+from tests.omo.conftest import (
+    ARM_CONTROLLER,
+    EXAMPLE,
+    ROOT,
+    hide_ros,
+    profile_path,
+    write_arm_project,
+)
 
 
 def peer(name, kind, reliability="BEST_EFFORT", node_namespace="/bench"):
@@ -106,6 +113,7 @@ def test_reports_node_type_qos_service_conflicts_and_ambiguous_input():
 
 @pytest.fixture
 def fake_ros(monkeypatch):
+    hide_ros(monkeypatch)
     monkeypatch.setattr(reader, "open_node", lambda *_: None)
     graph = Graph()
     graph.pairs = json.loads((EXAMPLE / "recording.json").read_text())["samples"]

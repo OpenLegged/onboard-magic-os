@@ -1,7 +1,7 @@
 # Fictional two-joint bench, with both read-only topics and a service to inspect.
 adapter: {id: bench, version: 1.0.0, interface_version: 1}
 robot: {model: ExampleArm, hardware_revision: A, model_asset: null, preset: arm.preset.yaml}
-capabilities: {command_modes: [position_pd, effort], sensors: [joint_state, imu]}
+capabilities: {sensors: [joint_state, imu]}
 joints:
   vendor_map: {joint0: A, joint1: B}
   groups: {arm: [joint0, joint1]}

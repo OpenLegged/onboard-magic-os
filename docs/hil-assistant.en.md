@@ -4,10 +4,16 @@
 
 Run both steps on **the computer running the BotLab web page**. The computer downloads the packages while the board stays offline. You can start without OMO or a source checkout on the computer. Replace `user@board.local` in every command with the board's SSH username and hostname or IPv4 address. Omit passwords and port numbers.
 
-- The computer needs Python 3.10+, pip, ssh and scp. The commands use curl on macOS and Linux, or PowerShell and `py -3` on Windows.
-- The board needs SSH access, x86_64 or aarch64 Linux, glibc 2.17+, standard CPython 3.10+, venv and systemd user services.
+- The computer needs Python 3.8+, pip, ssh and scp. The commands use curl on macOS and Linux, or PowerShell and `py -3` on Windows.
+- The board needs SSH access, x86_64 or aarch64 Linux, glibc 2.17+, standard CPython 3.8+ with the GIL enabled, venv and systemd user services.
+- Install the C++17 compiler (`c++`), a standard library with floating-point `std::to_chars` and `std::from_chars`, and matching CPython development headers (`Python.h`) **on the board** before starting. The computer needs no compiler for this workflow.
+- The installer checks for glibc 2.17 or later. Individual wheels may require a newer version. The Python 3.8 offline download was verified with ARM64 platform tags for glibc 2.31.
+
+Choose the OMO controller setup. The browser must support the HIL v2 handshake and the `omo` pipe. An installed board can also use a [direct LAN or USB link](hil.md#局域网和-usb-直连) for simulation on an isolated network.
 
 ## 1. Install OMO on the board
+
+When BotLab links to this guide at a 40-character commit SHA, use that revision for both downloads. Substitute the SHA for `main` in the API and raw URLs below and append `--revision SHA` to the installer command, using the same SHA.
 
 Open a terminal in an **empty directory on your computer** and copy the entire block for your operating system. The first install generates a device ID starting with `omo-` followed by 16 random hexadecimal characters. For a custom ID, add `--device ID` after `user@board.local` on the line that runs Python. Use 1–64 ASCII letters, digits, underscores or hyphens. The ID cannot start with `-`. Upgrades keep the original ID and reject a conflicting ID.
 
@@ -31,7 +37,7 @@ The command tries the GitHub Contents API first. If that download fails or times
 }
 ```
 
-The installer checks the board over SSH, downloads the `main` ZIP from the [official OMO repository](https://github.com/OpenLegged/onboard-magic-os) and the dependencies on your computer, then transfers them to the board for offline installation. It configures the device and systemd user units and builds native extensions when the board has the corresponding toolchains. A fresh install leaves the services stopped and login autostart disabled. Upgrades preserve existing autostart settings and ask you to stop active services before replacing them. Continue when you see `OMO installed`.
+The installer checks the board over SSH, downloads the `main` ZIP from the [official OMO repository](https://github.com/OpenLegged/onboard-magic-os) and the dependencies on your computer, then transfers them to the board for offline installation. The board builds and verifies the required C++ compute kernel before the installer configures the device and systemd user units. The ROS 2 transport extension remains optional. A fresh install leaves the services stopped and login autostart disabled. Upgrades preserve existing autostart settings and ask you to stop active services before replacing them. Continue when you see `OMO installed`.
 
 ## 2. Start the required services and connect BotLab
 
@@ -48,6 +54,8 @@ Check that the `BotLab` origin in the terminal matches the current page. Return 
 ### After connecting
 
 **HIL can move a physical robot.** The board runs the project's `lifecycle.on_start` and `on_stop` steps in the listed order. A damping step requires physical output checks, even in HIL. After normal completion or an explicit stop, the board sends damping commands to the robot only once simulation stop is confirmed.
+
+**Review the stop steps when upgrading a project that controls hardware.** OMO follows `lifecycle.on_stop` and no longer calls `io.services.stop` automatically. If the driver needs an explicit disable command, include it in `on_stop`. A successful command alone cannot confirm that the robot has stopped moving.
 
 - **Deploy only** — Under **Deployed projects**, deploy the current project or select a version. Neither operation starts the controller.
 - **[Web HIL](hil.md)** — In Edit or Presentation mode, choose **Run** or **Real-time simulation**. BotLab compiles and deploys the workspace, then starts the current version. The board runs the project's Python code and the browser simulates the physics. Stay connected while paused. Stop and wait for confirmation before switching or deleting versions.
@@ -70,6 +78,7 @@ Use only the SSH target supplied by the user. Ask for any missing username or ad
 | Situation | What to do |
 | --- | --- |
 | Download or installation fails | Check that the computer can reach GitHub and the Python package index. For missing wheels, check the board's Python version, architecture and glibc. For SSH or SCP failures, check the target and login permissions. If venv or systemd user services are missing, restore them on the board before retrying. |
+| Kernel build fails | Run `c++ --version` on the board. If `Python.h` is missing, install the development headers for the board's `python3`. For compiler errors about missing floating-point character conversions, upgrade the compiler and standard library. Repeat step 1. |
 | Port 50060 is busy on the computer | Check the existing tunnel. If the board and web origin match, click **Connect**. When switching boards or origins, close your old tunnel first and copy the second command from the new page. Leave unfamiliar processes running. |
 | Port or service conflict on the board | On the board, use `ss -ltnp` to check loopback port 50060 and `systemctl --user list-units --all 'botlab-*' 'omo-hil*'` to identify existing gateway and Agent services. Confirm their purpose and migration plan before making changes. Preserve existing configuration and credentials. |
 | Upgrade or “OMO is active” | Older installations need this one-time update to the connection helper. Stop the project in BotLab, wait for confirmation, disconnect and press Ctrl+C in the tunnel terminal. On the computer, run `ssh user@board.local 'systemctl --user stop omo-hil.target'`, then repeat step 1 from an empty directory and connect with step 2. |

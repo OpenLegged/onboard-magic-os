@@ -5,8 +5,8 @@ from dataclasses import replace
 from unittest.mock import Mock
 
 import pytest
-
 from botlab.hil import protocol
+
 from omo._errors import AuthorityError
 from omo.real import live
 from omo.real.commands import CommandEncoder
@@ -255,13 +255,12 @@ def test_one_observation_per_step_with_independent_write_slots(managed, monkeypa
     channel.sendall.side_effect = request
     port.sample.side_effect = sample
     port.send.side_effect = lambda frame: writes.append(frame.expires_at) is None
-    port.stop.return_value = True
-    port.confirm_stop.side_effect = lambda: (replace(managed.receipt, sequence=len(writes), stamp=clock()), True)
+    port.stop.side_effect = lambda frame: guard.finish_commands(frame, port.detach_writer)
     log = live.ControlLog()
     shown = []
     live._send_loop(guard, port, lambda: clock() < .060, shown.append, policy=policy, log=log)
     assert [entry.sequence for entry in shown if entry is not live._RESTORING] == [1, 2, 3]
-    assert guard.released and guard.stop_confirmed
+    assert guard.released and not guard.stop_confirmed
     assert requests == pytest.approx([0., .02, .04])
     assert writes == pytest.approx([at + .04 + (.001 if i else 0)
                                     for at in requests for i in range(write_hz // 50)])
@@ -308,7 +307,7 @@ def test_native_stream_prepares_once_per_decision_and_accounts_for_every_write(m
 
     def stop(frame):
         assert port._stream is None and port.last_stream_sequence == 30
-        return True
+        guard.finish_commands(frame, port.detach_writer)
 
     monkeypatch.setattr(live.select, "select", lambda *_: clock.sleep(.001))
     monkeypatch.setattr(live.time, "sleep", clock.sleep)
@@ -330,14 +329,13 @@ def test_native_stream_prepares_once_per_decision_and_accounts_for_every_write(m
     port.sample = Mock(side_effect=lambda: (replace(managed.health, stamp=clock()), managed.report, stamp(24)))
     port.stream_health = Mock(side_effect=lambda: replace(managed.health, stamp=clock()))
     port.stop = stop
-    port.confirm_stop = lambda: (replace(managed.receipt, sequence=guard.sent_sequence, stamp=clock()), True)
     log = live.ControlLog()
     alive = Mock(deadline=1., side_effect=lambda: clock() < (.080 if complete else .060))
     live._send_loop(guard, port, alive, views.append, policy=policy, log=log)
 
     assert [v.sequence for v in views if isinstance(v, live._Display)] == [1, 2, 3]
     assert not receipts
-    assert guard.released and guard.stop_confirmed and port.publish_attempted
+    assert guard.released and not guard.stop_confirmed and port.publish_attempted
     api.stream_start.assert_called_once()
     api.stream_stop.assert_called_once_with("node")
     port._check_writer.assert_called_once()
@@ -393,8 +391,7 @@ def test_late_equal_rate_reply_skips_slots_without_overwriting_a_decision(manage
     policy.process.poll.return_value = None
     port.sample.side_effect = lambda: (replace(managed.health, stamp=clock()), managed.report, stamp(24))
     port.send.side_effect = lambda frame: writes.append((clock(), policy.sequence)) is None
-    port.stop.return_value = True
-    port.confirm_stop.side_effect = lambda: (replace(managed.receipt, sequence=len(writes), stamp=clock()), True)
+    port.stop.side_effect = lambda frame: guard.finish_commands(frame, port.detach_writer)
     log = live.ControlLog()
     live._send_loop(guard, port, lambda: len(writes) < 3, lambda _: None, policy=policy, log=log)
     assert requests == pytest.approx([0., first, first + .020])

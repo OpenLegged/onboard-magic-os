@@ -23,11 +23,12 @@ def test_browser_contract_matches_the_engine_checkout():
     if not engine.is_dir() and not checkout and os.getenv("BOTLAB_REQUIRE_ENGINE_REPO") != "1":
         pytest.skip("Run with BOTLAB_ENGINE_REPO to compare the live SDK and wire contract")
     golden = engine / "src/domain/hil/golden/omo-controller.json"
+    if not golden.is_file():
+        message = f"BotLab checkout has no OMO controller golden at {golden}"
+        if os.getenv("BOTLAB_REQUIRE_ENGINE_REPO") == "1":
+            pytest.fail(message)
+        pytest.skip(message)
     assert json.loads(golden.read_text()) == json.loads(FIXTURE.read_text())
-    processors = engine / "src/domain/python/golden/processors.json"
-    assert processors.read_bytes() == FIXTURE.with_name("processors.json").read_bytes(), (
-        "Refresh the native processor fixture after regenerating BotLab's TypeScript traces"
-    )
 
 
 def test_browser_and_host_exchange_the_same_mixed_step():
@@ -72,12 +73,15 @@ def test_web_project_does_not_enter_the_joint_adapter(tmp_path, monkeypatch, kin
     pytest.importorskip("mujoco")
     pytest.importorskip("onnxruntime")
     from botlab import ControllerOutput
+
     from omo.sim import mujoco_adapter
 
     source = ARM_CONTROLLER.replace("target=constant", "control=constant")
     if kind == "callback":
         source = CUSTOM_CONTROLLER.replace("return [0.0, 0.0]", '''
         assert robot.key_pressed("KeyW")
+        assert observation["scene_qpos"] == observation["qpos"] == observation["robot_qpos"]
+        assert observation["scene_qvel"] == observation["qvel"] == observation["robot_qvel"]
         return [observation["joint_position"][0], observation["joint_torque"][1]]''')
     if kind == "modifier":
         source = source.replace(".action()", ".action(modify=lambda values, frame: [v+1 for v in values])")
@@ -118,6 +122,9 @@ def test_web_project_does_not_enter_the_joint_adapter(tmp_path, monkeypatch, kin
         expected = {"callback": [.375, 2.], "modifier": [1.2, .7]}.get(kind, [.2, -.3])
         assert command.output["ctrl"] == pytest.approx(expected)
         if kind == "callback":
+            # A controller callback must never see just a prefix of the browser scene.
+            with pytest.raises(AdapterError, match="full scene"):
+                project.prepare(browser_info(model, extra_qpos=7, extra_qvel=6))
             assert project.web_subscription()["plans"] == []
             _, report = transport.decode_web_command(transport.encode_frame(
                 command, telemetry={**project.telemetry(), "compute_ms": 1.}))

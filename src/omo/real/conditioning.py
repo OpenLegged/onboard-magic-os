@@ -123,7 +123,7 @@ class Conditioner:
     def __init__(self, manifest):
         doc = manifest.document
         self._curves = validate_conditioning(doc, manifest.path)
-        self._feedforward = manifest.effort_mode == "feedforward"
+        self._feedforward = manifest.feedforward_joints
         spec = doc.get("conditioning", {})
         self._positions = doc["limits"]["position"] if spec.get("position_policy") == "clamp" else None
         self._transition = spec.get("transition")
@@ -192,7 +192,7 @@ class Conditioner:
             lower, upper = -math.inf, math.inf
             if self._curves:
                 lower, upper = _position_bounds(
-                    name, target, sample, self._curves[name], feedforward=self._feedforward,
+                    name, target, sample, self._curves[name], feedforward=name in self._feedforward,
                 )
             if self._positions:
                 low, high = self._positions[name]

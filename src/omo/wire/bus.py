@@ -51,7 +51,7 @@ _CHUNK = 65536
 _SLICE = 0.1
 _CLOSED = "this bus is closed"
 #: A read, or an accept, that ran out of time.
-_IDLE = (TimeoutError, BlockingIOError)
+_IDLE = (TimeoutError, socket.timeout, BlockingIOError)
 
 
 class FrameTooLarge(OmoError):
@@ -328,8 +328,8 @@ class WireBus:
         listener = self._listener
         if listener is None or self._closed:
             return False
-        listener.settimeout(wait)
         try:
+            listener.settimeout(wait)
             stream, _ = listener.accept()
         except _IDLE:
             return False
@@ -346,8 +346,8 @@ class WireBus:
 
     def _read(self, stream, wait: float | None) -> bool:
         """Read what the peer sent into messages waiting to be handed over."""
-        stream.settimeout(wait)
         try:
+            stream.settimeout(wait)
             chunk = stream.recv(_CHUNK)
         except _IDLE:
             return False

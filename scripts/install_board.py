@@ -17,6 +17,9 @@ from pathlib import Path
 from urllib.request import urlopen
 
 ARCHIVE = "https://github.com/OpenLegged/onboard-magic-os/archive/refs/heads/main.zip"
+BOTLAB_REQUIREMENT = re.compile(
+    r"botlab-python\s*@\s*git\+(https?://[^\s@]+)@([0-9a-f]{40})"
+)
 PROBE = """
 import json, os, platform, sys, sysconfig, venv
 print(json.dumps(dict(os=sys.platform, machine=platform.machine(),
@@ -41,9 +44,9 @@ def wheel_tags(board: dict) -> list[str]:
     arch = board["machine"]
     libc = re.fullmatch(r"glibc 2\.(\d{1,2})", board.get("libc") or "")
     if (board["os"] != "linux" or arch not in ("x86_64", "aarch64")
-            or board["implementation"] != "cpython" or major != 3 or not 10 <= minor <= 99
+            or board["implementation"] != "cpython" or major != 3 or not 8 <= minor <= 99
             or board["free_threaded"] or not libc or int(libc[1]) < 17):
-        raise ValueError("Expected Linux aarch64 or x86_64, glibc >= 2.17 and standard CPython 3.10+.")
+        raise ValueError("Expected Linux aarch64 or x86_64, glibc >= 2.17 and standard CPython 3.8+.")
     tags = ["--implementation", "cp", "--abi", f"cp3{minor}", "--python-version", f"3.{minor}"]
     for glibc_minor in range(int(libc[1]), 16, -1):
         tags.extend(["--platform", f"manylinux_2_{glibc_minor}_{arch}"])
@@ -65,24 +68,55 @@ def single(folder: Path, pattern: str) -> Path:
     return files[0]
 
 
-def prepare(folder: Path, tags: list[str]) -> None:
-    """Build the application and take both remote helpers from the same main snapshot."""
-    archive = folder.parent / "omo-main.zip"
-    with urlopen(ARCHIVE, timeout=90) as response, archive.open("wb") as output:
+def botlab_source(wheel: Path) -> str:
+    """Archive URL of the botlab-python commit pinned in the OMO wheel metadata."""
+    with zipfile.ZipFile(wheel) as archive:
+        metadata = [
+            name for name in archive.namelist()
+            if name.startswith("onboard_magic_os-") and name.endswith(".dist-info/METADATA")
+        ]
+        if len(metadata) != 1:
+            raise ValueError(f"Expected one OMO METADATA in {wheel}")
+        text = archive.read(metadata[0]).decode("utf-8")
+    matches = BOTLAB_REQUIREMENT.findall(text)
+    if len(matches) != 1:
+        raise ValueError(f"OMO wheel must pin exactly one botlab-python git commit: {matches}")
+    url, commit = matches[0]
+    if url.endswith(".git"):
+        url = url[:-4]
+    return f"{url.rstrip('/')}/archive/{commit}.zip"
+
+
+def prepare(folder: Path, tags: list[str], revision: str | None = None) -> None:
+    """Build the application and take both remote helpers from the same snapshot."""
+    ref = revision or "main"
+    url = ARCHIVE if revision is None else f"https://github.com/OpenLegged/onboard-magic-os/archive/{ref}.zip"
+    archive = folder.parent / f"omo-{ref}.zip"
+    with urlopen(url, timeout=90) as response, archive.open("wb") as output:
         shutil.copyfileobj(response, output)
     with zipfile.ZipFile(archive) as source:
         for name in ("install_release.py", "board_services.py"):
-            (folder / name).write_bytes(source.read(f"onboard-magic-os-main/scripts/{name}"))
+            (folder / name).write_bytes(source.read(f"onboard-magic-os-{ref}/scripts/{name}"))
     pip = [sys.executable, "-m", "pip", "--disable-pip-version-check", "--no-input"]
-    subprocess.run([*pip, "wheel", "--no-deps", "--wheel-dir", folder, archive], check=True)
+    # The board can have a different CPU and Python ABI. install_release.py
+    # builds its required kernel after transferring the portable sources.
+    subprocess.run([*pip, "wheel", "--no-deps", "--wheel-dir", folder, archive],
+                   check=True, env={**os.environ, "OMO_BOARD_BUNDLE": "1"})
     wheel = single(folder, "onboard_magic_os-*.whl")
     wheels = folder / "wheels"
     wheels.mkdir()
+    botlab_archive = folder.parent / "botlab-python.zip"
+    with urlopen(botlab_source(wheel), timeout=90) as response, botlab_archive.open("wb") as output:
+        shutil.copyfileobj(response, output)
+    # botlab-python is pure Python: one wheel serves every board platform.
+    subprocess.run([*pip, "wheel", "--no-deps", "--wheel-dir", wheels, botlab_archive], check=True)
+    botlab_wheel = single(wheels, "botlab_python-*.whl")
     subprocess.run([*pip, "download", "--dest", wheels, "--only-binary=:all:", *tags,
-                    f"{wheel}[runtime]", "pip"], check=True)
+                    f"botlab-python[runtime] @ {botlab_wheel.resolve().as_uri()}", "pip"], check=True)
     # pip download can copy its local input alongside the dependencies.
     (wheels / wheel.name).unlink(missing_ok=True)
     single(wheels, "pip-*.whl")
+    single(wheels, "botlab_python-*.whl")
 
 
 def apply_command(folder: Path, device: str | None = None) -> str:
@@ -108,7 +142,9 @@ def apply_command(folder: Path, device: str | None = None) -> str:
             + shlex.join(["python3", "-I", "-c", cleanup]) + '; exit "$status"')
 
 
-def install(host: str, device: str | None = None) -> None:
+def install(host: str, device: str | None = None, revision: str | None = None) -> None:
+    if revision is not None and not re.fullmatch("[0-9a-f]{40}", revision):
+        raise ValueError("OMO revision must be a complete commit SHA")
     host = destination(host)
     if device is not None and not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_-]{0,63}", device):
         raise ValueError("Use 1-64 ASCII letters, digits, underscores or hyphens, with no leading hyphen")
@@ -117,11 +153,11 @@ def install(host: str, device: str | None = None) -> None:
     info = subprocess.check_output([*ssh, shlex.join(["python3", "-I", "-c", PROBE])], text=True)
     board = json.loads(info)
     tags = wheel_tags(board)
-    print(f"Preparing OMO main on this computer for {board['machine']} {board['python']}…", flush=True)
+    print(f"Preparing OMO {revision or 'main'} on this computer for {board['machine']} {board['python']}…", flush=True)
     with tempfile.TemporaryDirectory(prefix="omo-board-") as tmp:
         folder = Path(tmp) / (".omo-upload-" + secrets.token_hex(12))
         folder.mkdir(mode=0o700)
-        prepare(folder, tags)
+        prepare(folder, tags, revision)
         command = apply_command(folder, device)
         print("Transferring the offline installation bundle…", flush=True)
         subprocess.run(["scp", "-r", folder.name, f"{host}:."], cwd=tmp, check=True)
@@ -133,16 +169,16 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("host", type=destination, help="SSH destination, e.g. user@board.local")
     parser.add_argument("--device", help="Device ID. Keep the stored ID or generate one if omitted.")
+    parser.add_argument("--revision", help="install the exact OMO commit tested with the browser")
     args = parser.parse_args()
-    if sys.version_info < (3, 10):  # noqa: UP036 - bootstrap before the package is installed
-        # macOS may resolve python3 to the system 3.9 even when Homebrew Python is available.
-        for name in ("python3.12", "python3.13", "python3.11", "python3.10", "python3.14"):
+    if sys.version_info < (3, 8):  # noqa: UP036 - bootstrap before the package is installed
+        for name in ("python3.12", "python3.13", "python3.11", "python3.10", "python3.14", "python3.9", "python3.8"):
             executable = shutil.which(name)
             if executable:
                 os.execv(executable, [executable, *sys.argv])
-        parser.error("Install Python 3.10+ with pip on this computer.")
+        parser.error("Install Python 3.8+ with pip on this computer.")
     try:
-        install(args.host, args.device)
+        install(args.host, args.device, args.revision)
     except (ValueError, OSError, KeyError, zipfile.BadZipFile, subprocess.CalledProcessError) as exc:
         if isinstance(exc, subprocess.CalledProcessError):
             parser.exit(1, f"Installation stopped: {exc.cmd[0]} exited with code {exc.returncode}.\n")

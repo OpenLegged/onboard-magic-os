@@ -11,6 +11,8 @@ import math
 import struct
 from operator import attrgetter, itemgetter
 
+from botlab.compat import zip
+
 from .._errors import AuthorityError
 from .._kernel import native
 from ..contract import (
@@ -48,7 +50,7 @@ def _unpack(layout, payload, integers=0):
 class StepWire:
     """One measured state per request and one actuator target per joint per reply."""
 
-    def __init__(self, names, roles, mode):
+    def __init__(self, names, roles, mode, measurements=()):
         if isinstance(names, str) or mode not in MODES:
             raise AuthorityError("invalid policy layout")
         self.names, self.roles, self.mode = tuple(names), tuple(roles), mode
@@ -59,9 +61,20 @@ class StepWire:
         self._keys = frozenset(self.names)
         self._inputs = tuple(InputStatus(role, True) for role in self.roles)
         self._imu = "imu" in self.roles
-        # Request time, age, source stamps, joint triples, optional IMU (4 + 3 + 3).
+        # Request time, age, source stamps, joint triples, optional IMU, then named vectors.
         self._offset = 2 + len(self.roles)
         count = self._offset + 3 * len(self.names) + (10 if self._imu else 0)
+        self._imu_end = count
+        self._measurements = {}
+        for spec in measurements:
+            if not isinstance(spec, (list, tuple)) or len(spec) != 2:
+                raise AuthorityError("invalid policy measurement layout")
+            name, size = spec
+            if (not isinstance(name, str) or not name.strip() or name in self._measurements
+                    or type(size) is not int or size <= 0):
+                raise AuthorityError("invalid policy measurement layout")
+            self._measurements[name] = slice(count, count + size)
+            count += size
         self._request = struct.Struct(f"<{count}d")
         self._joints = tuple((name, self._offset + 3 * i) for i, name in enumerate(self.names))
         # Sequence, calls, expiry, worker start, compute, inference, CPU, targets.
@@ -95,6 +108,15 @@ class StepWire:
                 values.extend(imu.orientation)
                 values.extend(imu.angular_velocity)
                 values.extend(imu.linear_acceleration)
+            if self._measurements or state.measurements is not None:
+                vectors = state.measurements
+                if not isinstance(vectors, dict) or vectors.keys() != self._measurements.keys():
+                    raise AuthorityError("policy measurement layout mismatch")
+                for name, span in self._measurements.items():
+                    vector = vectors[name]
+                    if not isinstance(vector, tuple) or len(vector) != span.stop - span.start:
+                        raise AuthorityError(f"invalid policy measurement shape for {name!r}")
+                    values.extend(vector)
             if not _finite_column(values) or age < 0 or min(stamps) <= 0:
                 raise AuthorityError("invalid policy observation")
             return self._request.pack(*values)
@@ -108,8 +130,12 @@ class StepWire:
         if age < 0 or min(stamps) <= 0:
             raise AuthorityError("invalid policy observation time")
         joints = tuple(JointSample(name, data[i], data[i + 1], data[i + 2]) for name, i in self._joints)
-        imu = ImuSample(data[-10:-6], data[-6:-3], data[-3:]) if self._imu else None
-        state = RobotState(session.target, session.generation, 1, stamps[0], IDLE, joints, self._inputs, imu)
+        end = self._imu_end
+        imu = ImuSample(data[end-10:end-6], data[end-6:end-3], data[end-3:end]) if self._imu else None
+        measurements = ({name: data[span] for name, span in self._measurements.items()}
+                        if self._measurements else None)
+        state = RobotState(session.target, session.generation, 1, stamps[0], IDLE, joints, self._inputs, imu,
+                           measurements=measurements)
         return requested_at, state, stamps, age
 
     def pack_reply(self, frame, stats):

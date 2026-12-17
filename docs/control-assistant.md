@@ -11,7 +11,7 @@
 ## 0. 链路与前提
 
 - 用户已有浏览器页面，浏览器侧**无需安装任何东西**；本地要安装的只有
-  `onboard-magic-os`（提供 `botlab` CLI 与通用中间件）。
+  `botlab-python`（提供 `botlab` CLI 与通用中间件）。
 - 中间件是**通用的**：`botlab control serve` 一条命令启动，不含任何项目代码。
   项目的能力声明（capabilities）、动作表与控制经验由**页面在配对时上报**，
   中间件按描述符构建——因此**不需要检出被控制项目的源码**。
@@ -22,27 +22,29 @@
 
 ## 1. 检查本地环境
 
-此流程只连接电脑上的 CLI 和网页仿真，无需安装板卡服务或下载项目。首次使用需要联网电脑和 Python 3.10+。在一个空目录中开始，后续终端都进入同一目录。
+此流程只连接电脑上的 CLI 和网页仿真，无需安装板卡服务或下载项目。从源码安装 OMO 时，pip 会编译必装的 [C++ 计算内核](install-release.md#执行内核)。请使用联网电脑，准备标准 CPython 3.8+（启用 GIL）、对应的开发头文件和 C++17 工具链。macOS 和 Linux 需能找到 `c++`。在一个空目录中开始，后续终端都进入同一目录。
 
 已有本指南创建的 `.venv` 时，可用下方对应系统的 `botlab control --help` 检查命令是否可用。复用已安装环境可直接进入第 3 步。更新时先停用原服务，在新目录重新安装。
 
 ## 2. 安装 CLI 和中间件
 
-始终从 [OMO 官方 GitHub 仓库](https://github.com/OpenLegged/onboard-magic-os) 的 `main` 分支安装。`[serve]` 包含中间件所需的 aiohttp。使用独立虚拟环境，无需激活、下载项目源码或安装浏览器运行时归档。
+从 [botlab-python 官方 GitHub 仓库](https://github.com/OpenLegged/botlab-python) 的 `main` 分支安装 `botlab-python[serve]`（`[serve]` 包含中间件所需的 aiohttp），无需安装 OMO 或下载浏览器运行时归档。使用独立虚拟环境，本机需 Python 3.10+ 与 git。
 
 **macOS 或 Linux**
 
 ```bash
 python3 -m venv .venv
-.venv/bin/python -m pip install "onboard-magic-os[serve] @ https://github.com/OpenLegged/onboard-magic-os/archive/refs/heads/main.zip"
+.venv/bin/python -m pip install "botlab-python[serve] @ git+https://github.com/OpenLegged/botlab-python.git@main"
 .venv/bin/botlab control --help
 ```
 
-**Windows PowerShell**
+**Windows Developer PowerShell**
+
+请准备 MSVC C++17 编译工具及匹配的 CPython 头文件和导入库（`libs`）。打开与 Python 架构一致的 Visual Studio Developer PowerShell，确认能找到 `cl.exe`。
 
 ```powershell
 py -3 -m venv .venv
-.\.venv\Scripts\python.exe -m pip install "onboard-magic-os[serve] @ https://github.com/OpenLegged/onboard-magic-os/archive/refs/heads/main.zip"
+.\.venv\Scripts\python.exe -m pip install "botlab-python[serve] @ git+https://github.com/OpenLegged/botlab-python.git@main"
 .\.venv\Scripts\botlab.exe control --help
 ```
 

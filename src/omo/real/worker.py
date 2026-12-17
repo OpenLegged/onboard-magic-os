@@ -11,12 +11,13 @@ import socket
 import subprocess
 import sys
 import threading
-import time
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass
 
+from botlab.compat import ulp
 from botlab.hil import protocol
 
+from .. import _clock as time
 from .._errors import AuthorityError
 from ..botlab_project import CompiledProject
 from ..contract import STOP
@@ -38,7 +39,12 @@ class _Session:
 
 
 def _layout(manifest):
-    return dict(names=list(manifest.document["joints"]["canonical_order"]), roles=list(manifest.input_roles))
+    inputs = manifest.document["io"].get("inputs") or {}
+    # JSON lists preserve both the declared dimensions and the negotiated wire order.
+    sizes = {spec["sensor"]: spec["size"] for spec in inputs.values() if "sensor" in spec}
+    measurements = [[key, size] for key, size in sizes.items()]
+    return dict(names=list(manifest.document["joints"]["canonical_order"]),
+                roles=list(manifest.input_roles), measurements=measurements)
 
 
 def _reports(channel, steps):
@@ -54,6 +60,8 @@ def _reports(channel, steps):
 
 
 def compute_worker(folder, fd, display_fd):
+    from botlab.inference import shared_session_pool
+
     with socket.socket(fileno=fd) as channel, socket.socket(fileno=display_fd) as display, channel.makefile("rb") as src:
         def notice(data):
             channel.sendall(json.dumps(data, allow_nan=False).encode() + b"\n")
@@ -63,11 +71,12 @@ def compute_worker(folder, fd, display_fd):
             with DevicePolicy(folder, live=True) as policy:
                 project = policy.controller.project
                 layout = _layout(policy.controller.manifest)
-                wire = StepWire(layout["names"], layout["roles"], project.output.mode)
+                wire = StepWire(mode=project.output.mode, **layout)
                 steps = queue.Queue(maxsize=2)
                 threading.Thread(target=_reports, args=(display, steps), daemon=True).start()
                 gc.collect()  # finish project loading before the first timed step
-                notice({"ready": True, "mode": project.output.mode, **layout})
+                notice({"ready": True, "mode": project.output.mode,
+                        "inference": shared_session_pool().session_info(), **layout})
                 while data := src.read(wire.request_size):
                     requested, state, stamps, age = wire.unpack_request(data, session)
                     start = time.monotonic()
@@ -117,7 +126,7 @@ def open_policy(folder, alive, guard):
                 while alive() and time.monotonic() < until:
                     try:
                         data = local.recv(65536)
-                    except TimeoutError:
+                    except (TimeoutError, socket.timeout):
                         continue
                     if not data:
                         break
@@ -131,9 +140,13 @@ def open_policy(folder, alive, guard):
                         raise AuthorityError(reply.get("error", "policy unavailable"))
                     layout = _layout(guard.manifest)
                     if (any(reply[key] != value for key, value in layout.items())
-                            or reply["mode"] not in guard.manifest.document["capabilities"]["command_modes"]):
+                            or reply["mode"] not in guard.manifest.controller_modes):
                         raise AuthorityError("policy and sender layouts differ")
-                    wire = StepWire(layout["names"], layout["roles"], reply["mode"])
+                    wire = StepWire(mode=reply["mode"], **layout)
+                    # The isolated worker has no stdout or stderr. Record only
+                    # session metadata before takeover, off the timed step path.
+                    if reply.get("inference"):
+                        print("omo-inference:", json.dumps(reply["inference"]), file=sys.stderr)
                     local.setblocking(False)
                     reports.settimeout(.05)
                     yield PolicyLink(local, process, session, wire, reports)
@@ -176,7 +189,7 @@ class PolicyLink:
         return None
 
     def due_at(self, now):
-        return not self.waiting and now + 2 * math.ulp(self.due) >= self.due
+        return not self.waiting and now + 2 * ulp(self.due) >= self.due
 
     def request(self, guard, measured, now, *, sampled_at=None):
         if not self.due_at(now):

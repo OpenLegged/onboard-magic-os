@@ -4,11 +4,10 @@ from __future__ import annotations
 import os
 import subprocess
 import time
-from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from threading import RLock
-from typing import BinaryIO
+from typing import BinaryIO, Callable, Sequence
 
 from ._errors import AuthorityError
 from .adapter import CommandStep, DampingStep, Lifecycle
@@ -78,6 +77,7 @@ class Authority:
     started: int
     session: str | None = None
     stop_confirmed: bool = False
+    writer_detached: bool = False
     damping_sent: bool = False
     cancelled_before_control: bool = False
     report: ReleaseReport | None = None
@@ -163,8 +163,9 @@ def release(
             raise AuthorityError("Lifecycle stop already in progress")
         if seat.session is not None and not (
             seat.stop_confirmed or seat.damping_sent or seat.cancelled_before_control
+            or (seat.writer_detached and lifecycle.damping is None)
         ):
-            raise AuthorityError("Cannot release a supervised session before confirmed stop")
+            raise AuthorityError("Cannot release a supervised session before confirmed stop or writer withdrawal")
 
         seat._releasing = True
         completed = 0

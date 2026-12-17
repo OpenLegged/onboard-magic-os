@@ -1,14 +1,27 @@
 # BotLab Python SDK and CLI
 
-OMO includes the BotLab Python SDK and command-line tools. Declare robot projects with
+The BotLab Python SDK and command-line tools come from `botlab-python`, which OMO depends on
+at a pinned Git commit. OMO adds its own `omo` CLI for simulation, deployment and robot I/O.
+Declare robot projects with
 `project()`, `Robot`, `Model`, `Sensor`, `Motion`, and `Scene` in
 `controller.py`, express control logic as composable signals, and run them
 in the browser with one command — MuJoCo WASM physics and ONNX Runtime Web
 inference. Native CPython execution is available with `--native`.
 
+Every OMO installation requires the C++ compute kernel (`omo._native`).
+Installing from source builds and checks it locally. Use standard CPython 3.8+
+with the GIL enabled, matching development headers and a C++17 toolchain
+with floating-point `std::to_chars` and `std::from_chars`. On Linux and macOS,
+put `c++` on `PATH`. On Windows, install the MSVC C++ build tools and CPython
+import libraries, then run the install from Visual Studio Developer PowerShell
+with `cl.exe` on `PATH` for your Python architecture. A matching platform wheel
+already includes the kernel. The ROS 1 and ROS 2 transport extensions are optional.
+
 ```bash
-# In a clean Python 3.10+ virtual environment on the computer
-python -m pip install "onboard-magic-os @ https://github.com/OpenLegged/onboard-magic-os/archive/refs/heads/main.zip"
+# In a clean Python 3.8+ virtual environment on the computer
+python -m pip install \
+  "onboard-magic-os @ https://github.com/OpenLegged/onboard-magic-os/archive/refs/heads/main.zip" \
+  "botlab-python @ git+https://github.com/OpenLegged/botlab-python@fc0c1953befbacfc45f229ae32581650985025a5"
 # Prepare the matching browser runtime as described under Browser runtime.
 cd my-robot-project
 botlab run
@@ -22,7 +35,7 @@ MuJoCo WASM and ONNX Runtime Web. The CLI performs two steps.
    resources, parameters, and runtime frequencies.
 2. Start a local static server and open the browser. The Vite-style startup
    banner prints a clickable `Local` link; browser runs bind to `127.0.0.1`
-   by default. Use `--host 0.0.0.0` for ordinary LAN access (HIL is disabled).
+   by default. Use `--host 0.0.0.0` for ordinary LAN access.
 
 The editor opens at `/`. Its localized `index.html` includes the
 `window.BOTLAB_LOCAL_PROJECT` flag, so it loads the current directory from
@@ -72,9 +85,10 @@ and steps physics in the browser. Check the project's startup and shutdown
 steps before running it. These steps may affect a physical robot, including
 publishing damping commands after the browser confirms a simulation stop.
 
-The local editor's **Run on Target**, `botlab target`, `botlab deploy --target`
-and `botlab run --hil` use the [legacy model agent](archive/model-service.md).
-In that workflow the target runs ONNX inference only.
+For a board, use `omo serve --device ID`. The controller handles model
+inference as part of the project. The CLI no longer installs or manages a
+standalone inference agent. See [Web HIL](hil.md) for SSH pairing and the
+optional token-authenticated LAN or USB connection.
 
 ## Project structure
 
@@ -271,8 +285,10 @@ presentation mode; `--headless` runs without a browser or HTTP server (CI,
 smoke tests, no runtime archive needed).
 
 ```bash
-# In a clean Python 3.10+ virtual environment on the computer
-python -m pip install "onboard-magic-os[runtime] @ https://github.com/OpenLegged/onboard-magic-os/archive/refs/heads/main.zip"
+# In a clean Python 3.8+ virtual environment on the computer
+python -m pip install \
+  "onboard-magic-os[runtime] @ https://github.com/OpenLegged/onboard-magic-os/archive/refs/heads/main.zip" \
+  "botlab-python[runtime] @ git+https://github.com/OpenLegged/botlab-python@fc0c1953befbacfc45f229ae32581650985025a5"
 BOTLAB_STEPS=500 botlab run my-robot-project --headless
 ```
 
@@ -308,10 +324,10 @@ command nodes, claimed keys, current command readback). Upstream:
 commands. The runner owns the clock (it holds until the browser plays and
 paces the control rate); the socket validates browser origins, limits frame
 sizes, and closes on any other message. The wire format is pinned by
-`tests/fixtures/display-protocol.json`, mirrored from BotLab. The page
-forwards raw device state; the runner computes each command node's vector
-(`src/botlab/_runtime/_command_input.py`, a mirror of the browser's keyboard
-/ gamepad / observation pipeline), pinned step by step by
+botlab-python's `tests/fixtures/display-protocol.json`, mirrored from BotLab.
+The page forwards raw device state; the runner computes each command node's
+vector (`botlab._runtime._command_input`, a mirror of the browser's keyboard /
+gamepad / observation pipeline), pinned step by step by botlab-python's
 `tests/fixtures/command-input.json`, which both repositories replay.
 
 The process belongs to the CLI: `_native.py`'s `NativeRunner` supervises the
@@ -350,9 +366,10 @@ come up (the editor shows the reason and the stderr tail).
   — error messages, causes, and fixes.
 - [ONNX export guide](onnx-export.md)
   — exporting policy networks to the single-file ONNX the browser runtime loads.
-- The same documents ship inside the wheel as `botlab/docs/`, so local AI
-  coding agents can read them straight after `pip install`; `botlab docs`
-  prints where they are.
+- The same documents ship inside the botlab-python wheel as `botlab/docs/`,
+  so local AI coding agents can read them straight after `pip install`;
+  `botlab docs` prints where they are. OMO's own documentation ships in the
+  `onboard-magic-os` wheel as `omo/docs/`.
 - The BotLab repository's `docs/api/` and `docs/examples/` directories contain
   the complete API semantics and tutorials.
 
@@ -503,56 +520,65 @@ result therefore does not change the compiled project or add it to the archive.
 Run development and wheel verification commands from the OMO repository root.
 
 ```bash
-uv venv
-uv pip install -e '.[dev]'
-pytest
+uv sync --locked --extra dev
+uv run --no-sync pytest
 ```
 
-`[dev]` includes the `runtime` extras (mujoco, onnxruntime, numpy, websockets)
-so the native runtime tests run; a bare
-`uv pip install -e .` skips them and those tests skip too.
+The editable install compiles and verifies the kernel. After editing C++ sources,
+rebuild with `uv run --no-sync python -m omo._build_native` and restart the process.
+The `dev` extra includes the `runtime` dependencies (mujoco, onnxruntime, numpy,
+websockets) for the native runtime tests.
 
 Editable installs ship no UI either. Build the full frontend with
 `npm run build` in BotLab, then run `botlab ui sync --botlab <BotLab checkout>`
 to cache the runtime. Only commands that open the editor or export a site
 acquire it.
 
-`src/botlab/sdk/` mirrors only the flat Python SDK modules from BotLab's
-`src/domain/python/botlab/`. Review changes in both copies before running
-`python scripts/sync_sdk.py --botlab <BotLab checkout>`. The script replaces
-the mirrored SDK files and rejects unexpected upstream subdirectories.
-Review the diff and run the compatibility tests after syncing. The native runner and its tests are
-maintained in this repository under `src/botlab/_runtime/` and `tests/`;
-SDK synchronization never replaces them. `_host.py` is the CPython
-counterpart of the browser's JavaScript bridge; the native runtime installs
-its session into it via `set_runtime_session` before a project's `main.py`
-runs.
+The `botlab` package (SDK, native runtime, HIL Agent/Gateway and the
+`botlab`/`botlab-agent`/`botlab-hil-gateway` commands) is maintained in
+[botlab-python](https://github.com/OpenLegged/botlab-python). OMO no longer
+mirrors the SDK or runs a sync script; `src/omo` is the only package source in
+this repository and imports botlab-python's public interfaces. Send SDK and
+runtime changes to botlab-python first, then update OMO's pinned commit:
+`pyproject.toml`, `BOTLAB_COMMIT`/`BOTLAB_VERSION`/`BOTLAB_SOURCE_SHA256` in
+`src/omo/_pin.py`, and `uv.lock`. The full bump procedure is in
+[installation and release](install-release.md#升级-botlab-python-版本).
 
 ## Candidate wheel acceptance
 
 Before uploading a release, verify the **exact wheel to be uploaded** together
 with the separate browser runtime archive it serves and that website assembly
 trims with (candidate acceptance requires `--browser-runtime`). From this
-checkout, with `uv` on PATH:
+checkout, with `uv` on PATH, set `WHEEL` to a single candidate built for the
+test interpreter and `RUNTIME` to the matching browser runtime archive.
 
 ```bash
-python scripts/verify_wheel.py dist/release-<omo-version>/onboard_magic_os-<omo-version>-py3-none-any.whl \
-  --browser-runtime tmp/botlab-browser-runtime-<sdk-version>.zip \
-  --out tmp/wheel-acceptance-<omo-version>
+python scripts/verify_wheel.py "$WHEEL" \
+  --browser-runtime "$RUNTIME" \
+  --out tmp/wheel-acceptance
 ```
 
-Use a new output directory for each run. The command installs that wheel with
-`[runtime]` into a fresh isolated venv, checks the installed docs, the absence of
-any UI snapshot and all four command entry points, then runs `omo sim`, `botlab docs`,
-`ui status`, `validate`, a bounded real native `run --headless` simulation and
-`build`; candidate mode additionally imports the runtime archive, drives a real
-`run --native --no-browser --port 0` (the served page is the editor carrying the
-runner's socket, `embed.html` is 404, Ctrl+C stops the runner with exit 130; on
-Windows, where no SIGINT can reach a child, the process tree is ended and only
-the closed runner socket is checked) and runs `build --site`.
-It uses a generated self-contained `main.py` / `controller.py` project with local
-MJCF; no BotLab checkout, existing venv, fixed machine path, or fixed port is
-required. It does not rebuild, modify, or upload the input wheel.
+The default `uv build --wheel` output includes a freshly built kernel and
+carries Python, ABI and platform tags. For [cross-platform board bundles](install-release.md#手动准备离线包进阶),
+`OMO_BOARD_BUNDLE=1 uv build --wheel` creates an intermediate `py3-none-any` wheel
+containing kernel sources. The board installer compiles the kernel on the target.
+Installing this intermediate wheel with pip alone leaves OMO without a usable kernel.
+
+The verifier checks the pinned botlab-python sources and the OMO kernel in a new environment. Use `--botlab-wheel` to supply the matching local package.
+
+Use a new output directory for each run. The verifier installs the candidate
+with `[runtime]` into a fresh, isolated venv. For a board bundle, it compiles
+the kernel in that environment. For either wheel, it loads the kernel, checks
+the installed docs, the absence of any UI snapshot and all four command entry
+points, then runs `omo sim`, `botlab docs`, `ui status`, `validate`, a bounded
+native `run --headless` simulation and `build`.
+
+Candidate mode additionally imports the browser archive, exercises
+`run --native --no-browser --port 0` and runs `build --site`. The test checks
+that the server serves the editor, `embed.html` returns 404 and Ctrl+C stops
+the runner with exit code 130. On Windows it ends the process tree and checks
+that the runner socket closed. The test generates a self-contained project
+with local MJCF. It leaves the input wheel unchanged and uploads nothing.
 
 `report.json` records the input wheel and runtime archive SHA-256, each
 command's exit code and the site
@@ -563,8 +589,8 @@ acceptance is a separate required step: serve `site/` using an ordinary static
 server, open it at a nested URL without isolation headers, and verify the robot
 runs and can be dragged. The script deliberately records `browser_verified: false`.
 
-CI additionally runs this command with `--source-wheel` against a non-editable
-wheel built from the checkout. It checks docs, CLI, compilation, OMO simulation
-and headless MuJoCo. Candidate acceptance also requires the browser archive,
-interactive editor and site checks. The wheel bundles `src/` and `docs/`.
-Verification never uploads artifacts.
+CI runs the verifier with `--source-wheel` for both a platform wheel built from
+the source distribution and the portable board bundle. These checks cover
+kernel loading, docs, CLI, compilation, OMO simulation and headless MuJoCo.
+Candidate acceptance also requires the browser archive, interactive editor
+and site checks.

@@ -16,6 +16,7 @@ import math
 import operator
 from collections.abc import Mapping
 from dataclasses import dataclass
+from typing import Union
 
 from ._kernel import native
 
@@ -217,6 +218,8 @@ class RobotState:
     sensors: Mapping[str, tuple[bytes, ...]] | None = None
     # A browser heartbeat holding the pending control at the last physics boundary.
     paused: bool = False
+    # Hardware vectors mapped by sensor name, independent of browser observation slots.
+    measurements: dict[str, tuple[float, ...]] | None = None
 
 
 @dataclass(frozen=True)
@@ -224,8 +227,9 @@ class PositionPd:
     """Position and velocity targets, gains and controller-supplied feedforward.
 
     The simulator limits the total PD plus feedforward torque to
-    ``[tau_min, tau_max]`` and any narrower motor limits. The device encoder
-    sends the targets and gains with either zero or ``tau_ff`` as configured.
+    ``[tau_min, tau_max]`` and any narrower motor limits. The ROS mappings
+    select which targets and gains to send. A mapped effort field carries
+    zero or ``tau_ff`` as configured.
     """
 
     q_des: float
@@ -251,7 +255,7 @@ class MujocoCtrl:
     ctrl: float
 
 
-Target = PositionPd | Effort | MujocoCtrl
+Target = Union[PositionPd, Effort, MujocoCtrl]
 TARGET_TYPES = {
     EFFORT: Effort, POSITION_PD: PositionPd, MUJOCO_CTRL: MujocoCtrl,
 }

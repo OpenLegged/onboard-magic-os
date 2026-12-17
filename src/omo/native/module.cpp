@@ -1,5 +1,5 @@
 #define PY_SSIZE_T_CLEAN
-#include <Python.h>
+#include "python_compat.hpp"
 
 int add_plan_type(PyObject*);
 PyObject* run_graph(PyObject*, PyObject*);
@@ -16,7 +16,7 @@ static PyModuleDef module = {
     nullptr, nullptr, nullptr, nullptr
 };
 
-PyMODINIT_FUNC PyInit__native() {
+OMO_MODULE_INIT PyInit__native() {
     PyObject* mod = PyModule_Create(&module);
     if (!mod) return nullptr;
     if (add_plan_type(mod) < 0 ||

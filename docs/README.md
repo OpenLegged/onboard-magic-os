@@ -11,10 +11,11 @@
 
 ## 项目与开发
 
+- [独立 C++ 控制内核](native-runtime.md)介绍静态计划、测量回放、内存设备和硬件接入边界。
 - [搭建项目](project-setup.md) · [选用组件](decision-table.md) · [组件参考](component-reference.md) · [ONNX 导出](onnx-export.md) · [错误排查](error-guide.md)
 - [Python SDK 与 CLI](sdk-cli.md) · [本机原生运行时](sdk-cli.md#native-local-runtime) · [开发与打包](sdk-cli.md#development)
 - [通过 CLI 控制网页](control-assistant.md) · [English guide](control-assistant.en.md) · [控制协议](control-protocol.md) · [托管接口](control-hosting.md)
 
 ## 版本和历史
 
-[归档](archive/README.md)保留旧版模型推理服务、阶段计划、性能试验和 Q1 现场记录。安装后运行 `botlab docs` 可定位随包文档。文档间的链接和模板可离线打开，源码与示例链接指向 GitHub `main`。
+[归档](archive/README.md)保留旧版模型推理服务、阶段计划、性能试验和 Q1 现场记录。安装后运行 `botlab docs` 可定位 botlab-python 的随包文档；OMO 自身文档随 wheel 安装在 `omo/docs/`。文档间的链接和模板可离线打开，源码与示例链接指向 GitHub `main`。

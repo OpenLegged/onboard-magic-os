@@ -8,13 +8,13 @@ import struct
 import subprocess
 import sys
 import threading
-import time
 from contextlib import suppress
 from pathlib import Path
 
+from .. import _clock as time
 from .._errors import OmoError
 from ..adapter import load_manifest
-from .ros_port import MissingStopInterface, require_output, ros_command
+from .ros_port import require_output, ros_command
 
 # An atomic pipe write on the board. Both processes use the same monotonic clock.
 PULSE = struct.Struct("!d")
@@ -41,8 +41,7 @@ def _eligibility(manifest, device, *, calibration):
     try:
         require_output(manifest, device, calibration=calibration)
     except (OmoError, KeyError, ValueError, TypeError) as exc:
-        return ("missing_stop_interface" if isinstance(exc, MissingStopInterface) else "unsupported",
-                str(exc) or "Incomplete device profile")
+        return "unsupported", str(exc) or "Incomplete device profile"
     return "ready", None
 
 
@@ -55,12 +54,14 @@ class Monitor:
         self.closed = False
         folder = Path(workspace.name)
         manifest = load_manifest(folder)
+        self.imu_required = "imu" in manifest.input_roles
+        # Existing BotLab clients use driver_stop for the non-damping mode.
         self.stop_mode = "damping" if manifest.lifecycle and manifest.lifecycle.damping else "driver_stop"
         self.motion, self.blocked = _eligibility(manifest, device, calibration=False)
         self.calibration_motion, self.calibration_blocked = _eligibility(manifest, device, calibration=True)
-        calibrated = manifest.calibration and manifest.calibration["device_id"] == device
-        self.calibration_coordinates = "calibrated" if calibrated else "sensor"
-        self.calibration_version = manifest.calibration["version"] if calibrated else None
+        corrections = manifest.corrections_for(device)
+        self.calibration_coordinates = corrections.joint_coordinates
+        self.calibration_version = (corrections.joint_profile or {}).get("version")
         self.process = subprocess.Popen(command(folder, device), cwd=folder.parent,
                                         stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                         stderr=subprocess.STDOUT, text=True, errors="replace", env=env)
@@ -80,7 +81,8 @@ class Monitor:
                     ready = (sample.get("available", True) is True and sample.get("joints")
                              and type(observed) in (float, int) and 0 <= observed <= time.monotonic())
                     calibrated = sample.get("calibrated") is True
-                    same_coordinates = calibrated == (self.calibration_coordinates == "calibrated")
+                    coordinates = sample.get("joint_coordinates", "calibrated" if calibrated else "sensor")
+                    same_coordinates = coordinates == self.calibration_coordinates
                     # Keep the timestamp and positions from the same read-only sample.
                     joints = sample.get("joints")
                     if ready and same_coordinates and isinstance(joints, dict):
@@ -89,7 +91,10 @@ class Monitor:
                         self.last_joint = observed, positions
                     else:
                         self.last_joint = None
-                    self.last = observed if ready and calibrated and sample.get("imu") is not None else None
+                    if not self.imu_required:
+                        sample["imu_required"] = False
+                    complete = not self.imu_required or sample.get("imu") is not None
+                    self.last = observed if ready and calibrated and complete else None
                     self._publish(self.connection, "robot.sample", stream=self.stream, sample=sample)
                 elif line.strip():
                     error = line.strip()[:1024]

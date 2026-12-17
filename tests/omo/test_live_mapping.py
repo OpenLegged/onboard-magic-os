@@ -3,6 +3,7 @@
 from copy import deepcopy
 
 import pytest
+from botlab.compat import zip
 
 from omo._errors import AdapterError
 from omo.real.ros_port import RosPort

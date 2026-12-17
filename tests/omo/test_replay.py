@@ -52,7 +52,7 @@ def test_replay_matches_native_observations_onnx_and_pd_without_stepping(tmp_pat
         for sequence in range(20):
             state = replace(sim.snapshot(), sequence=sequence)
             step = native.step()
-            inputs = observations(native.session._executor.observation_bindings)
+            inputs = observations(native.session.observation_bindings())
             records.append((state, inputs, step.action.copy(), step.substep_pd["target"].copy()))
     assert not np.array_equal(records[0][2], records[-1][2])
 

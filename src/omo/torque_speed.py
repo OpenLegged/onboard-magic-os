@@ -8,6 +8,8 @@ from dataclasses import dataclass
 from numbers import Real
 from pathlib import Path
 
+from botlab.compat import SLOTS, is_relative_to
+
 from ._errors import AdapterError
 
 
@@ -25,7 +27,7 @@ def _finite(value, name):
     raise AdapterError(f"{name}: expected a finite number")
 
 
-@dataclass(frozen=True, slots=True)
+@dataclass(frozen=True, **SLOTS)
 class TorqueSpeed:
     """Linear derating in the direction of motion, with full braking torque."""
 
@@ -116,14 +118,14 @@ def runtime_with_field(project: str | Path | None, field: str) -> dict:
     try:
         if not path.exists() and not path.is_symlink():
             return {}
-        if not path.resolve(strict=True).is_relative_to(root):
+        if not is_relative_to(path.resolve(strict=True), root):
             raise AdapterError("config/runtime.yaml must be within the project")
         text = path.read_text(encoding="utf-8")
         if field not in text:
             return {}  # Unrelated projects may use a different runtime file format.
-        from botlab.sdk._config import _parse_restricted_yaml
+        from botlab import parse_restricted_yaml
 
-        runtime = _parse_restricted_yaml("config/runtime.yaml", text)
+        runtime = parse_restricted_yaml("config/runtime.yaml", text)
     except (OSError, ValueError) as exc:
         raise AdapterError(f"Cannot read config/runtime.yaml: {exc}") from exc
     return runtime if isinstance(runtime, dict) and field in runtime else {}
