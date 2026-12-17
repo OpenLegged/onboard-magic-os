@@ -2,7 +2,7 @@
 
 ## 项目和执行器
 
-公共 SDK 由 [botlab-python](https://github.com/OpenLegged/botlab-python/commit/a573996263712ef828b4effd400d62a72d8f56ee) 维护。该提交标识网页 SDK 的代码版本。OMO 单独固定包含相同 SDK 的 botlab-python 运行时提交，板端安装包携带两个 wheel，支持离线安装。控制图执行、模型管理、时钟、设备适配和任务归 OMO。板端独立选择 C++ 加速或 Python 处理器。无需在同一环境安装两个提供 `botlab` 的包。
+公共 SDK 由 [botlab-python](https://github.com/OpenLegged/botlab-python/commit/a5cb2c41c481c7a5f85b5a0cd1fa975588691fdc) 维护。网页子模块、本地 CLI 与 OMO 的 Python 运行时固定到同一提交。板端离线安装包分别携带 OMO 和 botlab-python 的 wheel。控制图执行、模型管理、时钟、设备适配和任务归 OMO。板端独立选择 C++ 加速或 Python 处理器。无需在同一环境安装两个提供 `botlab` 的包。
 
 - Web 仿真和本地开发各自执行计划。网页 HIL 由板端计算控制指令，网页提供同拍观测并推进物理。真机由板端采样和调度。
 - `Controller.step` 的 `qpos` 和 `qvel` 与 `scene_qpos` 和 `scene_qvel` 都是整场快照。旧版 OMO 依赖机器人切片的源码请改用 `robot_qpos`、`robot_qvel`。关节和基座具名字段始终属于当前机器人。信号图 `robot.qpos(indices)` 的索引仍以机器人为起点。
@@ -22,7 +22,7 @@ botlab build ./project --control-plan ./project/control-plan.json
 
 有 `control-plan.json` 时，加载器验证声明、摘要、资源和图，直接注册图并执行，跳过项目的 `controller.py` 和 `main.py`。损坏的计划会被拒绝。包含 `compute()`、自定义控制器、动作修改器或场景回调时使用源码路径，要求相应宿主支持。更新源码或资源后须重新构建。已有历史源码项目继续由板端 Python 加载。
 
-升级 SDK 时先在 BotLab 更新子模块，执行 `python scripts/sync_sdk.py --botlab ../BotLab`，从 BotLab 的 `src/domain/python/golden/processors.json` 同步 `tests/fixtures/processors.json`，复核宿主接口及测试数据，更新 `src/omo/plan_contract.py` 的 `SDK_REVISION`，再从 BotLab 执行 `bash scripts/ci/check-omo.sh ../onboard-magic-os`。该检查对比锁定提交、SDK 文件、完整处理器回放和模板实际运行结果。
+升级 SDK 时，按[安装指南](install-release.md)更新 OMO 的 botlab-python 依赖、源码摘要及锁文件。`SDK_REVISION` 直接取自 `omo._pin.BOTLAB_COMMIT`。将 BotLab 的 `vendor/botlab-python` 子模块和 CLI 安装引导固定到同一提交，并将板端安装引导和 CI 指向配套的 OMO 提交。核对网页导出的 `src/domain/python/golden/processors.json` 与 `tests/fixtures/processors.json`，再从 BotLab 执行 `bash scripts/ci/check-omo.sh ../onboard-magic-os`，验证 SDK 文件、处理器回放和模板运行结果。
 
 ## 板端独立任务
 
