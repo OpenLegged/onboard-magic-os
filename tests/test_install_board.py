@@ -42,15 +42,16 @@ def test_probe_uses_target_tags():
 
 
 @pytest.mark.parametrize("device", [None, "lab-3"])
-def test_download_and_stage_from_main(monkeypatch, tmp_path, device):
+@pytest.mark.parametrize("revision", [None, "a" * 40])
+def test_download_and_stage_same_revision(monkeypatch, tmp_path, device, revision):
     source = tmp_path / "source.zip"
     with zipfile.ZipFile(source, "w") as archive:
         for name in ("install_release.py", "board_services.py"):
-            archive.writestr(f"onboard-magic-os-main/scripts/{name}", name)
+            archive.writestr(f"onboard-magic-os-{revision or 'main'}/scripts/{name}", name)
     calls = []
 
     def main_snapshot(url, timeout):
-        assert url == "https://github.com/OpenLegged/onboard-magic-os/archive/refs/heads/main.zip"
+        assert url == f"https://github.com/OpenLegged/onboard-magic-os/archive/{revision or 'refs/heads/main'}.zip"
         return source.open("rb")
 
     def run(args, **kw):
@@ -84,7 +85,7 @@ def test_download_and_stage_from_main(monkeypatch, tmp_path, device):
     monkeypatch.setattr(board, "urlopen", main_snapshot)
     monkeypatch.setattr(subprocess, "check_output", lambda *a, **k: json.dumps(LINUX))
     monkeypatch.setattr(subprocess, "run", run)
-    board.install("run@board.local", device)
+    board.install("run@board.local", device, revision)
     assert [c[0] for c in calls] == [sys.executable, sys.executable, "scp", "ssh"]
 
 

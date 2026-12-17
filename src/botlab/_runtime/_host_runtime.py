@@ -20,6 +20,7 @@ from copy import deepcopy
 from types import MappingProxyType
 
 from .._control import ControllerInput, ControllerOutput
+from .._host import declare_sensor_samples_width, physics_steps_per_control_tick
 from ..sdk._runtime_types import Frame
 
 _DISPLAY_POLL_SECONDS = 0.005
@@ -171,6 +172,7 @@ class LocalRuntimeSession:
         self._display = display
         self._models = models
         self._registry = registry
+        self._has_scans = False
         self._path_resolver = path_resolver
         self._executor = None
         self._groups = []
@@ -197,6 +199,8 @@ class LocalRuntimeSession:
         self._run_revision = 0
         self._recorder = None
         self._substep_observer = None
+        self._rgb_previews = {}
+        self._step_data = None
         self._custom_step_active = False
         self._custom_step_actions = {}
         self._layouts = {}
@@ -235,6 +239,7 @@ class LocalRuntimeSession:
         if self._closed:
             return
         self._closed = True
+        self._rgb_previews.clear()
         errors = []
         if self._command_node_ids:
             from ._command_input import release_command_node
@@ -341,7 +346,16 @@ class LocalRuntimeSession:
             )
         if modifier is not None:
             self._attach_action_hook(modifier, executor, nodes)
+        self._declare_scans([("", self._plan_robot_id, nodes)])
         self._publish_command_nodes()
+
+    def _declare_scans(self, plans):
+        # Use the same namespace as the observation binding, including in groups.
+        holds = any(node["type"] in ("obs-ray-scan", "obs-sensor-samples")
+                    for _, _, nodes in plans for node in nodes)
+        if holds or self._has_scans:
+            self._physics.declare_scans(plans, self.decimation)
+            self._has_scans = holds
 
     @staticmethod
     def _metric_node_ids(metrics):
@@ -483,6 +497,11 @@ class LocalRuntimeSession:
         nodes = self._resolve_plan_references(sub_plan["nodes"])
         edges = self._resolve_plan_references(sub_plan["edges"])
         owner = sub_plan.get("robot")
+        # The resolved nodes are detached. Keep the caller's SDK plan immutable.
+        declare_sensor_samples_width(
+            [{"nodes": nodes}],
+            lambda: physics_steps_per_control_tick(self._control_hz, self._physics_hz),
+        )
         nodes = _with_imu_sensors(nodes, owner)
         nodes = self._inject_motion_data(nodes, motion_assets)
         self._resolve_model_paths(nodes)
@@ -588,6 +607,10 @@ class LocalRuntimeSession:
                     "nodes": nodes,
                     "output": sub_plan.get("output") or {},
                 })
+            self._declare_scans([
+                (scoped_node_id(entry["robot_id"], ""), entry["robot_id"], entry["nodes"])
+                for entry in groups
+            ])
         except Exception:
             for entry in groups:
                 entry["executor"].dispose()
@@ -836,7 +859,8 @@ class LocalRuntimeSession:
             if item["kind"] == "sensor":
                 sensor_id = item["id"]
                 self._sensor_bindings[sensor_id] = bind(
-                    "sensor:" + sensor_id, "obs-camera", dict(item.get("config") or {}),
+                    "sensor:" + sensor_id, "obs-camera",
+                    dict(item.get("config") or {}, resourceId=sensor_id, maxAgeSteps=0),
                 )
 
     # -- runtime host surface (custom controllers) ------------------------------
@@ -854,6 +878,51 @@ class LocalRuntimeSession:
         binding = self._sensor_bindings[sensor_id]
         return sensor_snapshot(binding["data"], binding["processor"].output_buffers,
                                self._current_frame.index + 1)
+
+    def publishRgbPreview(self, sensor_id, data, height=None, width=None):
+        """Validate like the browser host, keep the latest frame in memory.
+
+        Same rules as the browser: inside Controller.step, camera has RGB, the
+        pixel count (and a declared height/width) matches the camera, every value
+        is finite and in [0, 1]. A rejected call leaves the previous frame.
+        """
+        import numpy as np
+
+        if not self._custom_step_active:
+            raise RuntimeError("[botlab] preview_rgb() is only valid inside Controller.step")
+        shape = self._physics.sensor_rgb_shape(sensor_id)
+        if shape is None:
+            raise ValueError(f'[botlab] Sensor "{sensor_id}" has no RGB channel to preview')
+        if data is None:
+            self._rgb_previews.pop(str(sensor_id), None)
+            return
+        if (height is not None or width is not None) and (height, width) != shape[:2]:
+            raise ValueError(
+                f"[botlab] RGB preview array shape ({height}, {width}, 3) must equal the "
+                f'camera RGB shape {shape} for "{sensor_id}"'
+            )
+        pixels = np.asarray(data, dtype=np.float32).ravel()
+        expected = shape[0] * shape[1] * 3
+        if pixels.size != expected:
+            raise ValueError(
+                f'[botlab] RGB preview for "{sensor_id}" must contain {expected} '
+                f"finite numbers (height * width * 3), got {pixels.size}"
+            )
+        if not np.isfinite(pixels).all():
+            raise ValueError(f'[botlab] RGB preview for "{sensor_id}" must contain finite numbers')
+        if pixels.min() < 0.0 or pixels.max() > 1.0:
+            raise ValueError("[botlab] RGB preview values must be in [0, 1]")
+        self._rgb_previews[str(sensor_id)] = pixels.reshape(shape).copy()
+
+    def latest_rgb_preview(self, sensor_id):
+        """The last accepted preview as a float32 (H, W, 3) array, or None."""
+        frame = self._rgb_previews.get(str(sensor_id))
+        return None if frame is None else frame.copy()
+
+    def readMujoco(self, robot_id, query, target=None, start=None, length=None):
+        return self._physics.read_mujoco(
+            robot_id, query, target, start, length, sample=self._step_data,
+        )
 
     def applyAction(self, robot_id, action):
         if self._custom_step_active:
@@ -1073,6 +1142,8 @@ class LocalRuntimeSession:
                 self._display_running = running
                 self._publish_state()
             if running:
+                if held and self._has_scans:
+                    self._physics.resume_scans()
                 return None
             if not held:
                 held = True
@@ -1284,10 +1355,12 @@ class LocalRuntimeSession:
     def reset_for_run(self, placement="initial", *, reset_physics=True):
         """The reset preamble every rollout performs before its first step."""
         from ._command_input import reset_input_state
-        from ._observations import clear_pose_velocity_states
+        from ._observations import clear_pose_velocity_states, reset_camera_observation_state
 
+        reset_camera_observation_state()
         self._pending_plan_reset = None
         self.scene_events.clear()
+        self._rgb_previews.clear()
         self._plan_step_offset = 0
         self._completed_steps = 0
         self.completed = False
@@ -1376,9 +1449,10 @@ class LocalRuntimeSession:
                 raise RuntimeError("[botlab] the controller requested a reset without a reset handler")
             start_time = inputs.reset(reason, spec)
             from ._command_input import reset_input_state, set_input_snapshot
-            from ._observations import clear_pose_velocity_states
+            from ._observations import clear_pose_velocity_states, reset_camera_observation_state
 
             clear_pose_velocity_states()
+            reset_camera_observation_state()
             reset_input_state()
             if inputs.commands is not None:
                 set_input_snapshot(inputs.commands)
@@ -1435,10 +1509,12 @@ class LocalRuntimeSession:
                 if len(values) != binding["data"]["dim"] or not np.isfinite(values).all():
                     raise ValueError(f"[botlab] invalid observation {binding['nodeId']!r}")
                 self._step_observations[binding["owner"]][binding["field"]] = values.tolist()
+        self._step_data = data
         self._custom_step_active = True
         try:
             self._call_maybe_async(self._step_callback(frame.dt, frame.time, frame.index))
         finally:
+            self._step_data = None
             self._custom_step_active = False
             self._step_observations.clear()
         missing = [rid for rid in (self._step_robot_ids or []) if rid not in self._custom_step_actions]

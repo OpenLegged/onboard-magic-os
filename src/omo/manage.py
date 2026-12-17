@@ -61,7 +61,7 @@ from botlab.hil.artifacts import (
 )
 from botlab.hil.protocol import HilError
 
-from . import __version__, authority
+from . import __version__, authority, plan_contract
 from ._errors import AuthorityError, OmoError
 from .adapter.manifest import MANIFEST_PATH, project_lifecycle
 from .ownership_approval import ApprovalRequired, PendingApproval, require_approved
@@ -275,7 +275,8 @@ def _controller(manifest: dict) -> dict:
     return manifest
 
 
-def _check_archive(store: ProjectStore, manifest: dict, where: Path | None = None) -> None:
+def _check_archive(store: ProjectStore, manifest: dict, where: Path | None = None,
+                   *, target: str = "hil") -> None:
     entry, = manifest["resources"]
     path = store.object_path(entry["sha256"])
     if not path.is_file() or path.stat().st_size != entry["size"]:
@@ -286,6 +287,56 @@ def _check_archive(store: ProjectStore, manifest: dict, where: Path | None = Non
         raise Refused("controller file count differs from the deployment manifest")
     if not {"main.py", "controller.py"}.issubset(files):
         raise Refused("controller deployment requires main.py and controller.py")
+    if "control-plan.json" in files:
+        _check_plan(path, manifest, target)
+
+
+def _check_plan(path: Path, deployment: dict, target: str) -> None:
+    """Read only text from a previously checked tar. No project imports during admission."""
+    from botlab._control_plan import PLAN_FILE, validate_control_plan
+    from botlab._errors import BotLabError
+    from botlab._project import _ignored_project_path
+    from botlab._runtime._results import is_runtime_result_file
+
+    paths = set()
+    texts = {}
+    total = 0
+    try:
+        with tarfile.open(path, mode="r:") as archive:
+            for item in archive:
+                paths.add(item.name)
+                if item.name.startswith("assets/") or (
+                    item.name != PLAN_FILE and _ignored_project_path(Path(item.name))
+                ):
+                    continue
+                total += item.size
+                if total > 32 * 1024 * 1024:
+                    raise Refused("Control Plan and project text exceed 32 MiB")
+                with archive.extractfile(item) as stream:
+                    if item.name == PLAN_FILE:
+                        raw = stream.read()
+                    else:
+                        text = stream.read().decode("utf-8")
+                        if not is_runtime_result_file(item.name, text):
+                            texts[item.name] = text
+        document = validate_control_plan(raw, texts, expected_digest=deployment["project_digest"])
+        resources = document["manifest"]["resources"]
+        robots = {r["id"] for r in resources if r["kind"] == "robot"}
+        for item in resources:
+            source = item["source"]
+            if item["kind"] == "sensor":
+                if source not in robots:
+                    raise Refused(f"Control Plan sensor references unknown robot {source!r}")
+            elif not source.startswith("procedural://") and source not in paths:
+                if not any(path.startswith(source + "/") for path in paths):
+                    raise Refused(f"Control Plan resource missing from archive: {source!r}")
+        runtime = document["manifest"]["runtime"]
+        if (runtime["controlHz"] != deployment["control_hz"]
+                or runtime["physicsHz"] != deployment["physics_hz"]):
+            raise Refused("Control Plan clock differs from the deployment")
+        plan_contract.require_target(document, target)
+    except (BotLabError, ValueError, KeyError, TypeError) as error:
+        raise Refused(f"Invalid Control Plan: {error}") from error
 
 
 def _build(request: dict) -> tuple[str, str]:
@@ -351,7 +402,8 @@ def _runtime_record() -> dict:
             versions[name] = metadata.version(name)
         except metadata.PackageNotFoundError:
             continue
-    result = {"sdk": sdk, "python": platform.python_version(), "dependencies": versions,
+    result = {"sdk": sdk, "sdk_revision": plan_contract.SDK_REVISION,
+              "python": platform.python_version(), "dependencies": versions,
               "kernel": "cpp" if native is not None else "python"}
     # Read the activated venv once. A later upgrade may change the current link.
     path = Path(sys.prefix).resolve() / "release.json"
@@ -616,6 +668,7 @@ class Keeper:
         return {
             "service": "omo",
             "capabilities": {
+                "control_plan": plan_contract.capabilities(),
                 "simulation": self._simulation is not None,
                 "pause": self._simulation is not None,
                 "inspect": self._inspection is not None,
@@ -719,12 +772,12 @@ class Keeper:
             heartbeat(self._monitor.process)
         return {}
 
-    def _unpack(self, project, build, workspace, *, current=False):
+    def _unpack(self, project, build, workspace, *, current=False, target="hil"):
         with self._store.transaction():
             if current and self._store.summary(project)["current_build_id"] != build:
                 raise Refused("Select the current deployed build before using real hardware")
             deployed = _controller(self._store.manifest(project, build, verify_files=True))
-            _check_archive(self._store, deployed, Path(workspace.name))
+            _check_archive(self._store, deployed, Path(workspace.name), target=target)
             return deployed
 
     def _observe(self, request):
@@ -806,7 +859,8 @@ class Keeper:
         try:
             # The release remains immutable. A running project never writes
             # back to the store, including Python's generated bytecode.
-            deployed = self._unpack(project, build, workspace, current=bool(physical))
+            deployed = self._unpack(project, build, workspace, current=bool(physical),
+                                    target="real" if physical else "hil")
             lifecycle = project_lifecycle(Path(workspace.name) / MANIFEST_PATH)
             if lifecycle is not None:
                 require_approved(self._store.root, project, lifecycle)

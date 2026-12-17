@@ -65,14 +65,16 @@ def single(folder: Path, pattern: str) -> Path:
     return files[0]
 
 
-def prepare(folder: Path, tags: list[str]) -> None:
-    """Build the application and take both remote helpers from the same main snapshot."""
-    archive = folder.parent / "omo-main.zip"
-    with urlopen(ARCHIVE, timeout=90) as response, archive.open("wb") as output:
+def prepare(folder: Path, tags: list[str], revision: str | None = None) -> None:
+    """Build the application and take both remote helpers from the same snapshot."""
+    ref = revision or "main"
+    url = ARCHIVE if revision is None else f"https://github.com/OpenLegged/onboard-magic-os/archive/{ref}.zip"
+    archive = folder.parent / f"omo-{ref}.zip"
+    with urlopen(url, timeout=90) as response, archive.open("wb") as output:
         shutil.copyfileobj(response, output)
     with zipfile.ZipFile(archive) as source:
         for name in ("install_release.py", "board_services.py"):
-            (folder / name).write_bytes(source.read(f"onboard-magic-os-main/scripts/{name}"))
+            (folder / name).write_bytes(source.read(f"onboard-magic-os-{ref}/scripts/{name}"))
     pip = [sys.executable, "-m", "pip", "--disable-pip-version-check", "--no-input"]
     subprocess.run([*pip, "wheel", "--no-deps", "--wheel-dir", folder, archive], check=True)
     wheel = single(folder, "onboard_magic_os-*.whl")
@@ -108,7 +110,9 @@ def apply_command(folder: Path, device: str | None = None) -> str:
             + shlex.join(["python3", "-I", "-c", cleanup]) + '; exit "$status"')
 
 
-def install(host: str, device: str | None = None) -> None:
+def install(host: str, device: str | None = None, revision: str | None = None) -> None:
+    if revision is not None and not re.fullmatch("[0-9a-f]{40}", revision):
+        raise ValueError("OMO revision must be a complete commit SHA")
     host = destination(host)
     if device is not None and not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_-]{0,63}", device):
         raise ValueError("Use 1-64 ASCII letters, digits, underscores or hyphens, with no leading hyphen")
@@ -117,11 +121,11 @@ def install(host: str, device: str | None = None) -> None:
     info = subprocess.check_output([*ssh, shlex.join(["python3", "-I", "-c", PROBE])], text=True)
     board = json.loads(info)
     tags = wheel_tags(board)
-    print(f"Preparing OMO main on this computer for {board['machine']} {board['python']}…", flush=True)
+    print(f"Preparing OMO {revision or 'main'} on this computer for {board['machine']} {board['python']}…", flush=True)
     with tempfile.TemporaryDirectory(prefix="omo-board-") as tmp:
         folder = Path(tmp) / (".omo-upload-" + secrets.token_hex(12))
         folder.mkdir(mode=0o700)
-        prepare(folder, tags)
+        prepare(folder, tags, revision)
         command = apply_command(folder, device)
         print("Transferring the offline installation bundle…", flush=True)
         subprocess.run(["scp", "-r", folder.name, f"{host}:."], cwd=tmp, check=True)
@@ -133,6 +137,7 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("host", type=destination, help="SSH destination, e.g. user@board.local")
     parser.add_argument("--device", help="Device ID. Keep the stored ID or generate one if omitted.")
+    parser.add_argument("--revision", help="install the exact OMO commit tested with the browser")
     args = parser.parse_args()
     if sys.version_info < (3, 10):  # noqa: UP036 - bootstrap before the package is installed
         # macOS may resolve python3 to the system 3.9 even when Homebrew Python is available.
@@ -142,7 +147,7 @@ def main() -> int:
                 os.execv(executable, [executable, *sys.argv])
         parser.error("Install Python 3.10+ with pip on this computer.")
     try:
-        install(args.host, args.device)
+        install(args.host, args.device, args.revision)
     except (ValueError, OSError, KeyError, zipfile.BadZipFile, subprocess.CalledProcessError) as exc:
         if isinstance(exc, subprocess.CalledProcessError):
             parser.exit(1, f"Installation stopped: {exc.cmd[0]} exited with code {exc.returncode}.\n")

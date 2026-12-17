@@ -68,7 +68,8 @@ def test_runtime_calls_raise_without_session(clean_state):
         _host.applyExternalForce("Robot", "pelvis", [1.0, 0.0, 0.0])
     with pytest.raises(BotLabError, match="live simulation runtime"):
         _host.loadMotion("walk")
-    assert not hasattr(_host, "readMujoco")
+    with pytest.raises(BotLabError, match="live simulation runtime"):
+        _host.readMujoco("Robot", "qpos")
     with pytest.raises(BotLabError, match="live simulation runtime"):
         _host.requestReset("why")
 
@@ -89,7 +90,8 @@ def test_robot_bindings_are_direct_queries_declared_once_before_run(clean_state)
 
     _host.begin_project_declaration({})
     robot = Robot("arm.xml", config=ROBOT_CONFIG)
-    assert not hasattr(robot, "read")
+    with pytest.raises(BotLabError, match="requires? the live simulation"):
+        robot.read("qpos")
     quat = robot.body_quaternion("pelvis")
     with pytest.raises(BotLabError, match="create_controller"):
         robot.bind_observations(orientation=quat)

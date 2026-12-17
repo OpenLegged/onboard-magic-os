@@ -99,6 +99,12 @@ class CompiledProject:
             raise AdapterError("the backend control period or physics timestep differs from the project")
         web = info is not None and info.web_hil
         if web:
+            # Static policies can use just the project robots. A callback can read
+            # scene_qpos / scene_qvel, so a shorter subscription would corrupt its view.
+            if session.has_custom_controller and (
+                info.dimensions["nq"] != model.nq or info.dimensions["nv"] != model.nv
+            ):
+                raise AdapterError("custom controllers require matching full scene dimensions")
             self.output = BrowserOutput(model, info)
         else:
             if session.has_custom_controller:

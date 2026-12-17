@@ -10,8 +10,9 @@ import json
 from ._errors import AdapterError
 from .contract import SIM_DATA_SHAPES
 
+_STREAMS = ("obs-camera", "obs-height-scan", "obs-ray-scan", "obs-sensor-samples")
 SCENE_NODES = (
-    "obs-camera", "obs-height-scan", "obs-mujoco-query", "obs-projected-gravity", "obs-user-input",
+    *_STREAMS, "obs-mujoco-query", "obs-projected-gravity", "obs-user-input",
     "obs-base-height", "obs-base-lin-vel", "obs-base-ang-vel", "obs-imu",
 )
 
@@ -71,13 +72,13 @@ class HilSubscription:
             if kind not in SCENE_NODES:
                 continue
             if not web:
-                if kind in ("obs-camera", "obs-height-scan"):
+                if kind in _STREAMS:
                     raise AdapterError(f"{kind} needs an external sensor stream not supplied by this backend")
                 continue
             # Free-base readers already have the robot coordinates. Resolve
             # named entities, contact data and sensor channels in the scene.
             is_free = binding.get("qposOffset", 0) in free_roots
-            if kind not in ("obs-camera", "obs-height-scan", "obs-mujoco-query", "obs-user-input") and is_free:
+            if is_free and kind not in _STREAMS and kind not in ("obs-mujoco-query", "obs-user-input"):
                 if (data.get("targetKind") != "body" and data.get("gravityTargetKind") != "body"
                         and not data.get("imuSensors")):
                     continue
@@ -123,7 +124,8 @@ class HilSubscription:
                     raise AdapterError(f"non-finite sensor output for {node}")
                 outputs.append(vector)
             if spec["type"] == "obs-camera" and spec["data"].get("includeAgeSteps"):
-                age = float(outputs[-1][0])
+                # A depth frame's age follows the image, before any gimbal angles.
+                age = float(outputs[1][0])
                 if not age.is_integer() or not 0 <= age <= spec["data"]["maxAgeSteps"]:
                     raise AdapterError(f"invalid frame age for {node}")
             values[node] = outputs

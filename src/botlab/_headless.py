@@ -77,6 +77,15 @@ class HeadlessRun:
         """Whether the declared end condition was reached (cleared by reset)."""
         return self.session.completed
 
+    def latest_rgb_preview(self, sensor_id):
+        """Last frame a controller passed to ``Sensor.preview_rgb`` as float32 (H, W, 3).
+
+        None when nothing is overriding the camera's own frame (never submitted,
+        cleared with ``None``, or reset). Kept in memory only; nothing is rendered
+        or written to disk.
+        """
+        return self.session.latest_rgb_preview(sensor_id)
+
     def set_parameter(self, name, value) -> None:
         """Override a declared parameter from the next control step on."""
         import botlab_host
@@ -267,16 +276,20 @@ def open_headless(directory) -> HeadlessRun:
         _resolve_source,
     )
 
+    from ._control_plan import load_control_plan
+
     _require_runtime()
     original_directory = os.getcwd()
     original_path = list(sys.path)
     session = None
     try:
-        # Evict cached project modules first: a previous load_project or run in
-        # this process leaves "controller" imported, and re-importing the cache
-        # would declare nothing against the fresh session.
-        evict_project_modules(directory)
-        state = _declare_project(str(directory))
+        plan = load_control_plan(directory)
+        if plan is None:
+            # A previous source project may have cached a controller import.
+            evict_project_modules(directory)
+            state = _declare_project(str(directory))
+        else:
+            state = botlab_host.project_state()
         manifest = state.manifest()
 
         def resolve(item):
@@ -293,9 +306,12 @@ def open_headless(directory) -> HeadlessRun:
         )
         botlab_host.set_runtime_session(session)
 
-        import runpy
+        if plan is None:
+            import runpy
 
-        runpy.run_path(str(directory / "main.py"), run_name="__main__")
+            runpy.run_path(str(directory / "main.py"), run_name="__main__")
+        else:
+            session.registerPolicyController(plan)
         return HeadlessRun(
             directory, manifest, physics, session,
             original_directory=original_directory, original_path=original_path,

@@ -401,13 +401,13 @@ def pressed_keys():
 
 
 def reset_input_state():
-    """What the browser drops on a reset: the per-node keyboard ramp states
-    (``resetKeyboardCommandState``) and the touch buttons (the script store's
-    ``reset``). The pressed-key snapshot is the page's to report (it clears its
-    own set on reset and forwards that). The stick ramps live in the page's
-    worker and are not touched by a reset: a stick held through a respawn keeps
-    its value there, so it does here (``command-input.json`` pins it)."""
+    """Clear episode-local ramps and pad assignments, keeping the current physical snapshot."""
+    global _last_gamepads
     _keyboard_states.clear()
+    for runtime in _gamepad_runtimes.values():
+        runtime.module.destroy()
+    _gamepad_runtimes.clear()
+    _last_gamepads = ()
     _INPUT["touch_enabled"] = False
     _INPUT["touch_buttons"] = frozenset()
 

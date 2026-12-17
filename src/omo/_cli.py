@@ -360,6 +360,9 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--version", action="version", version=f"omo {__version__}")
     commands = parser.add_subparsers(dest="command", required=True)
 
+    from . import tasks
+    tasks.register(commands)
+
     adapter = commands.add_parser("adapter", help="inspect a BotLab project's Sim2Real profile")
     adapter_commands = adapter.add_subparsers(dest="adapter_command", required=True)
     check = adapter_commands.add_parser(

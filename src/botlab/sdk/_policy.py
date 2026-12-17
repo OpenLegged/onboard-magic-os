@@ -294,7 +294,10 @@ def policy_bank(
 
     Pass prebuilt ``inputs`` with the low-level two-table API, or pass named
     ``sources`` and combined policy specs containing both ``fields`` and the
-    policy ``model``/``pipeline``.
+    policy ``model``/``pipeline``. ``enabled`` is an optional scalar Signal:
+    while it reads > 0 the bank infers for ``mode`` under ``control_decimation``;
+    while it reads <= 0 the node skips inference, outputs zeros and resets its
+    decimation counter. Upstream features are still computed.
     """
     mode = _require_signal(mode, "policy_bank mode")
     if sources is not None:
