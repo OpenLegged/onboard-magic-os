@@ -1,11 +1,11 @@
 # OMO HIL board service manager
-"""Manage the Linux user's OMO web simulation service, with no ROS or robot output.
+"""Manage one Linux user service for both SSH and private-network OMO connections.
 
 Run preflight before install_release.py and install afterwards, using the same
 Python. To upgrade a running installation, finish the session first, then run
 systemctl --user stop omo-hil.target and repeat the installation. Installation
-preserves the target's login startup setting. Use connect in the SSH terminal
-to start the service as needed and grant temporary browser access.
+preserves the target's login startup setting. Use start on the board or connect
+in an SSH terminal. Only connect grants temporary SSH browser access.
 """
 from __future__ import annotations
 
@@ -40,41 +40,59 @@ def digest(value: str) -> str:
     return hashlib.sha256(value.encode()).hexdigest()
 
 
-def atomic_write(path: Path, data: str) -> None:
+def atomic_write(path: Path, data: str, *, create: bool = False) -> None:
     # The private staging directory and final file both exclude other users.
     with tempfile.TemporaryDirectory(dir=path.parent) as tmp:
         staged = Path(tmp) / path.name
         with staged.open("x", encoding="utf-8") as file:
             os.fchmod(file.fileno(), 0o600)
             file.write(data)
-        os.replace(staged, path)
+        if create:
+            # Never replace an existing secret, even if a link appeared after preflight.
+            os.link(staged, path)
+        else:
+            os.replace(staged, path)
+
+
+def read_private(path: Path) -> str:
+    # Validate the same descriptor we read. Don't follow symlinks or block on a FIFO.
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, "rb") as file:
+        metadata = os.fstat(file.fileno())
+        if (not stat.S_ISREG(metadata.st_mode) or metadata.st_uid != os.getuid()
+                or stat.S_IMODE(metadata.st_mode) != 0o600 or metadata.st_nlink != 1):
+            raise ValueError(f"Expected a private, owner-only 0600 file at {path}")
+        return file.read(1024).decode("ascii", errors="replace")
 
 
 def credentials(path: Path) -> tuple[str, str]:
-    metadata = path.lstat()
-    if (not stat.S_ISREG(metadata.st_mode) or metadata.st_uid != os.getuid()
-            or stat.S_IMODE(metadata.st_mode) != 0o600 or metadata.st_nlink != 1):
-        raise ValueError(f"Expected a private, owner-only 0600 file at {path}")
     match = re.fullmatch(
         rf"# device=({DEVICE})\nBOTLAB_HIL_GATEWAY_TOKEN=([A-Za-z0-9_-]{{43}})\nBOTLAB_HIL_TOKEN=\2\n",
-        path.read_text(encoding="ascii", errors="replace"),
+        read_private(path),
     )
     if not match:
         raise ValueError(f"Invalid OMO credentials at {path}, refusing to replace them")
     return match.groups()
 
 
+def direct_token(path: Path, internal: str | None) -> str:
+    match = re.fullmatch(r"(omo1\.([A-Za-z0-9_-]{43}))\n?", read_private(path))
+    if not match or match[2] == internal:
+        raise ValueError(f"Invalid or reused OMO direct token at {path}, refusing to replace it")
+    return match[1]
+
+
 def unit_files(root: Path, release: Path, device: str) -> dict[str, str]:
     # Pin automatic restarts to the verified release even if current moves.
     command = [release / "bin/omo", "serve", "--device", device, "--listen", ADDRESS,
-               "--root", Path.home() / "botlab"]
+               "--root", Path.home() / "botlab", "--direct-token-file", root / "direct.token"]
     start = " ".join(json.dumps(str(part).replace("%", "%%").replace("$", "$$"), ensure_ascii=False)
                      for part in command)
     files = {
-        TARGET: ("[Unit]\nDescription=OMO web simulation\n"
+        TARGET: ("[Unit]\nDescription=OMO board services\n"
                  f"Wants={CONTROLLER}\n\n[Install]\nWantedBy=default.target\n"),
         CONTROLLER: "\n".join([
-            "[Unit]", "Description=OMO web simulation controller", f"PartOf={TARGET}", "",
+            "[Unit]", "Description=OMO board controller", f"PartOf={TARGET}", "",
             "[Service]", "Type=exec", "UMask=0077", "Environment=PYTHONNOUSERSITE=1",
             "EnvironmentFile=" + str(root / "board.env").replace("%", "%%"),
             "UnsetEnvironment=PYTHONPATH PYTHONHOME", "UnsetEnvironment=BOTLAB_HIL_TOKEN",
@@ -203,6 +221,7 @@ def ready() -> bool:
 
 def manage(root: Path, args: argparse.Namespace) -> dict:
     env = root / "board.env"
+    direct = root / "direct.token"
     entry = root / "board_services.py"
     storage = Path.home() / "botlab"
     folder = Path.home() / ".config/systemd/user"
@@ -213,13 +232,17 @@ def manage(root: Path, args: argparse.Namespace) -> dict:
         raise ValueError("Invalid OMO runtime or BotLab storage path")
     if entry.is_symlink() or (entry.exists() and not entry.read_text().startswith(HEADER)):
         raise ValueError(f"Refusing to overwrite {entry}")
+    internal = None
     if env.is_symlink() or env.exists():
-        stored_device, _ = credentials(env)
+        stored_device, internal = credentials(env)
         if device is not None and stored_device != device:
             raise ValueError("This board already has a different device ID")
         device = stored_device
     elif device is None and args.op == "install":
         device = "omo-" + secrets.token_hex(8)
+    new_direct = not direct.exists() and not direct.is_symlink()
+    if not new_direct:
+        direct_token(direct, internal)
     if args.op == "preflight":
         if not all(re.fullmatch("[0-9a-f]{64}", h) for h in (args.sha256, args.wheelhouse_sha256)):
             raise ValueError("Expected lower-case SHA-256 digests")
@@ -232,6 +255,7 @@ def manage(root: Path, args: argparse.Namespace) -> dict:
     # for conflicts without publishing a temporary ID or writing any units.
     files = unit_files(root, release, device or "")
     changed, states, retired = inspect_units(folder, files, env)
+    changed |= new_direct
     for name, state in states.items():
         if state not in ("inactive", "active", "failed"):
             raise ValueError(f"{name} is transitioning. Retry when stable.")
@@ -245,10 +269,12 @@ def manage(root: Path, args: argparse.Namespace) -> dict:
               "release": release.name, "changed": changed}
     if args.op == "preflight":
         return report
-    if not env.exists():
+    if internal is None:
         token = secrets.token_urlsafe(32)
         atomic_write(env, f"# device={device}\nBOTLAB_HIL_GATEWAY_TOKEN={token}\n"
-                     f"BOTLAB_HIL_TOKEN={token}\n")
+                     f"BOTLAB_HIL_TOKEN={token}\n", create=True)
+    if new_direct:
+        atomic_write(direct, f"omo1.{secrets.token_urlsafe(32)}\n", create=True)
     if changed:
         folder.mkdir(parents=True, exist_ok=True)
         for name, setting in retired.items():
@@ -264,7 +290,7 @@ def manage(root: Path, args: argparse.Namespace) -> dict:
     if not entry.exists() or entry.read_text(encoding="utf-8") != source:
         atomic_write(entry, source)
         report["changed"] = True
-    return {**report, "token_file": str(env)}
+    return {**report, "token_file": str(env), "direct_token_file": str(direct)}
 
 
 def ensure_services(root: Path, device: str) -> None:
@@ -294,20 +320,51 @@ def ensure_services(root: Path, device: str) -> None:
         time.sleep(0.5)
 
 
-def connect_browser(root: Path, origin: str) -> None:
-    """Keep this SSH terminal and one device-specific browser grant alive together."""
+def start_service(root: Path) -> tuple[str, str, str]:
+    """Serialize startup with installs and other connects, never the SSH session."""
     import fcntl
 
+    with (root / ".install.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        device, internal = credentials(root / "board.env")
+        direct = direct_token(root / "direct.token", internal)
+        ensure_services(root, device)
+        return device, internal, direct
+
+
+def start_board(root: Path, show_token: bool) -> None:
+    """Start or reuse the service without granting a browser an SSH session."""
+    from omo.network import private_addresses
+
+    if show_token and not (sys.stdin.isatty() and sys.stdout.isatty()):
+        raise ValueError("Use start --show-token only in an interactive terminal on the board")
+    device, _, direct = start_service(root)
+    print(f"Device ID: {device}\nSSH gateway: {ENDPOINT}")
+    try:
+        addresses = private_addresses()
+    except OSError:
+        addresses = ()
+    if addresses:
+        print("Direct gateway candidates (choose an address reachable from the browser):")
+        for host in addresses:
+            print(f"  ws://{host}:{PORT}")
+    else:
+        print("No private LAN or USB address detected. Connect the network and rerun start.")
+    print(f"Direct token file: {root / 'direct.token'}")
+    if show_token:
+        print(f"Direct token: {direct}")
+    else:
+        print("To view the secret on the board, run start --show-token in a private terminal.")
+
+
+def connect_browser(root: Path, origin: str) -> None:
+    """Keep this SSH terminal and one device-specific browser grant alive together."""
     from botlab.hil.gateway import valid_browser_origin
     from botlab.hil.wsstream import connect_gateway
 
     if not valid_browser_origin(origin):
         raise ValueError("Expected an exact HTTPS origin or loopback HTTP origin without a path")
-    # Serialize startup with installs and other connects, never the SSH session.
-    with (root / ".install.lock").open("a") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
-        device, token = credentials(root / "board.env")
-        ensure_services(root, device)
+    device, token, _ = start_service(root)
     # The SSH command runs in OMO's installed venv. No secret crosses the
     # tunnel, and the browser cannot enroll an agent or grant another origin.
     authorized = False
@@ -341,6 +398,9 @@ def main(argv=None) -> int:
         if name == "preflight":
             cmd.add_argument("--sha256", required=True)
             cmd.add_argument("--wheelhouse-sha256", required=True)
+    start = commands.add_parser("start", help="Start OMO as needed and list the board's connection details")
+    start.add_argument("--root", type=Path, default=Path("~/.omo/runtime"))
+    start.add_argument("--show-token", action="store_true", help="Display the direct token in a private terminal")
     connect = commands.add_parser("connect", help="Start OMO as needed and authorize BotLab for this SSH session")
     connect.add_argument("--root", type=Path, default=Path("~/.omo/runtime"))
     connect.add_argument("--origin", required=True)
@@ -352,6 +412,8 @@ def main(argv=None) -> int:
                 connect_browser(root, args.origin)
             except KeyboardInterrupt:
                 return 0
+        elif args.op == "start":
+            start_board(root, args.show_token)
         elif args.op == "preflight":
             print(json.dumps(manage(root, args)))
         else:
@@ -362,7 +424,7 @@ def main(argv=None) -> int:
                 print(json.dumps(manage(root, args)))
         return 0
     except (ValueError, OSError, KeyError, subprocess.SubprocessError) as exc:
-        if args.op == "connect":
+        if args.op in ("connect", "start"):
             parser.exit(1, f"OMO: {exc}\n")
         parser.error(str(exc))
 

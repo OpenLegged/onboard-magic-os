@@ -111,7 +111,7 @@ def test_direct_cannot_reuse_a_stored_hardware_handoff_approval(direct, tmp_path
         page.send(wire.encode(INFO, transport.encode_info(BROWSER)) +
                   wire.encode(STATE, transport.encode_state(INITIAL)))
         assert ask(page, "status")["simulation"]["ready"]
-        assert "SSH-paired" in ask(page, "start", **target)["error"]
+        assert "paired board" in ask(page, "start", **target)["error"]
         assert not ask(page, "start", mode="real", **target)["ok"]
         execute.assert_not_called()
 

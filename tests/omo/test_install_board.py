@@ -34,6 +34,7 @@ def test_probe_uses_target_tags():
     assert "cp310" in tags and "manylinux_2_35_aarch64" in tags
     assert "manylinux_2_36_aarch64" not in tags
     assert "manylinux_2_28_aarch64" in tags and "manylinux2014_aarch64" in tags
+    assert "3.9.23" in board.wheel_tags(dict(LINUX, python=[3, 9], patch=23))
     x86 = board.wheel_tags(dict(LINUX, machine="x86_64", python=[3, 12]))
     assert "cp312" in x86 and "manylinux_2_17_x86_64" in x86
     for minor in (8, 9):
@@ -108,6 +109,7 @@ def test_download_and_stage_same_revision(monkeypatch, tmp_path, device, revisio
             ]
             assert len(botlab_requirement) == 1
             assert botlab_requirement[0].endswith("botlab_python-0.4.1-py3-none-any.whl")
+            assert {"cryptography>=42", "cffi", "typing-extensions>=4.13.2"}.issubset(args)
             assert args[-1] == "pip"
             (folder / "pip-25-py3-none-any.whl").write_bytes(b"pip")
         elif args[0] == "scp":

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import stat
 import sys
 from pathlib import Path
@@ -74,14 +75,14 @@ def rig(tmp_path, monkeypatch):
     monkeypatch.setattr(board, "ready", lambda: True)
     return SimpleNamespace(root=root, folder=folder, release=release, services=services,
                            commands=commands, ports=ports, env=root / "board.env",
-                           entry=root / "board_services.py", ready=original_ready,
+                           entry=root / "board_services.py", direct=root / "direct.token", ready=original_ready,
                            proc_sockets=proc_sockets)
 
 
 def test_preflight_then_repeat_install_does_not_restart_or_rotate(rig, capsys):
     assert board.main(PREFLIGHT) == 0
     assert json.loads(capsys.readouterr().out)["release"] == rig.release.name
-    assert not rig.folder.exists() and not rig.commands and not rig.env.exists()
+    assert not rig.folder.exists() and not rig.commands and not rig.env.exists() and not rig.direct.exists()
     assert rig.ports == [50060]
     assert board.main(INSTALL) == 0
     output = capsys.readouterr()
@@ -89,15 +90,20 @@ def test_preflight_then_repeat_install_does_not_restart_or_rotate(rig, capsys):
     assert report["changed"] and report["device"] == "omo-lab"
     assert report["gateway"] == "ws://127.0.0.1:50060"
     assert report["token_file"] == str(rig.env)
+    assert report["direct_token_file"] == str(rig.direct)
+    assert stat.S_IMODE(rig.direct.stat().st_mode) == 0o600
     assert rig.entry.read_bytes() == Path(board.__file__).read_bytes()
     assert stat.S_IMODE(rig.env.stat().st_mode) == 0o600
     _, token = board.credentials(rig.env)
+    direct = board.direct_token(rig.direct, token)
+    assert direct.startswith("omo1.") and len(direct) == 48 and token not in direct
     assert token not in output.out + output.err + str(rig.commands)
+    assert direct not in output.out + output.err + str(rig.commands)
     assert rig.commands == [("daemon-reload",)]
     assert all(unit["ActiveState"] == "inactive" for unit in rig.services.values())
     units = {file.name: file.read_text() for file in rig.folder.iterdir()}
     assert set(units) == {board.TARGET, board.CONTROLLER}
-    assert all(token not in unit and "--print-token" not in unit for unit in units.values())
+    assert all(token not in unit and direct not in unit and "--print-token" not in unit for unit in units.values())
     assert f"Wants={board.CONTROLLER}\n" in units[board.TARGET]
     service = units[board.CONTROLLER]
     assert "PartOf=omo-hil.target" in service
@@ -106,7 +112,8 @@ def test_preflight_then_repeat_install_does_not_restart_or_rotate(rig, capsys):
     assert "UnsetEnvironment=BOTLAB_HIL_TOKEN" in service
     assert "BOTLAB_HIL_GATEWAY_TOKEN" not in service
     assert (f'ExecStart="{rig.release}/bin/omo" "serve" "--device" "omo-lab" '
-            f'"--listen" "127.0.0.1:50060" "--root" "{Path.home()}/botlab"\n') in service
+            f'"--listen" "127.0.0.1:50060" "--root" "{Path.home()}/botlab" '
+            f'"--direct-token-file" "{rig.direct}"\n') in service
     assert all(word not in service for word in ("8766", "--pipe", '"ros"'))
     rig.commands.clear()
     rig.ports.clear()
@@ -114,6 +121,7 @@ def test_preflight_then_repeat_install_does_not_restart_or_rotate(rig, capsys):
         assert board.main(argv) == 0
         assert not json.loads(capsys.readouterr().out)["changed"]
     assert token == board.credentials(rig.env)[1]
+    assert direct == board.direct_token(rig.direct, token)
     assert not rig.commands and rig.ports == [50060] * 2
 
 
@@ -482,3 +490,111 @@ def test_ssh_connect_rejects_untrusted_origin_before_dialing(rig, capsys):
         board.main(["connect", "--origin", "http://example.com"])
     assert "exact HTTPS origin" in capsys.readouterr().err
     assert not rig.commands
+
+
+def test_existing_ssh_install_gains_direct_credential_without_changing_identity(rig, capsys):
+    # Older managed installations only have board.env and listen on loopback.
+    board.main(INSTALL)
+    rig.direct.unlink()
+    original = rig.env.read_bytes()
+    unit = rig.folder / board.CONTROLLER
+    body = unit.read_text().partition("\n")[2].replace(f' "--direct-token-file" "{rig.direct}"', "")
+    unit.write_text(f"# OMO {board.digest(str(rig.root))} {board.digest(body)}\n{body}")
+    rig.commands.clear()
+    assert board.main(AUTO_PREFLIGHT) == 0
+    assert not rig.direct.exists() and not rig.commands
+    board.main(["install"])
+    direct = board.direct_token(rig.direct, board.credentials(rig.env)[1])
+    assert rig.env.read_bytes() == original
+    assert str(rig.direct) in unit.read_text()
+    assert direct not in capsys.readouterr().out
+    assert rig.commands == [("daemon-reload",)]
+
+
+@pytest.mark.parametrize("issue", ["mode", "hardlink", "symlink", "missing-target", "invalid", "reused"])
+def test_unsafe_direct_credential_never_overwritten_or_disclosed(rig, issue, capsys):
+    board.main(INSTALL)
+    _, internal = board.credentials(rig.env)
+    token = board.direct_token(rig.direct, internal)
+    rig.commands.clear()
+    if issue == "mode":
+        rig.direct.chmod(0o644)
+    elif issue == "hardlink":
+        os.link(rig.direct, rig.root / "link")
+    elif issue in ("symlink", "missing-target"):
+        rig.direct.unlink()
+        rig.direct.symlink_to(rig.env if issue == "symlink" else rig.root / "missing")
+    else:
+        rig.direct.write_text(f"omo1.{internal}" if issue == "reused" else token + "!invalid")
+    inode = rig.direct.lstat().st_ino
+    for command in (PREFLIGHT, INSTALL, ["start"], CONNECT):
+        with pytest.raises(SystemExit):
+            board.main(command)
+        assert rig.direct.lstat().st_ino == inode
+    output = capsys.readouterr()
+    assert token not in output.out + output.err and internal not in output.out + output.err
+    assert not rig.commands
+
+
+def test_start_reuses_one_service_before_and_after_ssh_without_disclosing_secrets(rig, monkeypatch, capsys):
+    from botlab.hil import wsstream
+
+    from omo import network
+
+    monkeypatch.setattr(network, "private_addresses", lambda: ("192.168.7.2", "169.254.4.5"))
+    board.main(INSTALL)
+    device, internal = board.credentials(rig.env)
+    direct = board.direct_token(rig.direct, internal)
+    rig.commands.clear()
+    capsys.readouterr()
+    assert board.main(["start"]) == 0
+    output = capsys.readouterr()
+    assert f"Device ID: {device}" in output.out and board.ENDPOINT in output.out
+    assert "ws://192.168.7.2:50060" in output.out and "ws://169.254.4.5:50060" in output.out
+    assert str(rig.direct) in output.out
+    assert direct not in output.out + output.err and internal not in output.out + output.err
+    assert rig.commands == [("start", board.TARGET, board.CONTROLLER)]
+    rig.commands.clear()
+
+    def connect(endpoint, channel, identifier, secret):
+        assert (endpoint, channel, identifier, secret) == (board.ENDPOINT, "session", device, internal)
+
+        def recv(timeout=None):
+            if timeout is not None:
+                return "ready"
+            raise KeyboardInterrupt
+
+        return SimpleNamespace(websocket=SimpleNamespace(send=lambda _: None, recv=recv),
+                               close=lambda: None)
+
+    monkeypatch.setattr(wsstream, "connect_gateway", connect)
+    assert board.main(CONNECT) == 0
+    monkeypatch.setattr(network, "private_addresses", lambda: ())
+    assert board.main(["start"]) == 0
+    output = capsys.readouterr()
+    assert "No private" in output.out
+    assert direct not in output.out + output.err and internal not in output.out + output.err
+    assert not rig.commands
+
+
+@pytest.mark.parametrize(("stdin", "stdout"), [(False, False), (False, True), (True, False), (True, True)])
+def test_show_direct_token_requires_interactive_terminal(rig, monkeypatch, capsys, stdin, stdout):
+    from omo import network
+
+    monkeypatch.setattr(network, "private_addresses", lambda: ("192.168.7.2",))
+    board.main(INSTALL)
+    _, internal = board.credentials(rig.env)
+    direct = board.direct_token(rig.direct, internal)
+    rig.commands.clear()
+    monkeypatch.setattr(sys.stdin, "isatty", lambda: stdin)
+    monkeypatch.setattr(sys.stdout, "isatty", lambda: stdout)
+    if stdin and stdout:
+        assert board.main(["start", "--show-token"]) == 0
+    else:
+        with pytest.raises(SystemExit):
+            board.main(["start", "--show-token"])
+        assert not rig.commands
+    output = capsys.readouterr()
+    assert internal not in output.out + output.err
+    assert direct not in output.err
+    assert output.out.count(direct) == int(stdin and stdout)

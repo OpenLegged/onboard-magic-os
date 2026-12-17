@@ -17,10 +17,10 @@
   byte stream, so that it drives an adapter that is not on ROS: the
   simulated robot behind ``omo wire sim``, or ``--listen`` to wait for it.
   Needs ROS 1 or ROS 2.
-- ``omo serve --device ID`` — one loopback gateway and web simulation
+- ``omo serve --device ID`` — one board gateway and web simulation
   service, with each project running in its own controller process. Uses
   ROS 1 or ROS 2 when available and a local connection on PCs without ROS.
-  Add ``--direct --listen PRIVATE_IPV4:PORT`` for token-authenticated LAN/USB access.
+  Managed boards also listen on private interfaces with their own pairing credential.
 - ``omo ros serve --listen HOST:PORT`` — the device's service for the
   full-controller HIL: that relay's stream, and on it the management of the
   control host's runs (``omo.manage``) — the page deploys a project, starts
@@ -200,6 +200,7 @@ def _cmd_ros_serve(args: argparse.Namespace) -> int:
             _address(args.listen if args.listen is not None else default), args.root,
             namespace=args.namespace, timeout=args.timeout, device=args.device,
             local=not use_ros_for_service(args), inspection=args.inspection, direct=args.direct,
+            direct_token_file=args.direct_token_file,
         )
     except _OPEN_FAILURES as error:
         return _error(error)
@@ -402,8 +403,10 @@ def build_parser() -> argparse.ArgumentParser:
         service = group.add_parser("serve", help=description, description=description)
         service.add_argument("--device", help="serve this device directly on the authorized BotLab gateway")
         service.add_argument("--listen", metavar="HOST:PORT", help="gateway: 127.0.0.1:50060, local pipe: 127.0.0.1:8766")
+        service.add_argument("--direct-token-file", type=Path,
+                             help="managed board credential for encrypted LAN/USB access alongside SSH")
         service.add_argument("--direct", action="store_true",
-                             help="require a gateway token on a trusted LAN/USB network (unencrypted). "
+                             help="legacy simulation only on a trusted, isolated LAN/USB network (unencrypted). "
                                   "Specify --device and --listen PRIVATE_IPV4:PORT. "
                                   "Set BOTLAB_HIL_GATEWAY_TOKEN or run interactively for a temporary token")
         service.add_argument("--root", type=Path, help="HIL project and run records (default: ~/botlab)")

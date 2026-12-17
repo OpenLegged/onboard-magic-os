@@ -11,24 +11,34 @@ OMO 把 BotLab 项目部署到 Linux 板卡上，运行项目的控制器、控�
 
 ## 两步连接 BotLab
 
-使用支持 HIL v2 握手、`omo` 管道和网页 HIL v3 的 BotLab。默认通过 SSH 配对。已装好 OMO 的板卡也可在隔离网络上使用[局域网或 USB 直连](docs/hil.md#局域网和-usb-直连)做仿真。
+**板卡安装一次，连接时选择 SSH 隧道或局域网 / USB 直连。** 两种方式共用一个 OMO 服务、设备 ID、`~/botlab` 项目目录和设备锁。连接后都可部署、运行 HIL 和调试真机。切换前先停止任务，等板卡确认后断开当前连接。
 
 打开「硬件 → 添加设备 → 安装引导」，在手动安装区填写板卡的 SSH 地址。以下是 macOS 和 Linux 示例，请把 `user@board.local` 换成实际地址。Windows PowerShell、环境要求和排错见[安装指南](docs/hil-assistant.md)。
 
-**1. 在电脑的空目录中执行安装命令。** 电脑从 GitHub `main` 下载并通过 SSH 安装到板卡。首次安装自动生成设备 ID，也可在命令末尾添加 `--device ID`。安装器在板上编译并验证必装的 [C++ 计算内核](docs/install-release.md#执行内核)。请提前准备 C++17 编译器和匹配的 CPython 开发头文件。首次安装完成后服务保持停止。
+**1. 在电脑的空目录中执行安装命令。** 优先复制安装引导指定版本的命令。下面的示例从 GitHub `main` 下载并通过 SSH 安装到板卡。首次安装自动生成设备 ID，也可在命令末尾添加 `--device ID`。安装器在板上编译并验证必装的 [C++ 计算内核](docs/install-release.md#执行内核)。请提前准备 C++17 编译器和匹配的 CPython 开发头文件。首次安装完成后服务保持停止。
 
 ```bash
 (curl -fL --connect-timeout 8 --max-time 30 -o install_board.py -H 'Accept: application/vnd.github.raw+json' 'https://api.github.com/repos/OpenLegged/onboard-magic-os/contents/scripts/install_board.py?ref=main' ||
  curl -fL --connect-timeout 8 --max-time 30 -o install_board.py 'https://raw.githubusercontent.com/OpenLegged/onboard-magic-os/main/scripts/install_board.py') && python3 install_board.py user@board.local
 ```
 
-**2. 在电脑上执行网页生成的连接命令，保持终端打开。** 这一步建立 SSH 转发，检查并按需启动 OMO，等待网关就绪后授权当前网页。`--origin` 应与正在使用的网页来源完全一致。以下以 `https://botlab.enkeebot.com` 为例。
+**2. 按连接方式操作。** 两种命令都会按需启动同一服务。服务已运行时无需重启或设置模式。
+
+**SSH 隧道**　在电脑上执行网页生成的连接命令，保持终端打开。命令建立 SSH 转发，等待网关就绪后授权当前网页。`--origin` 应与正在使用的网页来源完全一致。以下以 `https://botlab.enkeebot.com` 为例。
 
 ```bash
 ssh -t -o ExitOnForwardFailure=yes -o ServerAliveInterval=15 -L 127.0.0.1:50060:127.0.0.1:50060 user@board.local '~/.omo/runtime/current/bin/python -I ~/.omo/runtime/board_services.py connect --origin https://botlab.enkeebot.com'
 ```
 
-回到「添加设备」，只填终端显示的**设备 ID** 和 **WS 地址**（默认 `ws://127.0.0.1:50060`），保存后点「连接」。下次连接只需重做第 2 步。Ctrl+C 会结束转发并撤销本次网页授权，板端服务可继续运行。
+回到「添加设备」，只填终端显示的**设备 ID** 和 **WS 地址**（默认 `ws://127.0.0.1:50060`），保存后点「连接」。Ctrl+C 会结束转发并撤销本次网页授权，板端服务可继续运行。
+
+**[局域网或 USB 直连](docs/hil.md#局域网和-usb-直连)**　在板卡的私密交互终端执行以下命令。省略 `--show-token` 可以只启动服务并查看地址及凭据路径。若服务已运行且有连接信息，可直接在网页连接。
+
+```bash
+~/.omo/runtime/current/bin/python -I ~/.omo/runtime/board_services.py start --show-token
+```
+
+在新版 BotLab「添加设备」中填写设备 ID、电脑可达的板卡私网地址（如 `ws://192.168.1.20:50060`）和以 `omo1.` 开头的直连令牌，无需输入 Linux 账号密码或保持 SSH 隧道。请按浏览器提示允许访问本地网络。仅在支持应用层加密的新版引导中输入令牌，切勿发给他人或填入旧版客户端。
 
 ## 第一次运行
 
@@ -50,7 +60,7 @@ ssh -t -o ExitOnForwardFailure=yes -o ServerAliveInterval=15 -L 127.0.0.1:50060:
 | 创建项目、运行本机仿真或控制网页 | [项目搭建](docs/project-setup.md) · [SDK 与 CLI](docs/sdk-cli.md) · [网页控制](docs/control-assistant.md) |
 | 查询旧版推理服务、历史计划和性能对照 | [文档归档](docs/archive/README.md) |
 
-OMO 使用固定版本的 [botlab-python](https://github.com/OpenLegged/botlab-python) 提供 SDK 和通用运行时。已有项目可继续使用 `from botlab import ...`。请在独立的 Python 3.8+ 环境安装 OMO。用户可用 `botlab docs` 查询 SDK 文档，OMO 文档位于 `omo/docs/`。板端的完整控制器通过 `omo serve` 提供服务。
+OMO 使用固定版本的 [botlab-python](https://github.com/OpenLegged/botlab-python) 提供 SDK 和通用运行时。已有项目可继续使用 `from botlab import ...`。请在独立的 Python 3.8+ 环境安装 OMO。用户可用 `botlab docs` 查询 SDK 文档，OMO 文档位于 `omo/docs/`。板卡安装器会安装 `runtime` 依赖并配置 `omo serve`。
 
 ## License
 

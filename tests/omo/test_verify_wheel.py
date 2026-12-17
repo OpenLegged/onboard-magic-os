@@ -20,7 +20,7 @@ def _wheel(tmp_path: Path, *, missing_doc: bool = False, missing_omo: bool = Fal
     names = [
         "omo/acceleration/__init__.py", "omo/acceleration/cli.py", "omo/acceleration/runtime.py",
         "omo/acceleration/prepare.py", "omo/acceleration/compilers.py", "omo/acceleration/bpu.py",
-        "omo/acceleration/rknn.py", "omo/gateway.py",
+        "omo/acceleration/rknn.py", "omo/gateway.py", "omo/board_channel.py", "omo/network.py",
         "omo/__init__.py", "omo/_cli.py", "omo/__main__.py",
         "omo/_version.py", "omo/_pin.py", "omo/_plan_kernel.py", "omo/_prepared.py",
         "omo/host.py", "omo/local.py", "omo/manage.py", "omo/ros/serve.py", "omo/web_sim.py",
@@ -78,7 +78,7 @@ def test_gate_requires_omo_runtime_as_well_as_the_dependency(tmp_path):
 
 
 @pytest.mark.parametrize("name", [
-    "omo/gateway.py", "omo/acceleration/__init__.py", "omo/acceleration/cli.py",
+    "omo/gateway.py", "omo/board_channel.py", "omo/network.py", "omo/acceleration/__init__.py", "omo/acceleration/cli.py",
     "omo/acceleration/runtime.py", "omo/acceleration/prepare.py", "omo/acceleration/compilers.py",
     "omo/acceleration/bpu.py", "omo/acceleration/rknn.py",
 ])

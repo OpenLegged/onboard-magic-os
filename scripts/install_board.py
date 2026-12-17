@@ -23,7 +23,7 @@ BOTLAB_REQUIREMENT = re.compile(
 PROBE = """
 import json, os, platform, sys, sysconfig, venv
 print(json.dumps(dict(os=sys.platform, machine=platform.machine(),
-    python=list(sys.version_info[:2]), implementation=sys.implementation.name,
+    python=list(sys.version_info[:2]), patch=sys.version_info.micro, implementation=sys.implementation.name,
     free_threaded=bool(sysconfig.get_config_var('Py_GIL_DISABLED')),
     libc=os.confstr('CS_GNU_LIBC_VERSION'))))
 """
@@ -47,7 +47,10 @@ def wheel_tags(board: dict) -> list[str]:
             or board["implementation"] != "cpython" or major != 3 or not 8 <= minor <= 99
             or board["free_threaded"] or not libc or int(libc[1]) < 17):
         raise ValueError("Expected Linux aarch64 or x86_64, glibc >= 2.17 and standard CPython 3.8+.")
-    tags = ["--implementation", "cp", "--abi", f"cp3{minor}", "--python-version", f"3.{minor}"]
+    # Some distributions exclude specific patch releases (e.g. CPython 3.9.0).
+    # Resolving for just 3.9 treats every such board as 3.9.0.
+    version = f"3.{minor}" + (f".{board['patch']}" if "patch" in board else "")
+    tags = ["--implementation", "cp", "--abi", f"cp3{minor}", "--python-version", version]
     for glibc_minor in range(int(libc[1]), 16, -1):
         tags.extend(["--platform", f"manylinux_2_{glibc_minor}_{arch}"])
     return [*tags, "--platform", f"manylinux2014_{arch}"]
@@ -111,7 +114,12 @@ def prepare(folder: Path, tags: list[str], revision: str | None = None) -> None:
     # botlab-python is pure Python: one wheel serves every board platform.
     subprocess.run([*pip, "wheel", "--no-deps", "--wheel-dir", wheels, botlab_archive], check=True)
     botlab_wheel = single(wheels, "botlab_python-*.whl")
+    # The board installs OMO without resolving its Git dependency, so include
+    # OMO's own runtime extra explicitly. pip download evaluates environment
+    # markers against the host and can skip a dependency needed by the target
+    # (notably typing-extensions on 3.8-3.10 when preparing on newer Python).
     subprocess.run([*pip, "download", "--dest", wheels, "--only-binary=:all:", *tags,
+                    "cryptography>=42", "cffi", "typing-extensions>=4.13.2",
                     f"botlab-python[runtime] @ {botlab_wheel.resolve().as_uri()}", "pip"], check=True)
     # pip download can copy its local input alongside the dependencies.
     (wheels / wheel.name).unlink(missing_ok=True)
@@ -162,7 +170,8 @@ def install(host: str, device: str | None = None, revision: str | None = None) -
         print("Transferring the offline installation bundle…", flush=True)
         subprocess.run(["scp", "-r", folder.name, f"{host}:."], cwd=tmp, check=True)
         subprocess.run([*ssh, command], check=True)
-    print("OMO installed. Run step 2 to start OMO as needed and authorize BotLab over SSH.")
+    print("OMO installed. Use BotLab's SSH command or start the same service on the board with:")
+    print("~/.omo/runtime/current/bin/python -I ~/.omo/runtime/board_services.py start --show-token")
 
 
 def main() -> int:

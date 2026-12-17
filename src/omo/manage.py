@@ -699,7 +699,7 @@ class Keeper:
                 "pause": self._simulation is not None,
                 "inspect": self._inspection is not None,
                 "hardware_output": False,
-                **({"robot_debug": 1} if self._device else {}),
+                **({"robot_debug": 1} if self._device and self._bus.paired_browser(self._connection) else {}),
                 "projects": 1, "deploymentVersions": 1, "stagedDeploy": 1,
             },
             "simulation": self._simulation.status() if self._simulation is not None else None,
@@ -889,10 +889,11 @@ class Keeper:
                                     target="real" if physical else "hil")
             lifecycle = project_lifecycle(Path(workspace.name) / MANIFEST_PATH)
             if lifecycle is not None:
-                # HIL itself can run hardware handoff commands. A stored approval
-                # from an earlier SSH session must not authorize a direct link.
+                # Persisted approval never elevates a legacy or unpaired client.
                 if self._simulation_only:
-                    raise Refused("Controller handoff requires an SSH-paired connection")
+                    raise Refused("Controller handoff requires a paired board connection")
+                if self._device:
+                    self._paired()
                 require_approved(self._store.root, project, lifecycle)
             if physical:
                 self._physical(request, project, build)

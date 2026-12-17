@@ -52,7 +52,7 @@ omo = "omo._cli:main"
 target = ["botlab-python[target]"]
 gateway = ["botlab-python[gateway]"]
 serve = ["botlab-python[serve]"]
-runtime = ["botlab-python[runtime]"]
+runtime = ["botlab-python[runtime]", "cryptography>=42"]
 dev = [
   "pytest>=8.0",
   "ruff>=0.6",

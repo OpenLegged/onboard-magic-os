@@ -125,6 +125,11 @@ if "omo/_pin.py" in files:
     # or the wheelhouse wheel whose sources match the pin.
     from omo._pin import BOTLAB_VERSION, REQUIREMENT, verify
     requirements = list(d.requires or ())
+    if any(item.startswith("cryptography>=") for item in requirements):
+        # Verify that the target can load the native crypto dependency before
+        # switching releases. Older wheels predate encrypted direct sessions.
+        from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+        from cryptography.hazmat.primitives.kdf.hkdf import HKDF
     if REQUIREMENT not in requirements:
         raise RuntimeError(f"OMO metadata does not require {REQUIREMENT}")
     if any(file == "botlab" or file.startswith("botlab/") for file in files):
@@ -203,8 +208,8 @@ def botlab_wheel(links: Path) -> Path:
     return matches[0]
 
 
-def pinned_botlab_wheel(wheel: Path) -> bool:
-    """Whether this OMO wheel declares the pinned botlab-python dependency."""
+def wheel_requirements(wheel: Path) -> list[str]:
+    """Read OMO dependencies without asking pip to resolve a Git URL offline."""
     with zipfile.ZipFile(wheel) as archive:
         names = [
             name for name in archive.namelist()
@@ -214,10 +219,7 @@ def pinned_botlab_wheel(wheel: Path) -> bool:
         if len(names) != 1:
             raise ValueError(f"Expected one OMO METADATA in {wheel}")
         metadata = Parser().parsestr(archive.read(names[0]).decode("utf-8"))
-    return any(
-        requirement.startswith("botlab-python @ ")
-        for requirement in metadata.get_all("Requires-Dist") or ()
-    )
+    return metadata.get_all("Requires-Dist", [])
 
 
 def manifest(wheels: list[Path]) -> str:
@@ -274,7 +276,8 @@ def populate(release: Path, wheel: Path, links: Path, args: argparse.Namespace) 
         else:
             install = [python, "-I", "-m", "pip"]
         install += ["--disable-pip-version-check", "--no-cache-dir", "install"]
-    if pinned_botlab_wheel(wheel):
+    requirements = wheel_requirements(wheel)
+    if any(item.startswith("botlab-python @ ") for item in requirements):
         botlab = botlab_wheel(links).resolve()
         offline = [*install, "--no-index", "--find-links", links]
         # OMO's metadata pins botlab-python to a git commit, which neither pip
@@ -282,8 +285,12 @@ def populate(release: Path, wheel: Path, links: Path, args: argparse.Namespace) 
         # wheelhouse's botlab-python (with the runtime extras OMO's runtime
         # extra names) first, then OMO without resolving that requirement;
         # verify() checks the pinned sources after installation.
+        # The direct channel is an OMO runtime dependency. Derive its version
+        # constraint from the candidate so older releases remain installable.
+        crypto = sorted({item.partition(";")[0].strip() for item in requirements
+                         if item.startswith("cryptography>=")})
         subprocess.run(
-            [*offline, "--only-binary=:all:", f"botlab-python[runtime] @ {botlab.as_uri()}"],
+            [*offline, "--only-binary=:all:", *crypto, f"botlab-python[runtime] @ {botlab.as_uri()}"],
             env=env, cwd=release, check=True, stdout=sys.stderr,
         )
         subprocess.run(

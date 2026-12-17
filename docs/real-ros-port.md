@@ -4,6 +4,8 @@ BotLab 用一个设备会话串联只读采集和真机输出。板端采集进�
 
 ROS 1 和 ROS 2 均通过 [`RosEndpoints`](https://github.com/OpenLegged/onboard-magic-os/blob/main/src/omo/ros/endpoints.py) 管理订阅、发布和回调。[HIL](hil.md) 通过[仿真话题](hil.md#统一状态与指令)与网页同步步进。真机按 [`sim2real.yaml`](sim2real.md) 直接映射原厂节点、话题和消息类型，按板端时钟运行。切换 ROS 版本不改变控制器接口、采集流程、控制权交接或停止流程。整体分工见 [OMO 架构](architecture.md)。
 
+[新版板卡服务](hil-assistant.md)通过 SSH 隧道或局域网 / USB 直连提供相同的真机功能。两者共用设备锁，切换前须停止任务、核对结果并断开当前连接。新连接需重新采集和确认动作。旧版独立 `--direct` 仅支持部署和仿真。
+
 ## 调试任务生命周期
 
 顶栏从编辑或演示切换至「真机调试」时，网页暂停常规仿真，采用固定基座、保留重力的关节动力学，不自动读写 ROS。连接硬件后，通过工具箱或运行按钮发起任务。
@@ -66,7 +68,7 @@ ROS 1 和 ROS 2 均通过 [`RosEndpoints`](https://github.com/OpenLegged/onboard
 
 OMO 使用 Python 3.8+。请确认运行 OMO 的解释器可以导入所选 ROS 后端、设备消息包和用到的服务类型。安装 OMO 不会安装 ROS 或生成原厂消息包。
 
-- **ROS 1** 使用 `rospy`、`roslib.message` 和 `genpy`。运行前确认 `ROS_MASTER_URI` 指向可访问且已启动的 ROS Master。默认地址为 `http://localhost:11311`。OMO 不会启动 Master。配对 HIL 只接受本机回环地址。原生扩展 `omo._ros1_native` 通过 `roscpp` 收发话题。OMO 在创建端点时从 `genpy` 生成的消息类读取类型、MD5 和字段布局，无需为每种原厂消息重编扩展。服务调用仍用 `rospy`。
+- **ROS 1** 使用 `rospy`、`roslib.message` 和 `genpy`。运行前确认 `ROS_MASTER_URI` 指向可访问且已启动的 ROS Master。默认地址为 `http://localhost:11311`。OMO 不会启动 Master。配对 HIL 要求 `ROS_MASTER_URI` 指向板卡本机回环地址。原生扩展 `omo._ros1_native` 通过 `roscpp` 收发话题。OMO 在创建端点时从 `genpy` 生成的消息类读取类型、MD5 和字段布局，无需为每种原厂消息重编扩展。服务调用仍用 `rospy`。
 - **ROS 2** 使用 `rclpy` 和 `rosidl_runtime_py`。确认服务环境中的 ROS 域和 DDS 配置。原生扩展 `omo._ros_native` 要求话题类型提供 `rosidl_typesupport_cpp` 和 `rosidl_typesupport_introspection_cpp` 库。服务发现与调用仍用 `rclpy`。
 
 配对 HIL 和真机调试优先加载所选版本的 [C++ 收发扩展](install-release.md#执行内核)。扩展须与 OMO 使用同一 CPython ABI。缺少扩展时自动使用对应的 Python 后端，已安装的扩展加载失败时报告错误。

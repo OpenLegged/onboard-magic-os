@@ -29,7 +29,7 @@ import urllib.request
 import zipfile
 from pathlib import Path
 
-DOCS = ("component-reference.md", "decision-table.md", "error-guide.md")
+DOCS = ("board-channel.md", "component-reference.md", "decision-table.md", "error-guide.md")
 MAIN = """from botlab import Simulation
 from controller import create_controller
 
@@ -157,7 +157,7 @@ def verify_archive(wheel: Path) -> bool:
         required.update({
             "omo/acceleration/__init__.py", "omo/acceleration/cli.py", "omo/acceleration/runtime.py",
             "omo/acceleration/prepare.py", "omo/acceleration/compilers.py", "omo/acceleration/bpu.py",
-            "omo/acceleration/rknn.py", "omo/gateway.py",
+            "omo/acceleration/rknn.py", "omo/gateway.py", "omo/board_channel.py", "omo/network.py",
             "omo/__init__.py", "omo/_cli.py", "omo/__main__.py",
             "omo/_version.py", "omo/_pin.py", "omo/_plan_kernel.py", "omo/_prepared.py",
             "omo/host.py", "omo/local.py", "omo/manage.py", "omo/ros/serve.py", "omo/web_sim.py",
@@ -364,7 +364,7 @@ def main(argv: list[str] | None = None) -> int:
         run("omo-verify", [str(omo), "accelerate", "verify", "--help"])
         for label, command in (("omo-service", ["serve"]), ("omo-ros-service", ["ros", "serve"])):
             help_text = run(label, [str(omo), *command, "--help"])
-            if not all(flag in help_text for flag in ("--device", "--direct", "--accelerator", "--no-accelerators")):
+            if not all(flag in help_text for flag in ("--device", "--direct", "--direct-token-file", "--accelerator", "--no-accelerators")):
                 raise RuntimeError(f"{label} lacks controller gateway options")
         run("agent", [str(bin_dir / f"botlab-agent{suffix}"), "--help"])
         run("gateway", [str(bin_dir / f"botlab-hil-gateway{suffix}"), "--help"])
