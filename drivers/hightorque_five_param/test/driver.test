@@ -1,0 +1,13 @@
+<launch>
+  <arg name="include_head" default="false"/>
+  <!-- Give each mock its own graph names, even when a master is reused. -->
+  <group ns="$(anon five_param_test)">
+    <node pkg="hightorque_five_param" type="mock_driver" name="hightorque_five_param" required="true">
+      <param name="include_head" type="bool" value="$(arg include_head)"/>
+      <param name="command_timeout_ms" type="int" value="250"/>
+      <param name="feedback_timeout_ms" type="int" value="150"/>
+      <remap from="/hightorque/five_param/command" to="command"/>
+    </node>
+    <test pkg="hightorque_five_param" type="test_driver.py" test-name="five_param_mock" time-limit="35"/>
+  </group>
+</launch>

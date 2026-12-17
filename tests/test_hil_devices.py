@@ -83,24 +83,30 @@ def test_download_matches_target_not_host():
         devices._platforms({"machine": "aarch64", "libc": ["musl", "1.2"]})
 
 
-def test_download_uses_cross_platform_binary_only_and_cache(tmp_path, monkeypatch):
+@pytest.mark.parametrize("platform, minor", [("linux", 10), ("win32", 8)])
+def test_download_uses_cross_platform_binary_only_and_cache(tmp_path, monkeypatch, platform, minor):
     calls = []
     monkeypatch.setenv("BOTLAB_WHEEL_CACHE", str(tmp_path))
+    monkeypatch.setattr(sys, "platform", platform)
     def run(argv, **kwargs):
         calls.append(argv)
+        if "--version" in argv:
+            return result(code=1)
         if "download" in argv:
             folder = Path(argv[argv.index("--dest") + 1])
             (folder / "numpy-test.whl").write_bytes(b"wheel")
         return result()
     monkeypatch.setattr(devices, "_run", run)
-    info = {"machine": "aarch64", "libc": ["glibc", "2.35"], "python": [3, 10, 12]}
+    info = {"machine": "aarch64", "libc": ["glibc", "2.35"], "python": [3, minor, 12]}
     first = devices.download_wheels(info)
     again = devices.download_wheels(info)
     assert first == again
     command, = [call for call in calls if "download" in call]
     assert "--only-binary=:all:" in command
     assert "rfc8785>=0.1.4,<0.2" in command
-    assert command[command.index("--python-version") + 1] == "3.10"
+    expected = "Scripts/python.exe" if platform == "win32" else "bin/python"
+    assert Path(command[0]).as_posix().endswith(f"/pip-env/{expected}")
+    assert command[command.index("--python-version") + 1] == f"3.{minor}"
     assert "manylinux_2_35_aarch64" in command
     assert not any("rdk" in arg or "microduck" in arg for arg in command)
 
@@ -235,11 +241,19 @@ def test_discovery_does_not_probe_neighbors_without_interface(monkeypatch):
     assert found["requires_interface"]
 
 
+@pytest.mark.parametrize("minor", [8, 9, 10, 13])
+def test_device_inspection_accepts_supported_python(monkeypatch, minor):
+    device = devices.LinuxDevice(target())
+    info = {"system": "Linux", "python": [3, minor], "machine": "aarch64"}
+    monkeypatch.setattr(device, "_python", lambda *_args, **_kwargs: json.dumps(info))
+    assert device.inspect() == info
+
+
 def test_device_inspection_rejects_unsupported_python(monkeypatch):
     device = devices.LinuxDevice(target())
     monkeypatch.setattr(device, "_python", lambda *_args, **_kwargs:
-                        json.dumps({"system": "Linux", "python": [3, 9], "machine": "aarch64"}))
-    with pytest.raises(HilError, match="Python 3.10"):
+                        json.dumps({"system": "Linux", "python": [3, 7], "machine": "aarch64"}))
+    with pytest.raises(HilError, match="Python 3.8"):
         device.inspect()
 
 

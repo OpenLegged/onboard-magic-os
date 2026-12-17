@@ -16,11 +16,13 @@ import select
 import signal
 import sys
 import threading
-import time
 from contextlib import suppress
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
+from botlab._compat import SLOTS
+
+from .. import _clock as time
 from .._errors import AuthorityError
 from ..adapter import load_manifest
 from ..contract import CONTROL, EFFORT, CommandFrame, RobotState
@@ -110,7 +112,7 @@ class Lease:
             raise AuthorityError("start cancelled during handoff")
 
 
-@dataclass(frozen=True, slots=True)
+@dataclass(frozen=True, **SLOTS)
 class _Display:
     """Immutable references only. Building browser dictionaries belongs to the display thread."""
 

@@ -3,11 +3,11 @@
 import csv
 import json
 import sys
-import time
 from unittest.mock import Mock
 
 import pytest
 
+from omo import _clock as time
 from omo import authority
 from omo._errors import AuthorityError
 from omo.contract import CONTROL
@@ -23,7 +23,8 @@ from tests.omo.test_ros_port import ros as ros
 
 STREAM = "read-test-123456789"
 OBSERVER = """
-import json,time
+import json
+from omo import _clock as time
 positions = dict(joint0=0.1, joint1=0.3)
 joints = {name: dict(position=value) for name, value in positions.items()}
 while True:
@@ -643,7 +644,7 @@ def test_first_control_failure_preserves_cause_without_fault_damping(ros, tmp_pa
         assert ros.calls == ([] if problem == "inspection" else ["publisher", "destroy"])
     lines = capsys.readouterr().out.splitlines()
     assert not any(line.startswith("omo-live: ") for line in lines)
-    result = json.loads(lines[-1].removeprefix("omo-result: "))
+    result = json.loads(lines[-1].partition("omo-result: ")[2])
     assert result["control_output"] == ("unconfirmed" if problem == "publish" else "not_attempted")
     assert not result["stop_confirmed"] and not result["released"] and not board.running
     assert not result.get("damping_sent") and not result.get("cancelled_before_control")

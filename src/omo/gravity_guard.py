@@ -6,6 +6,8 @@ import csv
 import math
 from pathlib import Path
 
+from botlab._compat import is_relative_to, zip
+
 from ._errors import AdapterError
 from .contract import _number
 from .torque_speed import runtime_with_field
@@ -36,7 +38,7 @@ def _read_gravity(path, reference):
     try:
         root = Path(path).parent.parent.resolve(strict=True)
         asset = (root / reference).resolve(strict=True)
-        _require(asset.is_relative_to(root) and asset.is_file(),
+        _require(is_relative_to(asset, root) and asset.is_file(),
                  "gravity_guard.reference must be a file within the project")
         vectors = []
         with asset.open(encoding="utf-8", newline="") as stream:

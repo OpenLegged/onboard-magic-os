@@ -1,6 +1,6 @@
 // Live graph data is mutable. Validate the frozen transform inputs by
 // identity, including list elements (0.0 and -0.0 compare equal in Python).
-#include <Python.h>
+#include "python_compat.hpp"
 #include <cmath>
 #include <cstdint>
 #include <limits>

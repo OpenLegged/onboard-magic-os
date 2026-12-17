@@ -4,11 +4,10 @@ from __future__ import annotations
 import os
 import subprocess
 import time
-from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from threading import RLock
-from typing import BinaryIO
+from typing import BinaryIO, Callable, Sequence
 
 from ._errors import AuthorityError
 from .adapter import CommandStep, DampingStep, Lifecycle

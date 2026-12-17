@@ -11,12 +11,13 @@ import socket
 import subprocess
 import sys
 import threading
-import time
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass
 
+from botlab._compat import ulp
 from botlab.hil import protocol
 
+from .. import _clock as time
 from .._errors import AuthorityError
 from ..botlab_project import CompiledProject
 from ..contract import STOP
@@ -125,7 +126,7 @@ def open_policy(folder, alive, guard):
                 while alive() and time.monotonic() < until:
                     try:
                         data = local.recv(65536)
-                    except TimeoutError:
+                    except (TimeoutError, socket.timeout):
                         continue
                     if not data:
                         break
@@ -188,7 +189,7 @@ class PolicyLink:
         return None
 
     def due_at(self, now):
-        return not self.waiting and now + 2 * math.ulp(self.due) >= self.due
+        return not self.waiting and now + 2 * ulp(self.due) >= self.due
 
     def request(self, guard, measured, now, *, sampled_at=None):
         if not self.due_at(now):

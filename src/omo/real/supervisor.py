@@ -7,11 +7,13 @@ There is no transport or motor command writer here.
 from __future__ import annotations
 
 import math
-import time
 from collections.abc import Callable
 from dataclasses import dataclass, replace
 from queue import Empty
 
+from botlab._compat import zip
+
+from .. import _clock as time
 from .. import authority
 from .._errors import AuthorityError
 from ..adapter import CALIBRATION_SCHEMA, Manifest

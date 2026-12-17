@@ -398,7 +398,7 @@ def make_server(gateway: Gateway, host: str, port: int):
     elif host not in GATEWAY_LOOPBACK_HOSTS:
         raise HilError("Gateway requires a loopback address; use SSH forwarding for remote clients")
     try:
-        from websockets.sync.server import serve
+        from .._websocket import serve
     except ImportError as exc:
         raise HilError('The gateway needs websockets. See https://github.com/OpenLegged/onboard-magic-os/blob/main/docs/hil-assistant.en.md') from exc
 

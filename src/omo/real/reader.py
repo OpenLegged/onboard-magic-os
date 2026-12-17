@@ -2,16 +2,18 @@
 
 from __future__ import annotations
 
-import time
-
+from .. import _clock as time
 from .._errors import AdapterError, OmoError
 from ..ros.bus import require_ros
 from ..ros.native import NativeNode, open_node
+from ..ros.runtime import include_system_packages, ros_version
 from .graph import INPUTS, inspect_graph
 from .quality import quality
 
 
-def ros_qos(qos):
+def ros_qos(qos, *, ros1=False):
+    if ros1:
+        return qos
     from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
 
     return QoSProfile(
@@ -21,10 +23,20 @@ def ros_qos(qos):
     )
 
 
-def _sample(node, rclpy, report, count, timeout):
+def message_types(ros1):
+    if ros1:
+        from ..ros.ros1_fields import get_message, message_to_dict
+
+        return get_message, message_to_dict
     from rosidl_runtime_py.convert import message_to_ordereddict
     from rosidl_runtime_py.utilities import get_message
 
+    return get_message, message_to_ordereddict
+
+
+def _sample(node, ros, report, count, timeout):
+    ros1 = getattr(node, "ros_version", None) == 1
+    get_message, convert = message_types(ros1)
     pairs = report["samples"] = []
     native = isinstance(node, NativeNode)
     subscriptions = {}
@@ -38,10 +50,18 @@ def _sample(node, rclpy, report, count, timeout):
     reception = {ep["role"]: [0, 0.0, 0.0] for ep in inputs}
     received = {}
 
-    def receive(role):
+    def receive(endpoint):
+        role = endpoint["role"]
+        if ros1:
+            # Even a partial inspection profile must stay bound to the
+            # one publisher seen at discovery throughout the capture.
+            endpoint = {**endpoint, "node": endpoint["observed"][0]["node"]}
+
         def on_message(message):
             if native:
                 arrival, stamp, message, _ = node.latest(subscriptions[role])
+            elif ros1:
+                arrival, stamp = node.reception(message, endpoint)
             else:
                 arrival = time.monotonic()
                 stamp = node.get_clock().now().nanoseconds
@@ -50,7 +70,7 @@ def _sample(node, rclpy, report, count, timeout):
             received[role] = stamp * 1e-9
             pending[role] = message
             if len(pending) == len(inputs):
-                messages = {k: v if native else message_to_ordereddict(v) for k, v in pending.items()}
+                messages = {k: v if native else convert(v) for k, v in pending.items()}
                 if mapping:
                     sample, _, _ = mapping.snapshot(messages, received, receipt=report["receipt_clock"],
                                                     max_skew=report["freshness"]["max_skew_s"])
@@ -66,7 +86,7 @@ def _sample(node, rclpy, report, count, timeout):
         peers = ep["observed"]
         if (len(peers) != 1 or not ep["qos"] or peers[0]["type"] != ep["type"]
                 or (ep["node"] is not None and ep["node"] != peers[0]["node"])
-                or any(peers[0][key] != ep["qos"][key] for key in ("reliability", "durability"))):
+                or (not ros1 and any(peers[0][key] != ep["qos"][key] for key in ("reliability", "durability")))):
             report["differences"].append(f"{ep['role']}: cannot bind reader")
             return
     if not mapping and len(inputs) != len(INPUTS):
@@ -74,8 +94,11 @@ def _sample(node, rclpy, report, count, timeout):
         return
     for ep in inputs:
         subscriptions[ep["role"]] = node.create_subscription(
-            ep["type"] if native else get_message(ep["type"]), ep["name"], receive(ep["role"]), ros_qos(ep["qos"]),
+            ep["type"] if native else get_message(ep["type"]), ep["name"], receive(ep),
+            ros_qos(ep["qos"], ros1=ros1),
         )
+        if native and ros1:
+            node.bind_input(subscriptions[ep["role"]], ep, ep["observed"][0]["node"])
     deadline = time.monotonic() + timeout
     while len(pairs) < count:
         remaining = deadline - time.monotonic()
@@ -86,10 +109,10 @@ def _sample(node, rclpy, report, count, timeout):
                 detail = ", waiting for " + ", ".join(missing)
             report["differences"].append(f"sample timeout: received {len(pairs)} of {count} pairs{detail}")
             break
-        if native:
+        if native or ros1:
             node.spin_once(timeout_sec=min(remaining, 0.1))
         else:
-            rclpy.spin_once(node, timeout_sec=min(remaining, 0.1))
+            ros.spin_once(node, timeout_sec=min(remaining, 0.1))
     if mapping:
         arrivals = [p["received_by_role_s"]["joint_state"] for p in pairs]
         reception["joint_state"] = [len(pairs), arrivals[0] if pairs else 0., arrivals[-1] if pairs else 0.]
@@ -106,26 +129,35 @@ def read_ros(report: dict, *, timeout: float, samples: int) -> None:
     """Wait for discovery, snapshot endpoints, then optionally collect data pairs."""
     if not report["endpoints"]:
         return
-    rclpy = require_ros()
-    rclpy.init(args=[])
+    include_system_packages()
+    ros = require_ros()
+    ros1 = ros_version() == 1
+    if not ros1:
+        ros.init(args=[])
     try:
-        node = open_node("omo_read_only") or rclpy.create_node(
-            "omo_read_only", enable_rosout=False, start_parameter_services=False,
-            use_global_arguments=False,
-        )
+        if ros1:
+            from ..ros.ros1_native import open_ros1_node
+
+            node = open_ros1_node("omo_read_only")
+        else:
+            node = open_node("omo_read_only") or ros.create_node(
+                "omo_read_only", enable_rosout=False, start_parameter_services=False,
+                use_global_arguments=False,
+            )
         try:
             native = isinstance(node, NativeNode)
             if native and any(ep["direction"] == "call" for ep in report["endpoints"]):
                 node.enable_services()
             until = time.monotonic() + timeout
-            while (remaining := until - time.monotonic()) > 0:
+            # ROS 1 queries its Master directly, without DDS discovery.
+            while not ros1 and (remaining := until - time.monotonic()) > 0:
                 if native:
                     time.sleep(min(.1, remaining))
                 else:
-                    rclpy.spin_once(node, timeout_sec=min(0.1, remaining))
+                    ros.spin_once(node, timeout_sec=min(0.1, remaining))
             inspect_graph(node, report)
             if samples:
-                _sample(node, rclpy, report, samples, timeout)
+                _sample(node, ros, report, samples, timeout)
             report["captured_at"] = time.monotonic()
         finally:
             node.destroy_node()
@@ -134,5 +166,5 @@ def read_ros(report: dict, *, timeout: float, samples: int) -> None:
     except Exception as error:
         raise AdapterError(f"ROS read-only inspection failed: {error}") from error
     finally:
-        if rclpy.ok():
-            rclpy.shutdown()
+        if not ros1 and ros.ok():
+            ros.shutdown()

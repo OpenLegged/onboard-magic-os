@@ -158,7 +158,7 @@ def inspect_units(folder: Path, files: dict[str, str], env: Path) -> tuple[bool,
     states = {}
     retired = {}
     # Check ownership and activity of old units before removing either one.
-    for name, expected in (files | {GATEWAY: None, AGENT: None}).items():
+    for name, expected in {**files, GATEWAY: None, AGENT: None}.items():
         path = folder / name
         current = status(name)
         if (path.is_symlink() or current.get("DropInPaths")
@@ -264,7 +264,7 @@ def manage(root: Path, args: argparse.Namespace) -> dict:
     if not entry.exists() or entry.read_text(encoding="utf-8") != source:
         atomic_write(entry, source)
         report["changed"] = True
-    return report | {"token_file": str(env)}
+    return {**report, "token_file": str(env)}
 
 
 def ensure_services(root: Path, device: str) -> None:

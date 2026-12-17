@@ -1,10 +1,10 @@
 """Run a hardware-only sensor through an isolated worker without ROS or an actuator port."""
-import time
 from dataclasses import replace
 
 import pytest
 import yaml
 
+from omo import _clock as time
 from omo._errors import AuthorityError
 from omo.adapter import load_manifest
 from omo.real.worker import open_policy

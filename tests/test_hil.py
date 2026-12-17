@@ -9,6 +9,7 @@ from pathlib import Path
 import numpy as np
 import pytest
 
+from botlab._compat import zip
 from botlab.hil import HilError
 from botlab.hil.agent import AgentServer, AgentState
 from botlab.hil.host import HilHost

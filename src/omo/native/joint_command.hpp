@@ -1,5 +1,5 @@
 #pragma once
-#include <Python.h>
+#include "python_compat.hpp"
 
 #include <array>
 #include <cmath>

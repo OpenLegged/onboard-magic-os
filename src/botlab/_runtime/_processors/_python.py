@@ -1,6 +1,8 @@
 """A Python graph operation. Callables are bound locally, never loaded from a wire frame."""
 import numpy as np
 
+from ..._compat import zip
+
 
 class PythonComputation:
     uses_frame = True

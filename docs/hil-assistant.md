@@ -4,8 +4,9 @@
 
 两步都在**打开 BotLab 网页的电脑**上执行。电脑联网下载，板卡全程离线。电脑无需安装 OMO 或预先下载源码。把所有命令中的 `user@board.local` 换成板卡的 SSH 用户名和主机名或 IPv4 地址，不要在地址中附加密码或端口。
 
-- 电脑需要 Python 3.10+、pip、ssh 和 scp。macOS 或 Linux 命令还使用 curl，Windows 命令使用 PowerShell 和 `py -3`。
-- 板卡需支持 SSH，使用 x86_64 或 aarch64 Linux、glibc 2.17+、标准 CPython 3.10+、venv 和 systemd 用户服务。
+- 电脑需要 Python 3.8+、pip、ssh 和 scp。macOS 或 Linux 命令还使用 curl，Windows 命令使用 PowerShell 和 `py -3`。
+- 板卡需支持 SSH，使用 x86_64 或 aarch64 Linux、glibc 2.17+、标准 CPython 3.8+、venv 和 systemd 用户服务。
+- glibc 2.17 是安装器的预检下限。实际要求取决于目标平台可用的二进制依赖包。Python 3.8 的 ARM64 离线包已在 glibc 2.31 对应的平台标签下验证下载。
 
 选择 OMO 控制器安装流程。网页需要支持 HIL v2 握手和 `omo` 管道。已有 OMO 的板卡也可在隔离网络上使用[局域网或 USB 直连](hil.md#局域网和-usb-直连)做仿真。
 

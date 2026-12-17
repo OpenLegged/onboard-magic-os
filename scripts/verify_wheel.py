@@ -84,7 +84,7 @@ from botlab.hil import gateway, protocol
 from omo.gateway import serve_controller
 
 root = Path(botlab.__file__).resolve().parent
-assert root.is_relative_to(Path(sys.prefix).resolve()), root
+assert Path(sys.prefix).resolve() in root.parents, root
 dist = importlib.metadata.distribution("onboard-magic-os")
 assert dist.version == omo.__version__, (dist.version, omo.__version__)
 for package in (botlab, omo):
@@ -133,8 +133,14 @@ def verify_archive(wheel: Path) -> None:
             "omo/native/clip.cpp", "omo/native/stateful.cpp", "botlab/_runtime/_static_plan.py",
             "omo/native/math.cpp", "omo/native/columns.cpp", "omo/native/wire.cpp", "omo/native/observations.cpp",
             "omo/native/joints.cpp", "omo/native/joint_state.cpp", "omo/_build_ros.py",
-            "omo/native/joint_command.hpp", "omo/native/ros_joint_command.hpp",
+            "botlab/_compat.py", "botlab/_websocket.py", "omo/_clock.py",
+            "omo/native/python_compat.hpp", "omo/native/joint_command.hpp", "omo/native/ros_joint_command.hpp",
             "omo/native/ros.cpp", "omo/native/ros_fields.hpp", "omo/ros/native.py",
+            "omo/ros/ros1.py", "omo/ros/ros1_graph.py", "omo/ros/ros1_fields.py",
+            "omo/_build_ros1.py", "omo/ros/ros1_native.py", "omo/native/ros1.cpp",
+            "omo/native/ros1_fields.hpp", "omo/native/ros_mapping.hpp", "omo/native/ros_reader.hpp",
+            "omo/native/ros2_values.hpp", "omo/native/ros_stream_api.hpp",
+            "omo/native/ros_methods.inc", "omo/native/ros_module.hpp",
             "omo/native/periodic.hpp", "omo/native/ros_stream.hpp", "omo/native/ros_command_header.hpp",
             "omo/native/ros_feedback.hpp", "omo/real/stream.py", "omo/real/step_wire.py",
             "omo/native/ros_mapped_feedback.hpp", "omo/native/ros_output_plan.hpp",

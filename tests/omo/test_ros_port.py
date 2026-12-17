@@ -3,19 +3,19 @@ from __future__ import annotations
 
 import json
 import sys
-import time
 from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
 
+from omo import _clock as time
 from omo._errors import AdapterError, AuthorityError
 from omo.adapter import load_manifest, validate_manifest
 from omo.real import ros_port
 from omo.real.ros_port import RosPort, require_output, ros_command
 from omo.real.sender import Sender
 from omo.real.supervisor import MotionConsent, Supervisor
-from tests.omo.conftest import EXAMPLE, complete_document, control, stop
+from tests.omo.conftest import EXAMPLE, complete_document, control, hide_ros, stop
 from tests.omo.test_authority import BOTH, Board, Clock, take
 from tests.omo.test_real_graph import Graph, peer
 
@@ -101,6 +101,7 @@ class Bench(Graph):
 
 @pytest.fixture
 def ros(monkeypatch):
+    hide_ros(monkeypatch)
     monkeypatch.setattr(ros_port, "open_node", lambda *_: None)
     graph = Bench()
     middleware = SimpleNamespace(

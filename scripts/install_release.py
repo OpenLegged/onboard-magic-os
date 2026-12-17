@@ -27,12 +27,13 @@ for file in d.files or ():
         if base64.urlsafe_b64encode(digest).rstrip(b"=").decode() != file.hash.value:
             raise RuntimeError(f"Installed file differs from RECORD: {file}")
 # The target-specific extensions are built after pip, outside the wheel's RECORD.
-# Check both before importing the kernel. ROS is loaded only in its own environment.
+# Check all before importing the kernel. ROS is loaded only in its own environment.
 extra = {}
 files = {str(file) for file in d.files or ()}
 record = pathlib.Path(sys.prefix) / "release.json"
 previous = json.loads(record.read_text())["runtime"] if record.exists() else None
-for builder, module in (("_build_native", "_native"), ("_build_ros", "_ros_native")):
+for builder, module in (("_build_native", "_native"), ("_build_ros", "_ros_native"),
+                        ("_build_ros1", "_ros1_native")):
     if f"omo/{builder}.py" not in files:
         continue  # Keep the original manifest shape for older releases.
     spec = util.find_spec(f"omo.{module}")
@@ -77,7 +78,7 @@ if "omo/gateway.py" in files or "botlab/hil/agent.py" not in files:
 for module in (botlab, omo):
     actual = pathlib.Path(module.__file__).resolve()
     expected = pathlib.Path(d.locate_file(module.__name__ + "/__init__.py")).resolve()
-    if actual != expected or not actual.is_relative_to(pathlib.Path(sys.prefix).resolve()):
+    if actual != expected or pathlib.Path(sys.prefix).resolve() not in actual.parents:
         raise RuntimeError(f"Unexpected package path {actual}")
 try:
     metadata.distribution("botlab-python")
@@ -86,7 +87,7 @@ except metadata.PackageNotFoundError:
 else:
     raise RuntimeError("Conflicting botlab-python distribution")
 print(json.dumps({"version": d.version, "botlab": botlab.__version__, **extra,
-                  "packages": {p.name: p.version for p in metadata.distributions()}}))
+                  "packages": {p.metadata["Name"]: p.version for p in metadata.distributions()}}))
 """
 
 
@@ -122,11 +123,13 @@ def check_digest(actual: str, expected: str) -> None:
 
 
 def clean_env() -> dict[str, str]:
-    return {
+    env = {
         k: v for k, v in os.environ.items()
         if not k.startswith(("PIP_", "UV_", "PYTHON", "BOTLAB_", "OMO_"))
         and k not in {"VIRTUAL_ENV", "CONDA_PREFIX"}
-    } | {"PIP_CONFIG_FILE": os.devnull, "PYTHONNOUSERSITE": "1"}
+    }
+    env.update(PIP_CONFIG_FILE=os.devnull, PYTHONNOUSERSITE="1")
+    return env
 
 
 def verify(release: Path) -> dict:
@@ -151,7 +154,9 @@ def populate(release: Path, wheel: Path, links: Path, args: argparse.Namespace) 
         subprocess.run([*uv, "venv", "--python", sys.executable, release], env=env, check=True)
         install = [*uv, "pip", "install", "--python", python]
     else:
-        venv.EnvBuilder(with_pip=not args.pip).create(release)
+        # macOS standalone builds find libpython relative to the interpreter.
+        # Preserve that location, as python -m venv does on POSIX.
+        venv.EnvBuilder(symlinks=True, with_pip=not args.pip).create(release)
         if args.pip:
             # A trusted local pip wheel also works on minimal Linux without ensurepip.
             boot = "import runpy,sys;sys.path.insert(0,sys.argv.pop(1));runpy.run_module('pip',run_name='__main__')"
@@ -166,7 +171,7 @@ def populate(release: Path, wheel: Path, links: Path, args: argparse.Namespace) 
     # Old wheels also remain installable for migration and rollback tests.
     build = """
 from importlib import import_module, util
-for name in ("omo._build_native", "omo._build_ros"):
+for name in ("omo._build_native", "omo._build_ros", "omo._build_ros1"):
     if util.find_spec(name) is not None:
         output = import_module(name).build(optional=True)
         if output:

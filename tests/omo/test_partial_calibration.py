@@ -12,6 +12,7 @@ from omo.real import live
 from omo.real.commands import encode_command
 from omo.real.ros_port import RosPort, require_output
 from tests.omo.conftest import control, pd, remove_field, set_field
+from tests.omo.test_mapped_inputs import _doc as mapped_document
 from tests.omo.test_ros_port import _profile
 from tests.omo.test_ros_port import ros as ros
 
@@ -113,6 +114,14 @@ def test_foreign_device_uses_no_joint_or_imu_correction(ros, partial):
     with pytest.raises(AdapterError, match="device"):
         require_output(profile, "another-device", calibration=True)
     assert not ros.calls
+
+
+def test_policy_without_an_imu_still_requires_its_joint_calibration():
+    doc = mapped_document()
+    assert require_output(validate_manifest(doc), "demo").input_roles == ("joint_state",)
+    doc["calibration"]["joints"]["joint1"]["direction"] = None
+    with pytest.raises(AdapterError, match="calibration"):
+        require_output(validate_manifest(doc), "demo")
 
 
 @pytest.mark.parametrize("missing, coordinates", [

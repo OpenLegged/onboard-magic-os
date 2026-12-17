@@ -101,6 +101,8 @@ def normalize_inputs(doc):
         except AdapterError as exc:
             raise ManifestError(str(exc)) from exc
         fields = spec.setdefault("fields", {})
+        if isinstance(fields, dict) and "sensor" not in spec and fields.get("stopped") is None:
+            fields.pop("stopped", None)
         _require(isinstance(fields, dict) and all(isinstance(p, str) and _PATH.fullmatch(p)
                                                   for p in fields.values()), alias, "invalid field path")
         if "sensor" in spec:

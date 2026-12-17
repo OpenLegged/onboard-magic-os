@@ -5,6 +5,8 @@ from __future__ import annotations
 import math
 from dataclasses import asdict
 
+from botlab._compat import ulp
+
 from .._errors import AdapterError
 from ..contract import POSITION_PD, Gate, JointLimits, Range
 from .commands import encode_command
@@ -80,7 +82,7 @@ def compute_proposals(manifest, states, project, *, recording=None):
             # A device may sample much faster than the project's trained step.
             # Use the first sample at or after each deadline, never reuse one.
             deadline = states[0].stamp + len(proposals) / hz
-            epsilon = 2 * math.ulp(deadline)
+            epsilon = 2 * ulp(deadline)
             if state.stamp + epsilon < deadline:
                 continue
             if state.stamp + epsilon >= deadline + 1 / hz:

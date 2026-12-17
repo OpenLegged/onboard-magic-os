@@ -27,6 +27,14 @@ def test_native_mapped_single_topic():
     _local_loop("single")
 
 
+def test_native_mapped_position_periodic_sender():
+    _local_loop("position")
+
+
+def test_native_mapped_split_fields_periodic_sender():
+    _local_loop("fields")
+
+
 def _local_loop(case):
     import pytest
 
@@ -148,12 +156,15 @@ def _exercise(api, driver, readers, profile):
         port.detach_writer()
 
 
-def _stream_profile(prefix, names):
+def _stream_profile(prefix, names, case):
     from omo.adapter import validate_manifest
     from tests.omo.test_ros_port import _profile as device_profile
 
     doc = device_profile().document
-    doc["lifecycle"]["on_stop"].insert(0, dict(action="damping", kd=.5, duration_s=.035))
+    if case in ("fields", "position"):
+        del doc["limits"]["gains"]
+    else:
+        doc["lifecycle"]["on_stop"].insert(0, dict(action="damping", kd=.5, duration_s=.035))
     doc["protection"]["stop_receipt"] = None
     doc["protection"]["sender_watchdog"]["target_timeout_s"] = 5.
     doc["joints"].update(canonical_order=names, groups={"all": names}, vendor_map={n: n for n in names})
@@ -178,12 +189,29 @@ def _stream_profile(prefix, names):
             joint=name, units=joint["units"],
             fields=dict(stamp="header.stamp", position="vector.x", velocity="vector.y", effort="vector.z"),
         )
+        if case == "fields":
+            continue
+        if case == "position":
+            io["outputs"][name] = dict(
+                node=driver, topic=f"{driver}/{name}_out", type="sensor_msgs/msg/JointState",
+                joints=[name], units=joint["units"], effort_mode="zero",
+                fields=dict(stamp="header.stamp", name="name", position="position",
+                            velocity="velocity", effort="effort"),
+            )
+            continue
         io["outputs"][name] = dict(
             command, node=driver, topic=f"{driver}/{name}_out", type="geometry_msgs/msg/TwistStamped",
             joint=name, fields=dict(stamp="header.stamp", position="twist.linear.x",
                                     velocity="twist.linear.y", effort="twist.linear.z",
                                     kp="twist.angular.x", kd="twist.angular.y"),
         )
+    if case == "fields":
+        # The same joints on both topics, with a different column per topic.
+        for field in ("position", "velocity"):
+            io["outputs"][field] = dict(
+                node=driver, topic=f"{driver}/{field}_out", type="sensor_msgs/msg/JointState",
+                joints=names[::-1], fields={field: field},
+            )
     # Both measurements share the first joint's physical input.
     io["inputs"]["pressure"] = dict(
         node=driver, topic=f"{driver}/{names[0]}", type="geometry_msgs/msg/Vector3Stamped",
@@ -197,20 +225,22 @@ def _stream_profile(prefix, names):
     return validate_manifest(doc)
 
 
-def _periodic(api, driver, prefix, count):
+def _periodic(api, driver, prefix, count, case):
     from omo.real.ros_port import RosPort
     from tests.omo.conftest import control, pd
     from tests.omo.test_ros_cpp_loop import _wait
     from tests.omo.test_ros_port import _arm
 
     names = [f"q{i+1}" for i in range(count)]
-    profile = _stream_profile(prefix, names)
+    profile = _stream_profile(prefix, names, case)
     io = profile.document["io"]
     writers, readers = [], {}
-    for i, name in enumerate(names):
-        source, sink = io["inputs"][name], io["outputs"][name]
+    for name in names:
+        source = io["inputs"][name]
         writers.append(api.endpoint(driver, True, source["type"], source["topic"], 1, False, False))
-        readers[api.endpoint(driver, False, sink["type"], sink["topic"], 1, True, False)] = i
+    for alias, sink in io["outputs"].items():
+        reader = api.endpoint(driver, False, sink["type"], sink["topic"], 1, True, False)
+        readers[reader] = alias if case == "fields" else names.index(alias)
     done, advance, resume, skewed, freeze = (threading.Event() for _ in range(5))
 
     def feed():
@@ -235,15 +265,38 @@ def _periodic(api, driver, prefix, count):
     def repeated(offset):
         first, repeated = {}, set()
 
+        def columns(delta):
+            positions = [i/100 + delta for i in reversed(range(count))]
+            return {"position": positions, "velocity": [.5 - q for q in positions]}
+
+        original, expected = columns(0.), columns(offset)
+
         def poll():
             index = api.poll(driver, 100_000_000)
             if index is None:
                 return False
-            msg = api.latest(driver, index)[2]
-            if msg["twist"]["linear"]["x"] != readers[index]/100 + offset:
-                return False
+            _, _, msg, sequence = api.latest(driver, index)
             stamp = msg["header"]["stamp"]
-            current = stamp["sec"] * 10**9 + stamp["nanosec"]
+            if case == "fields":
+                field = readers[index]
+                assert stamp == {"sec": 0, "nanosec": 0}
+                assert not msg["name"] and not msg["effort"]
+                assert not msg["velocity" if field == "position" else "position"]
+                if offset and index not in first and msg[field] == original[field]:
+                    # The previous decision can already be queued on a reader.
+                    return False
+                assert msg[field] == expected[field]
+                current = sequence  # This output has no stamp mapping.
+            else:
+                if case == "position":
+                    assert msg["name"] == [names[readers[index]]]
+                    assert msg["velocity"] == [.5] and msg["effort"] == [0.]
+                    position, = msg["position"]
+                else:
+                    position = msg["twist"]["linear"]["x"]
+                if position != readers[index]/100 + offset:
+                    return False
+                current = stamp["sec"] * 10**9 + stamp["nanosec"]
             if current > first.setdefault(index, current):
                 repeated.add(index)
             return len(repeated) == len(readers)
@@ -266,7 +319,13 @@ def _periodic(api, driver, prefix, count):
                 def offer(sequence, offset):
                     health, raw, _ = port.sample()
                     guard.tick(health)
-                    targets = [(n, pd(q_des=i/100 + offset)) for i, n in enumerate(names)]
+                    targets = []
+                    for i, name in enumerate(names):
+                        q = i/100 + offset
+                        extra = dict(dq_des=.5, tau_ff=.75) if case == "position" else {}
+                        if case == "fields":
+                            extra = dict(dq_des=.5 - q, tau_ff=.75)
+                        targets.append((name, pd(q_des=q, **extra)))
                     frame = control(sequence=sequence, targets=targets, target_id="demo",
                                     expires_at=guard.clock() + .2)
                     guard.submit(frame)
@@ -335,8 +394,9 @@ def _run():
     reader.open_node = ros_port.open_node = partial(open_node, local=True)
     prefix = "mapped_" + secrets.token_hex(8)
     driver = api.open_node(prefix, "/", True)
-    if sys.argv[2] in ("stream", "single"):
-        _periodic(api, driver, prefix, 1 if sys.argv[2] == "single" else 22)
+    counts = {"stream": 22, "single": 1, "position": 2, "fields": 2}
+    if sys.argv[2] in counts:
+        _periodic(api, driver, prefix, counts[sys.argv[2]], sys.argv[2])
         return
     sources = dict(A="JointState", B="JointState", pressure="FluidPressure", imu="Imu")
     writers = {name: api.endpoint(driver, True, f"sensor_msgs/msg/{kind}", f"/{prefix}/{name}", 1, False, False)

@@ -195,7 +195,7 @@ def test_stop_waits_for_actual_restoration_after_host_exit(device, monkeypatch):
         return board.runner(argv, timeout)
 
     monkeypatch.setattr(authority, "run_command", runner)
-    assert held.ask("start", **(args | {"seconds": 30}))["ok"]
+    assert held.ask("start", **dict(args, seconds=30))["ok"]
     run = held.ask("stop")["run"]
     assert run["state"] == "ended" and run["lifecycle"]["on_stop"] == 2
 

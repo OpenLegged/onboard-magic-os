@@ -51,7 +51,7 @@ _CHUNK = 65536
 _SLICE = 0.1
 _CLOSED = "this bus is closed"
 #: A read, or an accept, that ran out of time.
-_IDLE = (TimeoutError, BlockingIOError)
+_IDLE = (TimeoutError, socket.timeout, BlockingIOError)
 
 
 class FrameTooLarge(OmoError):

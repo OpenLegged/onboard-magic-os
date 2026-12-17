@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import re
+import sys
 from pathlib import Path
 
 from omo.contract import CONTROL, EFFORT, POSITION_PD, STOP, CommandFrame, Effort, PositionPd
@@ -14,6 +15,14 @@ BEHAVIORS = ("standby", "stop", "hold", "stand")
 IO = ("joint_state", "imu", "joint_command", "rates", "qos", "clocks", "freshness")
 LIMITS = ("position", "velocity", "effort", "gains", "slew")
 PROTECTION = ("sender_watchdog", "hal_or_hardware_watchdog", "stop_receipt")
+
+
+def hide_ros(monkeypatch):
+    """Keep ROS-free and stand-in tests independent of the current board shell."""
+    for key in ("OMO_ROS_VERSION", "ROS_VERSION"):
+        monkeypatch.delenv(key, raising=False)
+    for name in ("rclpy", "rospy", "omo._ros1_native"):
+        monkeypatch.setitem(sys.modules, name, None)
 
 
 def profile_path(project: Path) -> Path:

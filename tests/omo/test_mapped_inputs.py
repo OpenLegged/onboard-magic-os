@@ -4,11 +4,11 @@ import copy
 import json
 import math
 import shutil
-import time
 from types import SimpleNamespace
 
 import pytest
 
+from omo import _clock as time
 from omo._errors import AdapterError, AuthorityError, ManifestError
 from omo.adapter import load_manifest, validate_manifest
 from omo.real import describe, inspect_graph, reader
@@ -84,6 +84,15 @@ def test_22_scalar_feedback_topics_follow_project_order_and_require_all_channels
     del packets["inputs.q7"]
     with pytest.raises(AdapterError, match="missing"):
         _snapshot(mapping, packets)
+
+
+def test_unset_legacy_stopped_bit_is_optional_on_each_topic():
+    doc = _doc()
+    doc["io"]["inputs"]["q1"]["fields"]["stopped"] = None
+    manifest = validate_manifest(doc).for_live("demo")
+    assert not manifest.output_pending
+    for spec in manifest.document["io"]["inputs"].values():
+        assert "stopped" not in spec["fields"]
 
 
 def test_split_columns_grouped_arrays_and_shared_sensor_are_subscribed_once():

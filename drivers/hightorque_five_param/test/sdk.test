@@ -1,0 +1,6 @@
+<launch>
+  <group ns="$(anon sdk_memory_test)">
+    <rosparam command="load" file="$(env HOME)/sim2real/install/share/sim2real/robot_param/22dof_STM32H730_pi_plus_ctrl_params.yaml"/>
+    <test pkg="hightorque_five_param" type="sdk_probe" test-name="five_param_sdk" time-limit="30"/>
+  </group>
+</launch>

@@ -7,7 +7,7 @@ in the browser with one command — MuJoCo WASM physics and ONNX Runtime Web
 inference. Native CPython execution is available with `--native`.
 
 ```bash
-# In a clean Python 3.10+ virtual environment on the computer
+# In a clean Python 3.8+ virtual environment on the computer
 python -m pip install "onboard-magic-os @ https://github.com/OpenLegged/onboard-magic-os/archive/refs/heads/main.zip"
 # Prepare the matching browser runtime as described under Browser runtime.
 cd my-robot-project
@@ -272,7 +272,7 @@ presentation mode; `--headless` runs without a browser or HTTP server (CI,
 smoke tests, no runtime archive needed).
 
 ```bash
-# In a clean Python 3.10+ virtual environment on the computer
+# In a clean Python 3.8+ virtual environment on the computer
 python -m pip install "onboard-magic-os[runtime] @ https://github.com/OpenLegged/onboard-magic-os/archive/refs/heads/main.zip"
 BOTLAB_STEPS=500 botlab run my-robot-project --headless
 ```

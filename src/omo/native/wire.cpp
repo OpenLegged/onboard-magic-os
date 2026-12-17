@@ -12,6 +12,13 @@
 #include <string>
 #include <string_view>
 
+// libstdc++ 9 and 10 provide only the integer overloads of charconv.
+// The codec holds the GIL, so use CPython's locale-independent binary64
+// conversions there without dropping the rest of the native kernel.
+#if defined(_GLIBCXX_RELEASE) && _GLIBCXX_RELEASE < 11
+#define OMO_PY_FLOAT_CODEC
+#endif
+
 namespace {
 constexpr unsigned max_depth = 16;
 
@@ -29,7 +36,6 @@ bool append(std::string& out, PyObject* value, unsigned depth) {
         // Match Python's decimal/exponent thresholds and distinguish -0.0,
         // integer-valued floats and integer indices after a JSON round trip.
         const double ax = std::fabs(x);
-        const bool fixed = ax == 0 || (ax >= 1e-4 && ax < 1e16);
         char text[48];
         // Gains and limits are often small whole numbers stored as doubles.
         // Keep the decimal point, including the sign of negative zero.
@@ -40,11 +46,19 @@ bool append(std::string& out, PyObject* value, unsigned depth) {
             out += ".0";
             return true;
         }
+#ifdef OMO_PY_FLOAT_CODEC
+        std::unique_ptr<char, decltype(&PyMem_Free)> decimal(
+            PyOS_double_to_string(x, 'r', 0, Py_DTSF_ADD_DOT_0, nullptr), PyMem_Free);
+        if (!decimal) return false;
+        out += decimal.get();
+#else
+        const bool fixed = ax == 0 || (ax >= 1e-4 && ax < 1e16);
         auto r = std::to_chars(text, text + sizeof(text), x,
                                fixed ? std::chars_format::fixed : std::chars_format::scientific);
         if (r.ec != std::errc{}) return false;
         out.append(text, r.ptr);
         if (fixed && !std::memchr(text, '.', r.ptr - text)) out += ".0";
+#endif
     } else if (PyLong_CheckExact(value)) {
         int overflow;
         const auto x = PyLong_AsLongLongAndOverflow(value, &overflow);
@@ -140,9 +154,17 @@ struct Reader {
             return PyLong_FromLong(negative ? -n : n);
         }
         if (floating) {
+#ifdef OMO_PY_FLOAT_CODEC
+            // The ASCII Unicode buffer is NUL-terminated. Check the exact
+            // token boundary even though the converter sees the suffix.
+            char* stop = nullptr;
+            const double x = PyOS_string_to_double(start, &stop, nullptr);
+            if (PyErr_Occurred() || stop != p || !std::isfinite(x)) return nullptr;
+#else
             double x;
             auto r = std::from_chars(start, p, x);
             if (r.ec != std::errc{} || r.ptr != p || !std::isfinite(x)) return nullptr;
+#endif
             return PyFloat_FromDouble(x);
         }
         long long x;

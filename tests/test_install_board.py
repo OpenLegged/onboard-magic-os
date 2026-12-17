@@ -33,12 +33,16 @@ def test_probe_uses_target_tags():
     assert "cp310" in tags and "manylinux_2_35_aarch64" in tags
     assert "manylinux_2_36_aarch64" not in tags
     assert "manylinux_2_28_aarch64" in tags and "manylinux2014_aarch64" in tags
-    x86 = board.wheel_tags(LINUX | dict(machine="x86_64", python=[3, 12]))
+    x86 = board.wheel_tags(dict(LINUX, machine="x86_64", python=[3, 12]))
     assert "cp312" in x86 and "manylinux_2_17_x86_64" in x86
+    for minor in (8, 9):
+        tags = board.wheel_tags(dict(LINUX, python=[3, minor], libc="glibc 2.31"))
+        assert f"cp3{minor}" in tags and f"3.{minor}" in tags
+        assert "manylinux_2_31_aarch64" in tags and "manylinux_2_32_aarch64" not in tags
     for wrong in (dict(os="darwin"), dict(libc=None), dict(libc="glibc 2.12"),
-                  dict(machine="armv7"), dict(python=[3, 9]), dict(free_threaded=True)):
+                  dict(machine="armv7"), dict(python=[3, 7]), dict(free_threaded=True)):
         with pytest.raises(ValueError):
-            board.wheel_tags(LINUX | wrong)
+            board.wheel_tags({**LINUX, **wrong})
 
 
 @pytest.mark.parametrize("device", [None, "lab-3"])
@@ -112,7 +116,7 @@ def test_remote_transaction_order_and_cleanup(tmp_path, conflict):
 
 
 def test_refuse_invalid_probe_before_download(monkeypatch):
-    monkeypatch.setattr(subprocess, "check_output", lambda *a, **k: json.dumps(LINUX | {"os": "other"}))
+    monkeypatch.setattr(subprocess, "check_output", lambda *a, **k: json.dumps(dict(LINUX, os="other")))
     monkeypatch.setattr(board, "prepare", lambda *a: pytest.fail("unexpected download"))
     with pytest.raises(ValueError, match="Linux"):
         board.install("user@host")

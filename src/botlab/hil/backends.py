@@ -12,6 +12,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from .._compat import zip
 from ._onnx import require_embedded_tensors
 from .protocol import HilError
 

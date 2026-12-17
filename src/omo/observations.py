@@ -13,6 +13,8 @@ from dataclasses import dataclass
 from types import MappingProxyType, SimpleNamespace
 from typing import TYPE_CHECKING
 
+from botlab._compat import zip
+
 from ._errors import AdapterError
 from ._kernel import native
 from .contract import ACTIVE, IDLE, MUJOCO_CTRL, SIM_DATA_SHAPES, RobotState

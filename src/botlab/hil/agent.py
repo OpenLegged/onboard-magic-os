@@ -376,7 +376,7 @@ def carry(stream, peer) -> None:
         while not gone.is_set():
             try:
                 chunk = stream.recv(_CHUNK)
-            except TimeoutError:
+            except (TimeoutError, socket.timeout):
                 continue
             if not chunk:
                 break
@@ -407,7 +407,7 @@ def serve_stream(state: AgentState, stream) -> str | None:
     while True:
         try:
             message = receive(stream)
-        except TimeoutError:
+        except (TimeoutError, socket.timeout):
             # Idle keep-alive: a coordinator may compile for minutes before its
             # first frame. Transport pings own connection liveness, so a read
             # timeout is not a lease failure — keep waiting for traffic.

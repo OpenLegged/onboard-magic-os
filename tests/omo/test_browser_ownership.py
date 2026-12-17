@@ -97,7 +97,7 @@ def test_paired_review_confirms_only_the_handoff_and_cannot_be_replayed(page, tm
 ])
 def test_mismatched_confirmation_consumes_review(page, tmp_path, forged):
     fields, _ = review(page, tmp_path)
-    assert not ask(page, "ownership.approve", **(fields | forged))["ok"]
+    assert not ask(page, "ownership.approve", **{**fields, **forged})["ok"]
     assert not ask(page, "ownership.approve", **fields)["ok"]
     assert not (tmp_path / ".ownership-approvals").exists()
 

@@ -7,9 +7,11 @@ bounded synchronous callbacks. No controller, ownership or transport starts here
 from __future__ import annotations
 
 import math
-import time
 from dataclasses import replace
 
+from botlab._compat import ulp, zip
+
+from .. import _clock as time
 from .._errors import AdapterError, AuthorityError
 from ..contract import STOP, CommandFrame, _malformed, _number
 from .commands import _time, encode_command
@@ -204,7 +206,7 @@ class Sender:
             if self._start is None:
                 self._start = now
             due = self.next_due
-            if now + 2 * math.ulp(due) < due:
+            if now + 2 * ulp(due) < due:
                 return
             if now >= due + self.period_s:
                 # Skip missed slots without bursting through stale commands.

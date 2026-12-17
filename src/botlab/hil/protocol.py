@@ -20,6 +20,8 @@ import struct
 import time
 from urllib.parse import urlsplit
 
+from .._compat import zip
+
 VERSION = 2
 # Opt-in stage timing for the local HIL benchmark (scripts/hil_sim). Off by
 # default: the production hot path keeps its single encode/decode pass.

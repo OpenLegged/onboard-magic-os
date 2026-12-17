@@ -19,6 +19,7 @@ from contextlib import contextmanager
 from copy import deepcopy
 from types import MappingProxyType
 
+from .._compat import zip
 from .._control import ControllerInput, ControllerOutput
 from .._host import declare_sensor_samples_width, physics_steps_per_control_tick
 from ..sdk._runtime_types import Frame

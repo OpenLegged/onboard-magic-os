@@ -9,7 +9,7 @@ from botlab._runtime._processors import build_registry  # noqa: E402
 # Types with exported golden cases whose Python port has not landed yet —
 # empty since every plan node type now has a port and replays in tolerance.
 # A new TS processor type without a fixture+port fails the ratchets above.
-EXPECTED_UNPORTED: set[str] = set()
+EXPECTED_UNPORTED = set()
 
 
 class GoldenReplayTest(unittest.TestCase):

@@ -5,6 +5,8 @@ from __future__ import annotations
 import math
 from dataclasses import replace
 
+from botlab._compat import zip
+
 from ._errors import AdapterError
 from .contract import (
     BOTLAB,

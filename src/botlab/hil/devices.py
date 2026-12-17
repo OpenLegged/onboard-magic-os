@@ -22,8 +22,8 @@ import sys
 import tarfile
 import tempfile
 import time
-from collections.abc import Callable
 from pathlib import Path
+from typing import Callable
 
 from .protocol import HilError, error_details, receive, send
 
@@ -238,8 +238,8 @@ class LinuxDevice:
         result = json.loads(self._python(source))
         if result.get("system") != "Linux":
             raise HilError("This device adapter requires Linux")
-        if tuple(result["python"][:2]) < (3, 10):
-            raise HilError("The target requires Python 3.10 or newer")
+        if tuple(result["python"][:2]) < (3, 8):
+            raise HilError("The target requires Python 3.8 or newer")
         if result["machine"] not in ("aarch64", "x86_64"):
             raise HilError("Built-in ONNX CPU provisioning currently supports Linux aarch64 and x86_64")
         return result
@@ -373,7 +373,8 @@ def download_wheels(info: dict, *, progress: Progress | None = None) -> Path:
         if _run([*downloader, "--version"], check=False).returncode:
             environment = folder / "pip-env"
             _run([sys.executable, "-m", "venv", str(environment)], timeout=60)
-            downloader = [str(environment / "bin" / "python"), "-m", "pip"]
+            executable = "Scripts/python.exe" if sys.platform == "win32" else "bin/python"
+            downloader = [str(environment / executable), "-m", "pip"]
         wheels = folder / "wheels"
         wheels.mkdir()
         argv = [*downloader, "download", "--disable-pip-version-check", "--only-binary=:all:",

@@ -17,7 +17,7 @@ SOURCES = ("module.cpp", "graph.cpp", "stateful.cpp", "clip.cpp", "math.cpp", "c
 
 def build(*, optional=False):
     prefix = Path(sys.prefix).resolve()
-    if (prefix / "release.json").is_file() and PACKAGE.is_relative_to(prefix):
+    if (prefix / "release.json").is_file() and (PACKAGE == prefix or prefix in PACKAGE.parents):
         raise RuntimeError("Install a new OMO release instead of modifying a verified environment")
     compiler = shutil.which("c++")
     include = Path(sysconfig.get_path("include"))
@@ -42,8 +42,7 @@ def build(*, optional=False):
                 *linker, *(str(PACKAGE / "native" / name) for name in SOURCES), "-o", str(candidate),
             ], check=True)
         except subprocess.CalledProcessError:
-            # For example, some boards ship a C++ library with integer-only
-            # charconv. Never continue on a failed rebuild or a failed import.
+            # Never continue on a failed rebuild or a failed import.
             if not optional or target.exists():
                 raise
             print("OMO kernel compilation failed. Using the Python runtime.", file=sys.stderr)

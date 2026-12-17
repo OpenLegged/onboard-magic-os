@@ -1,6 +1,6 @@
 # Onboard Magic OS (OMO)
 
-OMO 把 BotLab 项目部署到 Linux 板卡上，运行项目的控制器、控制图和模型。网页和板卡共用一套项目格式。切换到真机时，OMO 按项目的 `config/sim2real.yaml` 连接原厂 ROS 2 接口。
+OMO 把 BotLab 项目部署到 Linux 板卡上，运行项目的控制器、控制图和模型。网页和板卡共用一套项目格式。切换到真机时，OMO 按项目的 `config/sim2real.yaml` 连接原厂 [ROS 1 或 ROS 2 接口](docs/real-ros-port.md#板端依赖)。
 
 - **[控制计划与板端任务](docs/control-plan.md)**　静态图可直接部署。独立任务由板端显式启动和管理。
 - **[网页 HIL](docs/hil.md)**　板卡计算控制指令，网页收到指令后推进物理仿真。无 ROS 时走本地进程通道，有 ROS 2 时走 ROS 话题。两种环境都运行完整控制器，模型推理是其中一步。
@@ -42,6 +42,7 @@ ssh -t -o ExitOnForwardFailure=yes -o ServerAliveInterval=15 -L 127.0.0.1:50060:
 | --- | --- |
 | 理解进程、消息路径和时钟 | [当前架构](docs/architecture.md) |
 | 独立运行静态计划和测试控制循环 | [C++ 控制内核](docs/native-runtime.md) |
+| 构建 ROS 1 或 ROS 2 收发扩展 | [执行内核](docs/install-release.md#执行内核) · [ROS 1 本机回环测试](docs/install-release.md#ros-1-本机回环测试) |
 | 查看部署版本、监控和耗时 | [网页 HIL](docs/hil.md) |
 | 接入机型、检查 ROS 映射 | [配置契约](docs/sim2real.md) · [YAML 模板](docs/config/sim2real.yaml) |
 | 采集数据、标定关节、运行策略 | [真机调试](docs/real-ros-port.md) |
@@ -49,7 +50,7 @@ ssh -t -o ExitOnForwardFailure=yes -o ServerAliveInterval=15 -L 127.0.0.1:50060:
 | 创建项目、运行本机仿真或控制网页 | [项目搭建](docs/project-setup.md) · [SDK 与 CLI](docs/sdk-cli.md) · [网页控制](docs/control-assistant.md) |
 | 查询旧版推理服务、历史计划和性能对照 | [文档归档](docs/archive/README.md) |
 
-OMO 发行包已包含 `botlab` SDK。已有项目可以继续使用 `from botlab import ...`。请使用独立的 Python 3.10+ 环境，避免与旧的 `botlab-python` 同时写入 `botlab/`。安装后可运行 `botlab docs` 查找随包文档。
+OMO 发行包已包含 `botlab` SDK。已有项目可以继续使用 `from botlab import ...`。请使用独立的 Python 3.8+ 环境，避免与旧的 `botlab-python` 同时写入 `botlab/`。安装后可运行 `botlab docs` 查找随包文档。
 
 ## License
 

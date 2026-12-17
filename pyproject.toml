@@ -7,7 +7,7 @@ name = "onboard-magic-os"
 dynamic = ["version"]
 description = "Onboard Magic OS for BotLab projects, simulation and robot deployment."
 readme = "README.md"
-requires-python = ">=3.10"
+requires-python = ">=3.8"
 license = { text = "Proprietary" }
 authors = [{ name = "OpenLegged" }]
 keywords = ["robotics", "mujoco", "onnx", "rl", "simulation", "sim2sim"]
@@ -17,6 +17,8 @@ classifiers = [
   "Intended Audience :: Science/Research",
   "Operating System :: OS Independent",
   "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3.8",
+  "Programming Language :: Python :: 3.9",
   "Programming Language :: Python :: 3.10",
   "Programming Language :: Python :: 3.11",
   "Programming Language :: Python :: 3.12",
@@ -45,9 +47,11 @@ serve = ["aiohttp>=3.9"]
 # matching CUDA). Without these the CLI still compiles and packages projects.
 runtime = [
   "numpy>=1.24",
-  "mujoco>=3.2",
+  # Newer sdists may resolve on 3.9 but require a separate native SDK.
+  "mujoco>=3.2,<3.4; python_version < '3.10'",
+  "mujoco>=3.2; python_version >= '3.10'",
   "onnxruntime>=1.18",
-  "websockets>=16.0",
+  "websockets>=13.1,!=14.*,!=15.*",
 ]
 dev = [
   "pytest>=8.0",
@@ -57,7 +61,7 @@ dev = [
   # Enables the packaging-time ONNX asset validation in dev/CI; without it
   # botlab build packages model bytes as-is.
   "onnx>=1.16",
-  # tests/test_native_run.py reads pyproject.toml without tomllib on 3.10.
+  # tests/test_native_run.py reads pyproject.toml without tomllib before 3.11.
   "tomli>=2.0.1; python_version < '3.11'",
 ]
 
@@ -103,7 +107,7 @@ include = [
 
 [tool.ruff]
 line-length = 100
-target-version = "py310"
+target-version = "py38"
 
 [tool.ruff.lint]
 select = ["E", "F", "W", "I", "UP", "B"]

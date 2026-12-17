@@ -20,19 +20,21 @@
 
 网页用户只需在板卡安装 `onboard-magic-os`。电脑如需[本地 SDK 和 CLI](sdk-cli.md)，可安装同一个发行包。BotLab 在已配对设备上检测到 `omo` 管道后启用[完整控制器 HIL](hil.md)。既有部署可查阅[旧模型 Agent 手册](archive/model-service.md)或[分机调试记录](archive/model-service.md#分机调试)。
 
-以下入口共用 Python 3.10+ 和 OMO 的 `runtime` 依赖。
+以下入口共用 Python 3.8+ 和 OMO 的 `runtime` 依赖。持续集成覆盖标准 CPython 3.8 至 3.13。3.8、3.9 主要面向依赖旧系统 Python 的板卡。新环境建议选用仍在维护、与设备 ROS 和消息包兼容的 Python 版本。
+
+Python 3.8 和 3.9 解析到 `websockets` 13.1 和 MuJoCo 3.2 或 3.3 系列。离线安装还要求目标架构、解释器 ABI 和 glibc 版本对应的二进制包齐全。板端按目标 Python 的头文件重新编译 C++ 扩展，不能直接复制其他 Python 版本的扩展。
 
 | 入口 | 用途 | 板内通信 |
 | --- | --- | --- |
-| `omo serve --device ID` | 安装器托管的配对服务，默认监听 `127.0.0.1:50060` | 优先使用 ROS 2，未安装 ROS 时使用本地进程通道 |
+| `omo serve --device ID` | 安装器托管的配对服务，默认监听 `127.0.0.1:50060` | 支持 ROS 1 和 ROS 2，未安装 ROS 时使用本地进程通道 |
 | `omo serve --device ID --direct --listen 私网IP:端口` | [隔离局域网或 USB 直连](hil.md#局域网和-usb-直连)，令牌认证，仅用于部署和仿真 | 与 SSH 配对相同的控制器和通信选择 |
 | `omo serve`（无设备 ID） | 控制器本地管道，默认监听 `127.0.0.1:8766` | 本地进程通道 |
-| `omo ros serve`（无设备 ID） | 控制器 ROS 管道，默认监听 `127.0.0.1:8766` | 必须有匹配 Python ABI 的 ROS 2、`rclpy` 和 `std_msgs` |
-| `omo sim PROJECT --seconds 1` | 用本机 MuJoCo 离线验证项目 | 无需配对或 ROS 2 |
+| `omo ros serve`（无设备 ID） | 控制器 ROS 管道，默认监听 `127.0.0.1:8766` | 需要 ROS 1 或 ROS 2 及对应的 Python 运行时和 `std_msgs` |
+| `omo sim PROJECT --seconds 1` | 用本机 MuJoCo 离线验证项目 | 无需配对或 ROS |
 
 SSH 配对服务需要板端内部凭据 `BOTLAB_HIL_GATEWAY_TOKEN`。两步安装由 systemd 从私有的 `~/.omo/runtime/board.env` 注入，用户无需查看或填写。按第 2 步启动即可。单独运行无设备 ID 的管道不会创建配对网关或授权网页。
 
-配对服务先尝试导入 `rclpy`。找不到时，依次检查板端指定的 `OMO_ROS_SETUP`、`ROS_DISTRO` 对应的安装目录或唯一的 `/opt/ros/*/setup.bash`。已配置的环境加载失败或存在多个无法区分的安装时，服务会报错。自定义路径见[板端依赖](real-ros-port.md#板端依赖)。
+配对服务按 `OMO_ROS_VERSION`、`ROS_VERSION` 的顺序选择版本。未指定时先查找 `rclpy`，再查找 `rospy`。使用 ROS 1 进行配对 HIL 时请先启动本机 ROS Master。环境脚本 `OMO_ROS_SETUP` 和版本选择规则见[板端依赖](real-ros-port.md#板端依赖)。
 
 普通 HIL 的 ROS 话题使用 `std_msgs/String`，无需原厂消息包。真机调试或带有真机阻尼步骤的 HIL 还需要对应的原厂接口。安装器不安装 ROS 或原厂消息包。
 
@@ -42,15 +44,23 @@ SSH 配对服务需要板端内部凭据 `BOTLAB_HIL_GATEWAY_TOKEN`。两步安�
 
 ## 执行内核
 
-两步安装的第 1 步会在目标机离线构建 C++ 扩展，使用目标机已有的 `c++`、支持浮点 `std::to_chars` 和 `std::from_chars` 的 C++17 标准库、对应的 CPython 开发头文件。电脑打出的通用 wheel 携带 C++ 源码。板上缺少工具或编译失败时，安装器显示提示，继续使用同一包中的 Python 执行路径。已编译的扩展若加载或完整性检查失败，安装器会中止切换。
+两步安装的第 1 步会在目标机离线构建 C++ 扩展，使用目标机已有的 `c++`、C++17 标准库和对应的 CPython 开发头文件。在 libstdc++ 9、10 上，原生 JSON 编解码器使用 CPython 的浮点转换接口。电脑打出的通用 wheel 携带 C++ 源码。控制内核缺少构建工具或编译失败时，安装器显示提示，继续使用同一包中的 Python 执行路径。已编译的扩展若加载或完整性检查失败，安装器会中止切换。
 
-安装器另行检测 ROS 2 C++ 开发环境。有可用的 SDK 时，它会编译并验证 `omo._ros_native`，用于配对 HIL 和真机调试。没有开发环境时沿用 Python ROS 路径。已检出 SDK 后若扩展编译或导入失败，安装会在切换前中止。独立开发环境可在加载 ROS 环境后执行 `python -m omo._build_ros` 构建这个扩展。
+安装器分别检测 ROS 1 和 ROS 2 的 C++ 开发环境。缺少相应 SDK 或工具时跳过该扩展。开始构建后若编译或导入失败，安装会在切换前中止。独立开发环境可先加载对应 ROS 的 `setup.bash`，再用运行 OMO 的 Python 执行表中的构建命令。
+
+| ROS 版本 | 所需 SDK | 独立构建命令 | 配对 HIL 和真机的话题收发 |
+| --- | --- | --- | --- |
+| ROS 1 | `roscpp` 头文件、库及 Boost 依赖 | `python -m omo._build_ros1` | 优先加载 `omo._ros1_native`，缺少时使用 `rospy` |
+| ROS 2 | `rclcpp`、`rcl` 及消息类型支持库 | `python -m omo._build_ros` | 优先加载 `omo._ros_native`，缺少时使用 `rclpy` |
+
+两个版本都需要相应的 [Python 运行时与消息包](real-ros-port.md#板端依赖)。原生扩展只负责话题，服务调用仍由 Python 完成。独立运行 `omo ros sim`、`omo ros host` 或 `omo ros relay` 也使用 Python 收发。已安装的原生扩展加载失败时，配对 HIL 和真机会报告错误。
 
 在板上可用下列命令查看当前版本的构建结果。运行记录的 `runtime.kernel` 仅标记控制内核。ROS 扩展的实际加载还需要匹配的 ROS 环境和消息类型库。
 
 ```bash
 ~/.omo/runtime/current/bin/python -I -c 'from omo._kernel import native; print("cpp" if native else "python")'
-~/.omo/runtime/current/bin/python -I -c 'from importlib.util import find_spec; print("ROS C++" if find_spec("omo._ros_native") else "ROS Python")'
+~/.omo/runtime/current/bin/python -I -c 'from importlib.util import find_spec; print("ROS 1 C++" if find_spec("omo._ros1_native") else "ROS 1 Python")'
+~/.omo/runtime/current/bin/python -I -c 'from importlib.util import find_spec; print("ROS 2 C++" if find_spec("omo._ros_native") else "ROS 2 Python")'
 ```
 
 安装器将本机生成的扩展摘要记入该版本的 `release.json`。原包和依赖未变时，重复安装会复用已验证的环境。若补装编译工具，下一份新版本会重新构建。不要在已激活的版本目录里手动替换二进制文件。
@@ -69,6 +79,23 @@ python3 -m venv ~/omo-hil-venv
 
 安装成功后先执行 `source ~/omo-hil-venv/bin/activate`。可用 `omo sim` 做原生对照，或用 `omo serve` 调试本机控制器服务。网页连接板卡请使用[两步安装指南](hil-assistant.md)。
 
+### ROS 1 本机回环测试
+
+在源码仓库根目录运行以下命令。使用已安装本项目 `dev` 依赖且能导入 `rosmaster`、`rospy`、`std_msgs`、`sensor_msgs` 和 `std_srvs` 的独立环境。测试使用临时 Master、本机回环地址和模拟的设备或网页。先在未构建扩展的环境验证 Python 路径，再构建 ROS 1 扩展并复测。用 `-rs` 查看跳过的测试及原因。
+
+```bash
+python -m pytest -rs tests/omo/test_ros1_graph.py tests/omo/test_ros1_loopback.py tests/omo/test_ros1_hil.py
+python -m omo._build_ros1
+python -m pytest -rs tests/omo/test_ros1_loopback.py tests/omo/test_ros1_hil.py tests/omo/test_ros1_stream.py
+```
+
+- `test_ros1_graph.py` 检查启动时的注册核对、运行中的拓扑变化，以及 Master 查询延迟或暂时失败时的后台重试。
+- `test_ros1_loopback.py` 检查话题发现、关节与 IMU 采样、指令映射和独立阻尼。
+- `test_ros1_hil.py` 检查配对 HIL 跨进程传递状态、指令、回执和原地重置。
+- `test_ros1_stream.py` 以 500 Hz 为目标，检查周期发送和测量时间回传。测试还会模拟关节顺序变化、人工接管、第二个发布者、反馈停更、目标过期、连接租约失效和驱动断连，并从接收端核对停发。
+
+虚拟回环只能验证本机的软件路径。实际频率和抖动请在目标设备上通过[板端逐帧耗时](real-ros-port.md#板端逐帧耗时)核对。
+
 ## 手动准备离线包（进阶）
 
 需自管离线包时，在**联网电脑**上下载[官方 main 源码 ZIP](https://github.com/OpenLegged/onboard-magic-os/archive/refs/heads/main.zip)，解压后进入含 `pyproject.toml` 的目录。也可用以下 Git 命令取得同一分支。
@@ -78,7 +105,7 @@ git clone --branch main --single-branch https://github.com/OpenLegged/onboard-ma
 cd onboard-magic-os
 ```
 
-构建电脑需要 Python 3.10+、pip 和 uv。以下命令使用新的目录，并假设目标为 Ubuntu 22.04、aarch64、CPython 3.10。其他目标请按实际解释器和平台调整。电脑本机验证可以省略全部 `--python-version`、`--abi`、`--implementation` 和 `--platform` 参数。
+构建电脑需要 Python 3.8+、pip 和 uv。以下命令使用新的目录，并假设目标为 Ubuntu 22.04、aarch64、CPython 3.10。对于 Ubuntu 20.04 上的 CPython 3.8，请把版本和 ABI 换成 `--python-version 3.8 --abi cp38`，并按板端 glibc 版本选择平台标签。其他目标请按实际解释器和平台调整。电脑本机验证可以省略全部 `--python-version`、`--abi`、`--implementation` 和 `--platform` 参数。
 
 ```bash
 mkdir -p bundle/wheels
@@ -94,7 +121,7 @@ shasum -a 256 "$wheel"
 python3 bundle/install_release.py digest bundle/wheels
 ```
 
-保存最后两行输出中的两个摘要，随版本记录单独保管。通过可信渠道把 `bundle/` 传到目标。在跨平台下载时，部分依赖的环境标记可能按下载机解释器求值。应在目标 Python 上运行下面的离线安装确认依赖完整。ROS 2 包由目标环境提供。
+保存最后两行输出中的两个摘要，随版本记录单独保管。通过可信渠道把 `bundle/` 传到目标。在跨平台下载时，部分依赖的环境标记可能按下载机解释器求值。应在目标 Python 上运行下面的离线安装确认依赖完整。所选 ROS 版本的包由目标环境提供。
 
 ## 手动安装离线包（进阶）
 

@@ -7,6 +7,8 @@ from __future__ import annotations
 
 import json
 
+from botlab._compat import zip
+
 from ._errors import AdapterError
 from .contract import SIM_DATA_SHAPES
 

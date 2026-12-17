@@ -44,11 +44,11 @@ import sys
 import tarfile
 import tempfile
 import threading
-import time
 from collections import deque
 from collections.abc import Callable, Iterable
 from contextlib import nullcontext, suppress
 from dataclasses import asdict
+from functools import partial
 from importlib import metadata
 from pathlib import Path
 
@@ -62,6 +62,7 @@ from botlab.hil.artifacts import (
 from botlab.hil.protocol import HilError
 
 from . import __version__, authority, plan_contract
+from . import _clock as time
 from ._errors import AuthorityError, OmoError
 from .adapter.manifest import MANIFEST_PATH, project_lifecycle
 from .ownership_approval import ApprovalRequired, PendingApproval, require_approved
@@ -113,6 +114,17 @@ _ORPHAN_GUARD = (
 
 class Refused(OmoError):
     """A request the device answers with its reason, and does nothing for."""
+
+
+if sys.version_info >= (3, 10):
+    _Workspace = partial(tempfile.TemporaryDirectory, ignore_cleanup_errors=True)
+else:
+    class _Workspace(tempfile.TemporaryDirectory):
+        """A failed cleanup must not hide the controller's handoff outcome."""
+
+        def cleanup(self) -> None:
+            with suppress(OSError):
+                super().cleanup()
 
 
 # -- the archive ---------------------------------------------------------------
@@ -455,12 +467,15 @@ def _number(request: dict, key: str, least: float, most: float) -> float:
 
 def _host_environment() -> dict[str, str]:
     """Pass only runtime variables, never gateway credentials or SSH sockets."""
+    from .ros.runtime import restore_device_environment
+
     names = {"HOME", "USER", "LANG", "PATH", "TMPDIR", "PYTHONPATH", "LD_LIBRARY_PATH",
              "DYLD_LIBRARY_PATH", "VIRTUAL_ENV", "AMENT_PREFIX_PATH", "COLCON_PREFIX_PATH",
              "CMAKE_PREFIX_PATH", "CYCLONEDDS_URI", "FASTRTPS_DEFAULT_PROFILES_FILE",
-             "OMO_ORT_PROVIDER", "OMO_ORT_THREADS", "OMO_ORT_CPU_OPT", "OMO_ACCELERATORS"}
+             "OMO_ORT_PROVIDER", "OMO_ORT_THREADS", "OMO_ORT_CPU_OPT", "OMO_ACCELERATORS", "OMO_ROS_VERSION"}
     prefixes = ("ROS_", "RMW_", "MUJOCO_", "OMP_", "OPENBLAS_", "LC_")
     env = {k: v for k, v in os.environ.items() if k in names or k.startswith(prefixes)}
+    restore_device_environment(env)
     env["PYTHONUNBUFFERED"] = "1"
     return env
 
@@ -796,7 +811,7 @@ class Keeper:
         selection = _build(request)
         stream = _text(request, "stream", re.compile(r"[A-Za-z0-9_-]{16,64}"), "stream")
         self._close_monitor()
-        workspace = tempfile.TemporaryDirectory(prefix="observe-", dir=self._runs, ignore_cleanup_errors=True)
+        workspace = _Workspace(prefix="observe-", dir=self._runs)
         try:
             self._unpack(*selection, workspace, current=True)
             self._paired()
@@ -862,7 +877,7 @@ class Keeper:
         if self._simulation is not None and not physical:
             self._simulation.check_ready()
         number = self._next_run_number()
-        workspace = tempfile.TemporaryDirectory(prefix="controller-", dir=self._runs, ignore_cleanup_errors=True)
+        workspace = _Workspace(prefix="controller-", dir=self._runs)
         lock = seat = None
         try:
             # The release remains immutable. A running project never writes
@@ -951,7 +966,9 @@ class Keeper:
                 if isinstance(link, str):
                     namespace = link
                     command = [*host_command(folder, seconds, timeout, namespace), "--managed"]
-                    env["ROS_LOCALHOST_ONLY"] = "1"
+                    from .ros.runtime import configure_managed_host
+
+                    configure_managed_host(env)
                 elif not physical:
                     command = self._command(folder, seconds, timeout)
                     if link is not None:
@@ -1149,7 +1166,7 @@ class Keeper:
         for _, line in reversed(run.tail()):
             if line.startswith("omo-result: "):
                 try:
-                    report = json.loads(line.removeprefix("omo-result: "))
+                    report = json.loads(line[len("omo-result: "):])
                 except (ValueError, RecursionError):
                     continue
                 if isinstance(report, dict):
@@ -1259,7 +1276,7 @@ class Keeper:
             half.write_text(json.dumps(record), encoding="utf-8")
             os.replace(half, path)
             for old in self._runs.glob("*"):
-                number = old.name.removesuffix(".timing.csv") if old.name.endswith(".timing.csv") else old.stem
+                number = old.name[:-len(".timing.csv")] if old.name.endswith(".timing.csv") else old.stem
                 if number.isdigit() and int(number) <= record["id"] - KEPT_RUNS:
                     old.unlink(missing_ok=True)
         except OSError:

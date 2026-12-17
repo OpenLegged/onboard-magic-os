@@ -1,0 +1,17 @@
+<launch>
+  <arg name="hardware" doc="Explicit opt-in. The SDK opens the bus and may reset motors."/>
+  <arg name="include_head" default="false"/>
+  <arg name="sdk_params" default="$(env HOME)/sim2real/install/share/sim2real/robot_param/22dof_STM32H730_pi_plus_ctrl_params.yaml"/>
+  <arg name="command_timeout_ms" default="100"/>
+  <arg name="feedback_timeout_ms" default="100"/>
+  <arg name="motor_timeout_ms" default="150"/>
+  <group ns="hightorque/five_param" if="$(arg hardware)">
+    <rosparam command="load" file="$(arg sdk_params)"/>
+    <param name="robot/motor_timeout_ms" type="int" value="$(arg motor_timeout_ms)"/>
+    <node pkg="hightorque_five_param" type="five_param_driver" name="driver" args="--hardware" output="screen" required="true">
+      <param name="include_head" type="bool" value="$(arg include_head)"/>
+      <param name="command_timeout_ms" type="int" value="$(arg command_timeout_ms)"/>
+      <param name="feedback_timeout_ms" type="int" value="$(arg feedback_timeout_ms)"/>
+    </node>
+  </group>
+</launch>

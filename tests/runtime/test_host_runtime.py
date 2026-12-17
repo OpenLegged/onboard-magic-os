@@ -5,6 +5,7 @@ import os
 import threading
 import time
 import unittest
+from contextlib import ExitStack
 from types import SimpleNamespace
 from unittest import mock
 
@@ -549,7 +550,7 @@ class RunnerConfigurationTest(unittest.TestCase):
         original_directory = os.getcwd()
         primary_error = RuntimeError("main failed")
 
-        with (
+        patches = (
             mock.patch.object(runtime_run, "_parse_args", return_value=("/project", None)),
             mock.patch.object(runtime_run, "_require_runtime"),
             mock.patch.object(runtime_run, "_declare_project", return_value=state),
@@ -562,7 +563,10 @@ class RunnerConfigurationTest(unittest.TestCase):
             mock.patch("botlab._runtime._host_runtime.PooledModelRuntime"),
             mock.patch("botlab._runtime._display.DisplayServer", return_value=display),
             mock.patch.dict(os.environ, {"BOTLAB_DISPLAY": "1"}, clear=False),
-        ):
+        )
+        with ExitStack() as stack:
+            for patch in patches:
+                stack.enter_context(patch)
             with self.assertRaisesRegex(RuntimeError, "main failed") as raised:
                 runtime_run.main(["botlab.run", "/project"])
 

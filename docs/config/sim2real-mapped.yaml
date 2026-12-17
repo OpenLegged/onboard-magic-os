@@ -70,7 +70,7 @@ io:
 lifecycle:
   on_start: []
   on_stop: []
-protection: {sender_watchdog: null, hal_or_hardware_watchdog: null, stop_receipt: null}
+protection: {sender_watchdog: null, hal_or_hardware_watchdog: null}
 selfcheck: null
 calibration:
   schema: omo.calibration.v1
