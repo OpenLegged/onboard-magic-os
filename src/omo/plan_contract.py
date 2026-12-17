@@ -27,6 +27,7 @@ def _static_nodes():
 
 def capabilities():
     nodes = _static_nodes()
+    optional = [n for n in nodes if n.startswith("obs-") and n not in _MEASURED]
     return {
         "sdk_revision": SDK_REVISION,
         "version": POLICY_CONTROLLER_PLAN_VERSION,
@@ -34,9 +35,34 @@ def capabilities():
         "observation_scope": "scene-v1",
         "hil": {"nodes": list(nodes), "custom_controller": True, "scene_effects": True,
                 "controller_groups": True},
-        "real": {"nodes": [n for n in nodes if not n.startswith("obs-") or n in _MEASURED],
+        "real": {"nodes": [n for n in nodes if n not in optional],
+                 "optional_metric_nodes": optional,
                  "custom_controller": False, "scene_effects": False, "controller_groups": False},
     }
+
+
+def _metric_only_ids(plan):
+    """Find branches the measured runtime can drop via available_metrics()."""
+    parents = {}
+    for edge in plan.get("edges", ()):
+        parents.setdefault(edge["target"], []).append(edge["source"])
+
+    def upstream(roots):
+        pending = list(roots)
+        seen = set()
+        while pending:
+            node_id = pending.pop()
+            if node_id not in seen:
+                seen.add(node_id)
+                pending.extend(parents.get(node_id, ()))
+        return seen
+
+    # The executor also connects signal senders to receivers by label. Treat
+    # every sender as required so implicit edges cannot hide a control input.
+    required = {value for key, value in plan.get("output", {}).items() if key.endswith("NodeId")}
+    required.update(node["id"] for node in plan["nodes"] if node["type"].startswith("out-")
+                    or node["type"] in ("proc-action-hook", "proc-signal-send"))
+    return upstream(spec["nodeId"] for spec in plan["metrics"].values()) - upstream(required)
 
 
 def require_target(document: dict, target: str) -> None:
@@ -51,6 +77,10 @@ def require_target(document: dict, target: str) -> None:
     if "controllers" in plan and not profile["controller_groups"]:
         raise AdapterError(f"Controller groups are unavailable on {target}")
     nodes = [node for graph in plan.get("controllers", [plan]) for node in graph["nodes"]]
+    if target == "real" and plan.get("metrics"):
+        optional = _metric_only_ids(plan)
+        nodes = [node for node in nodes if node["type"] not in profile["optional_metric_nodes"]
+                 or node["id"] not in optional]
     missing = {node["type"] for node in nodes}.difference(profile["nodes"])
     if target == "real":
         missing.update(node["type"] for node in nodes if node["type"].startswith("obs-")
