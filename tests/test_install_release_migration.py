@@ -3,13 +3,14 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import secrets
 import subprocess
 import sys
 import threading
 import time
 import venv
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from pathlib import Path
 
 import pytest
@@ -25,6 +26,8 @@ def test_legacy_upgrade_restart_and_rollback(tmp_path):
     from websockets.sync.server import serve
 
     from botlab.hil.gateway import Gateway
+    from botlab.hil.protocol import receive, send
+    from botlab.hil.wsstream import connect_gateway
 
     legacy, previous, candidate, dependencies = (
         Path(os.environ[key]).resolve(strict=True) for key in paths
@@ -71,8 +74,38 @@ def test_legacy_upgrade_restart_and_rollback(tmp_path):
     thread.start()
 
     @contextmanager
-    def agent(prefix):
+    def controller(prefix):
+        # Force local transport even if the migration host has ROS installed.
+        command = [prefix / "bin/python", "-I", "-c",
+                   "from omo.ros.serve import run; run(('127.0.0.1', 0), local=True, device='test')"]
+        log = tmp_path / "service.log"
+        with log.open("w") as out, subprocess.Popen(
+            command, cwd=home, env=env | {"BOTLAB_HIL_GATEWAY_TOKEN": token}, stdout=out,
+        ) as process:
+            try:
+                deadline = time.monotonic() + 10
+                while not (endpoint := re.search(r"ws://127\.0\.0\.1:\d+", log.read_text())):
+                    assert process.poll() is None and time.monotonic() < deadline
+                    time.sleep(0.02)
+                with closing(connect_gateway(endpoint[0], "device", "test", token)) as stream:
+                    stream.settimeout(5)
+                    send(stream, {"op": "hello"})
+                    assert receive(stream)["device"]["pipes"] == ["omo"]
+                    send(stream, {"op": "pipe.open", "name": "omo"})
+                    assert receive(stream)["pipe"] == "omo"
+                    yield
+                    assert process.poll() is None
+            finally:
+                process.terminate()
+                process.wait(timeout=5)
+
+    @contextmanager
+    def service(prefix):
         assert not gateway.agents
+        if not (prefix / "bin/botlab-agent").exists():
+            with controller(prefix):
+                yield
+            return
         command = [prefix / "bin/botlab-agent", "connect", "--root", state, "--device", "test",
                    "--gateway", f"ws://127.0.0.1:{server.socket.getsockname()[1]}",
                    "--retry-interval", "0"]
@@ -97,22 +130,24 @@ def test_legacy_upgrade_restart_and_rollback(tmp_path):
 
     try:
         current = root / "current"
-        with agent(old):
+        with service(old):
             first = install(previous)
             assert first["changed"]
-        with agent(current):
+        with service(current):
             second = install(candidate)
             assert second["changed"] and second["current"] != first["current"]
-        with agent(current):
+        assert not (current / "bin/botlab-agent").exists()
+        assert not (current / "bin/botlab-hil-gateway").exists()
+        with service(current):
             assert not install(candidate)["changed"]
             install(candidate, bad=True)
             assert current.resolve() == Path(second["current"])
-        with agent(current):
+        with service(current):
             restored = json.loads(run(sys.executable, installer.__file__, "--root", root, "rollback"))
             assert restored["current"] == first["current"]
-        with agent(current):
+        with service(current):
             assert current.resolve() == Path(first["current"])
-        with agent(old):
+        with service(old):
             assert run(old / "bin/botlab", "--version") == legacy_version
         for path, contents in snapshots.items():
             assert path.read_bytes() == contents

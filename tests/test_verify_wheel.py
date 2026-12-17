@@ -16,7 +16,9 @@ def _wheel(tmp_path: Path, *, missing_doc: bool = False, missing_omo: bool = Fal
     wheel = tmp_path / "candidate.whl"
     names = [
         "botlab/_cli.py", "botlab/_runtime/run.py", "botlab/sdk/__init__.py",
-        "botlab/hil/agent.py", "omo/__init__.py", "omo/_cli.py", "omo/__main__.py",
+        "botlab/_runtime/_inference.py", "botlab/hil/artifacts.py", "botlab/hil/protocol.py",
+        "botlab/hil/gateway.py", "botlab/hil/wsstream.py", "botlab/hil/_onnx.py",
+        "omo/gateway.py", "omo/__init__.py", "omo/_cli.py", "omo/__main__.py",
         "omo/_version.py", "omo/host.py", "omo/local.py", "omo/manage.py", "omo/ros/serve.py", "omo/web_sim.py",
         "omo/_kernel.py", "omo/_build_native.py", "omo/native/module.cpp", "omo/native/graph.cpp",
         "omo/native/clip.cpp", "omo/native/stateful.cpp", "botlab/_runtime/_static_plan.py",
@@ -48,6 +50,24 @@ def test_gate_requires_bundled_docs(tmp_path):
 def test_gate_requires_omo_runtime_as_well_as_the_sdk(tmp_path):
     with pytest.raises(ValueError, match="omo/host.py"):
         VERIFY["verify_archive"](_wheel(tmp_path, missing_omo=True))
+
+
+@pytest.mark.parametrize("name", [
+    "botlab/_runtime/_inference.py", "botlab/hil/artifacts.py", "botlab/hil/protocol.py",
+    "botlab/hil/gateway.py", "botlab/hil/wsstream.py", "botlab/hil/_onnx.py", "omo/gateway.py",
+])
+def test_gate_requires_the_omo_controller_gateway(tmp_path, name):
+    with pytest.raises(ValueError, match=name):
+        VERIFY["verify_archive"](_wheel(tmp_path, omit=name))
+
+
+@pytest.mark.parametrize("module", ["agent", "backends", "devices", "host", "service", "targets", "worker"])
+def test_gate_rejects_the_standalone_model_service(tmp_path, module):
+    wheel = _wheel(tmp_path)
+    with zipfile.ZipFile(wheel, "a") as archive:
+        archive.writestr(f"botlab/hil/{module}.py", "fixture")
+    with pytest.raises(ValueError, match=f"botlab/hil/{module}.py"):
+        VERIFY["verify_archive"](wheel)
 
 
 @pytest.mark.parametrize("name", [

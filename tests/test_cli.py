@@ -170,13 +170,12 @@ def test_build_site_refuses_a_planless_project(modify_project_dir, tmp_path, mon
 @pytest.fixture
 def editor_run(monkeypatch, tmp_path):
     """A standard `run` that stops where the server would start: the runtime
-    cache, the HIL host and the server are stubbed; everything before them
+    cache and the server are stubbed; everything before them
     (identity, load, compile, verbose summary) is real."""
-    from botlab import _cli, hil
+    from botlab import _cli
 
     monkeypatch.setattr(_cli, "ensure_browser_runtime", lambda: tmp_path)
     monkeypatch.setattr(_cli, "serve_project", lambda *args, **kwargs: "http://127.0.0.1:0/")
-    monkeypatch.setattr(hil, "HilHost", lambda *args, **kwargs: None)
 
 
 def test_run_writes_no_zip(editor_run, project_dir, capsys):

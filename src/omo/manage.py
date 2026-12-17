@@ -393,9 +393,14 @@ def _version() -> str:
 def _runtime_record() -> dict:
     """Identify the running environment, even when two builds share a version."""
     from botlab import __version__ as sdk
+    from botlab._runtime._inference import controller_inference_info
 
     from ._kernel import native
 
+    try:
+        inference = controller_inference_info()
+    except ValueError as exc:
+        raise OmoError(str(exc)) from exc
     versions = {}
     for name in ("numpy", "mujoco", "onnxruntime", "onnxruntime-gpu"):
         try:
@@ -403,7 +408,7 @@ def _runtime_record() -> dict:
         except metadata.PackageNotFoundError:
             continue
     result = {"sdk": sdk, "sdk_revision": plan_contract.SDK_REVISION,
-              "python": platform.python_version(), "dependencies": versions,
+              "python": platform.python_version(), "dependencies": versions, "inference": inference,
               "kernel": "cpp" if native is not None else "python"}
     # Read the activated venv once. A later upgrade may change the current link.
     path = Path(sys.prefix).resolve() / "release.json"
@@ -452,7 +457,8 @@ def _host_environment() -> dict[str, str]:
     """Pass only runtime variables, never gateway credentials or SSH sockets."""
     names = {"HOME", "USER", "LANG", "PATH", "TMPDIR", "PYTHONPATH", "LD_LIBRARY_PATH",
              "DYLD_LIBRARY_PATH", "VIRTUAL_ENV", "AMENT_PREFIX_PATH", "COLCON_PREFIX_PATH",
-             "CMAKE_PREFIX_PATH", "CYCLONEDDS_URI", "FASTRTPS_DEFAULT_PROFILES_FILE"}
+             "CMAKE_PREFIX_PATH", "CYCLONEDDS_URI", "FASTRTPS_DEFAULT_PROFILES_FILE",
+             "OMO_ORT_PROVIDER", "OMO_ORT_THREADS"}
     prefixes = ("ROS_", "RMW_", "MUJOCO_", "OMP_", "OPENBLAS_", "LC_")
     env = {k: v for k, v in os.environ.items() if k in names or k.startswith(prefixes)}
     env["PYTHONUNBUFFERED"] = "1"
@@ -501,6 +507,7 @@ class Keeper:
         simulation=None,
         channel=None,
         device: str | None = None,
+        simulation_only: bool = False,
         inspection: Callable[[], dict] | None = None,
         ros: str | None = None,
         namespace: str = "/omo",
@@ -515,7 +522,8 @@ class Keeper:
         )
         self._simulation = simulation
         self._channel = channel
-        self._device = device if channel is not None else None
+        self._simulation_only = simulation_only
+        self._device = device if channel is not None and not simulation_only else None
         self._monitor = None
         self._runtime = _runtime_record()
         self._inspection = inspection
@@ -863,6 +871,10 @@ class Keeper:
                                     target="real" if physical else "hil")
             lifecycle = project_lifecycle(Path(workspace.name) / MANIFEST_PATH)
             if lifecycle is not None:
+                # HIL itself can run hardware handoff commands. A stored approval
+                # from an earlier SSH session must not authorize a direct link.
+                if self._simulation_only:
+                    raise Refused("Controller handoff requires an SSH-paired connection")
                 require_approved(self._store.root, project, lifecycle)
             if physical:
                 self._physical(request, project, build)

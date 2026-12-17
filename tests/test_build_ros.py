@@ -118,7 +118,10 @@ def test_offline_release_checks_ros_digest_without_loading_it(tmp_path):
     (dist / "METADATA").write_text("Name: onboard-magic-os\nVersion: 1.0\n")
     files = dist / "RECORD"
     (tmp_path / "omo/_build_native.py").touch()
-    files.write_text("omo/_build_native.py,,\n")
+    hil = tmp_path / "botlab/hil"
+    hil.mkdir()
+    (hil / "agent.py").touch()
+    files.write_text("omo/_build_native.py,,\nbotlab/hil/agent.py,,\n")
 
     def check(*, changed=False):
         result = subprocess.run([
@@ -134,9 +137,16 @@ def test_offline_release_checks_ros_digest_without_loading_it(tmp_path):
 
     legacy = check()
     assert "ros_native_sha256" not in legacy and legacy["native_sha256"] is None
+    assert "controller_gateway" not in legacy
+    (hil / "agent.py").unlink()
+    (hil / "protocol.py").write_text("VERSION = 2")
+    (hil / "gateway.py").write_text("def make_server(): pass")
+    (tmp_path / "omo/gateway.py").write_text("def serve_controller(): pass")
     (tmp_path / "omo/_build_ros.py").touch()
-    files.write_text("omo/_build_native.py,,\nomo/_build_ros.py,,\n")
-    assert check()["ros_native_sha256"] is None
+    files.write_text("omo/_build_native.py,,\nomo/_build_ros.py,,\nomo/gateway.py,,\n"
+                     "botlab/hil/protocol.py,,\nbotlab/hil/gateway.py,,\n")
+    current = check()
+    assert current["ros_native_sha256"] is None and current["controller_gateway"] == 2
     extension = tmp_path / "omo" / ("_ros_native" + sysconfig.get_config_var("EXT_SUFFIX"))
     extension.write_bytes(b"board-specific binary")
     runtime = check()

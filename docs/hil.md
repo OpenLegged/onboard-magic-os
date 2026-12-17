@@ -20,10 +20,23 @@
 
 ## 连接、部署和运行
 
-1. 在 BotLab 的编辑或演示模式打开「硬件 → 添加设备 → 安装引导」。使用支持 `omo` 管道和网页 HIL 协议 v3 的前端。首次安装或升级时，在电脑终端运行第 1 条命令。电脑准备安装包和依赖，板卡通过 SSH 离线安装。首次安装后服务保持停止。
+1. 在 BotLab 的编辑或演示模式打开「硬件 → 添加设备 → 安装引导」。使用支持 HIL v2 握手、`omo` 管道和网页 HIL v3 的前端。首次安装或升级时，在电脑终端运行第 1 条命令。电脑准备安装包和依赖，板卡通过 SSH 离线安装。首次安装后服务保持停止。
 2. 在打开网页的电脑上执行引导中的第 2 条命令，保持终端打开。它建立 SSH 转发，按需启动 OMO，等待网关就绪后授权当前网页。将终端显示的设备 ID 和网关地址（通常为 `ws://127.0.0.1:50060`）填入网页，保存并点「连接」。连接成功后可以查看已部署的项目和最近一次运行记录。
 3. 打开可信项目并点「运行」或「实时仿真」。网页编译、部署并确认实际构建，场景就绪后启动板端控制器。控制器按项目的控制周期持续运行，直到用户停止、项目完成、通信超时或故障。首个物理步完成后按钮变为「暂停」。
 4. 在「监控」和「指标」中查看项目数据、决策状态和[耗时](#监控与指标)。需要结束运行时点「停止」，等设备返回结果再切换版本或断开设备。用 Ctrl+C 结束 SSH 转发会撤销本次网页授权，不会主动停止常驻服务。
+
+### 局域网和 USB 直连
+
+已安装 OMO 后，可以用隔离局域网或 USB 网卡代替 SSH 隧道做部署和仿真。在板卡终端把示例地址换成该网卡的 IPv4 地址。示例使用独立的项目目录，避免与 SSH 配对服务同时写入同一目录。
+
+```bash
+omo serve --device board --direct --listen 192.168.1.20:50060 --root ~/botlab-direct
+```
+
+- 指定一个实际的私网或链路本地 IPv4 地址，支持 `10.0.0.0/8`、`172.16.0.0/12`、`192.168.0.0/16` 和 `169.254.0.0/16`。不接受 `0.0.0.0`。不加 `--direct` 时只允许回环地址。
+- 交互终端会显示网关地址、设备 ID 和一次生成的随机令牌。将三项填入支持 Token 的 BotLab 设备连接页。非交互启动时，提前通过私有环境文件设置 `BOTLAB_HIL_GATEWAY_TOKEN`，使用 16 到 512 位不含空格的随机可打印 ASCII 字符。服务不会显示预设的令牌。请勿复用 SSH 服务的内部凭据。
+- **直连使用明文 `ws://`。** 仅在可信、隔离的链路上使用。持有令牌的客户端可以部署并以服务用户的权限执行项目代码。不要把端口暴露给其他网络。浏览器阻止明文连接或无法隔离网络时，请使用 SSH 配对。
+- 直连禁用 OMO 的真机调试、授权和控制权交接。包含启停或停止阻尼步骤的项目即使此前已获授权，也不能经直连启动。需要这些功能时，改用 SSH 配对。该限制不隔离项目自身的 Python 代码，仍须检查项目来源及设备权限。
 
 ### 选择构建版本
 
@@ -56,11 +69,24 @@
 | --- | --- |
 | 无法连接、提示授权结束 | 核对第 2 步终端是否仍在运行，以及网页来源和设备 ID。服务重启或来源改变后，从当前网页重新执行第 2 步 |
 | 提示设备忙 | 一个设备同一时刻只接受一个控制连接。核对其他标签页或客户端是否仍占用设备 |
-| 连上后只有模型推理入口 | 检查配套网页是否识别设备声明的 `omo` 管道。旧模型 Agent 的操作见[兼容手册](archive/model-service.md) |
+| 连上后只有模型推理入口 | 核对网页和板端版本，确认 HIL v2 握手后的设备声明包含 `pipes: ["omo"]`。当前发行包只提供完整控制器 |
 | 部署成功但无法开始 | 核对所选构建、网页场景、协议版本、时钟和必需的观测通道。若弹出启停授权窗口，先核对步骤再确认 |
 | 停止未确认或启停步骤失败 | 保留控制台中的运行编号，查看[回执与会话](#远端回执与会话)。涉及真机时，先确认现场状态和已完成的步骤，避免直接重试 |
 
 板端默认在 `~/botlab/runs/` 下保留最近 20 次运行的 `<编号>.json` 和 `<编号>.log`。运行记录包含项目、构建、版本、依赖信息、命名空间、退出原因和停止结果。设备详情中的「读取真机检查记录」仅在服务配置了 `--inspection` 时读取预先生成的摘要。实时数据需在真机调试工具箱中启动采集。
+
+## 板端模型推理
+
+无 ROS 时，OMO 通过本地进程通道接收网页观测。有 ROS 2 时，OMO 通过 ROS 话题交换同样的观测与动作。两种情况下，项目、控制图、模型推理和动作计算都在控制器中执行。网页只需启动一次 HIL。
+
+在启动服务前可设置以下环境变量。默认保持项目的执行配置。
+
+| 变量 | 含义 |
+| --- | --- |
+| `OMO_ORT_PROVIDER` | 默认 `auto`，遵循项目的 CPU/CUDA 选择。也可指定本机 ONNX Runtime 已安装的执行提供程序名，如 `CPUExecutionProvider`。显式指定的提供程序不可用或初始化失败时会报错。 |
+| `OMO_ORT_THREADS` | 可选的单算子并行线程数，范围 1 到 64。 |
+
+设备状态的 `runtime.inference` 显示请求的配置。模型加载时，运行日志中的 `omo-inference` 记录会话实际注册的提供程序及线程设置。提供程序列表不能说明每个算子都在同一硬件上执行。模型调用次数和推理耗时沿用控制器遥测。
 
 ## 监控与指标
 
@@ -93,9 +119,11 @@
 [板卡连接脚本](https://github.com/OpenLegged/onboard-magic-os/blob/main/scripts/board_services.py)和[配对网关](https://github.com/OpenLegged/onboard-magic-os/blob/main/src/botlab/hil/gateway.py)使用两条各有用途的连接。
 
 1. SSH 第 2 步将本机 `127.0.0.1:50060` 转发到板卡回环端口，并在板上运行 `board_services.py connect --origin`。脚本用板端内部凭据连接 `/session/<device>`，发送一个精确的网页来源，收到 `ready` 后保持该连接。来源由协议、主机和非默认端口组成，只接受 HTTPS 或回环 HTTP，不能含路径、查询或片段。
-2. 网页连接 `/device/<device>`，网关按设备和浏览器的 `Origin` 检查当前授权。首帧为二进制 HIL `hello`。网页发现 `omo` 后发送 `{"op":"pipe.open","name":"omo"}`。成功后，部署管理和仿真复用这条连接。浏览器无需板端凭据。此次来源授权不能用于注册 Agent 或授权其他来源。
+2. 网页连接 `/device/<device>`，网关按设备和浏览器的 `Origin` 检查当前授权。首帧为二进制 HIL `hello`。网页发现 `omo` 后发送 `{"op":"pipe.open","name":"omo"}`。成功后，部署管理和仿真复用这条连接。浏览器无需板端凭据。此次授权仅适用于指定设备和来源。
 
 同一来源刷新后可重连。某设备和来源的最后一个授权会话结束时，网关撤销该授权并关闭依赖它的连接。仅有 SSH 端口转发无法授权网页。授权覆盖同源网页，同机原生进程可以伪造 `Origin`，请使用可信的电脑、板卡和网站。
+
+[直连](#局域网和-usb-直连)只开放 `/device/<device>`。浏览器先发送文本帧 `{"type":"gateway-auth","token":"…"}`，原生客户端可通过 `Authorization: Bearer …` 认证。随后两种连接都发送二进制 HIL v2 的 `hello` 和 `pipe.open`。网关仅声明 `execution_kind=controller`、`backend=omo` 和 `pipes=["omo"]` 这条运行路径，拒绝独立的模型上传、会话启动和推理请求。
 
 ### 项目身份与部署协议
 
@@ -106,7 +134,7 @@
 
 ### 统一状态与指令
 
-板卡安装器配置的 `omo-hil-controller.service` 运行 `omo serve --device ID`。[服务进程](https://github.com/OpenLegged/onboard-magic-os/blob/main/src/omo/ros/serve.py)包含网关、内置 Agent、部署管理和通用仿真节点。每次 HIL 项目启动时，服务创建独立的控制器进程。网页与 OMO 间使用网页 HIL 协议 v3，离线关节后端使用 v2。网关初始握手沿用 HIL v1，打开管道后再由仿真端点核对 v3。
+板卡安装器配置的 `omo-hil-controller.service` 运行 `omo serve --device ID`。[服务进程](https://github.com/OpenLegged/onboard-magic-os/blob/main/src/omo/ros/serve.py)包含网关、部署管理和通用仿真节点。每次 HIL 项目启动时，服务创建独立的控制器进程。网页与 OMO 间使用网页 HIL 协议 v3，离线关节后端使用 v2。网关初始握手使用 HIL v2，打开管道后由仿真端点核对 v3。
 
 - 配对服务优先使用 ROS 2。[仿真节点](https://github.com/OpenLegged/onboard-magic-os/blob/main/src/omo/ros/managed.py) `omo_web_sim` 与宿主 `omo_host` 在同机通信，每次运行分配新命名空间 `/omo/sim/run_<随机值>`，`--namespace` 可替换前缀 `/omo`。仿真和真机共用 [RosEndpoints](https://github.com/OpenLegged/onboard-magic-os/blob/main/src/omo/ros/endpoints.py)。已构建的 ROS 扩展负责 C++ 收发。未构建时使用 Python ROS 2 路径，已有扩展加载失败时报告错误。真机话题和字段取自项目 YAML。
 - [未配置 ROS 2 的环境](https://github.com/OpenLegged/onboard-magic-os/blob/main/src/omo/ros/runtime.py)使用[本地进程通道](https://github.com/OpenLegged/onboard-magic-os/blob/main/src/omo/local.py)，通过私有套接字对传输数据。已配置的 ROS 环境无法加载或存在多个无法区分的安装时，服务报错。显式运行 `omo ros serve` 必须有 ROS 2。

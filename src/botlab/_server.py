@@ -139,10 +139,10 @@ class BotlabUIRequestHandler(http.server.SimpleHTTPRequestHandler):
     def do_GET(self):
         server = self.server  # type: ignore[attr-defined]
         request_path = _request_path(self.path)
+        if getattr(server, "botlab_loopback", False) and self.headers.get("Host") not in server.botlab_hosts:
+            self.send_error(403, "Invalid Host")
+            return
         if getattr(server, "botlab_hil", None) is not None:
-            if not self._hil_host_allowed():
-                self.send_error(403, "Invalid Host")
-                return
             if request_path.startswith("hil/"):
                 self._serve_hil("GET", request_path)
                 return
@@ -166,9 +166,6 @@ class BotlabUIRequestHandler(http.server.SimpleHTTPRequestHandler):
             self._serve_local_project()
             return
         super().do_GET()
-
-    def _hil_host_allowed(self) -> bool:
-        return self.headers.get("Host") in self.server.botlab_hil_hosts
 
     def _local_session_allowed(
         self, token_header: str, token: str, hosts: set[str], origins: set[str]
@@ -446,6 +443,9 @@ def start_project_server(
     bound_host, bound_port = httpd.socket.getsockname()
     hosts = {f"127.0.0.1:{bound_port}", f"localhost:{bound_port}"}
     origins = {f"http://{value}" for value in hosts}
+    # The loopback editor still needs Host checks without a local inference host.
+    httpd.botlab_loopback = host in ("127.0.0.1", "localhost")
+    httpd.botlab_hosts = hosts
     if hil is not None:
         httpd.botlab_hil = hil
         httpd.botlab_hil_token = secrets.token_urlsafe(32)
@@ -467,14 +467,12 @@ def serve_project(
     *,
     open_browser: bool = True,
     ui_dir: Path,
-    hil=None,
 ) -> str:
     httpd, base_url = start_project_server(
         project_dir,
         host,
         port,
         ui_dir=ui_dir,
-        hil=hil,
     )
     editor_url = f"{base_url}/"
     print_startup_banner(project_dir.name, base_url, host=host)
@@ -485,7 +483,4 @@ def serve_project(
             httpd.serve_forever()
         except KeyboardInterrupt:
             print("\n[botlab] stopped")
-        finally:
-            if hil is not None:
-                hil.close()
     return editor_url

@@ -22,7 +22,7 @@ MuJoCo WASM and ONNX Runtime Web. The CLI performs two steps.
    resources, parameters, and runtime frequencies.
 2. Start a local static server and open the browser. The Vite-style startup
    banner prints a clickable `Local` link; browser runs bind to `127.0.0.1`
-   by default. Use `--host 0.0.0.0` for ordinary LAN access (HIL is disabled).
+   by default. Use `--host 0.0.0.0` for ordinary LAN access.
 
 The editor opens at `/`. Its localized `index.html` includes the
 `window.BOTLAB_LOCAL_PROJECT` flag, so it loads the current directory from
@@ -72,9 +72,10 @@ and steps physics in the browser. Check the project's startup and shutdown
 steps before running it. These steps may affect a physical robot, including
 publishing damping commands after the browser confirms a simulation stop.
 
-The local editor's **Run on Target**, `botlab target`, `botlab deploy --target`
-and `botlab run --hil` use the [legacy model agent](archive/model-service.md).
-In that workflow the target runs ONNX inference only.
+For a board, use `omo serve --device ID`. The controller handles model
+inference as part of the project. The CLI no longer installs or manages a
+standalone inference agent. See [Web HIL](hil.md) for SSH pairing and the
+optional token-authenticated LAN or USB connection.
 
 ## Project structure
 

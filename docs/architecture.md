@@ -28,7 +28,7 @@ flowchart TB
     end
     subgraph Board["电脑或板卡上的 OMO"]
         subgraph Service["常驻服务 omo serve --device ID"]
-            Gateway["网关与内置 Agent"]
+            Gateway["控制器网关"]
             Manager["Keeper · 版本、运行、授权、日志"]
             WebSim["通用仿真节点"]
             Gateway <--> Manager
@@ -54,7 +54,7 @@ flowchart TB
 ### 配对与部署
 
 1. [安装器](https://github.com/OpenLegged/onboard-magic-os/blob/main/scripts/board_services.py)配置用户服务 `omo-hil-controller.service`。连接脚本按需启动服务。网关监听板端回环地址，默认端口为 `50060`。SSH 连接助手建立临时网页来源授权。网页只需设备 ID 和 WS 地址。
-2. [网关与内置 Agent](https://github.com/OpenLegged/onboard-magic-os/blob/main/src/omo/ros/serve.py)在同一进程内处理配对。网页完成 `hello` 和 `pipe.open`（`omo`）后，部署管理与仿真消息复用这条连接。无需再启动独立 Agent 或额外的网络中继。
+2. [控制器网关](https://github.com/OpenLegged/onboard-magic-os/blob/main/src/omo/ros/serve.py)在同一进程内处理配对。网页完成 HIL v2 的 `hello` 和 `pipe.open`（`omo`）后，部署管理与网页 HIL v3 消息复用这条连接。网关只接受控制器管道。隔离网络还可用[令牌直连](hil.md#局域网和-usb-直连)，仅开放部署和仿真。
 3. [管理器](https://github.com/OpenLegged/onboard-magic-os/blob/main/src/omo/manage.py)按 `project_id` 和 `build_id` 管理部署，每个项目只有一个当前版本。部署只保存并选择构建。运行时展开指定版本到临时目录，创建本次子进程，保存实际构建、日志和结果。详见[版本选择](hil.md#选择构建版本)。
 4. 项目 Python 在板端服务账号下运行。子进程和环境过滤用于管理运行状态，项目仍拥有该账号的系统权限。请只运行可信项目。网页连接授权、项目启停授权和本次真机动作确认各自独立。
 
@@ -134,4 +134,4 @@ Python 负责项目加载、依赖排序、会话与资源管理。安装时可�
 
 配置的校验顺序和兼容范围以 [Sim2Real](sim2real.md) 为准。设备连接地址和内部凭据由部署环境管理。
 
-`onboard-magic-os` 同时提供 `src/omo` 和 `src/botlab`，保留 `from botlab import ...`，无需另外安装 `botlab-python`。公共 SDK 来自 botlab-python，板端执行器由 OMO 维护。版本、能力与部署约定见[控制计划](control-plan.md)。旧版 [model-service](archive/model-service.md) 只把模型推理放到设备，验收完整控制器时请使用[网页 HIL](hil.md)。
+`onboard-magic-os` 同时提供 `src/omo` 和 `src/botlab`，保留 `from botlab import ...`，无需另外安装 `botlab-python`。公共 SDK 来自 botlab-python，板端执行器由 OMO 维护。版本、能力与部署约定见[控制计划](control-plan.md)。[模型推理](hil.md#板端模型推理)随控制器一起运行。当前发行包不再提供独立推理服务。

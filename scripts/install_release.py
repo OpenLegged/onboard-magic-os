@@ -64,6 +64,16 @@ if "native_sha256" in extra:
 import botlab, omo, mujoco, numpy, onnxruntime, websockets, yaml
 if d.version != omo.__version__:
     raise RuntimeError("OMO version mismatch")
+# Old releases shipped the standalone Agent. Preserve their recorded metadata
+# for rollback, and verify the built-in controller endpoint on newer releases.
+if "omo/gateway.py" in files or "botlab/hil/agent.py" not in files:
+    from botlab.hil import gateway, protocol
+    from omo.gateway import serve_controller
+    if protocol.VERSION != 2 or not callable(serve_controller) or not callable(gateway.make_server):
+        raise RuntimeError("Expected an OMO controller gateway with HIL v2")
+    if util.find_spec("botlab.hil.agent") is not None:
+        raise RuntimeError("Unexpected standalone HIL Agent")
+    extra["controller_gateway"] = protocol.VERSION
 for module in (botlab, omo):
     actual = pathlib.Path(module.__file__).resolve()
     expected = pathlib.Path(d.locate_file(module.__name__ + "/__init__.py")).resolve()
@@ -127,10 +137,9 @@ def verify(release: Path) -> dict:
     result = json.loads(output([binaries / "python", "-I", "-c", CHECK]))
     if output([binaries / "omo", "--version"]).strip() != "omo " + result["version"]:
         raise ValueError("OMO CLI version mismatch")
-    if "--pipe" not in output([binaries / "botlab-agent", "--help"]):
-        raise ValueError("The installed Agent lacks OMO pipe support")
-    for name in ("botlab", "botlab-hil-gateway"):
-        output([binaries / name, "--help"])
+    if "controller_gateway" in result and "--device" not in output([binaries / "omo", "serve", "--help"]):
+        raise ValueError("The installed OMO service lacks device pairing")
+    output([binaries / "botlab", "--help"])
     return result
 
 

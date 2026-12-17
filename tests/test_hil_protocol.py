@@ -8,7 +8,8 @@ from pathlib import Path
 import numpy as np
 import pytest
 
-from botlab.hil import HilError, HilHost
+from botlab.hil import HilError
+from botlab.hil.host import HilHost
 from botlab.hil.protocol import (
     DATATYPE,
     MAX_FRAME_BYTES,

@@ -175,16 +175,6 @@ def test_deploy_keeps_built_artifact_after_local_sources_and_model_change(manage
     assert agent.store.manifest(built["project"]["id"], verify_files=True) == built
 
 
-def test_cli_deploy_builds_and_installs_without_running(management, capsys):
-    from botlab._cli import main
-
-    host, agent, _ = management
-    assert main(["deploy", str(host.project_dir), "--target", "cpu"]) == 0
-    result = json.loads(capsys.readouterr().out)
-    assert result["project"]["id"] == agent.store.list()[0]["id"]
-    assert agent.session is agent.loaded is None
-
-
 def test_stepwise_run_uses_exact_selected_release_without_build_deploy_or_load(management, monkeypatch):
     host, agent, api = management
     first = prepare_loaded_project(api)

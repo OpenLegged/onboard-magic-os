@@ -70,6 +70,7 @@ MJCF = '''<mujoco>
 '''
 CHECK_INSTALL = '''
 import importlib.metadata
+import importlib.util
 import json
 import sys
 from pathlib import Path
@@ -79,6 +80,8 @@ import mujoco
 import numpy
 import onnxruntime
 import websockets
+from botlab.hil import gateway, protocol
+from omo.gateway import serve_controller
 
 root = Path(botlab.__file__).resolve().parent
 assert root.is_relative_to(Path(sys.prefix).resolve()), root
@@ -101,9 +104,9 @@ scripts = {item.name: item.value for item in dist.entry_points if item.group == 
 assert scripts == {
     "omo": "omo._cli:main",
     "botlab": "botlab._cli:main",
-    "botlab-agent": "botlab.hil.agent:main",
-    "botlab-hil-gateway": "botlab.hil.gateway:main",
 }, scripts
+assert protocol.VERSION == 2 and callable(serve_controller) and callable(gateway.make_server)
+assert importlib.util.find_spec("botlab.hil.agent") is None
 for name in ("component-reference.md", "decision-table.md", "error-guide.md"):
     assert (root / "docs" / name).is_file(), name
 assert not any(root.rglob("*.wasm*")), "core wheel contains a WASM runtime"
@@ -119,7 +122,9 @@ def verify_archive(wheel: Path) -> None:
         required = {f"botlab/docs/{name}" for name in DOCS}
         required.update({
             "botlab/_cli.py", "botlab/_runtime/run.py", "botlab/sdk/__init__.py",
-            "botlab/hil/agent.py", "omo/__init__.py", "omo/_cli.py", "omo/__main__.py",
+            "botlab/_runtime/_inference.py", "botlab/hil/artifacts.py", "botlab/hil/protocol.py",
+            "botlab/hil/gateway.py", "botlab/hil/wsstream.py", "botlab/hil/_onnx.py",
+            "omo/gateway.py", "omo/__init__.py", "omo/_cli.py", "omo/__main__.py",
             "omo/_version.py", "omo/host.py", "omo/local.py", "omo/manage.py", "omo/ros/serve.py", "omo/web_sim.py",
             "omo/_kernel.py", "omo/_build_native.py", "omo/native/module.cpp", "omo/native/graph.cpp",
             "omo/native/clip.cpp", "omo/native/stateful.cpp", "botlab/_runtime/_static_plan.py",
@@ -136,6 +141,9 @@ def verify_archive(wheel: Path) -> None:
             raise ValueError("core wheel must not contain WASM runtimes (including compressed copies)")
         if any(name.startswith("botlab/ui/") for name in names):
             raise ValueError("the wheel ships no UI snapshot; the browser runtime is a separate archive")
+        for module in ("agent", "backends", "devices", "host", "service", "targets", "worker"):
+            if f"botlab/hil/{module}.py" in names:
+                raise ValueError(f"wheel contains legacy model-service module: botlab/hil/{module}.py")
         missing = required - names
         if missing:
             raise ValueError(f"wheel is missing required files: {', '.join(sorted(missing))}")
@@ -278,12 +286,10 @@ def main(argv: list[str] | None = None) -> int:
         run("installed", [str(python), "-I", "-c", CHECK_INSTALL, str(wheel)])
         run("omo-version", [str(omo), "--version"])
         run("omo-help", [str(python), "-I", "-m", "omo", "--help"])
-        run("omo-service", [str(omo), "serve", "--help"])
-        run("omo-ros-service", [str(omo), "ros", "serve", "--help"])
-        agent_help = run("agent", [str(bin_dir / f"botlab-agent{suffix}"), "--help"])
-        if "--pipe" not in agent_help:
-            raise RuntimeError("the installed Agent is missing OMO pipe support")
-        run("gateway", [str(bin_dir / f"botlab-hil-gateway{suffix}"), "--help"])
+        for label, command in (("omo-service", ["serve"]), ("omo-ros-service", ["ros", "serve"])):
+            help_text = run(label, [str(omo), *command, "--help"])
+            if "--device" not in help_text or "--direct" not in help_text:
+                raise RuntimeError(f"{label} lacks controller gateway options")
         run("version", [str(cli), "--version"])
         docs_output = run("docs", [str(cli), "docs"])
         if not all(name in docs_output for name in DOCS):

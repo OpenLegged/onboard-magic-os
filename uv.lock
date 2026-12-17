@@ -1216,10 +1216,6 @@ dev = [
     { name = "websockets", version = "16.1.1", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.11'" },
     { name = "websockets", version = "17.1", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.11'" },
 ]
-gateway = [
-    { name = "websockets", version = "16.1.1", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.11'" },
-    { name = "websockets", version = "17.1", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.11'" },
-]
 runtime = [
     { name = "mujoco" },
     { name = "numpy", version = "2.2.6", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.11'" },
@@ -1233,15 +1229,6 @@ runtime = [
 serve = [
     { name = "aiohttp" },
 ]
-target = [
-    { name = "numpy", version = "2.2.6", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.11'" },
-    { name = "numpy", version = "2.4.6", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version == '3.11.*'" },
-    { name = "numpy", version = "2.5.3", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.12'" },
-    { name = "onnxruntime", version = "1.23.2", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.11'" },
-    { name = "onnxruntime", version = "1.30.0", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.11'" },
-    { name = "websockets", version = "16.1.1", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.11'" },
-    { name = "websockets", version = "17.1", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.11'" },
-]
 
 [package.metadata]
 requires-dist = [
@@ -1251,22 +1238,18 @@ requires-dist = [
     { name = "mujoco", marker = "extra == 'runtime'", specifier = ">=3.2" },
     { name = "numpy", marker = "extra == 'dev'", specifier = ">=1.24" },
     { name = "numpy", marker = "extra == 'runtime'", specifier = ">=1.24" },
-    { name = "numpy", marker = "extra == 'target'", specifier = ">=1.24" },
     { name = "onnx", marker = "extra == 'dev'", specifier = ">=1.16" },
     { name = "onnxruntime", marker = "extra == 'dev'", specifier = ">=1.18" },
     { name = "onnxruntime", marker = "extra == 'runtime'", specifier = ">=1.18" },
-    { name = "onnxruntime", marker = "extra == 'target'", specifier = ">=1.18" },
     { name = "pytest", marker = "extra == 'dev'", specifier = ">=8.0" },
     { name = "pyyaml", specifier = ">=6.0" },
     { name = "rfc8785", specifier = ">=0.1.4,<0.2" },
     { name = "ruff", marker = "extra == 'dev'", specifier = ">=0.6" },
     { name = "tomli", marker = "python_full_version < '3.11' and extra == 'dev'", specifier = ">=2.0.1" },
     { name = "websockets", marker = "extra == 'dev'", specifier = ">=16.0" },
-    { name = "websockets", marker = "extra == 'gateway'", specifier = ">=16.0" },
     { name = "websockets", marker = "extra == 'runtime'", specifier = ">=16.0" },
-    { name = "websockets", marker = "extra == 'target'", specifier = ">=16.0" },
 ]
-provides-extras = ["dev", "gateway", "runtime", "serve", "target"]
+provides-extras = ["dev", "runtime", "serve"]
 
 [[package]]
 name = "onnx"

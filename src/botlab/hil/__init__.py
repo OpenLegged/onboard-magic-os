@@ -1,5 +1,5 @@
-"""Generic hardware-in-the-loop connection and inference services."""
-from .host import HilHost
+"""Shared wire and project storage contracts for OMO controllers."""
+
 from .protocol import HilError
 
-__all__ = ["HilError", "HilHost"]
+__all__ = ["HilError"]

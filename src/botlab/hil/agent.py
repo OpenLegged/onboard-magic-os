@@ -670,4 +670,4 @@ def main(argv=None):
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    raise SystemExit("Use omo serve --device ID for controller HIL.")

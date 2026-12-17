@@ -100,15 +100,14 @@ def _run_native(project: Path, *extra_env: str) -> subprocess.CompletedProcess:
     )
 
 
-def test_pyproject_exposes_botlab_and_target_agent_entry_points():
+def test_pyproject_exposes_only_local_tooling_and_omo():
     data = tomllib.loads((REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
     assert data["project"]["name"] == "onboard-magic-os"
     assert data["project"]["scripts"] == {
         "omo": "omo._cli:main",
         "botlab": "botlab._cli:main",
-        "botlab-agent": "botlab.hil.agent:main",
-        "botlab-hil-gateway": "botlab.hil.gateway:main",
     }
+    assert {"gateway", "target"}.isdisjoint(data["project"]["optional-dependencies"])
     extras = data["project"]["optional-dependencies"]["runtime"]
     assert {"numpy", "mujoco", "onnxruntime", "websockets"} <= {
         requirement.split(">=")[0].split("[")[0] for requirement in extras

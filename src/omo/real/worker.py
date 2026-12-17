@@ -54,6 +54,8 @@ def _reports(channel, steps):
 
 
 def compute_worker(folder, fd, display_fd):
+    from botlab._runtime._processors._model_session import shared_session_pool
+
     with socket.socket(fileno=fd) as channel, socket.socket(fileno=display_fd) as display, channel.makefile("rb") as src:
         def notice(data):
             channel.sendall(json.dumps(data, allow_nan=False).encode() + b"\n")
@@ -67,7 +69,8 @@ def compute_worker(folder, fd, display_fd):
                 steps = queue.Queue(maxsize=2)
                 threading.Thread(target=_reports, args=(display, steps), daemon=True).start()
                 gc.collect()  # finish project loading before the first timed step
-                notice({"ready": True, "mode": project.output.mode, **layout})
+                notice({"ready": True, "mode": project.output.mode,
+                        "inference": shared_session_pool().session_info(), **layout})
                 while data := src.read(wire.request_size):
                     requested, state, stamps, age = wire.unpack_request(data, session)
                     start = time.monotonic()
@@ -134,6 +137,10 @@ def open_policy(folder, alive, guard):
                             or reply["mode"] not in guard.manifest.document["capabilities"]["command_modes"]):
                         raise AuthorityError("policy and sender layouts differ")
                     wire = StepWire(layout["names"], layout["roles"], reply["mode"])
+                    # The isolated worker has no stdout or stderr. Record only
+                    # session metadata before takeover, off the timed step path.
+                    if reply.get("inference"):
+                        print("omo-inference:", json.dumps(reply["inference"]), file=sys.stderr)
                     local.setblocking(False)
                     reports.settimeout(.05)
                     yield PolicyLink(local, process, session, wire, reports)

@@ -1,8 +1,11 @@
 """ONNX session pool and execution-provider request mapping."""
 
+import json
 import os
+import sys
 
 from .. import _deps
+from .._inference import controller_inference_info
 
 _PROVIDER_CHOICES = ("auto", "cpu", "cuda", "wasm", "webgpu", "webnn")
 
@@ -67,14 +70,34 @@ def _io_metadata(args, kind, resource_id):
     return entries
 
 
-def _default_session_factory(model_bytes, providers):
+def _default_session_factory(model_bytes, providers, config):
     import onnxruntime
 
     options = onnxruntime.SessionOptions()
     options.graph_optimization_level = onnxruntime.GraphOptimizationLevel.ORT_ENABLE_ALL
-    return onnxruntime.InferenceSession(
+    if "intra_op_threads" in config:
+        options.intra_op_num_threads = config["intra_op_threads"]
+    session = onnxruntime.InferenceSession(
         model_bytes, sess_options=options, providers=providers
     )
+    if config["provider"] != "auto":
+        # A registered EP can still fail to initialize its device libraries.
+        # ORT may silently retry construction with the CPU provider.
+        active = session.get_providers()
+        if not active or active[0] != config["provider"]:
+            raise RuntimeError(
+                f"OMO_ORT_PROVIDER={config['provider']} failed to initialize. ORT selected {active}"
+            )
+        session.disable_fallback()
+    return session
+
+
+def _session_info(session):
+    # These are registered EPs in priority order, not per-operator placement.
+    return {
+        "providers": session.get_providers(),
+        "intra_op_threads": session.get_session_options().intra_op_num_threads or "auto",
+    }
 
 
 class OnnxSessionPool:
@@ -82,16 +105,15 @@ class OnnxSessionPool:
 
     The browser preloads project model resources into a registry keyed by
     resource id; this pool is the local equivalent. The first ``get`` for an id
-    reads the model file (explicit failure when it is missing or will not load
-    as ONNX) and creates a session with ``_deps.select_execution_providers``
-    — a requested-but-missing CUDA provider prints the fallback warning, it is
-    never silent. Later ``get`` calls return the same session whatever path is
-    passed: the id is the identity, the path only feeds the initial load.
+    reads the model file and uses the board's explicit ORT provider if set.
+    Otherwise the project selects providers through ``_deps.select_execution_providers``,
+    including its warning for CUDA fallback. Later ``get`` calls reuse the session
+    for this resource until the project closes.
     """
 
     def __init__(self, session_factory=None, available_providers=None):
         self._sessions = {}
-        self._session_factory = session_factory or _default_session_factory
+        self._session_factory = session_factory
         self._available_providers = available_providers
 
     def get(self, resource_id, model_path, requested="auto"):
@@ -111,19 +133,22 @@ class OnnxSessionPool:
         with open(model_path, "rb") as handle:
             model_bytes = handle.read()
         available = self._available_execution_providers()
-        if requested == "cpu":
-            available = [
-                provider for provider in available
-                if provider != "CUDAExecutionProvider"
-            ]
-        providers, selection_warning = _deps.select_execution_providers(
-            available, requested
-        )
-        for warning in (compatibility_warning, selection_warning):
-            if warning:
-                print(f'[ModelProcessor] ONNX model resource "{resource_id}": {warning}')
+        config = controller_inference_info(available=available)
+        if config["provider"] == "auto":
+            if requested == "cpu":
+                available = [p for p in available if p != "CUDAExecutionProvider"]
+            providers, selection_warning = _deps.select_execution_providers(available, requested)
+            for warning in (compatibility_warning, selection_warning):
+                if warning:
+                    print(f'[ModelProcessor] ONNX model resource "{resource_id}": {warning}')
+        else:
+            providers = [config["provider"]]
         try:
-            session = self._session_factory(model_bytes, providers)
+            if self._session_factory is None:
+                session = _default_session_factory(model_bytes, providers, config)
+                print("omo-inference:", json.dumps({resource_id: _session_info(session)}), file=sys.stderr)
+            else:
+                session = self._session_factory(model_bytes, providers)
         except Exception as error:
             raise RuntimeError(
                 f'[ModelProcessor] ONNX model resource "{resource_id}" failed to '
@@ -131,6 +156,10 @@ class OnnxSessionPool:
             ) from error
         self._sessions[resource_id] = session
         return session
+
+    def session_info(self):
+        """Snapshot at policy startup, never in the control loop."""
+        return {key: _session_info(session) for key, session in self._sessions.items()}
 
     def _available_execution_providers(self):
         if self._available_providers is not None:

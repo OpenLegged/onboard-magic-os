@@ -24,7 +24,6 @@ import pytest
 from botlab.hil.agent import AgentState, serve_stream
 from botlab.hil.agent import main as agent_main
 from botlab.hil.gateway import Gateway, valid_browser_origin
-from botlab.hil.gateway import main as gateway_main
 from botlab.hil.host import HilHost
 from botlab.hil.protocol import (
     LEASE_RELEASE_CLOSE_CODE,
@@ -35,6 +34,7 @@ from botlab.hil.protocol import (
     receive,
     send,
 )
+from botlab.hil.service import gateway_main
 from botlab.hil.targets import save_target
 from botlab.hil.wsstream import WebSocketStream, connect_gateway
 
