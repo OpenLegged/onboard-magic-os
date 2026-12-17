@@ -188,7 +188,7 @@ def test_sine_rejects_invalid_request_before_takeover(bench, bad):
         Sine(bench.guard.manifest, {**SETTINGS, **bad})
 
 
-@pytest.mark.parametrize("defect", ["gain limit", "missing gain", "velocity", "no pd", "slew", "zero torque"])
+@pytest.mark.parametrize("defect", ["gain limit", "missing gain", "velocity", "slew", "zero torque"])
 def test_sine_requires_configured_pd_and_symmetric_motion(bench, defect):
     doc = bench.guard.manifest.document
     if defect == "gain limit":
@@ -197,14 +197,36 @@ def test_sine_requires_configured_pd_and_symmetric_motion(bench, defect):
         del doc["behaviors"]["hold"]["kd"]["joint1"]
     elif defect == "velocity":
         doc["limits"]["velocity"]["joint1"] = [-.2, 5]
-    elif defect == "no pd":
-        doc["capabilities"]["command_modes"] = ["effort"]
     elif defect == "slew":
         doc["limits"]["slew"]["joint1"] = .1
     else:
         doc["limits"]["effort"]["joint1"] = [.01, 1]
     with pytest.raises(AdapterError):
         Sine(bench.guard.manifest, SETTINGS)
+
+
+@pytest.mark.parametrize("field,unit", [("effort", "Nm"), ("velocity", "rad/s")])
+def test_sine_requires_position_even_for_a_valid_command_layout(bench, field, unit):
+    doc = bench.guard.manifest.document
+    doc["io"]["joint_command"].update(fields={field: field}, units={field: unit})
+    with pytest.raises(AdapterError, match="position output"):
+        Sine(validate_manifest(doc), SETTINGS)
+
+
+def test_sine_requires_position_for_the_held_joint_too(bench):
+    doc = bench.guard.manifest.document
+    spec = doc["io"].pop("joint_command")
+    del spec["units"]
+    doc["io"]["outputs"] = {
+        "moving": dict(spec, joint="joint1", fields={"position": "q"}),
+        "held": dict(spec, joint="joint0", topic="/bench/hold", fields={"velocity": "dq"}),
+    }
+    profile = validate_manifest(doc)
+    assert profile.controller_modes == (POSITION_PD,)
+    with pytest.raises(AdapterError, match="position output"):
+        Sine(profile, SETTINGS)
+    doc["io"]["outputs"]["held"]["fields"]["position"] = "q"
+    Sine(validate_manifest(doc), SETTINGS)
 
 
 @pytest.mark.parametrize("defect", [

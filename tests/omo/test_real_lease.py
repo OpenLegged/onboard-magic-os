@@ -132,7 +132,7 @@ def test_marker_without_a_live_session_is_not_a_user_stop(pipe):
 
 
 @pytest.mark.parametrize("failure", ["lost", "expired", "takeover", "detach"])
-def test_position_mode_never_fakes_a_clean_handoff_on_fault(managed, failure):
+def test_damping_never_fakes_a_clean_handoff_on_fault(managed, failure):
     guard = managed.guard
     _with_damping(guard)
     guard.acquire_and_arm(managed.inspect, managed.consent, sleep=managed.clock.sleep)
@@ -184,7 +184,6 @@ def test_position_mode_never_fakes_a_clean_handoff_on_fault(managed, failure):
 def _with_damping(guard):
     from omo.adapter import validate_manifest
     doc = guard.manifest.document
-    doc["capabilities"]["command_modes"] = ["position_pd"]
     doc["lifecycle"]["on_stop"].insert(0, dict(action="damping", kd=.5, duration_s=.03))
     guard.manifest = validate_manifest(doc)
 

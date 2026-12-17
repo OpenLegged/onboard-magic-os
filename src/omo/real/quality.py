@@ -53,6 +53,8 @@ def quality(report, reception, freshness):
         issues.append("max_age_s must be a finite nonnegative duration")
         max_age = None
     for role in INPUTS:
+        if role not in reception:
+            continue
         count, start, end = reception[role]
         result = summary[role] = {
             "count": count, "hz": (count - 1) / (end - start) if end > start else None,
@@ -65,6 +67,8 @@ def quality(report, reception, freshness):
             result["complete"] = None
         fields = next((ep["fields"] for ep in report["endpoints"] if ep["role"] == role), None)
         fields = fields if isinstance(fields, dict) else {}
+        if role == "joint_state" and "vendor_map" in report:
+            fields = {"stamp": "stamp"}
         previous = None
         for pair in pairs:
             msg = pair[role]
@@ -84,6 +88,10 @@ def quality(report, reception, freshness):
                 else:
                     issues.append("joint_state: invalid or missing joint list")
             result["age_ms"] = None
+            if role == "joint_state" and report.get("receipt_clock"):
+                # Local arrival is not a measured transport delay.
+                result["clock"] = "receipt"
+                continue
             try:
                 stamp = fields.get("stamp") or (
                     "header.meas_stamp" if "meas_stamp" in msg.get("header", {}) else "header.stamp"
@@ -108,7 +116,7 @@ def quality(report, reception, freshness):
             except (AdapterError, TypeError, KeyError, AttributeError, OverflowError):
                 result["invalid_stamps"] += 1
                 issues.append(f"{role}: missing or invalid timestamp")
-    if summary["imu"]["complete"] is False:
+    if "imu" in summary and summary["imu"]["complete"] is False:
         issues.append("imu: orientation, angular velocity or linear acceleration unavailable")
     summary["issues"] = list(dict.fromkeys(issues))
     return summary

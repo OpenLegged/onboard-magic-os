@@ -31,17 +31,17 @@ def encoders(manifest, frame, monkeypatch):
 
 
 @pytest.mark.parametrize("layout", ["rows", "nested", "arrays"])
-@pytest.mark.parametrize("mode", ["feedforward", "zero", "effort", "sensor"])
-def test_native_command_matches_fresh_python_frames(arm, monkeypatch, layout, mode):
+@pytest.mark.parametrize("case", ["feedforward", "zero", "effort", "sensor", "without_gains"])
+def test_native_command_matches_fresh_python_frames(arm, monkeypatch, layout, case):
     frame = arm.frame
     fields = arm.spec["fields"]
-    if mode == "effort":
+    if case == "effort":
         frame = control(mode=EFFORT, target_id="demo")
-    elif mode == "sensor":
+    elif case == "sensor":
         arm.doc["calibration"] = None
         frame = replace(frame, targets=(("joint0", pd(1, tau_ff=1)), ("joint1", pd(-1))))
-    else:
-        arm.spec["effort_mode"] = mode
+    elif case in ("feedforward", "zero"):
+        arm.spec["effort_mode"] = case
     arm.spec["units"].update(position="deg", kd="Nm/(deg/s)")
     order = arm.state["joints"]
     if layout == "nested":
@@ -54,8 +54,14 @@ def test_native_command_matches_fresh_python_frames(arm, monkeypatch, layout, mo
         arm.doc["io"]["joint_state"]["fields"] = {"name": "sensors.labels"}
         order = ["B", "A"]
         arm.state["sensors"] = {"labels": order}
+    if case in ("effort", "without_gains"):
+        del arm.doc["limits"]["gains"]
+        omit = ("position", "velocity", "kp", "kd") if case == "effort" else ("kp", "kd")
+        for key in omit:
+            del fields[key], arm.spec["units"][key]
     manifest = validate_manifest(arm.doc)
-    if mode == "sensor":
+    assert manifest.controller_modes == (frame.mode,)
+    if case == "sensor":
         manifest = manifest.for_live("demo", calibration=True)
         assert manifest.permits_sensor_coordinates("demo")
     reference, actual = encoders(manifest, frame, monkeypatch)
@@ -74,7 +80,7 @@ def test_native_command_matches_fresh_python_frames(arm, monkeypatch, layout, mo
         if tick == 0:
             first, saved = result, copy.deepcopy(result)
         assert first == saved
-        if mode == "sensor" and layout == "rows":
+        if case == "sensor" and layout == "rows":
             assert type(next(row for row in result["joints"] if row["name"] == "A")["effort"]) is int
 
 

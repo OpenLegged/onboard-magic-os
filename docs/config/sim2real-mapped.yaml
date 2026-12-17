@@ -1,0 +1,81 @@
+# 复制到 examples/arm 的副本中，替换 config/sim2real.yaml。仅用于离线校验。
+# 消息类型、节点和标定均为虚构值。项目控制器仍使用 joint0 和 joint1。
+adapter: {id: bench, version: 1.0.0, interface_version: 1}
+robot: {model: ExampleArm, hardware_revision: A, model_asset: null, preset: arm.preset.yaml}
+capabilities: {sensors: [q1, q2, pressure]}
+joints:
+  vendor_map: {joint0: A, joint1: B}
+  groups: {arm: [joint0, joint1]}
+  state_space: joint
+  command_space: joint
+  transmission_plugin: identity
+limits:
+  velocity: {joint0: [-5, 5], joint1: [-5, 5]}
+  effort: {joint0: [-8, 8], joint1: [-8, 8]}
+  gains:
+    kp: {joint0: [0, 25]}
+    kd: {joint0: [0, 1]}
+  slew: null
+behaviors: {standby: null, stop: null, hold: null, stand: null}
+io:
+  inputs:
+    q1:
+      joint: joint0
+      node: /bench/driver
+      topic: /q1
+      type: example_msgs/msg/MotorState
+      qos: {reliability: best_effort, durability: volatile, depth: 1}
+      fields: {stamp: header.stamp, position: q, velocity: dq, effort: tau}
+      units: {position: rad, velocity: rad/s, effort: Nm}
+    q2:
+      joint: joint1
+      node: /bench/driver
+      topic: /q2
+      type: example_msgs/msg/MotorState
+      qos: {reliability: best_effort, durability: volatile, depth: 1}
+      fields: {stamp: header.stamp, position: q, velocity: dq, effort: tau}
+      units: {position: rad, velocity: rad/s, effort: Nm}
+    # 和 q1 共享一条物理消息，读取其中的压力值。
+    pressure:
+      sensor: pressure
+      size: 1
+      node: /bench/driver
+      topic: /q1
+      type: example_msgs/msg/MotorState
+      qos: {reliability: best_effort, durability: volatile, depth: 1}
+      field: foot.pressure
+      fields: {stamp: header.stamp}
+  outputs:
+    motor0:
+      joint: joint0
+      node: /bench/driver
+      topic: /target0
+      type: example_msgs/msg/MotorCommand
+      qos: {reliability: reliable, durability: volatile, depth: 1}
+      fields: {stamp: header.stamp, sequence: seq, position: q, velocity: dq, effort: tau, kp: kp, kd: kd}
+      units: {position: rad, velocity: rad/s, effort: Nm, kp: Nm/rad, kd: Nm/(rad/s)}
+    motor1:
+      joint: joint1
+      node: /bench/driver
+      topic: /target1
+      type: example_msgs/msg/PositionCommand
+      qos: {reliability: reliable, durability: volatile, depth: 1}
+      # 该驱动只接收目标角。省略 units，q 使用 rad。
+      fields: {stamp: header.stamp, sequence: seq, position: q}
+  services:
+    status: {node: /bench/driver, service: /bench/status, type: std_srvs/srv/Trigger}
+  rates: {command_hz: 200}
+  clocks: {q1: ros, q2: ros, pressure: ros}
+  freshness: {max_age_s: 0.1, max_skew_s: 0.01}
+lifecycle:
+  on_start: []
+  on_stop: []
+protection: {sender_watchdog: null, hal_or_hardware_watchdog: null, stop_receipt: null}
+selfcheck: null
+calibration:
+  schema: omo.calibration.v1
+  device_id: demo
+  version: '1'
+  joints:
+    joint0: {direction: 1, zero_rad: 0.1}
+    joint1: {direction: -1, zero_rad: 0}

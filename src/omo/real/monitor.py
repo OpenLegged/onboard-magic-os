@@ -55,6 +55,7 @@ class Monitor:
         self.closed = False
         folder = Path(workspace.name)
         manifest = load_manifest(folder)
+        self.imu_required = "imu" in manifest.input_roles
         self.stop_mode = "damping" if manifest.lifecycle and manifest.lifecycle.damping else "driver_stop"
         self.motion, self.blocked = _eligibility(manifest, device, calibration=False)
         self.calibration_motion, self.calibration_blocked = _eligibility(manifest, device, calibration=True)
@@ -89,7 +90,10 @@ class Monitor:
                         self.last_joint = observed, positions
                     else:
                         self.last_joint = None
-                    self.last = observed if ready and calibrated and sample.get("imu") is not None else None
+                    if not self.imu_required:
+                        sample["imu_required"] = False
+                    complete = not self.imu_required or sample.get("imu") is not None
+                    self.last = observed if ready and calibrated and complete else None
                     self._publish(self.connection, "robot.sample", stream=self.stream, sample=sample)
                 elif line.strip():
                     error = line.strip()[:1024]

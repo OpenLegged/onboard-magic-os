@@ -6,7 +6,7 @@ import math
 from dataclasses import asdict
 
 from .._errors import AdapterError
-from ..contract import Gate, JointLimits, Range
+from ..contract import POSITION_PD, Gate, JointLimits, Range
 from .commands import encode_command
 
 
@@ -29,21 +29,35 @@ def _position_limit(manifest, name, *, calibration):
     return _limit(manifest.document["limits"]["position"], "position", name)
 
 
+def _gain_limits(manifest):
+    """Bind each ROS gain to its joint limit once at session setup."""
+    gains = manifest.document["limits"]["gains"]
+    fields = manifest.joint_output_fields
+    limits = {}
+    for name, selected in fields.items():
+        required = {"kp", "kd"} & selected
+        limits[name] = {}
+        for key in ("kp", "kd"):
+            values = (gains or {}).get(key)
+            if key in required or (values is not None and (not isinstance(values, dict) or name in values)):
+                limits[name][key] = _limit(values, f"gains.{key}", name)
+    return limits
+
+
 def output_gate(manifest, state):
     doc = manifest.document
-    modes = doc["capabilities"]["command_modes"]
+    modes = manifest.controller_modes
     if not modes or doc["joints"]["command_space"] != "joint":
-        raise AdapterError("missing command modes or unsupported command space")
+        raise AdapterError("missing command fields or unsupported command space")
     limits = doc["limits"]
-    gains = limits["gains"] or {}
+    gains = _gain_limits(manifest) if POSITION_PD in modes else {}
     joints = {}
     for sample in state.joints:
         joints[sample.name] = JointLimits(
             position=_position_limit(manifest, sample.name, calibration=manifest.live_mode == "calibration"),
             velocity=_limit(limits["velocity"], "velocity", sample.name),
             effort=_limit(limits["effort"], "effort", sample.name),
-            **{key: _limit(gains.get(key), f"gains.{key}", sample.name)
-               for key in ("kp", "kd") if "position_pd" in modes},
+            **gains.get(sample.name, {}),
         )
     return Gate(state.target_id, state.generation, tuple(modes), joints)
 

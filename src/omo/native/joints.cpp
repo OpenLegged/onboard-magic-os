@@ -27,7 +27,7 @@ struct Dictionary {
     Py_ssize_t width;
     Ref rows, arrays[6];
 
-    bool begin(PyObject* dest, PyObject* columns, Py_ssize_t count) {
+    bool begin(PyObject* dest, PyObject* columns, Py_ssize_t count, const omo_joint::Columns&) {
         items = dest;
         paths = columns;
         width = PyTuple_GET_SIZE(paths);
@@ -42,14 +42,15 @@ struct Dictionary {
         return true;
     }
 
-    bool write(Py_ssize_t i, omo_joint::Row& values) {
+    bool write(Py_ssize_t i, omo_joint::Row& values, const omo_joint::Columns& selected) {
         Ref row(rows ? PyDict_New() : nullptr);
         if (rows && !row) return false;
         for (int j = 0; j < width; ++j) {
             Ref value;
-            if (!j) value.reset(Py_NewRef(values.name));
-            else if (j == 1 && values.integer_effort) value = std::move(values.integer_effort);
-            else value.reset(PyFloat_FromDouble(values.values[j - 1]));
+            const auto field = selected.order[j];
+            if (field == omo_joint::Name) value.reset(Py_NewRef(values.name));
+            else if (field == omo_joint::Effort && values.integer_effort) value = std::move(values.integer_effort);
+            else value.reset(PyFloat_FromDouble(values.values[field]));
             if (!value) return false;
             if (rows) {
                 if (!put(row.get(), PyTuple_GET_ITEM(paths, j), value.get())) return false;

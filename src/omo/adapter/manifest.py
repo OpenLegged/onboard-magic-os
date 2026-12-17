@@ -28,7 +28,7 @@ from .._errors import AdapterError, ManifestError
 from ..torque_speed import TorqueSpeed, load_simulation_limits
 
 ADAPTER_INTERFACE_VERSION = 1
-COMMAND_MODES = ("effort", "position_pd")
+COMMAND_FIELDS = ("effort", "position", "velocity", "kp", "kd")
 PD_EFFORT_MODES = ("zero", "feedforward")
 MANIFEST_PATH = Path("config/sim2real.yaml")
 CALIBRATION_SCHEMA = "omo.calibration.v1"
@@ -41,7 +41,7 @@ _MISSING = "missing; give a value, or null while it is unverified"
 SCHEMA: dict[str, Any] = {
     "adapter": {"id": "str", "version": "str", "interface_version": "int"},
     "robot": {"model": "str", "hardware_revision": "str", "model_asset": "map"},
-    "capabilities": {"command_modes": "str[]", "sensors": "str[]"},
+    "capabilities": {"sensors": "str[]"},
     "joints": {
         "canonical_order": "str[]",
         "vendor_map": "strmap",
@@ -153,7 +153,10 @@ class Manifest:
 
     @property
     def input_roles(self) -> tuple[str, ...]:
-        return ("joint_state",) if self.live_mode == "calibration" else ("joint_state", "imu")
+        io = self.document["io"]
+        if self.live_mode == "calibration" or ("inputs" in io and io["imu"] is None):
+            return ("joint_state",)
+        return "joint_state", "imu"
 
     @property
     def receipt_clock(self) -> bool:
@@ -220,8 +223,39 @@ class Manifest:
         return tuple(key for key in self.pending if key not in unused)
 
     @property
+    def command_fields(self) -> tuple[str, ...]:
+        """Numeric sources selected across all command bindings."""
+        fields = (self.document["io"].get("joint_command") or {}).get("fields") or {}
+        return tuple(k for k in COMMAND_FIELDS if k in fields)
+
+    @property
+    def joint_output_fields(self):
+        return _joint_output_fields(self.document)
+
+    @property
+    def controller_modes(self) -> tuple[str, ...]:
+        """Input frame types, independent of the ROS layout."""
+        fields = self.command_fields
+        if not fields:
+            return ()
+        return ("effort",) if fields == ("effort",) else ("position_pd",)
+
+    @property
+    def feedforward_joints(self):
+        io = self.document["io"]
+        if "outputs" not in io:
+            # Standalone conditioning has no ROS layout and uses the full target.
+            fields = (io.get("joint_command") or {}).get("fields")
+            if self.effort_mode == "zero" or (fields is not None and "effort" not in fields):
+                return set()
+            return set(self.document["joints"]["canonical_order"])
+        return {key for spec in io["outputs"].values()
+                if "effort" in spec["fields"] and spec.get("effort_mode", "feedforward") == "feedforward"
+                for key in (spec["joints"] if "joints" in spec else [spec["joint"]])}
+
+    @property
     def effort_mode(self) -> str:
-        """How a position_pd command populates the device's effort field."""
+        """How a position target populates the device's effort field."""
         return _effort_mode(self.document)
 
     @property
@@ -282,10 +316,23 @@ def _parse_lifecycle(document: dict[str, Any]) -> Lifecycle | None:
     return Lifecycle(timeout, start, tuple(end))
 
 
+def _joint_output_fields(document):
+    io = document["io"]
+    names = document["joints"]["canonical_order"] or ()
+    if "outputs" not in io:
+        fields = (io.get("joint_command") or {}).get("fields") or {}
+        return dict.fromkeys(names, frozenset(COMMAND_FIELDS).intersection(fields))
+    result = {name: set() for name in names}
+    for spec in io["outputs"].values():
+        for name in spec["joints"] if "joints" in spec else [spec["joint"]]:
+            result[name].update(set(COMMAND_FIELDS).intersection(spec["fields"]))
+    return result
+
+
 def _bind_damping(plan: Lifecycle, source: dict, profile: dict, control: ProjectControl | None) -> Lifecycle:
     """Bind approval to the physical output, including any inherited joint layout."""
-    _require(profile["capabilities"]["command_modes"] == ["position_pd"], "capabilities.command_modes",
-             "damping requires position_pd only")
+    _require(all(set(COMMAND_FIELDS) <= fields for fields in _joint_output_fields(profile).values()),
+             "io", "damping requires position_pd fields for every joint")
     topic = (profile["io"]["joint_command"] or {}).get("topic")
     _require(_text(topic), "io.joint_command.topic", "required for damping")
     names = profile["joints"]["canonical_order"]
@@ -440,7 +487,7 @@ def _bind_project(document: dict, path: Path | None) -> tuple[dict, ProjectContr
 def _normalize_defaults(document: dict) -> None:
     document.setdefault("calibration", None)
     document.setdefault("protection", {})
-    for section, keys in (("limits", ("slew",)), ("behaviors", ("hold",)),
+    for section, keys in (("limits", ("slew", "gains")), ("behaviors", ("hold",)),
                           ("io", ("clocks", "freshness", "imu")),
                           ("protection", ("sender_watchdog", "hal_or_hardware_watchdog", "stop_receipt"))):
         if isinstance(document.get(section), dict):
@@ -471,13 +518,34 @@ def validate_manifest(document: Any, *, path: Path | None = None) -> Manifest:
         document, control = _bind_project(document, path)
     else:
         document = deepcopy(document)
+    io = document.get("io")
+    if isinstance(io, dict) and ("inputs" in io or "outputs" in io):
+        _require(isinstance(document.get("joints"), dict) and isinstance(document.get("capabilities"), dict),
+                 "io", "mapped I/O requires joints and capabilities")
+        if "inputs" in io:
+            from ..real.mapped_inputs import normalize_inputs
+
+            normalize_inputs(document)
+        if "outputs" in io:
+            from ..real.mapped_outputs import normalize_outputs
+
+            normalize_outputs(document)
+        io.setdefault("joint_command", None)
     _normalize_defaults(document)
     pending: list[str] = []
     schema = SCHEMA.copy()
+    if isinstance(io, dict) and "inputs" in io and io["imu"] is None:
+        schema["calibration"] = "joint_calibration"
     for section in ("conditioning", "simulation"):
         if section in document:
             schema[section] = "map"
     _check_object({key: value for key, value in document.items() if key != "lifecycle"}, schema, "", pending)
+    fields = (io["joint_command"] or {}).get("fields")
+    selected = set(COMMAND_FIELDS).intersection(fields) if isinstance(fields, dict) else set()
+    if selected and selected.isdisjoint(("kp", "kd")):
+        pending = [key for key in pending if key != "limits.gains"]
+    if "inputs" in io and io["imu"] is None:
+        pending = [k for k in pending if k not in ("io.imu", "io.qos.imu", "io.clocks.imu")]
     _validate_legacy_simulation(document)
     _cross_check(document)
     if document.get("conditioning") is not None:
@@ -512,8 +580,11 @@ def _check(value: Any, schema: Any, path: str, pending: list[str]) -> None:
         _check_strmap(value, path, pending)
     elif schema == "strlistmap":
         _check_strlistmap(value, path)
-    elif schema == "calibration":
-        _check_object(value, _CALIBRATION, path, pending)
+    elif schema in ("calibration", "joint_calibration"):
+        fields = _CALIBRATION
+        if schema == "joint_calibration" and isinstance(value, dict) and "imu" not in value:
+            fields = {k: v for k, v in fields.items() if k != "imu"}
+        _check_object(value, fields, path, pending)
         if value["schema"] is not None:
             _require(value["schema"] == CALIBRATION_SCHEMA, f"{path}.schema",
                      f"expected {CALIBRATION_SCHEMA}")
@@ -541,9 +612,8 @@ def _check(value: Any, schema: Any, path: str, pending: list[str]) -> None:
 
 def _check_object(value: Any, schema: dict[str, Any], path: str, pending: list[str]) -> None:
     _require(isinstance(value, dict), path, "must be a mapping")
-    if path == "io" and "services" in value:
-        # Optional for machines whose entire interface consists of topics.
-        schema = {**schema, "services": "map"}
+    if path == "io":
+        schema = {**schema, **{k: "map" for k in ("services", "inputs", "outputs") if k in value}}
     unknown = [key for key in value if key not in schema]
     if unknown:
         raise _fail(path, f"unknown field {unknown[0]!r}")
@@ -606,12 +676,16 @@ def _cross_check(document: dict[str, Any]) -> None:
         raise _fail("adapter.interface_version",
                     f"{version} is not supported by this runtime ({ADAPTER_INTERFACE_VERSION})")
 
-    modes = document["capabilities"]["command_modes"]
-    if modes is not None:
-        _require(modes, "capabilities.command_modes", "must name at least one mode")
-        _check_names(modes, COMMAND_MODES, "capabilities.command_modes", "unknown command mode")
-
     _effort_mode(document)
+    io = document["io"]
+    command = io.get("joint_command") or {}
+    if "outputs" not in io and command.get("fields") is not None:
+        from ..real.commands import _mapping
+
+        try:
+            _mapping(command)
+        except AdapterError as exc:
+            raise ManifestError(str(exc)) from exc
     rates = document["io"]["rates"] or {}
     for name in ("control_hz", "command_hz"):
         rate = rates.get(name)

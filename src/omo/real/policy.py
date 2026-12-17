@@ -9,7 +9,7 @@ from .._errors import AdapterError, AuthorityError
 from ..adapter import load_manifest
 from ..contract import STOP, CommandFrame
 from ..replay import ReplayController
-from .commands import _mapping
+from .commands import _command_mapping
 from .sender import latest_sample, measurement_deadline, measurement_time
 from .supervisor import Supervisor
 from .timing import deadline_error
@@ -36,11 +36,11 @@ class DevicePolicy:
         self.controller = ReplayController(project, manifest=manifest)
         try:
             mode = self.controller.project.output.mode
-            if mode not in manifest.document["capabilities"]["command_modes"]:
+            if mode not in manifest.controller_modes:
                 raise AdapterError("unsupported controller output mode")
-            if not {"fields", "units"} <= io["joint_command"].keys():
+            if "fields" not in (io["joint_command"] or {}):
                 raise AdapterError("missing joint command fields or units")
-            _mapping(io["joint_command"], mode)
+            _command_mapping(manifest.document)
         except BaseException:
             self.controller.close()
             raise

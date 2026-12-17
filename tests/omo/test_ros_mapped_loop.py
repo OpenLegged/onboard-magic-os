@@ -1,0 +1,368 @@
+"""ROS 2 native transport, live mappings and a fictional two-joint driver on localhost."""
+
+import importlib.util
+import os
+import secrets
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
+from enum import IntEnum
+from functools import partial
+from pathlib import Path
+from types import SimpleNamespace
+
+
+def test_native_mapped_loop():
+    _local_loop("sample")
+
+
+def test_native_mapped_periodic_sender():
+    _local_loop("stream")
+
+
+def test_native_mapped_single_topic():
+    _local_loop("single")
+
+
+def _local_loop(case):
+    import pytest
+
+    spec = importlib.util.find_spec("omo._ros_native")
+    if spec is None:
+        pytest.skip("native ROS 2 extension is not built")
+    subprocess.run([sys.executable, "-I", "-B", str(Path(__file__).resolve()), str(Path(spec.origin).parent), case],
+                   check=True, timeout=35)
+
+
+def _native_only_sdk():
+    # C++ SDKs can ship the RMW libraries without Python bindings. This test
+    # needs the public QoS enum values but no Python node, codec or service.
+    if importlib.util.find_spec("rclpy") is not None:
+        return
+    sys.modules["rclpy"] = SimpleNamespace(init=lambda **kw: None, ok=lambda: False)
+    sys.modules["rclpy.signals"] = SimpleNamespace(SignalHandlerOptions=SimpleNamespace(NO=0))
+    sys.modules["rclpy.qos"] = SimpleNamespace(
+        QoSProfile=SimpleNamespace,
+        ReliabilityPolicy=IntEnum("ReliabilityPolicy", "RELIABLE BEST_EFFORT"),
+        DurabilityPolicy=IntEnum("DurabilityPolicy", "TRANSIENT_LOCAL VOLATILE"),
+    )
+    sys.modules["rosidl_runtime_py.convert"] = SimpleNamespace(message_to_ordereddict=None)
+    sys.modules["rosidl_runtime_py.utilities"] = SimpleNamespace(get_message=None)
+
+
+def _profile(prefix, *, receipt, imu):
+    from omo.adapter import validate_manifest
+    from tests.omo.test_ros_port import _profile as device_profile
+
+    doc = device_profile().document
+    doc["lifecycle"]["on_stop"].insert(0, dict(action="damping", kd=.5, duration_s=.035))
+    doc["protection"]["stop_receipt"] = None
+    io = doc["io"]
+    io.pop("services")
+    inputs, outputs = {}, {}
+    joint, command = io.pop("joint_state"), io.pop("joint_command")
+    driver = f"/{prefix}"
+    for i, name in enumerate(("A", "B")):
+        key = f"joint{i}"
+        inputs[name] = dict(joint, node=driver, topic=f"{driver}/{name}", joints=[key],
+                            fields=dict(stamp="header.stamp", name="name", position="position",
+                                        velocity="velocity", effort="effort"))
+        # Standard scalar fields let the test exercise nested command paths
+        # and separate publishers without a custom message package.
+        outputs[name] = dict(command, node=driver, topic=f"{driver}/{name}_out", joint=key,
+                             type="geometry_msgs/msg/TwistStamped",
+                             fields=dict(stamp="header.stamp", position="twist.linear.x",
+                                         velocity="twist.linear.y", effort="twist.linear.z",
+                                         kp="twist.angular.x", kd="twist.angular.y"))
+    inputs["pressure"] = dict(node=driver, topic=f"{driver}/pressure", type="sensor_msgs/msg/FluidPressure",
+                              fields={"stamp": "header.stamp"}, sensor="pressure", size=1, field="fluid_pressure")
+    io.update(inputs=inputs, outputs=outputs)
+    if imu:
+        io["imu"].update(node=driver, topic=f"{driver}/imu")
+    else:
+        io["imu"] = None
+    if receipt:
+        io["clocks"] = None
+    io["freshness"].update(max_age_s=.2, max_skew_s=.1)
+    return validate_manifest(doc)
+
+
+def _feed(api, driver, writers, done):
+    while not done.wait(.01):
+        sec, ns = divmod(time.time_ns(), 10**9)
+        for name, writer in writers.items():
+            body = dict(header=dict(stamp=dict(sec=sec, nanosec=ns)))
+            if name in ("A", "B"):
+                body.update(name=[name], position=[.2 if name == "A" else -.4], velocity=[.1], effort=[.1])
+            elif name == "pressure":
+                body.update(fluid_pressure=.125)
+            else:
+                body.update(orientation={"w": 1.})
+            api.publish(driver, writer, api.prepare(driver, writer, body))
+
+
+def _exercise(api, driver, readers, profile):
+    from omo.real.graph import describe
+    from omo.real.reader import read_ros
+    from omo.real.ros_port import RosPort
+    from omo.real.samples import map_recording
+    from tests.omo.conftest import control
+    from tests.omo.test_ros_cpp_loop import _wait
+    from tests.omo.test_ros_port import _arm
+
+    report = describe(profile)
+    read_ros(report, timeout=2., samples=3)
+    assert not report["differences"], report
+    assert report["quality"]["pairs"] == 3
+    if profile.document["io"]["clocks"] is not None:
+        report.update(action="inspect", device_id="demo")
+        assert len(map_recording(profile, "demo", report)) == 3
+    with RosPort(profile, "demo") as port:
+        state = port.read().state
+        assert state.measurements == {"pressure": (.125,)}
+        assert [joint.position for joint in state.joints] == [.1, .4]
+    with RosPort(profile, "demo", output=True) as port:
+        assert port._transport.native
+        for spec in profile.document["io"]["outputs"].values():
+            def resolved(spec=spec):
+                return any(p.node_name == spec["node"][1:]
+                           for p in port._node.get_subscriptions_info_by_topic(spec["topic"]))
+
+            _wait(resolved, spec["topic"])
+        sender = _arm(port)
+        health, recording, stamp = port.sample()
+        frame = control(target_id="demo", expires_at=sender.guard.clock() + .2)
+        sender.tick(health, recording=recording, stamp=stamp, frame=frame)
+        remaining = set(readers)
+        while remaining:
+            index = api.poll(driver, 2_000_000_000)
+            assert index in remaining, remaining
+            remaining.remove(index)
+            payload = api.latest(driver, index)[2]
+            assert payload["header"]["stamp"] == stamp
+            assert payload["twist"]["angular"]["x"] == readers[index]
+        port.damping_health()
+        port.detach_writer()
+
+
+def _stream_profile(prefix, names):
+    from omo.adapter import validate_manifest
+    from tests.omo.test_ros_port import _profile as device_profile
+
+    doc = device_profile().document
+    doc["lifecycle"]["on_stop"].insert(0, dict(action="damping", kd=.5, duration_s=.035))
+    doc["protection"]["stop_receipt"] = None
+    doc["protection"]["sender_watchdog"]["target_timeout_s"] = 5.
+    doc["joints"].update(canonical_order=names, groups={"all": names}, vendor_map={n: n for n in names})
+    doc["calibration"]["joints"] = {n: dict(direction=1, zero_rad=0) for n in names}
+    for key, limits in doc["limits"].items():
+        if key == "gains":
+            for column in ("kp", "kd"):
+                limits[column] = dict.fromkeys(names, limits[column]["joint0"])
+        else:
+            doc["limits"][key] = dict.fromkeys(names, limits["joint0"])
+    io = doc["io"]
+    io.pop("services")
+    joint, command = io.pop("joint_state"), io.pop("joint_command")
+    io.update(imu=None, clocks={"joint_state": "ros"}, inputs={}, outputs={})
+    io["rates"]["command_hz"] = 500
+    io["freshness"].update(max_age_s=.25, max_skew_s=.04)
+    driver = "/" + prefix
+    # Deliberately use a different binding order and model order.
+    for name in reversed(names):
+        io["inputs"][name] = dict(
+            node=driver, topic=f"{driver}/{name}", type="geometry_msgs/msg/Vector3Stamped",
+            joint=name, units=joint["units"],
+            fields=dict(stamp="header.stamp", position="vector.x", velocity="vector.y", effort="vector.z"),
+        )
+        io["outputs"][name] = dict(
+            command, node=driver, topic=f"{driver}/{name}_out", type="geometry_msgs/msg/TwistStamped",
+            joint=name, fields=dict(stamp="header.stamp", position="twist.linear.x",
+                                    velocity="twist.linear.y", effort="twist.linear.z",
+                                    kp="twist.angular.x", kd="twist.angular.y"),
+        )
+    # Both measurements share the first joint's physical input.
+    io["inputs"]["pressure"] = dict(
+        node=driver, topic=f"{driver}/{names[0]}", type="geometry_msgs/msg/Vector3Stamped",
+        fields={"stamp": "header.stamp"}, sensor="pressure", field="vector.z", size=1,
+    )
+    io["inputs"]["reordered"] = dict(
+        io["inputs"]["pressure"], sensor="probe", field=["vector.z", "vector.x", "vector.y"], size=3,
+    )
+    io["inputs"]["left"] = dict(io["inputs"]["pressure"], sensor="pair", field="vector.x", size=2, indices=[1])
+    io["inputs"]["right"] = dict(io["inputs"]["left"], topic=f"{driver}/{names[-1]}", indices=[0])
+    return validate_manifest(doc)
+
+
+def _periodic(api, driver, prefix, count):
+    from omo.real.ros_port import RosPort
+    from tests.omo.conftest import control, pd
+    from tests.omo.test_ros_cpp_loop import _wait
+    from tests.omo.test_ros_port import _arm
+
+    names = [f"q{i+1}" for i in range(count)]
+    profile = _stream_profile(prefix, names)
+    io = profile.document["io"]
+    writers, readers = [], {}
+    for i, name in enumerate(names):
+        source, sink = io["inputs"][name], io["outputs"][name]
+        writers.append(api.endpoint(driver, True, source["type"], source["topic"], 1, False, False))
+        readers[api.endpoint(driver, False, sink["type"], sink["topic"], 1, True, False)] = i
+    done, advance, resume, skewed, freeze = (threading.Event() for _ in range(5))
+
+    def feed():
+        partial_batches = 0
+        while not done.wait(.005):
+            # Initially backdate every source equally. Advancing all but the
+            # last one creates real source skew without waiting for a timeout.
+            moved = advance.is_set()
+            hold = (moved and not resume.is_set()) or freeze.is_set()
+            sec, ns = divmod(time.time_ns() - (0 if moved else 90_000_000), 10**9)
+            for i, writer in enumerate(writers):
+                if hold and i == len(writers) - 1:
+                    continue
+                message = dict(header=dict(stamp=dict(sec=sec, nanosec=ns)),
+                               vector=dict(x=i/100 + (.5 if moved else 0.), y=.1, z=.75 if moved else .25))
+                api.publish(driver, writer, api.prepare(driver, writer, message))
+            if hold:
+                partial_batches += 1
+                if partial_batches >= 3:
+                    skewed.set()
+
+    def repeated(offset):
+        first, repeated = {}, set()
+
+        def poll():
+            index = api.poll(driver, 100_000_000)
+            if index is None:
+                return False
+            msg = api.latest(driver, index)[2]
+            if msg["twist"]["linear"]["x"] != readers[index]/100 + offset:
+                return False
+            stamp = msg["header"]["stamp"]
+            current = stamp["sec"] * 10**9 + stamp["nanosec"]
+            if current > first.setdefault(index, current):
+                repeated.add(index)
+            return len(repeated) == len(readers)
+
+        _wait(poll, "repeated native publications on every mapped output")
+
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        worker = executor.submit(feed)
+        try:
+            with RosPort(profile, "demo", output=True) as port:
+                assert port._transport.native and len(port._subscriptions) == len(names)
+                for ep in io["outputs"].values():
+                    _wait(lambda ep=ep: port._node.get_subscriptions_info_by_topic(ep["topic"]), ep["topic"])
+                sender = _arm(port)
+                guard = sender.guard
+                lease = SimpleNamespace(deadline=guard.clock() + 10.)
+                stream = sender.delegate(port, "position_pd", lease, None)
+                assert stream is not None
+
+                def offer(sequence, offset):
+                    health, raw, _ = port.sample()
+                    guard.tick(health)
+                    targets = [(n, pd(q_des=i/100 + offset)) for i, n in enumerate(names)]
+                    frame = control(sequence=sequence, targets=targets, target_id="demo",
+                                    expires_at=guard.clock() + .2)
+                    guard.submit(frame)
+                    assert port.send(frame) and guard.pending is frame
+                    stream.collect(wait=True)
+                    assert guard.pending is None
+                    return raw
+
+                try:
+                    initial = offer(1, 0.)
+                    last = (count - 1) / 100
+                    assert initial.measurements == {"pressure": (.25,), "probe": (.25, 0., .1), "pair": (last, 0.)}
+                    assert api.stream_feedback(port._node.handle) > 0
+                    repeated(0.)
+                    # A failed last conversion must leave the previously
+                    # submitted target intact and release every writer slot.
+                    invalid = dict.fromkeys(names, pd(q_des=.01))
+                    invalid[names[0]] = object()  # output order is reversed
+                    try:
+                        api.prepare_outputs(stream.handle, stream.plan, invalid)
+                    except RuntimeError as exc:
+                        assert "mapped command target" in str(exc)
+                    else:
+                        raise AssertionError("invalid mapped target accepted")
+                    repeated(0.)
+                    advance.set()
+                    assert skewed.wait(2.)
+                    _, cached, _ = port.sample()
+                    assert cached["joint_state"]["position"] == initial["joint_state"]["position"]
+                    assert cached.measurements == initial.measurements
+                    resume.set()
+
+                    def aligned():
+                        _, sample, _ = port.sample()
+                        return sample if sample.measurements["pressure"] == (.75,) else None
+
+                    updated = _wait(aligned, "re-aligned feedback")
+                    assert updated.measurements["probe"] == (.75, .5, .1)
+                    assert updated.measurements["pair"] == (last + .5, .5)
+                    assert updated["joint_state"]["position"] == [i/100 + .5 for i in range(len(names))]
+                    offer(2, .0001)
+                    repeated(.0001)
+                    # The driver stops publishing the final channel. No
+                    # Python calls to the sender between freeze and silence.
+                    freeze.set()
+                    _wait(lambda: api.poll(driver, 100_000_000) is None, "native feedback expiry")
+                    assert api.poll(driver, 100_000_000) is None
+                finally:
+                    error = stream.close()
+                assert error and ("stale" in error or "expired" in error), error
+                assert port.last_stream_sequence > 2
+        finally:
+            done.set()
+            worker.result()
+
+
+def _run():
+    import omo
+
+    omo.__path__.append(sys.argv[1])
+    from omo import _ros_native as api
+    from omo.real import reader, ros_port
+    from omo.ros.native import open_node
+
+    _native_only_sdk()
+    reader.open_node = ros_port.open_node = partial(open_node, local=True)
+    prefix = "mapped_" + secrets.token_hex(8)
+    driver = api.open_node(prefix, "/", True)
+    if sys.argv[2] in ("stream", "single"):
+        _periodic(api, driver, prefix, 1 if sys.argv[2] == "single" else 22)
+        return
+    sources = dict(A="JointState", B="JointState", pressure="FluidPressure", imu="Imu")
+    writers = {name: api.endpoint(driver, True, f"sensor_msgs/msg/{kind}", f"/{prefix}/{name}", 1, False, False)
+               for name, kind in sources.items()}
+    readers = {api.endpoint(driver, False, "geometry_msgs/msg/TwistStamped", f"/{prefix}/{name}_out",
+                            1, True, False): gain for name, gain in (("A", 10.), ("B", 20.))}
+    done = threading.Event()
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        worker = executor.submit(_feed, api, driver, writers, done)
+        try:
+            for receipt, imu in ((False, False), (True, True)):
+                _exercise(api, driver, readers, _profile(prefix, receipt=receipt, imu=imu))
+        finally:
+            done.set()
+            worker.result()
+
+
+if __name__ == "__main__":
+    root = Path(__file__).resolve().parents[2]
+    sys.path[:0] = [str(root / "src"), str(root)]
+    for key in ("ROS_DISCOVERY_SERVER", "ROS_STATIC_PEERS", "ROS_AUTOMATIC_DISCOVERY_RANGE",
+                "FASTRTPS_DEFAULT_PROFILES_FILE", "FASTDDS_DEFAULT_PROFILES_FILE", "CYCLONEDDS_URI"):
+        os.environ.pop(key, None)
+    domains = [str(i) for i in range(1, 101) if str(i) != os.environ.get("ROS_DOMAIN_ID")]
+    with tempfile.TemporaryDirectory() as workspace:
+        os.environ.update(ROS_DOMAIN_ID=secrets.choice(domains), ROS_LOCALHOST_ONLY="1",
+                          OMO_ROS_VERSION="2", ROS_VERSION="2", ROS_HOME=workspace,
+                          ROS_LOG_DIR=workspace, SKIP_DEFAULT_XML="1")
+        _run()

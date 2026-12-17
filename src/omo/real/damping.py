@@ -9,9 +9,9 @@ import time
 
 from .._errors import AdapterError, AuthorityError
 from ..adapter import load_manifest
-from ..contract import POSITION_PD
-from .commands import _check_paths, _header, _mapping, _names, _pack_rows
+from .commands import _check_paths, _command_mapping, _header, _names, _pack_rows
 from .graph import describe
+from .mapped_outputs import OutputMap
 from .proposals import _limit
 from .samples import _joints, _number, _timestamp
 
@@ -43,7 +43,7 @@ def require_damping(manifest, device):
         raise AdapterError("damping: incomplete joint_state fields")
     _check_paths(source[key] for key in ("device_ok", "manual_takeover") if key in source)
     try:
-        _mapping(io["joint_command"], POSITION_PD)
+        _command_mapping(doc)
         validate_damping(manifest)
     except (KeyError, TypeError, AttributeError) as exc:
         raise AdapterError(f"incomplete damping profile: {exc}") from exc
@@ -89,16 +89,13 @@ def validate_damping(manifest):
             raise AdapterError(f"on_stop[0]: {name} cannot use zero feedforward")
 
 
-def _values(manifest, state, stamp, sequence, kd):
+def _values(manifest, state, stamp, sequence, kd, *, outputs=None):
     # A passive damper needs neither a model pose nor an IMU calibration.
     # Both state and command are expressed in the same vendor joint frame.
     doc = manifest.document
     io, layout = doc["io"], doc["joints"]
     joints = _joints(state, io["joint_state"], layout, None, raw=True)
-    source = io["joint_state"]["fields"]
-    fields, columns, factors = _mapping(io["joint_command"], POSITION_PD)
-    result = _header(fields, source, state, stamp, sequence)
-    by_vendor = {}
+    positions = {}
     for joint in joints:
         bounds = _limit(doc["limits"]["effort"], "effort", joint.name)
         torque = -kd * joint.velocity
@@ -106,9 +103,19 @@ def _values(manifest, state, stamp, sequence, kd):
         # use the intersection of positive and negative torque allowances.
         if abs(torque) > min(-bounds.low, bounds.high):
             raise AuthorityError(f"damping: {joint.name} exceeds effort limit")
-        name = layout["vendor_map"][joint.name]
-        by_vendor[name] = dict(name=name, position=_number(joint.position / factors["position"]),
-                               velocity=0., effort=0., kp=0., kd=_number(kd * factors["kd"]))
+        positions[joint.name] = joint.position
+
+    def row(key, factors, columns=None, effort_mode=None):
+        return dict(name=layout["vendor_map"][key], position=_number(positions[key] / factors.get("position", 1.)),
+                    velocity=0., effort=0., kp=0., kd=_number(kd * factors.get("kd", 1.)))
+
+    if "outputs" in io:
+        plan = outputs or OutputMap(doc)
+        return plan.encode(state, stamp, sequence, row)
+    source = io["joint_state"]["fields"]
+    fields, columns, factors = _command_mapping(doc)
+    result = _header(fields, source, state, stamp, sequence)
+    by_vendor = {layout["vendor_map"][key]: row(key, factors) for key in positions}
     return _pack_rows(fields, columns, result, [by_vendor[n] for n in _names(source, state)])
 
 
@@ -122,6 +129,7 @@ def publish_damping(port, step):
     if (guard is None and not port.damping_only) or (guard and guard.phase != "damping"):
         raise AuthorityError("sender is not ending control")
     period = 1 / port.io["rates"]["command_hz"]
+    outputs = OutputMap(manifest.document) if "outputs" in port.io else None
     max_age, health = _timing_limits(manifest)
     source_clock = (port.io["clocks"] or {}).get("joint_state")
     previous = None
@@ -149,7 +157,7 @@ def publish_damping(port, step):
             raise AuthorityError("damping: out-of-order measurement")
         previous = measured
         sequence += 1
-        values = _values(manifest, joint, stamp, sequence, step.kd)
+        values = _values(manifest, joint, stamp, sequence, step.kd, outputs=outputs)
         message = port._build_command(values)
         port._check_writer()
         now = time.monotonic()
@@ -160,7 +168,18 @@ def publish_damping(port, step):
                                  f"limit {health * 1000:g} ms)")
         if now >= end:
             break
-        port._transport.publish(port._publisher, message)
+        if outputs is None:
+            port._transport.publish(port._publisher, message)
+        else:
+            expires = min(end, due + health, latest["joint_state"][0] + health)
+
+            def recheck(expires=expires, measured=measured):
+                if time.monotonic() >= expires:
+                    raise AuthorityError("damping: missed sender health deadline")
+                if source_clock == "ros" and not 0 <= port._now_ns() * 1e-9 - measured <= max_age:
+                    raise AuthorityError("damping: stale or future measurement")
+
+            port._publisher.publish(message, recheck)
         sent += 1
         due = max(due + period, time.monotonic())
         time.sleep(max(0, min(end, due) - time.monotonic()))
