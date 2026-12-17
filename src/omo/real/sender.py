@@ -1,6 +1,6 @@
 """A serialized local sender tick with caller-owned scheduling and ports.
 
-The caller owns an independently verified stop path, a monotonic timer and
+The caller owns shutdown of the local output path, a monotonic timer and
 bounded synchronous callbacks. No controller, ownership or transport starts here.
 """
 
@@ -69,8 +69,8 @@ class Sender:
 
     Supply send(frame, values) or a port that encodes and checks its own
     sensor snapshot in send_checked(frame). Both must honor frame.expires_at
-    through publication. Writes and stop(stop_frame) return True only on a
-    confirmed write. A fault requires independent intervention. No retries.
+    through publication. The stop callback must complete the project handoff
+    or confirm a standalone transport write. No retries.
     """
 
     def __init__(self, guard: Supervisor, *, send=None, stop, send_checked=None):
@@ -78,7 +78,7 @@ class Sender:
             raise AuthorityError("sender requires an armed, idle supervisor")
         if ((send is None) == (send_checked is None) or not callable(stop)
                 or not callable(send_checked if send is None else send)):
-            raise AdapterError("sender requires one command port and an independent stop port")
+            raise AdapterError("sender requires one command port and a stop callback")
         hz = guard.manifest.document["io"]["rates"].get("command_hz")
         if not _number(hz) or hz <= 0 or not _number(1 / hz):
             raise AdapterError("sender requires a positive finite io.rates.command_hz")
@@ -139,7 +139,10 @@ class Sender:
         try:
             dispatched = self._stop(frame)
             if guard.phase == "fault":
-                return  # Passive fallback is never an independent stop receipt.
+                return
+            if guard.phase in ("releasing", "released"):
+                # A ROS lifecycle handoff has already consumed this STOP.
+                return frame
             if dispatched is not True:
                 raise AuthorityError("stop write not confirmed")
             guard.confirm_sent(frame)
@@ -148,7 +151,7 @@ class Sender:
             if reason and reason not in ("requested", "completed", "sender interrupted"):
                 guard._fault(f"{reason}. Stop failed: {error}")
                 raise AuthorityError(guard.reason) from error
-            guard._fault(f"independent stop failed: {error}")
+            guard._fault(f"stop failed: {error}")
             raise
 
     def tick(self, health: Health | None = None, *, recording=None, stamp=None, sample=None,

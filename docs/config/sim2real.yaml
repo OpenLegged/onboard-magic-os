@@ -90,7 +90,8 @@ io:
 # 命令应可重复执行，已处于预期状态时也应返回 0。
 # 两个空列表表示没有交接步骤，无需启停授权。真机输出须显式声明 lifecycle。
 # on_start 中途失败不会自动回滚，也不会执行 on_stop。
-# 真机未配置阻尼时，需要独立停机服务、停机回执配置和关节反馈中的 stopped 字段。
+# 真机正常结束时停止周期发送，按序执行 on_stop。执行外部命令前先移除指令发布者。
+# 如需失能或检查设备状态，请在 on_stop 中指定相应命令。空列表表示无额外动作。
 lifecycle:
   command_timeout_s: 25 # 可选，每条外部命令的超时秒数。也限制整个 HIL 阻尼子进程
   on_start: []
@@ -103,19 +104,19 @@ lifecycle:
 #     - command: [/path/to/service-tool, start, example-controller]
 # 阻尼只能放在 on_stop 首项。duration_s 至少覆盖两个发送周期且不超过 command_timeout_s。
 # 可用 limits.gains.safe_damping 指定仅供阻尼使用的固定 kd，否则按各关节 kd 范围校验。
-# 真机异常中断且未确认停机时，不执行恢复命令。发送进程或板卡失效时无法保证阻尼送达。
+# 异常中断时，故障阻尼成功后也不执行后续命令。发送进程或板卡失效时无法保证阻尼送达。
 
 protection:
   # 真机策略的 target_timeout_s 默认等于 ttl_s，从每个新目标首次确认发布起算，重发不续期。
   # 单写 {target_timeout_s: 0} 关闭换帧超时。计算停顿时可能持续重发最后的目标。
   sender_watchdog: null # 计算完成后的发送时限 ttl_s 和关节反馈健康时限 health_s 默认均为 2T
   hal_or_hardware_watchdog: null # 可选。留空表示底层保护未知。显式声明时需要实测依据和 verified: true
-  stop_receipt: null # 声明独立停机服务时必需，含 verified、accepted 和 timeout_s
 
 selfcheck: null # 只读自检列表，网页真机标定与策略运行不执行
 
-# 真机策略需要完整标定，必须填写 device_id。只读采集和关节标定可使用传感器坐标。
-# 如指定 device_id，必须与输出设备一致。每个规范关节都需要一条方向和零位记录。
+# 真机策略需要设备 ID，以及项目所用关节和 IMU 的完整标定。指定的 device_id 须与输出设备一致。
+# 只读采集和关节标定仅应用匹配设备的已填项。可省略未标定的关节、direction 或 zero_rad。
+# 缺方向时按 +1、缺零位时按 0 rad 换算。IMU 四元数需四项齐全才旋转，零偏可逐轴填写。
 calibration: null
 # calibration:
 #   schema: omo.calibration.v1
