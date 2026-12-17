@@ -141,3 +141,46 @@ inline bool has_field(const Members& layout, const std::string& key) {
     return false;
 }
 } // namespace ros_feedback
+
+namespace ros_output {
+// Resolve the generated field once. The sequence may move on each new
+// decision, so only offsets and generated accessors are retained.
+struct Budget {};
+inline void clear(Message& message, Budget&) { message.reset(); }
+
+struct Column : ros_live::Path {
+    Column(const Members& layout, const std::string& path, bool array) : Path(layout, path) {
+        if (field->is_array_ != array || (array && !field->get_function))
+            throw std::runtime_error("command field shape differs from YAML: " + path);
+    }
+    const Members& nested() const { return ros_live::nested(*field); }
+    void* base(void* data) const { return static_cast<unsigned char*>(data) + offset; }
+    void resize(void* data, size_t size, Budget&) const {
+        if (field->is_array_ && !omo_ros::field_detail::size_array(*field, base(data), size))
+            throw std::runtime_error("invalid mapped command array size");
+    }
+    void* at(void* data, size_t i) const {
+        if (!field->is_array_) return base(data);
+        auto* result = field->get_function(base(data), i);
+        if (!result) throw std::runtime_error("missing command array element");
+        return result;
+    }
+    void name(void* data, size_t i, PyObject* value) const {
+        if (field->type_id_ != rosidl_typesupport_introspection_cpp::ROS_TYPE_STRING ||
+            !omo_ros::field_detail::write_one(*field, at(data, i), value))
+            throw std::runtime_error("expected ROS command string");
+    }
+    void number(void* data, size_t i, double value) const {
+        using namespace rosidl_typesupport_introspection_cpp;
+        using omo_ros::field_detail::store_real;
+        auto* p = at(data, i);
+        if (field->type_id_ == ROS_TYPE_DOUBLE) {
+            *static_cast<double*>(p) = value;
+            return;
+        }
+        if (field->type_id_ == ROS_TYPE_FLOAT && store_real<float>(*field, p, value)) return;
+        if (field->type_id_ == ROS_TYPE_LONG_DOUBLE && store_real<long double>(*field, p, value)) return;
+        throw std::runtime_error("expected finite ROS command number");
+    }
+};
+} // namespace ros_output

@@ -169,9 +169,11 @@ class Ros1Node(Ros1Graph):
     def bind_writer(self, publisher, receiver):
         publisher.receiver = receiver
 
-    def watch_output(self, inputs, command, publisher, max_age):
-        publisher.watch = self.watch(inputs, command, max_age=max_age)
-        return publisher.watch
+    def watch_output(self, inputs, commands, publishers):
+        watch = self.watch(inputs, commands)
+        for writer in publishers:
+            writer.watch = watch
+        return watch
 
     def create_client(self, service, name):
         client = _Client(self, service, name)

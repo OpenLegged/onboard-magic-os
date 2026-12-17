@@ -47,7 +47,7 @@ def _messages():
 
 
 @contextmanager
-def _device():
+def _device(*, on_command=None):
     from rosmaster.master import Master
 
     master = Master(port=0)
@@ -68,8 +68,16 @@ def _device():
         stops = []
         driver = SimpleNamespace(commands=commands, stops=stops, names=["B", "A"], manual=False, paused=False,
                                  rospy=rospy, msg=msg, stamps=set())
-        driver.sink = rospy.Subscriber("targets", msg.JointCommand, commands.append, queue_size=10)
 
+        def receive(command):
+            commands.append(command)
+            if on_command is not None:
+                on_command()
+
+        driver.sink = rospy.Subscriber("targets", msg.JointCommand, receive, queue_size=10)
+
+        # A legacy service can still be advertised. Stopping the OMO writer
+        # must not implicitly call it or wait for the driver's stopped bit.
         def stop(_request):
             stops.append(True)
             return TriggerResponse(success=True)
@@ -105,11 +113,11 @@ def _bench():
         # Each physical session has its own process and ROS node.
         client = [sys.executable, "-m", "tests.omo.test_ros1_loopback"]
         subprocess.run([*client, "live"], check=True, timeout=15)
-        assert stops == [True] and len(commands) == 1
+        assert not stops and len(commands) == 1
         assert commands[0].name == ["B", "A"] and commands[0].sequence == 1
         assert list(commands[0].position) == pytest.approx([0., .1])
         subprocess.run([*client, "damping"], check=True, timeout=10)
-        assert stops == [True] and len(commands) >= 3, (stops, [c.sequence for c in commands])
+        assert not stops and len(commands) >= 3, (stops, [c.sequence for c in commands])
         for command in commands[1:]:
             assert list(command.position) == pytest.approx([-.3, .2])
             assert list(command.stiffness) == [0., 0.]
@@ -128,13 +136,25 @@ def _driver_profile():
     return profile
 
 
+def _end_output(port, sender):
+    from tests.omo.conftest import stop
+
+    frame = stop(target_id="demo")
+    assert sender.tick(frame=frame) is frame
+    # The test harness owns the lifecycle. The guard can now hand it back
+    # without claiming to have measured the physical state of the device.
+    assert sender.guard.phase == "releasing" and sender.guard.pending is None
+    assert not sender.guard.stop_confirmed
+    assert port._stream is None and port._publisher is None and port._watch is None
+
+
 def _client(mode):
     from omo.adapter import validate_manifest
     from omo.real.graph import describe
     from omo.real.reader import read_ros
     from omo.real.ros_port import RosPort
     from omo.ros.ros1 import shutdown_ros1
-    from tests.omo.conftest import control, stop
+    from tests.omo.conftest import control
     from tests.omo.test_live import _damping
     from tests.omo.test_ros_port import _arm
 
@@ -159,11 +179,7 @@ def _client(mode):
             health, recording, stamp = port.sample()
             frame = control(target_id="demo", expires_at=time.monotonic() + .2)
             sender.tick(health, recording=recording, stamp=stamp, frame=frame)
-            sender.tick(frame=stop(target_id="demo"))
-            assert not sender.guard.stop_confirmed
-            receipt, stopped = port.confirm_stop()
-            sender.guard.confirm_stop(receipt, device_stopped=stopped)
-            assert sender.guard.stop_confirmed
+            _end_output(port, sender)
     finally:
         shutdown_ros1()
 

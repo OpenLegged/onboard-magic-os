@@ -6,7 +6,7 @@ import math
 
 from .._errors import AdapterError, AuthorityError
 from ..contract import POSITION_PD, CommandFrame, PositionPd, RobotState, _number
-from .proposals import _limit, _position_limit
+from .proposals import _gain_limits, _limit, _position_limit
 from .supervisor import Supervisor
 
 
@@ -26,7 +26,9 @@ def calibration_gains(manifest):
     doc = manifest.document
     names = doc["joints"]["canonical_order"]
     _require(names, "missing canonical joint order")
-    _require(POSITION_PD in (doc["capabilities"]["command_modes"] or ()), "position_pd required")
+    _require(POSITION_PD in manifest.controller_modes
+             and all("position" in fields for fields in manifest.joint_output_fields.values()),
+             "position_pd calibration requires a position output for every joint")
     gains = doc["behaviors"].get("hold")
     if gains is None:
         source = "robot.preset"
@@ -35,12 +37,13 @@ def calibration_gains(manifest):
     else:
         source = "behaviors.hold"
         _require(gains.get("mode") == POSITION_PD, "behaviors.hold.mode must be position_pd")
-    limits = doc["limits"]["gains"] or {}
+    limits = _gain_limits(manifest)
     for key in ("kp", "kd"):
         values = gains.get(key)
         _require(isinstance(values, dict) and values.keys() == set(names), f"{source}.{key} must cover all joints")
         for name, value in values.items():
-            _within(value, _limit(limits.get(key), f"gains.{key}", name), name, key)
+            bounds = limits[name].get(key)
+            _within(value, bounds, name, key)
             _require(value > 0 if key == "kp" else value >= 0,
                      f"{name}: expected positive kp and nonnegative kd")
     return {"kp": gains["kp"], "kd": gains["kd"]}

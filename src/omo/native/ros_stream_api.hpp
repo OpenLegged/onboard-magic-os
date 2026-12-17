@@ -2,19 +2,46 @@
 
 // The same stream lifecycle, feedback handoff and target ownership for both backends.
 struct CachedTarget {
+    struct Packet {
+        Writer& writer;
+        Message image;
+        RosCommandHeader header;
+        Packet(Writer& w, const RosCommandHeader::Paths& paths)
+            : writer(w), image(std::move(w.message)), header(image, paths) {}
+        void publish() const { writer.publish(image); }
+    };
+
     StreamPort& port;
-    Message image;
-    RosCommandHeader header;
+    Packet first;  // No extra allocation on the single-writer path.
+    std::vector<Packet> rest;
 
     CachedTarget(StreamPort& p, PyObject* fields)
-        : port(p), image(std::move(p.writer.message)), header(image, fields) {}
+        : port(p), first(p.writers.first, p.writers.mapped.empty()
+                        ? RosCommandHeader::Paths(fields) : p.writers.mapped.front().paths) {
+        const auto& outputs = port.writers.mapped;
+        if (outputs.size() <= 1) return;
+        rest.reserve(outputs.size() - 1);
+        for (size_t i = 1; i < outputs.size(); ++i)
+            rest.emplace_back(outputs[i].writer, outputs[i].paths);
+    }
 
     void prepare(uint64_t sequence) const {
         const auto measured = port.measurement();
         const auto now = ros_clock_ns();
-        header.update(sequence, now, measured);
+        first.header.update(sequence, now, measured);
+        for (const auto& packet : rest) packet.header.update(sequence, now, measured);
     }
-    void publish() const { port.writer.publish(image); }
+    template<class Check>
+    void publish(Check check) const {
+        port.check_packet(true, check);
+        first.publish();
+        for (const auto& packet : rest) {
+            // A previous transport call may have blocked. Keep the common
+            // header, but never let a stale grant permit a subsequent write.
+            port.check_packet(false, check);
+            packet.publish();
+        }
+    }
 };
 
 struct RosStream {
@@ -66,18 +93,33 @@ PyObject* stream_heartbeat(PyObject* args) {
 }
 
 PyObject* stream_submit(PyObject* args) {
-    PyObject *obj, *fields;
-    unsigned long long token;
+    PyObject *obj, *token, *fields;
     Py_ssize_t index;
     double expiry;
-    if (!PyArg_ParseTuple(args, "OnKOd", &obj, &index, &token, &fields, &expiry)) return nullptr;
+    if (!PyArg_ParseTuple(args, "OnOOd", &obj, &index, &token, &fields, &expiry)) return nullptr;
     auto& n = get(obj);
     auto stream = n.stream;
     auto& w = n.writer(index);
-    if (!stream || stream->closing || &stream->port.writer != &w ||
-        !w.ready || w.generation != token)
+    if (!stream || stream->closing || &stream->port.writers.first != &w)
         throw std::runtime_error("stale or mismatched periodic command");
-    w.ready = false;
+    auto validate = [](const Writer& writer, PyObject* value) {
+        if (!writer.ready || !PyLong_CheckExact(value) ||
+            PyLong_AsUnsignedLongLong(value) != writer.generation || PyErr_Occurred())
+            throw std::runtime_error("stale or mismatched periodic command");
+    };
+    const auto& outputs = stream->port.writers.mapped;
+    if (outputs.empty()) {
+        validate(w, token);
+        w.ready = false;
+    } else {
+        if (fields != Py_None || !PyTuple_Check(token) ||
+            static_cast<size_t>(PyTuple_GET_SIZE(token)) != outputs.size())
+            throw std::runtime_error("expected one periodic token per writer");
+        // Validate the entire tuple before consuming or moving any slot.
+        for (size_t i = 0; i < outputs.size(); ++i)
+            validate(outputs[i].writer, PyTuple_GET_ITEM(token, i));
+        for (const auto& output : outputs) output.writer.ready = false;
+    }
     auto target = std::make_unique<CachedTarget>(stream->port, fields);
     stream->loop.offer(std::move(target), expiry);
     Py_RETURN_NONE;

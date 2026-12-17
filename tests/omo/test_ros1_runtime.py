@@ -3,7 +3,7 @@
 import os
 import sys
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import Mock, call
 
 import pytest
 
@@ -72,7 +72,7 @@ def test_native_selection_only_falls_back_for_absent_extension(rospy, monkeypatc
     rospy.init_node.assert_called_once()
 
 
-def test_native_graph_deadline_is_bound_to_the_actual_writer(rospy, monkeypatch):
+def test_native_graph_change_revokes_all_bound_writers(rospy, monkeypatch):
     api = Mock()
     api.name.return_value = "/bench/sim_42"
     api.endpoint.return_value = 7
@@ -86,12 +86,12 @@ def test_native_graph_deadline_is_bound_to_the_actual_writer(rospy, monkeypatch)
         node.bind_writer(pub, "/driver")
         api.bind_writer.assert_called_once_with(node.handle, 7, "/driver")
         node.watch = Mock()
-        node.watch_output({}, {}, pub, .05)
+        node.watch_output({}, [{}, {}], [pub, SimpleNamespace(index=8)])
         callbacks = node.watch.call_args.kwargs
-        callbacks["on_valid"](1.2)
-        api.authority.assert_called_once_with(node.handle, 7, 1.2)
+        assert set(callbacks) == {"on_error"}
+        api.revoke_writer.assert_not_called()
         callbacks["on_error"]()
-        api.authority.assert_called_with(node.handle, 7, 0.)
+        assert api.revoke_writer.call_args_list == [call(node.handle, 7), call(node.handle, 8)]
     rospy.init_node.assert_not_called()
 
 
@@ -168,9 +168,9 @@ def test_recorder_connection_cannot_satisfy_a_bound_command_channel(rospy):
         receivers.add("/driver")
         assert pub.get_subscription_count()
         node.watch = Mock()
-        watch = node.watch_output({}, {}, pub, .05)
-        watch.check.side_effect = AuthorityError("expired during encode")
-        with pytest.raises(AuthorityError, match="expired during encode"):
+        watch = node.watch_output({}, [{}], [pub])
+        watch.check.side_effect = AuthorityError("writer changed during encode")
+        with pytest.raises(AuthorityError, match="writer changed during encode"):
             pub.publish("stale")
         watch.check.side_effect = None
         receivers.remove("/driver")

@@ -39,7 +39,7 @@ def complete_document() -> dict:
             "hardware_revision": "rev A",
             "model_asset": {"path": "assets/robot.xml", "sha256": "0" * 64},
         },
-        "capabilities": {"command_modes": ["position_pd"], "sensors": ["joint_state", "imu"]},
+        "capabilities": {"sensors": ["joint_state", "imu"]},
         "joints": {
             "canonical_order": ["hip", "knee"],
             "vendor_map": {"hip": "Hip", "knee": "Knee"},
@@ -50,7 +50,13 @@ def complete_document() -> dict:
         },
         "limits": {name: {"hip": [-1.0, 1.0]} for name in LIMITS},
         "behaviors": {name: {"mode": "position_pd"} for name in BEHAVIORS},
-        "io": {name: {"topic": f"/example/{name}"} for name in IO},
+        "io": {
+            **{name: {"topic": f"/example/{name}"} for name in IO},
+            "joint_command": {
+                "topic": "/example/joint_command",
+                "fields": {key: key for key in ("position", "velocity", "effort", "kp", "kd")},
+            },
+        },
         "lifecycle": {
             "command_timeout_s": 2.0,
             "on_start": [{"command": ["down", "mc"]}, {"command": ["down", "policy_runtime"]}],

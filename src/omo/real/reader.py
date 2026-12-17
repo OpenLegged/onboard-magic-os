@@ -41,7 +41,13 @@ def _sample(node, ros, report, count, timeout):
     native = isinstance(node, NativeNode)
     subscriptions = {}
     pending = {}
-    reception = {role: [0, 0.0, 0.0] for role in INPUTS}
+    inputs = [ep for ep in report["endpoints"] if ep["direction"] == "read"]
+    mapping = None
+    if "vendor_map" in report:
+        from .mapped_inputs import InputMap
+
+        mapping = InputMap(inputs, report["vendor_map"])
+    reception = {ep["role"]: [0, 0.0, 0.0] for ep in inputs}
     received = {}
 
     def receive(endpoint):
@@ -63,17 +69,18 @@ def _sample(node, ros, report, count, timeout):
             reception[role] = [count + 1, first if count else arrival, arrival]
             received[role] = stamp * 1e-9
             pending[role] = message
-            if len(pending) == len(INPUTS):
-                pairs.append({
-                    "received_s": received[role],
-                    "received_by_role_s": received.copy(),
-                    **{k: v if native else convert(v) for k, v in pending.items()},
-                })
+            if len(pending) == len(inputs):
+                messages = {k: v if native else convert(v) for k, v in pending.items()}
+                if mapping:
+                    sample, _, _ = mapping.snapshot(messages, received, receipt=report["receipt_clock"],
+                                                    max_skew=report["freshness"]["max_skew_s"])
+                else:
+                    sample = {"received_s": received[role], "received_by_role_s": received.copy(), **messages}
+                pairs.append(sample)
                 pending.clear()
 
         return on_message
 
-    inputs = [ep for ep in report["endpoints"] if ep["role"] in INPUTS]
     # Reader callbacks cannot distinguish multiple publishers on one input.
     for ep in inputs:
         peers = ep["observed"]
@@ -82,7 +89,7 @@ def _sample(node, ros, report, count, timeout):
                 or (not ros1 and any(peers[0][key] != ep["qos"][key] for key in ("reliability", "durability")))):
             report["differences"].append(f"{ep['role']}: cannot bind reader")
             return
-    if len(inputs) != len(INPUTS):
+    if not mapping and len(inputs) != len(INPUTS):
         report["differences"].append("cannot sample without both input endpoints")
         return
     for ep in inputs:
@@ -96,13 +103,25 @@ def _sample(node, ros, report, count, timeout):
     while len(pairs) < count:
         remaining = deadline - time.monotonic()
         if remaining <= 0:
-            report["differences"].append(f"sample timeout: received {len(pairs)} of {count} pairs")
+            detail = ""
+            if mapping:
+                missing = [ep["name"] for ep in inputs if ep["role"] not in pending]
+                detail = ", waiting for " + ", ".join(missing)
+            report["differences"].append(f"sample timeout: received {len(pairs)} of {count} pairs{detail}")
             break
         if native or ros1:
             node.spin_once(timeout_sec=min(remaining, 0.1))
         else:
             ros.spin_once(node, timeout_sec=min(remaining, 0.1))
+    if mapping:
+        arrivals = [p["received_by_role_s"]["joint_state"] for p in pairs]
+        reception["joint_state"] = [len(pairs), arrivals[0] if pairs else 0., arrivals[-1] if pairs else 0.]
     report["quality"] = quality(report, reception, report["freshness"])
+    if mapping:
+        report["quality"]["sources"] = {
+            role: {"count": n, "hz": (n - 1) / (end - start) if end > start else None}
+            for role, (n, start, end) in reception.items() if role in mapping.sources
+        }
     report["differences"].extend(report["quality"]["issues"])
 
 

@@ -4,6 +4,7 @@ import importlib.util
 import logging
 import subprocess
 import sys
+import threading
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -11,7 +12,7 @@ import pytest
 
 from botlab._compat import zip
 from omo import _clock as time
-from tests.omo.test_ros1_loopback import _device, _driver_profile, _environment
+from tests.omo.test_ros1_loopback import _device, _driver_profile, _end_output, _environment
 
 _RUN = [sys.executable, "-m", "tests.omo.test_ros1_stream"]
 
@@ -24,7 +25,7 @@ def test_native_ros1_stream(tmp_path):
 
 def _driver():
     with _device() as driver:
-        for case in ("normal", "order", "takeover", "graph", "expiry", "stale", "target", "lease", "disconnect"):
+        for case in ("normal", "order", "takeover", "graph", "slow_graph", "stale", "target", "lease", "disconnect"):
             commands = driver.commands
             commands.clear()
             driver.stops.clear()
@@ -44,9 +45,8 @@ def _driver():
                         driver.paused = True
                     elif case == "disconnect":
                         driver.sink.unregister()
-                    if case != "normal":
-                        # Deadlines expire within 150 ms. Verify silence on
-                        # the wire while the controller is still sleeping.
+                    if case not in ("normal", "slow_graph"):
+                        # Verify silence on the wire while the controller sleeps.
                         time.sleep(.25)
                         count = len(commands)
                         time.sleep(.07)
@@ -58,10 +58,10 @@ def _driver():
                     if competing is not None:
                         competing.unregister()
             assert len(commands) > 1, case
-            assert driver.stops == ([True] if case == "normal" else []), case
+            assert not driver.stops, case
             measured = {c.measured.to_nsec() for c in commands}
             assert measured <= driver.stamps, case
-            if case == "normal":
+            if case in ("normal", "slow_graph"):
                 assert len(measured) > 2  # The stamp advances between the two policy offers.
             assert all(list(c.position) == pytest.approx([0., .1]) for c in commands)
             assert all(b.sequence > a.sequence and b.stamp > a.stamp for a, b in zip(commands, commands[1:], strict=False))
@@ -70,7 +70,7 @@ def _driver():
 def _controller(case):
     from omo.real.ros_port import RosPort
     from omo.ros.ros1 import shutdown_ros1
-    from tests.omo.conftest import control, stop
+    from tests.omo.conftest import control
     from tests.omo.test_ros_port import _arm
 
     profile = _driver_profile()
@@ -106,34 +106,40 @@ def _controller(case):
             time.sleep(.05)
             assert port.stream_health().inputs_fresh
             print("armed", flush=True)
-            if case == "normal":
+            if case in ("normal", "slow_graph"):
+                if case == "slow_graph":
+                    # Block a background check for longer than the former
+                    # graph deadline while the real TCPROS links stay healthy.
+                    started, resume = threading.Event(), threading.Event()
+
+                    def delayed_check():
+                        started.set()
+                        resume.wait(2)
+
+                    port._watch._verify = delayed_check
+                    assert started.wait(.5)
                 # No Python publication between decisions. Both headers and
                 # feedback keep advancing while the policy is sleeping.
                 time.sleep(.95)
                 offer(2)
+                if case == "slow_graph":
+                    resume.set()
                 elapsed = sender.guard._sent_at - first
                 writes = stream.first - 1
                 print(f"ROS 1 periodic sender: {writes} intervals, {writes / elapsed:.2f} Hz", file=sys.stderr)
-                assert writes > 200 and not stream.close()
+                assert writes > 200 and not stream.closed
+                _end_output(port, sender)
+                assert stream.closed and not stream.error
             else:
-                if case == "expiry":
-                    # Stop all graph callbacks. The C++ writer must notice the
-                    # stale deadline even without a Python tick or revoke call.
-                    port._watch.close()
                 time.sleep(.4)
                 expected = {
                     "order": "joint order", "takeover": "manual takeover", "stale": "stale",
                     "target": "command expired since first publish", "lease": "control link lost",
-                }.get(case, "authority")
+                }.get(case, "writer revoked")
                 assert expected in stream.close(), (case, stream.error)
             port._node.refresh_graph.assert_not_called()
             port._node.refresh_graph = refresh
-            if case == "normal":
-                sender.tick(frame=stop(target_id="demo"))
-                receipt, stopped = port.confirm_stop()
-                sender.guard.confirm_stop(receipt, device_stopped=stopped)
-                assert sender.guard.stop_confirmed
-            else:
+            if case not in ("normal", "slow_graph"):
                 port.detach_writer()
     finally:
         shutdown_ros1()

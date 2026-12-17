@@ -230,6 +230,8 @@ int64_t ros_clock_ns() {
 #include "ros_feedback.hpp"
 #include "ros_stream.hpp"
 #include "ros_stream_api.hpp"
+#include "ros_output_plan.hpp"
+
 
 PyObject* open_node(PyObject* args) {
     const char *name, *ns;

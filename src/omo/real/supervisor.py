@@ -1,6 +1,6 @@
 """Sender-side interlocks and explicit local control handoff for a trusted device profile.
 
-The local adapter owns the clock, live inspection and physical stop confirmation.
+The local adapter owns the clock, live inspection and command writer.
 There is no transport or motor command writer here.
 """
 
@@ -122,8 +122,7 @@ class Supervisor:
         """Run on_start under the device lock, then inspect the live command path.
 
         Authorization must cover this exact trusted profile, including every command.
-        On success the lock stays with the sender through confirmed stop and on_stop.
-        An unconfirmed stop or loss of authority requires independent intervention.
+        On success the lock stays with the sender through writer withdrawal and on_stop.
         """
         self._preflight(consent)
         lifecycle = self.manifest.lifecycle
@@ -388,6 +387,25 @@ class Supervisor:
         else:
             self.stop_sent = True
 
+    def finish_commands(self, frame, detach_writer):
+        """A withdrawn writer permits on_stop, without asserting a physical stop."""
+        self.tick()
+        if (self.phase != "stopping" or frame is None or self.pending is not frame or frame.kind != STOP
+                or self._authority is None or self._authority.lifecycle.damping or self._authority.report is not None):
+            raise AuthorityError("no matching command shutdown")
+        self.pending = None
+        try:
+            detach_writer()
+        except BaseException as exc:
+            self._fault(f"writer withdrawal failed: {exc}")
+            if self._managed is not None:
+                lock, _, _ = self._managed
+                self._managed = None
+                lock.close()
+            raise
+        self._authority.writer_detached = True
+        self._release()
+
     def finish_damping(self, reason, damp, detach_writer):
         """Finish a healthy run without treating ROS publication as a stop receipt."""
         self.tick()
@@ -403,7 +421,7 @@ class Supervisor:
         """Withdraw a failed writer. Damping requires a confirmed control write."""
         self.tick()
         if (self.phase != "stopping" or self.pending is not frame or self._managed is None
-                or self.manifest.uses_stop_service or self._authority.report is not None):
+                or not self._authority.lifecycle.damping or self._authority.report is not None):
             raise AuthorityError("no matching output session for fault cleanup")
         self.pending = None
         try:

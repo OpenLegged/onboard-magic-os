@@ -33,26 +33,40 @@ struct Peer {
 };
 
 struct StreamPort {
-    Writer& writer;
+    ros_live::StreamWriters writers;
     RosFeedback feedback;
     std::vector<Peer> peers;
     std::atomic<bool> disconnected{false};
 
-    StreamPort(Node& n, Writer& w, PyObject* config) : writer(w), feedback(n, config) {
+    StreamPort(Node& n, Writer& w, PyObject* config) : writers(w), feedback(n, config) {
+        using ros_live::get;
         using ros_live::text;
-        auto* io = ros_live::get(config, "io");
-        auto add = [&](const char* key, bool command, bool self) {
-            auto* ep = ros_live::get(io, key);
-            auto topic = text(ros_live::get(ep, "topic"));
+        auto* io = get(config, "io");
+        auto add = [&](PyObject* ep, bool command, bool self) {
+            auto topic = text(get(ep, "topic"));
             std::string name = self ? rcl_node_get_fully_qualified_name(&n.node)
-                                    : text(ros_live::get(ep, "node"));
-            peers.push_back({&n.node, topic, name, text(ros_live::get(ep, "type")), !command || self});
+                                    : text(get(ep, "node"));
+            peers.push_back({&n.node, topic, name, text(get(ep, "type")), !command || self});
             peers.back().verify(true);
         };
-        add("joint_state", false, false);
-        if (ros_live::get(config, "imu_index") != Py_None) add("imu", false, false);
-        add("joint_command", true, true);
-        add("joint_command", true, false);
+        if (auto* sources = get(config, "sources", true)) {
+            ros_live::bind_endpoints(sources, [&](size_t i, PyObject* ep) {
+                const char* topic = rcl_subscription_get_topic_name(&n.readers.at(i)->sub);
+                if (!topic || text(get(ep, "topic")) != topic)
+                    throw std::runtime_error("mismatched ROS input topic");
+                add(ep, false, false);
+            });
+        } else add(get(io, "joint_state"), false, false);
+        if (get(config, "imu_index") != Py_None) add(get(io, "imu"), false, false);
+        auto output = [&](Writer& writer, PyObject* ep) {
+            const char* topic = rcl_publisher_get_topic_name(&writer.pub);
+            if (!topic || text(get(ep, "topic")) != topic)
+                throw std::runtime_error("mismatched ROS command topic");
+            add(ep, true, true);
+            add(ep, true, false);
+        };
+        if (auto* entries = get(config, "writers", true)) writers.bind(n, entries, output);
+        else output(w, get(io, "joint_command"));
     }
 
     RosFeedback& connected() {
@@ -61,4 +75,10 @@ struct StreamPort {
     }
     void verify() { for (auto& peer : peers) peer.verify(); }
     int64_t measurement() { return connected().check().measured; }
+    template<class Check>
+    void check_packet(bool first, Check& check) {
+        if (first) return;
+        connected().check();
+        check();
+    }
 };

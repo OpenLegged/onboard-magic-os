@@ -29,7 +29,7 @@ class Endpoint:
 def _endpoint(role, spec, qos, differences, *, discover_qos=False):
     service = role.startswith("services.")
     name_key, kind = ("service", "srv") if service else ("topic", "msg")
-    direction = "call" if service else "read" if role in INPUTS else "write"
+    direction = "call" if service else "read" if role in INPUTS or role.startswith("inputs.") else "write"
     path = f"io.{role}"
     if not isinstance(spec, dict):
         raise AdapterError(f"{path}: expected a mapping")
@@ -66,8 +66,23 @@ def describe(manifest: Manifest, *, joints_only=False) -> dict[str, Any]:
     io = doc["io"]
     differences = []
     endpoints = []
+    bindings = {}
     roles = ("joint_state", "joint_command") if joints_only else (*manifest.input_roles, "joint_command")
     for role in roles:
+        if role == "joint_state" and "inputs" in io:
+            from .mapped_inputs import input_endpoints
+
+            for key, spec in input_endpoints(io, joints_only or manifest.live_mode == "calibration").items():
+                endpoints.append(_endpoint(key, spec, spec["qos"], differences,
+                                           discover_qos=bool(manifest.live_mode)))
+                bindings[key] = spec["bindings"]
+            continue
+        if role == "joint_command" and "outputs" in io:
+            from .mapped_outputs import output_endpoints
+
+            for key, spec in output_endpoints(io).items():
+                endpoints.append(_endpoint(key, spec, spec.get("qos"), differences))
+            continue
         if io[role] is None:
             differences.append(f"io.{role}: unknown")
             continue
@@ -84,13 +99,23 @@ def describe(manifest: Manifest, *, joints_only=False) -> dict[str, Any]:
         item = asdict(ep)
         if ep.role in INPUTS:
             item.update({k: io[ep.role].get(k) for k in ("fields", "units")})
+        if ep.role in bindings:
+            item["bindings"] = bindings[ep.role]
         endpoint_data.append(item)
-    uses_pd = io["joint_command"] is not None and POSITION_PD in (doc["capabilities"]["command_modes"] or ())
+    uses_pd = "effort" in manifest.command_fields and POSITION_PD in manifest.controller_modes
+    effort = manifest.effort_mode if uses_pd else None
+    if uses_pd and "outputs" in io:
+        sources = {key: spec.get("effort_mode", "feedforward") for key, spec in io["outputs"].items()
+                   if "effort" in spec["fields"]}
+        effort = next(iter(sources.values())) if len(set(sources.values())) == 1 else sources
     return {
         "adapter": doc["adapter"], "model": doc["robot"]["model"],
-        "effort_mode": manifest.effort_mode if uses_pd else None,
+        "command_fields": list(manifest.command_fields),
+        "effort_mode": effort,
         "pending": list(manifest.pending),
         "endpoints": endpoint_data,
+        **({"vendor_map": doc["joints"]["vendor_map"], "receipt_clock": io["clocks"] is None}
+           if bindings else {}),
         "freshness": {key: (io["freshness"] or {}).get(key)
                       for key in ("max_age_s", "max_skew_s")},
         "graph_checked": False,

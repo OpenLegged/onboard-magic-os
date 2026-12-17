@@ -197,7 +197,7 @@ def test_bad_input_never_becomes_valid_feedback(profile, recording, change, reas
         map_recording(profile, "demo", recording)
 
 
-def test_replay_records_proposals_and_detects_mode_or_frequency_mismatch(
+def test_replay_records_proposals_and_detects_output_or_frequency_mismatch(
     profile, tmp_path, capsys
 ):
     pytest.importorskip("mujoco")
@@ -212,14 +212,14 @@ def test_replay_records_proposals_and_detects_mode_or_frequency_mismatch(
     assert report["proposals"][0]["mode"] == "position_pd"
     assert report["output_enabled"] is False
     for section, value, reason in [
-        ("rates", 100, "50 Hz"), ("modes", ["effort"], "not supported"),
+        ("rates", 100, "50 Hz"), ("fields", {"effort": "effort"}, "not supported"),
         ("limit", [-1, 1], "effort range"),
     ]:
         doc = copy.deepcopy(profile.document)
         if section == "rates":
             doc["io"]["rates"]["control_hz"] = value
-        elif section == "modes":
-            doc["capabilities"]["command_modes"] = value
+        elif section == "fields":
+            doc["io"]["joint_command"].update(fields=value, units={"effort": "Nm"})
         else:
             doc["limits"]["effort"]["joint0"] = value
         path.write_text(yaml.safe_dump(doc))

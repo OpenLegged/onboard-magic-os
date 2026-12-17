@@ -156,7 +156,13 @@ struct Links {
     std::map<std::string, int> counts;
     std::string receiver;
     std::atomic<bool> connected{false}, lost{false};
-    std::atomic<double> until{0.};
+    // A callback may outlive the stream or race with the next binding.
+    std::shared_ptr<std::atomic<bool>> group_revoked;
+
+    void revoke() {
+        lost = true;
+        if (auto group = std::atomic_load(&group_revoked)) group->store(true);
+    }
 
     void change(const std::string& name, int increment) {
         std::lock_guard<std::mutex> lock(mutex);
@@ -164,7 +170,7 @@ struct Links {
         if (!count) counts.erase(name);
         if (name != receiver) return;
         connected = count == 1;
-        if (count != 1) lost = true;
+        if (count != 1) revoke();
     }
     void bind(const std::string& name) {
         std::lock_guard<std::mutex> lock(mutex);
@@ -172,20 +178,10 @@ struct Links {
         receiver = name;
         connected = counts[name] == 1;
     }
-    void renew(double deadline) {
-        const auto now = omo::monotonic(), previous = until.load();
-        if (!std::isfinite(deadline) || deadline <= now || (previous && now >= previous) ||
-            !connected || lost) {
-            lost = true;
-            if (deadline) throw std::runtime_error("ROS 1 graph expired or driver disconnected");
-            return;
-        }
-        until = deadline;
-    }
     void check() {
-        if (!ros::ok() || lost || !connected || omo::monotonic() >= until.load()) {
-            lost = true;
-            throw std::runtime_error("ROS 1 authority expired or driver disconnected");
+        if (!ros::ok() || lost || !connected) {
+            revoke();
+            throw std::runtime_error("ROS 1 writer revoked or driver disconnected");
         }
     }
 };
@@ -276,7 +272,6 @@ using ros1_wire::Value;
 using ros1_wire::has_field;
 using ros1_wire::is_array;
 } // namespace ros_feedback
-#include "ros_feedback.hpp"
 
 // Wire offsets depend on the variable strings and arrays in this target.
 // Bind to its serialized bytes after seal(). They remain stable until retirement.
@@ -295,21 +290,100 @@ struct HeaderInteger {
     void write(uint64_t n) const { ros1_wire::write_integer(ptr, width, n); }
 };
 #include "ros_command_header.hpp"
+#include "ros_feedback.hpp"
 
 struct StreamPort {
-    Writer& writer;
+    ros_live::StreamWriters writers;
     RosFeedback feedback;
     std::atomic<bool> disconnected{false};
-    StreamPort(Node& n, Writer& w, PyObject* config) : writer(w), feedback(n, config) { verify(); }
+    std::shared_ptr<std::atomic<bool>> group_revoked;
+    StreamPort(Node& n, Writer& w, PyObject* config) : writers(w), feedback(n, config) {
+        using ros_live::get;
+        using ros_live::text;
+        auto match = [](PyObject* spec, const std::string& topic, const std::string& node, const Type& schema) {
+            auto type = text(get(spec, "type"));
+            const auto sep = type.find("/msg/");
+            if (text(get(spec, "topic")) != topic || text(get(spec, "node")) != node ||
+                sep == std::string::npos || type.erase(sep, 4) != schema->type)
+                throw std::runtime_error("mismatched ROS 1 periodic endpoint: " + topic);
+        };
+        if (auto* sources = get(config, "sources", true)) {
+            ros_live::bind_endpoints(sources, [&](size_t i, PyObject* spec) {
+                const auto& r = *n.readers.at(i);
+                match(spec, r.sub.getTopic(), r.expected, r.type_name);
+            });
+        }
+        if (auto* entries = get(config, "writers", true)) {
+            writers.bind(n, entries, [&](Writer& writer, PyObject* spec) {
+                match(spec, writer.pub.getTopic(), writer.links->receiver, writer.message.packet.schema);
+            });
+        }
+        if (writers.mapped.size() > 1) {
+            group_revoked = std::make_shared<std::atomic<bool>>(false);
+            for (auto& output : writers.mapped)
+                std::atomic_store(&output.writer.links->group_revoked, group_revoked);
+        }
+        verify();
+    }
     void verify() {
         if (disconnected) throw std::runtime_error("ROS 1 receiver failed");
-        writer.links->check();
+        if (writers.mapped.empty()) return writers.first.links->check();
+        for (const auto& output : writers.mapped) output.writer.links->check();
     }
     RosFeedback& connected() { verify(); return feedback; }
     int64_t measurement() { return connected().check().measured; }
+    template<class Check>
+    void check_packet(bool, Check& check) {
+        if (!group_revoked) return;
+        feedback.check();
+        check();
+        if (disconnected) throw std::runtime_error("ROS 1 receiver failed");
+        // A lost writer invalidates the rest of this packet group permanently.
+        if (group_revoked->load()) throw std::runtime_error("ROS 1 writer revoked or driver disconnected");
+    }
 };
 
 #include "ros_stream_api.hpp"
+
+namespace ros_output {
+using Budget = ros1_wire::detail::Budget;
+inline void clear(Message& message, Budget& budget) {
+    message.reset();
+    ros1_wire::detail::defaults(message.fields, *message.data, budget);
+}
+
+struct Column : ros1_wire::Path {
+    Column(const Members& layout, const std::string& path, bool array) : Path(layout, path) {
+        ros1_wire::check(field->array() == array, "command field shape differs from YAML");
+    }
+    const Members& nested() const {
+        ros1_wire::check(bool(field->nested), "expected nested ROS 1 command");
+        return *field->nested;
+    }
+    Data& base(void* data) const {
+        auto* slot = static_cast<Data*>(data);
+        for (auto index : indices) slot = &slot->children.at(index);
+        return *slot;
+    }
+    void resize(void* data, size_t size, Budget& budget) const {
+        if (field->array()) ros1_wire::detail::size_array(*field, base(data), size, budget);
+    }
+    Data* at(void* data, size_t i) const {
+        auto& slot = base(data);
+        return field->array() ? &slot.children.at(i) : &slot;
+    }
+    void name(void* data, size_t i, PyObject* value) const {
+        ros1_wire::check(field->kind == ros1_wire::Kind::String, "expected ROS 1 command string");
+        ros1_wire::detail::store_string(*at(data, i), value);
+    }
+    void number(void* data, size_t i, double value) const {
+        ros1_wire::check(field->kind == ros1_wire::Kind::Real, "expected ROS 1 command number");
+        field->set_real(*at(data, i), value);
+    }
+};
+} // namespace ros_output
+#include "ros_output_plan.hpp"
+
 
 PyObject* open_node(PyObject* args) {
     const char* name;
@@ -405,15 +479,14 @@ PyObject* bind_writer(PyObject* args) {
     Py_RETURN_NONE;
 }
 
-PyObject* authority(PyObject* args) {
+PyObject* revoke_writer(PyObject* args) {
     PyObject* obj;
     Py_ssize_t index;
-    double until;
-    if (!PyArg_ParseTuple(args, "Ond", &obj, &index, &until)) return nullptr;
-    // Updating a deadline is safe while publish has released the GIL.
+    if (!PyArg_ParseTuple(args, "On", &obj, &index)) return nullptr;
+    // The monitor can revoke while a publish has released the GIL.
     auto& writer = get(obj).writers.at(index);
     if (!writer) throw std::runtime_error("ROS 1 writer withdrawn");
-    writer->links->renew(until);
+    writer->links->revoke();
     Py_RETURN_NONE;
 }
 
@@ -432,7 +505,7 @@ PyMethodDef methods[] = {
     {"shutdown", call<shutdown_context>, METH_NOARGS, nullptr},
     {"bind_input", call<bind_input>, METH_VARARGS, nullptr},
     {"bind_writer", call<bind_writer>, METH_VARARGS, nullptr},
-    {"authority", call<authority>, METH_VARARGS, nullptr},
+    {"revoke_writer", call<revoke_writer>, METH_VARARGS, nullptr},
     {nullptr, nullptr, 0, nullptr}
 };
 PyModuleDef module = {

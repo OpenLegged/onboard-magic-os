@@ -87,8 +87,7 @@ def _fake_port(managed, **status):
         enable=lambda guard: None,
         send=lambda *args: pytest.fail("unexpected command"),
         sample=lambda: (replace(managed.health, **status), None, None),
-        stop=lambda frame: True,
-        confirm_stop=lambda: (managed.receipt, True),
+        stop=lambda frame: managed.guard.finish_commands(frame, lambda: None),
     )
 
 
@@ -110,7 +109,7 @@ def test_broken_restore_notice_does_not_prevent_release(managed):
         raise BrokenPipeError
 
     live._send_loop(guard, _fake_port(managed), lambda: False, disconnected)
-    assert guard.released and guard.stop_confirmed and managed.board.running == set(BOTH)
+    assert guard.released and not guard.stop_confirmed and managed.board.running == set(BOTH)
 
 
 @pytest.mark.parametrize("expired", [False, True])
@@ -132,7 +131,7 @@ def test_marker_without_a_live_session_is_not_a_user_stop(pipe):
 
 
 @pytest.mark.parametrize("failure", ["lost", "expired", "takeover", "detach"])
-def test_position_mode_never_fakes_a_clean_handoff_on_fault(managed, failure):
+def test_damping_never_fakes_a_clean_handoff_on_fault(managed, failure):
     guard = managed.guard
     _with_damping(guard)
     guard.acquire_and_arm(managed.inspect, managed.consent, sleep=managed.clock.sleep)
@@ -148,43 +147,31 @@ def test_position_mode_never_fakes_a_clean_handoff_on_fault(managed, failure):
         return sample()
 
     port.sample = observe_after_first_write
-    stop_calls = []
-
-    def emergency(frame):
-        stop_calls.append(frame)
-        return True
+    aborted = []
 
     def detach():
         if failure == "detach":
             raise AuthorityError("detach failed")
-        pytest.fail("fault must not complete normal damping")
 
     port.damp = lambda step: True
     port.detach_writer = detach
-    port.stop = emergency
-    port.confirm_stop = lambda: (replace(managed.receipt, sequence=stop_calls[-1].sequence,
-                                         stamp=managed.clock()), True)
+    def abort(frame):
+        aborted.append(frame)
+        guard.abort_output(frame, port.damp, detach)
+    port.stop = abort
 
     def alive():
         return False
     alive.user_stop = failure != "lost"
-    if failure == "lost":
+    with pytest.raises(AuthorityError):
         live._send_loop(guard, port, alive, lambda _: None)
-    else:
-        with pytest.raises(AuthorityError):
-            live._send_loop(guard, port, alive, lambda _: None)
-    assert not guard.damping_sent
-    if failure in ("expired", "lost"):
-        assert stop_calls and guard.stop_confirmed and guard.released
-    else:
-        assert not stop_calls and not guard.stop_confirmed and not guard.released
-        assert not managed.board.running
+    assert not guard.released and not guard.stop_confirmed and not managed.board.running
+    assert bool(aborted) == guard.damping_sent == (failure in ("expired", "lost"))
 
 
 def _with_damping(guard):
     from omo.adapter import validate_manifest
     doc = guard.manifest.document
-    doc["capabilities"]["command_modes"] = ["position_pd"]
     doc["lifecycle"]["on_stop"].insert(0, dict(action="damping", kd=.5, duration_s=.03))
     guard.manifest = validate_manifest(doc)
 

@@ -1,6 +1,6 @@
 #pragma once
 
-// This scheduler owns the only writer. A caller can offer one new validated
+// This scheduler owns all writers for a frame. A caller can offer one new validated
 // image and collect its first-publication receipt later; it never queues old targets.
 // Neither the clock nor repeated writes depend on a Python callback.
 #include <algorithm>
@@ -91,7 +91,13 @@ class Periodic {
                 gate(before, expiry);
                 attempted = true;
                 lock.unlock();
-                active->publish();
+                // A multi-topic frame earns one receipt, only after all its
+                // writes complete. Never hold the lock over transport calls.
+                active->publish([&] {
+                    Lock guard(mutex);
+                    ready();
+                    gate(monotonic(), expiry);
+                });
                 const double after = monotonic();
                 lock.lock();
                 if (first) {

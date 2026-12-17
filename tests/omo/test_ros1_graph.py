@@ -2,6 +2,7 @@
 
 import sys
 import threading
+import time
 from contextlib import nullcontext
 from types import SimpleNamespace
 from xmlrpc.client import loads
@@ -51,9 +52,11 @@ def server(monkeypatch):
                 kind = call["methodName"]
                 assert kind in ("getSystemState", "lookupNode")
                 value = responses[kind]
+                if kind == "lookupNode":
+                    value = responses.get((kind, call["params"][1]), value)
                 if isinstance(value, Exception):
                     raise value
-                results.append([[1, "ok", value]])
+                results.append([[-1, "unknown node", ""] if value is None else [1, "ok", value]])
             return (results,)
         result = responses[method]
         if isinstance(result, Exception):
@@ -66,6 +69,7 @@ def server(monkeypatch):
 
     monkeypatch.setenv("ROS_MASTER_URI", "http://master:11311/")
     monkeypatch.setattr(ros1_graph._Transport, "request", request)
+    monkeypatch.setattr(ros1_graph._GraphWatch, "_period", .01)
     monkeypatch.setattr(ros1_graph, "socket", SimpleNamespace(create_connection=connect))
     monkeypatch.setitem(sys.modules, "rosgraph.network", SimpleNamespace(
         write_ros_handshake_header=lambda stream, data: probes.append(data),
@@ -201,31 +205,29 @@ def test_ros1_default_queue_does_not_relax_identity_or_type(server):
         _match(endpoint, peers + peers)
 
 
-def _bind(server, *, output=True):
+def _bind(server):
     inputs = {"joint_state": {"name": "/bench/joints", "node": "/bench/driver"}}
-    command = {"name": "/bench/targets", "node": "/bench/driver"} if output else None
+    command = {"name": "/bench/targets", "node": "/bench/driver"}
     server.state[1].append(["/bench/joints", ["/omo"]])
     server.node.get_publishers_info_by_topic("/bench/joints")
-    if output:
-        server.state[0].append(["/bench/targets", ["/omo"]])
+    server.state[0].append(["/bench/targets", ["/omo"]])
     return inputs, command
 
 
 @pytest.mark.parametrize("fault, message", [
     ("source", "source"), ("subscription", "lost ROS 1 subscription"),
     ("driver", "exclusive"), ("writer", "exclusive"),
-    ("identity", "identity changed"), ("master", "graph query failed"),
+    ("identity", "identity changed"), ("unregistered", "unknown node"),
 ])
 def test_watcher_revokes_on_graph_change_and_stays_revoked(server, fault, message):
     inputs, command = _bind(server)
     # The extra recorder neither replaces the driver nor invalidates the graph.
     server.state[1][0][1].append("/recorder")
     revoked = threading.Event()
-    leases = []
-    watch = server.node.watch(inputs, command, max_age=.5, on_valid=leases.append, on_error=revoked.set)
+    watch = server.node.watch(inputs, command, on_error=revoked.set)
     try:
         watch.check()
-        assert leases
+        assert server.transports
         if fault == "source":
             server.state[0][0][1].append("/unexpected")
         elif fault == "subscription":
@@ -235,9 +237,9 @@ def test_watcher_revokes_on_graph_change_and_stays_revoked(server, fault, messag
         elif fault == "writer":
             server.state[0][-1][1].append("/other")
         elif fault == "identity":
-            server.responses["lookupNode"] = "http://replacement:1234/"
+            server.responses["lookupNode", "/bench/driver"] = "http://replacement:1234/"
         else:
-            server.responses["getSystemState"] = TimeoutError("lost Master")
+            server.responses["lookupNode", "/bench/driver"] = None
         assert revoked.wait(1)
         for _ in range(2):
             with pytest.raises(AuthorityError, match=message):
@@ -246,48 +248,97 @@ def test_watcher_revokes_on_graph_change_and_stays_revoked(server, fault, messag
         watch.close()
 
 
-def test_watcher_checks_discovered_identity_before_first_lease(server):
+def test_watcher_rejects_competition_on_any_command_topic(server):
     inputs, command = _bind(server)
-    server.responses["lookupNode"] = "http://replacement:1234/"
+    other = {"name": "/bench/second", "node": "/bench/aux"}
+    server.state[0].append([other["name"], ["/omo"]])
+    server.state[1].append([other["name"], [other["node"]]])
+    revoked = threading.Event()
+    watch = server.node.watch(inputs, [command, other], on_error=revoked.set)
+    try:
+        watch.check()
+        server.state[0][-1][1].append("/other")
+        assert revoked.wait(1)
+        with pytest.raises(AuthorityError, match="exclusive"):
+            watch.check()
+    finally:
+        watch.close()
+
+
+def test_watcher_checks_discovered_identity_before_arming(server):
+    inputs, command = _bind(server)
+    server.responses["lookupNode", "/bench/driver"] = "http://replacement:1234/"
     revoked = []
     with pytest.raises(AuthorityError, match="identity changed"):
-        server.node.watch(inputs, command, max_age=.5, on_valid=pytest.fail, on_error=lambda: revoked.append(True))
+        server.node.watch(inputs, command, on_error=lambda: revoked.append(True))
     assert revoked == [True]
 
 
-@pytest.mark.parametrize("check_before_reply", [True, False])
-def test_watch_expiry_is_terminal_even_when_master_eventually_replies(server, monkeypatch, check_before_reply):
-    inputs, command = _bind(server, output=False)
-    now = 1.0
-    monkeypatch.setattr(ros1_graph, "time", SimpleNamespace(monotonic=lambda: now))
-    started, resume, revoked = threading.Event(), threading.Event(), threading.Event()
-    leases = []
+def test_watcher_requires_one_successful_master_check_before_arming(server):
+    inputs, command = _bind(server)
+    server.responses["getSystemState"] = TimeoutError("no initial snapshot")
+    with pytest.raises(AdapterError, match="no initial snapshot"):
+        server.node.watch(inputs, command)
+    assert len(server.transports) == 1
+
+
+def test_slow_initial_and_background_graph_checks_do_not_expire_the_writer(server):
+    inputs, command = _bind(server)
+    started, resume, checked_again = threading.Event(), threading.Event(), threading.Event()
+    revoked = threading.Event()
 
     def hold_response():
-        started.set()
-        assert resume.wait(1)
+        if len(server.transports) == 1:
+            time.sleep(.12)  # Longer than the former 100 ms maximum graph age.
+        elif len(server.transports) == 2:
+            started.set()
+            assert resume.wait(2)
+        else:
+            checked_again.set()
 
-    watch = server.node.watch(inputs, command, max_age=.01, on_valid=leases.append, on_error=revoked.set)
+    server.responses["wait"] = hold_response
+    watch = server.node.watch(inputs, command, on_error=revoked.set)
     try:
-        server.responses["wait"] = hold_response
         assert started.wait(1)
         assert server.transports[0] is not server.node._graph_master("transport")
         before = len(server.calls)
+        assert not revoked.wait(.12)
         for _ in range(50):
             watch.check()
         assert len(server.calls) == before
-        now = 1.011
-        if check_before_reply:
-            with pytest.raises(AuthorityError, match="graph expired"):
-                watch.check()
-            assert revoked.is_set()
         resume.set()
-        assert revoked.wait(1)
-        with pytest.raises(AuthorityError, match="graph expired"):
-            watch.check()
-        assert set(leases) == {1.01}
+        assert checked_again.wait(1)
+        watch.check()
+        assert not revoked.is_set()
     finally:
         resume.set()
+        watch.close()
+
+
+@pytest.mark.parametrize("error", [TimeoutError, ConnectionRefusedError])
+def test_watcher_retries_transport_errors_then_detects_another_writer(server, error):
+    inputs, command = _bind(server)
+    recovered, revoked = threading.Event(), threading.Event()
+
+    def temporary_outage():
+        # Complete the initial synchronous check, fail two background RPCs,
+        # and let the next one succeed before introducing a real conflict.
+        if len(server.transports) in (2, 3):
+            raise error("temporary Master outage")
+        if len(server.transports) >= 5:
+            recovered.set()
+
+    server.responses["wait"] = temporary_outage
+    watch = server.node.watch(inputs, command, on_error=revoked.set)
+    try:
+        assert recovered.wait(1)
+        watch.check()
+        assert not revoked.is_set()
+        server.state[0][-1][1].append("/other")
+        assert revoked.wait(1)
+        with pytest.raises(AuthorityError, match="exclusive"):
+            watch.check()
+    finally:
         watch.close()
 
 
@@ -298,19 +349,19 @@ def test_close_prevents_callbacks_from_a_still_pending_query(server):
 
     def hold_response():
         started.set()
-        assert resume.wait(1)
+        assert resume.wait(2)
 
-    watch = server.node.watch(inputs, command, max_age=.5, on_valid=notifications.append,
-                              on_error=lambda: notifications.append(None))
+    watch = server.node.watch(inputs, command, on_error=lambda: notifications.append(None))
     try:
         server.responses["wait"] = hold_response
         assert started.wait(1)
-        before = notifications.copy()
+        server.state[0][-1][1].append("/other")
         watch.close()
+        assert watch._thread.is_alive()  # The blocked RPC did not delay close().
         with pytest.raises(AuthorityError, match="closed"):
             watch.check()
     finally:
         resume.set()
         watch.close()
     watch._thread.join(1)
-    assert not watch._thread.is_alive() and notifications == before
+    assert not watch._thread.is_alive() and not notifications

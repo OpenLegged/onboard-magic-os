@@ -46,20 +46,33 @@ def test_complete_manifest_is_ready_and_types_its_lifecycle():
         (CommandStep(("up", "policy_runtime")), CommandStep(("up", "mc"))),
     )
     assert manifest.lifecycle.damping is None
-    assert manifest.uses_stop_service
+    assert "stop_receipt" not in manifest.required_protection
 
 
 @pytest.mark.parametrize("path", [
     "adapter.id", "robot.model_asset", "io.joint_command", "lifecycle.on_start",
     "lifecycle.on_stop", "calibration.schema",
-    "calibration.device_id", "calibration.joints", "calibration.joints.hip.direction",
-    "calibration.joints.knee.zero_rad", "calibration.imu", "calibration.imu.gyro_bias_rad_s",
+    "calibration.device_id",
 ])
 def test_removed_field_is_an_error_not_pending(path):
     document = complete_document()
     remove_field(document, path)
     with pytest.raises(ManifestError, match=re.escape(f"{path}: missing")):
         validate_manifest(document)
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+def test_adapter_check_ignores_missing_or_pending_stop_settings(legacy):
+    doc = complete_document()
+    if legacy:
+        doc["protection"]["stop_receipt"] = {"verified": False, "timeout_s": None}
+        doc["io"]["services"] = {"stop": {"service": None}}
+        doc["io"]["joint_state"]["fields"] = {"stopped": None}
+    else:
+        del doc["protection"]["stop_receipt"]
+    manifest = validate_manifest(doc)
+    assert manifest.ready and not manifest.pending
+    assert not manifest.output_pending
 
 
 def test_no_steps_need_no_approval(tmp_path):
@@ -77,7 +90,7 @@ def test_no_steps_need_no_approval(tmp_path):
     document["lifecycle"] = {"on_start": [], "on_stop": []}
     path.write_text(yaml.safe_dump(document))
     assert load_manifest(path).lifecycle == Lifecycle(25, (), ())
-    assert load_manifest(path).uses_stop_service
+    assert "stop_receipt" not in load_manifest(path).required_protection
     assert project_lifecycle(path) is None
 
 
@@ -138,7 +151,7 @@ def test_a_vendor_name_that_is_not_verified_is_pending():
     ("adapter.id", "Example", "must use lower-case"),
     ("adapter.id", "", "must be a non-empty string"),
     ("adapter.interface_version", True, "must be an integer"),
-    ("capabilities.command_modes", "position_pd", "must be a list of non-empty strings"),
+    ("capabilities.sensors", "joint_state", "must be a list of non-empty strings"),
     ("limits.position", [1, 2], "must be a mapping"),
     ("lifecycle.command_timeout_s", 0, "must be a positive number"),
     ("lifecycle.command_timeout_s", float("inf"), "must be a positive number"),
@@ -154,6 +167,14 @@ def test_wrong_shape_is_an_error(path, value, problem):
         validate_manifest(document)
 
 
+@pytest.mark.parametrize("value", [None, [], ["position"], ["position_pd", "effort"]])
+def test_removed_command_modes_are_rejected_even_with_valid_fields(value):
+    document = complete_document()
+    document["capabilities"]["command_modes"] = value
+    with pytest.raises(ManifestError, match="capabilities: unknown field 'command_modes'"):
+        validate_manifest(document)
+
+
 def test_unknown_field_is_an_error():
     document = complete_document()
     document["adapter"]["nickname"] = "dex"
@@ -163,8 +184,6 @@ def test_unknown_field_is_an_error():
 
 @pytest.mark.parametrize(("change", "message"), [
     (lambda d: set_field(d, "adapter.interface_version", 2), "2 is not supported by this runtime"),
-    (lambda d: set_field(d, "capabilities.command_modes", ["torque"]), "unknown command mode 'torque'"),
-    (lambda d: set_field(d, "capabilities.command_modes", []), "must name at least one mode"),
     (lambda d: set_field(d, "joints.canonical_order", ["hip", "hip"]), "must not repeat a joint"),
     (lambda d: set_field(d, "joints.vendor_map", {"hip": "Hip"}), "joint without a vendor name 'knee'"),
     (lambda d: set_field(d, "joints.vendor_map", {"hip": "Hip", "knee": "Knee", "toe": "Toe"}),
@@ -211,8 +230,10 @@ def test_damping_requires_matching_real_position_pd_profile_even_for_hil(tmp_pat
     path.write_text(yaml.safe_dump({"lifecycle": doc["lifecycle"]}))
     with pytest.raises(ManifestError, match="missing"):
         project_lifecycle(path)
-    for modes in (["effort"], ["position_pd", "effort"], None):
-        doc["capabilities"]["command_modes"] = modes
+    for missing in ("position", "velocity", "effort", "kp", "kd"):
+        doc["io"]["joint_command"]["fields"] = {
+            k: k for k in ("position", "velocity", "effort", "kp", "kd") if k != missing
+        }
         path.write_text(yaml.safe_dump(doc))
         with pytest.raises(ManifestError, match="position_pd"):
             project_lifecycle(path)
@@ -231,20 +252,18 @@ def test_damping_has_same_bound_profile_and_receipt_rules_in_hil_and_real(tmp_pa
     assert plan.damping_topic == "/example/joint_command"
     assert plan.damping_joints == 2
     assert len(plan.damping_profile_sha256) == 64
-    assert not manifest.uses_stop_service
     assert "stop_receipt" not in manifest.required_protection
     assert manifest.output_pending == ()
     doc["io"]["services"] = {"stop": {"service": "/stop"}}
     manifest = validate_manifest(doc)
-    assert manifest.uses_stop_service and "stop_receipt" in manifest.required_protection
-    assert manifest.output_pending == ("protection.stop_receipt",)
+    assert "stop_receipt" not in manifest.required_protection
+    assert not manifest.output_pending
     assert manifest.lifecycle.damping_profile_sha256 != plan.damping_profile_sha256
 
 
 def test_damping_approval_covers_inherited_joint_order(tmp_path):
     path = profile_path(tmp_path)
     doc = yaml.safe_load((EXAMPLE / "config/sim2real.yaml").read_text())
-    doc["capabilities"]["command_modes"] = ["position_pd"]
     doc["lifecycle"]["on_stop"] = [DAMPING]
     path.write_text(yaml.safe_dump(doc))
     (tmp_path / "config/runtime.yaml").write_text((EXAMPLE / "config/runtime.yaml").read_text())
@@ -358,7 +377,7 @@ def test_pending_calibration_is_unavailable_but_other_sections_remain_usable(pat
     ("calibration.version", True, "non-empty string"),
     ("calibration.device_id", " ", "non-empty string"),
     ("calibration.joints", [], "non-empty mapping"),
-    ("calibration.joints.hip", None, "must be a mapping"),
+    ("calibration.joints.hip", False, "must be a mapping"),
     ("calibration.joints.hip.sign", 1, "unknown field 'sign'"),
     ("calibration.joints.hip.direction", True, "must be +1 or -1"),
     ("calibration.joints.knee.direction", 0, "must be +1 or -1"),
@@ -381,13 +400,37 @@ def test_rejects_invalid_calibration_even_with_other_fields_pending(path, value,
         validate_manifest(document)
 
 
-@pytest.mark.parametrize("extra", [False, True])
-def test_calibration_requires_exact_joint_coverage(extra):
+def test_calibration_rejects_unknown_joint_names():
     document = complete_document()
     joints = document["calibration"]["joints"]
-    if extra:
-        joints["toe"] = joints["hip"]
-    else:
-        del joints["knee"]
+    joints["toe"] = joints["hip"]
     with pytest.raises(ManifestError, match="calibration.joints: must cover exactly"):
         validate_manifest(document)
+
+
+@pytest.mark.parametrize("path", [
+    "calibration.joints", "calibration.joints.hip.direction", "calibration.joints.knee.zero_rad",
+    "calibration.imu", "calibration.imu.gyro_bias_rad_s",
+])
+def test_omitted_calibration_field_stays_pending_for_policy(path):
+    document = complete_document()
+    remove_field(document, path)
+    manifest = validate_manifest(document)
+    assert manifest.calibration is None
+    assert any(k == path or k.startswith(path + ".") for k in manifest.output_pending)
+    assert not manifest.for_live(document["calibration"]["device_id"], calibration=True).output_pending
+
+
+def test_omitted_joint_is_identity_without_overwriting_other_joints():
+    document = complete_document()
+    cal = document["calibration"]
+    del cal["joints"]["knee"]
+    cal["joints"]["hip"] = {"direction": -1, "zero_rad": .5}
+    manifest = validate_manifest(document)
+    effective = manifest.for_live(cal["device_id"], calibration=True)
+    assert effective.live_corrections.joint_coordinates == "partial"
+    assert effective.calibration["joints"]["hip"] == cal["joints"]["hip"]
+    assert effective.calibration["joints"]["knee"] == {"direction": 1, "zero_rad": 0.}
+    assert "knee" not in cal["joints"]
+    assert all(v is None for v in manifest.document["calibration"]["joints"]["knee"].values())
+    assert manifest.calibration is None

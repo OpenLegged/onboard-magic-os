@@ -308,8 +308,6 @@ def test_refuses_ambiguous_inputs_and_endpoint_drift(ros, monkeypatch, defect):
 
 @pytest.mark.parametrize("path", [
     "protection.sender_watchdog.ttl_s", "protection.sender_watchdog.health_s",
-    "protection.stop_receipt.timeout_s", "protection.stop_receipt.accepted",
-    "io.services.stop", "io.joint_state.fields.stopped",
 ])
 def test_write_config_required_before_opening_ros(path):
     profile = _profile()
@@ -522,22 +520,25 @@ def test_zero_age_never_accepts_future_measurements(ros):
 
 def test_output_rejects_pending_or_wrong_device_before_ros():
     profile = load_manifest(EXAMPLE)
+    profile.document["limits"]["velocity"] = None
+    profile = validate_manifest(profile.document)
     with pytest.raises(AdapterError, match="pending") as error:
         RosPort(profile, "demo", output=True)
     missing = str(error.value).split(": ", 1)[1].split(", ")
     assert set(profile.for_live("demo").output_pending).issubset(missing)
     assert "protection.sender_watchdog" not in missing
     assert not {"behaviors.standby", "behaviors.stop", "behaviors.stand", "selfcheck"}.intersection(missing)
-    assert {"io.services.stop", "io.joint_state.fields.stopped"}.issubset(missing)
+    assert "limits.velocity" in missing
+    assert not any("stop" in key for key in missing)
     assert not {"io.joint_state.fields.device_ok", "io.joint_state.fields.manual_takeover"}.intersection(missing)
     assert len(set(missing)) == len(missing)
     with pytest.raises(AdapterError, match="device_id"):
         RosPort(_profile(), "not-demo", output=True)
 
 
-def test_only_matching_supervised_writes_and_independent_stop_confirmation(ros):
+def test_only_matching_supervised_writes_and_writer_withdrawal(ros):
     with RosPort(_profile(), "demo", output=True) as port:
-        assert ros.calls == ["client"]
+        assert not ros.calls
         sender = _arm(port)
         health, recording, stamp = port.sample()
         frame = control(target_id="demo", expires_at=time.monotonic() + 0.2)
@@ -548,11 +549,9 @@ def test_only_matching_supervised_writes_and_independent_stop_confirmation(ros):
         with pytest.raises(AuthorityError):
             port.send(sent, ros.calls[-1])
         sender.tick(frame=stop(target_id="demo"))
-        assert sender.guard.stop_sent and not sender.guard.stop_confirmed
-        receipt, stopped = port.confirm_stop()
-        sender.guard.confirm_stop(receipt, device_stopped=stopped)
-        assert sender.guard.stop_confirmed and sender.guard.phase == "releasing"
-    assert ros.calls[-2:] == ["stop", "destroy"]
+        assert not sender.guard.stop_confirmed and sender.guard.phase == "releasing"
+        assert port._publisher is None
+    assert ros.calls[-1] == "destroy" and "stop" not in ros.calls
 
 
 @pytest.mark.parametrize("expired", ["command", "measurement"])
@@ -584,16 +583,21 @@ def test_expiry_during_encoding_reports_the_original_deadline_and_never_publishe
         assert not port.publish_attempted and not any(isinstance(item, dict) for item in ros.calls)
 
 
-@pytest.mark.parametrize("failure", ["refused", "no measurement"])
-def test_stop_rpc_is_not_a_physical_stop_receipt(ros, failure):
-    ros.accept = failure != "refused"
-    ros.confirm = failure != "no measurement"
-    with RosPort(_profile(), "demo", output=True) as port:
+@pytest.mark.parametrize("legacy", [False, True])
+def test_on_stop_does_not_depend_on_a_ros_service_or_receipt(ros, legacy):
+    doc = _profile().document
+    if legacy:
+        doc["protection"]["stop_receipt"].update(verified=False, timeout_s=None)
+        doc["io"]["joint_state"]["fields"]["stopped"] = "does_not_exist"
+    else:
+        del doc["io"]["services"]["stop"], doc["protection"]["stop_receipt"]
+        del doc["io"]["joint_state"]["fields"]["stopped"]
+    ros.services = [pair for pair in ros.services if pair[0] != "/bench/stop"]
+    with RosPort(validate_manifest(doc), "demo", output=True) as port:
         sender = _arm(port)
         sender.tick(frame=stop(target_id="demo"))
-        with pytest.raises(AuthorityError, match="stop"):
-            port.confirm_stop()
-        assert not sender.guard.stop_confirmed
+        assert sender.guard.phase == "releasing" and not sender.guard.stop_confirmed
+        assert ros.calls == ["publisher", "destroy"]
 
 
 def test_lost_exclusivity_blocks_writes(ros):
@@ -605,7 +609,7 @@ def test_lost_exclusivity_blocks_writes(ros):
             sender.tick(health, recording=recording, stamp=stamp,
                         frame=control(target_id="demo", expires_at=time.monotonic() + .1))
         assert not sender.guard.stop_confirmed
-    assert ros.calls == ["client", "publisher"]
+    assert ros.calls == ["publisher"]
 
 
 def test_recorder_allowed_only_alongside_configured_driver(ros):

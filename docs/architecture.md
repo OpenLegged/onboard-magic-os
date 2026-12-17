@@ -82,13 +82,13 @@ flowchart TB
 
 HIL 由管理器监督启停。若项目要求在 HIL 结束时向真机发阻尼，还需通过真机配置检查。仅在自然结束或网页主动停止、仿真停止已确认、原配对仍有效且宿主未被强制终止时，管理器才启动[独立阻尼进程](https://github.com/OpenLegged/onboard-magic-os/blob/main/src/omo/real/damping.py)。命令型停止列表和阻尼的执行条件见[项目启停与授权](hil.md#项目启停与授权)。
 
-真机由发送进程处理停机与交接。查看结果时要区分仿真停止回执、阻尼消息已发送、物理停机确认和启停步骤执行结果。具体含义见[正常结束与故障停机](real-ros-port.md#正常结束与故障停机)。
+真机发送进程停止周期发送后按项目的 `lifecycle.on_stop` 交接。阻尼已发布、启停步骤成功和仿真停止回执都不能证明真机已经停稳。具体含义见[正常结束与故障停机](real-ros-port.md#正常结束与故障停机)。
 
 ## ROS 1、ROS 2 和本地通道
 
 [服务入口](https://github.com/OpenLegged/onboard-magic-os/blob/main/src/omo/ros/runtime.py)按[板端环境](real-ros-port.md#选择-ros-版本)选择通信后端。使用 ROS 时，HIL 与真机共用 [RosEndpoints](https://github.com/OpenLegged/onboard-magic-os/blob/main/src/omo/ros/endpoints.py) 管理订阅和发布。
 
-真机运行时，控制器和 RL 策略只处理统一的观测和目标。发送进程通过 [RosPort](https://github.com/OpenLegged/onboard-magic-os/blob/main/src/omo/real/ros_port.py) 执行两条路径共用的标定、控制权检查和停机确认。下图的两个后端按环境二选一。
+真机运行时，控制器和 RL 策略只处理统一的观测和目标。发送进程通过 [RosPort](https://github.com/OpenLegged/onboard-magic-os/blob/main/src/omo/real/ros_port.py) 执行两条路径共用的标定、控制权检查和指令发布。下图的两个后端按环境二选一。
 
 ```mermaid
 flowchart TB

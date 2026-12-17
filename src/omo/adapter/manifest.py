@@ -30,7 +30,7 @@ from .._errors import AdapterError, ManifestError
 from ..torque_speed import TorqueSpeed, load_simulation_limits
 
 ADAPTER_INTERFACE_VERSION = 1
-COMMAND_MODES = ("effort", "position_pd")
+COMMAND_FIELDS = ("effort", "position", "velocity", "kp", "kd")
 PD_EFFORT_MODES = ("zero", "feedforward")
 MANIFEST_PATH = Path("config/sim2real.yaml")
 CALIBRATION_SCHEMA = "omo.calibration.v1"
@@ -43,7 +43,7 @@ _MISSING = "missing; give a value, or null while it is unverified"
 SCHEMA: dict[str, Any] = {
     "adapter": {"id": "str", "version": "str", "interface_version": "int"},
     "robot": {"model": "str", "hardware_revision": "str", "model_asset": "map"},
-    "capabilities": {"command_modes": "str[]", "sensors": "str[]"},
+    "capabilities": {"sensors": "str[]"},
     "joints": {
         "canonical_order": "str[]",
         "vendor_map": "strmap",
@@ -59,7 +59,7 @@ SCHEMA: dict[str, Any] = {
         for name in ("joint_state", "imu", "joint_command", "rates", "qos", "clocks", "freshness")
     },
     "protection": {
-        name: "map" for name in ("sender_watchdog", "hal_or_hardware_watchdog", "stop_receipt")
+        name: "map" for name in ("sender_watchdog", "hal_or_hardware_watchdog")
     },
     "selfcheck": "list",
     "calibration": "calibration",
@@ -119,6 +119,33 @@ class ProjectControl:
 
 
 @dataclass(frozen=True)
+class DeviceCalibration:
+    """Conversions for one matched device, distinct from policy readiness."""
+
+    joint_coordinates: str = "sensor"
+    joint_profile: dict | None = None
+    imu: dict | None = None
+    complete: bool = False
+
+
+def _resolve_imu(fields):
+    if not fields:
+        return None
+    # A rotation is indivisible. Bias components are specified in sensor axes
+    # and can be subtracted independently, even without a known mounting.
+    rotation = fields.get("sensor_to_body_wxyz")
+    if rotation and None in rotation:
+        rotation = None
+    biases = ("gyro_bias_rad_s", "accel_bias_m_s2")
+    if not rotation and not any(v is not None for k in biases for v in fields.get(k) or ()):
+        return None
+    result = {"sensor_to_body_wxyz": rotation or [1., 0., 0., 0.]}
+    for key in biases:
+        result[key] = [v if v is not None else 0. for v in fields.get(key) or (None,) * 3]
+    return result
+
+
+@dataclass(frozen=True)
 class Manifest:
     path: Path | None
     document: dict[str, Any]
@@ -127,6 +154,32 @@ class Manifest:
     lifecycle: Lifecycle | None = None
     live_mode: str | None = None
     live_device: str | None = None
+    live_corrections: DeviceCalibration | None = None
+
+    def corrections_for(self, device: str) -> DeviceCalibration:
+        """Bind each known correction once without changing the declared values."""
+        if self.live_corrections is not None and device == self.live_device:
+            return self.live_corrections
+        declared = self.document.get("calibration")
+        if (not device or not declared or declared.get("device_id") != device
+                or declared.get("schema") != CALIBRATION_SCHEMA or not declared.get("version")):
+            return DeviceCalibration()
+        fields = declared.get("joints") or {}
+        joints = {}
+        known = 0
+        for name in self.document["joints"]["canonical_order"] or ():
+            row = fields.get(name) or {}
+            sign, zero = row.get("direction"), row.get("zero_rad")
+            known += (sign is not None) + (zero is not None)
+            joints[name] = {"direction": sign if sign is not None else 1,
+                            "zero_rad": zero if zero is not None else 0.}
+        mode = "sensor"
+        profile = None
+        if known:
+            mode = "calibrated" if known == 2 * len(joints) else "partial"
+            profile = {**declared, "joints": joints}
+        return DeviceCalibration(mode, profile, _resolve_imu(declared.get("imu")),
+                                 self.calibration is not None)
 
     def for_live(self, device: str, *, calibration=False) -> Manifest:
         """Derive timing once per session, leaving unconfigured hardware facts unknown."""
@@ -137,6 +190,15 @@ class Manifest:
             return self
         doc = deepcopy(self.document)
         io = doc["io"]
+        # Old projects may describe a stop RPC and receipt. Only the approved
+        # lifecycle owns shutdown. Never discover or subscribe to legacy gates.
+        if isinstance(io.get("services"), dict):
+            io["services"].pop("stop", None)
+        joint = io.get("joint_state") or {}
+        if isinstance(joint.get("fields"), dict):
+            joint["fields"].pop("stopped", None)
+        for spec in io.get("inputs", {}).values():
+            spec["fields"].pop("stopped", None)
         hz = (io["rates"] or {}).get("control_hz")
         if _finite(hz) and hz > 0:
             period = 1 / hz
@@ -147,7 +209,8 @@ class Manifest:
                 doc["protection"]["sender_watchdog"] = {
                     "ttl_s": 2 * period, "health_s": 2 * period, **(watchdog or {}),
                 }
-        return replace(self, document=doc, live_mode=mode, live_device=device)
+        return replace(self, document=doc, live_mode=mode, live_device=device,
+                       live_corrections=self.corrections_for(device))
 
     @property
     def sensor_coordinates(self) -> bool:
@@ -155,7 +218,10 @@ class Manifest:
 
     @property
     def input_roles(self) -> tuple[str, ...]:
-        return ("joint_state",) if self.live_mode == "calibration" else ("joint_state", "imu")
+        io = self.document["io"]
+        if self.live_mode == "calibration" or ("inputs" in io and io["imu"] is None):
+            return ("joint_state",)
+        return "joint_state", "imu"
 
     @property
     def receipt_clock(self) -> bool:
@@ -183,16 +249,10 @@ class Manifest:
         return not self.pending
 
     @property
-    def uses_stop_service(self) -> bool:
-        """A configured independent stop path remains available on faults."""
-        return (self.lifecycle is None or self.lifecycle.damping is None
-                or "stop" in (self.document["io"].get("services") or {}))
-
-    @property
     def required_protection(self) -> dict:
         protection = self.document["protection"]
         return {key: value for key, value in protection.items()
-                if (key != "stop_receipt" or self.uses_stop_service)
+                if key != "stop_receipt"
                 and (key != "hal_or_hardware_watchdog" or value is not None)}
 
     @property
@@ -205,7 +265,7 @@ class Manifest:
         """The live sender never runs named poses or a project selfcheck script.
 
         Sine validates the hold behaviour separately before any acquisition.
-        Only a damping profile without a stop service omits the service receipt.
+        Legacy stop service and receipt settings are not part of live output.
         """
         unused = {"behaviors.standby", "behaviors.stand", "behaviors.stop", "behaviors.hold", "selfcheck"}
         unused.update(("limits.slew", "protection.hal_or_hardware_watchdog"))
@@ -217,18 +277,49 @@ class Manifest:
             unused.update(key for key in self.pending if key.split(".")[0] == "calibration"
                           or key.startswith(("io.imu.", "io.qos.imu.")))
             unused.update(("io.imu", "io.qos.imu"))
-        if not self.uses_stop_service:
-            unused.add("protection.stop_receipt")
         return tuple(key for key in self.pending if key not in unused)
 
     @property
+    def command_fields(self) -> tuple[str, ...]:
+        """Numeric sources selected across all command bindings."""
+        fields = (self.document["io"].get("joint_command") or {}).get("fields") or {}
+        return tuple(k for k in COMMAND_FIELDS if k in fields)
+
+    @property
+    def joint_output_fields(self):
+        return _joint_output_fields(self.document)
+
+    @property
+    def controller_modes(self) -> tuple[str, ...]:
+        """Input frame types, independent of the ROS layout."""
+        fields = self.command_fields
+        if not fields:
+            return ()
+        return ("effort",) if fields == ("effort",) else ("position_pd",)
+
+    @property
+    def feedforward_joints(self):
+        io = self.document["io"]
+        if "outputs" not in io:
+            # Standalone conditioning has no ROS layout and uses the full target.
+            fields = (io.get("joint_command") or {}).get("fields")
+            if self.effort_mode == "zero" or (fields is not None and "effort" not in fields):
+                return set()
+            return set(self.document["joints"]["canonical_order"])
+        return {key for spec in io["outputs"].values()
+                if "effort" in spec["fields"] and spec.get("effort_mode", "feedforward") == "feedforward"
+                for key in (spec["joints"] if "joints" in spec else [spec["joint"]])}
+
+    @property
     def effort_mode(self) -> str:
-        """How a position_pd command populates the device's effort field."""
+        """How a position target populates the device's effort field."""
         return _effort_mode(self.document)
 
     @property
     def calibration(self) -> dict[str, Any] | None:
-        """Device calibration, with model and adapter identity supplied by the manifest."""
+        """Only a joint calibration run may use an incomplete joint profile."""
+        if self.live_mode == "calibration" and self.live_corrections is not None:
+            return self.live_corrections.joint_profile
         if any(item == "calibration" or item.startswith("calibration.") for item in self.pending):
             return None
         return self.document["calibration"]
@@ -279,15 +370,27 @@ def _parse_lifecycle(document: dict[str, Any]) -> Lifecycle | None:
             end.append(DampingStep("damping", kd, duration))
         else:
             end.append(_command(step, path))
-    # An explicit empty plan is a valid device contract when the driver
-    # supplies its own stop service. Keep it distinct from a missing section.
+    # An explicit empty plan requests no external actions. A missing plan is distinct.
     return Lifecycle(timeout, start, tuple(end))
+
+
+def _joint_output_fields(document):
+    io = document["io"]
+    names = document["joints"]["canonical_order"] or ()
+    if "outputs" not in io:
+        fields = (io.get("joint_command") or {}).get("fields") or {}
+        return dict.fromkeys(names, frozenset(COMMAND_FIELDS).intersection(fields))
+    result = {name: set() for name in names}
+    for spec in io["outputs"].values():
+        for name in spec["joints"] if "joints" in spec else [spec["joint"]]:
+            result[name].update(set(COMMAND_FIELDS).intersection(spec["fields"]))
+    return result
 
 
 def _bind_damping(plan: Lifecycle, source: dict, profile: dict, control: ProjectControl | None) -> Lifecycle:
     """Bind approval to the physical output, including any inherited joint layout."""
-    _require(profile["capabilities"]["command_modes"] == ["position_pd"], "capabilities.command_modes",
-             "damping requires position_pd only")
+    _require(all(set(COMMAND_FIELDS) <= fields for fields in _joint_output_fields(profile).values()),
+             "io", "damping requires position_pd fields for every joint")
     topic = (profile["io"]["joint_command"] or {}).get("topic")
     _require(_text(topic), "io.joint_command.topic", "required for damping")
     names = profile["joints"]["canonical_order"]
@@ -442,9 +545,9 @@ def _bind_project(document: dict, path: Path | None) -> tuple[dict, ProjectContr
 def _normalize_defaults(document: dict) -> None:
     document.setdefault("calibration", None)
     document.setdefault("protection", {})
-    for section, keys in (("limits", ("slew",)), ("behaviors", ("hold",)),
+    for section, keys in (("limits", ("slew", "gains")), ("behaviors", ("hold",)),
                           ("io", ("clocks", "freshness", "imu")),
-                          ("protection", ("sender_watchdog", "hal_or_hardware_watchdog", "stop_receipt"))):
+                          ("protection", ("sender_watchdog", "hal_or_hardware_watchdog"))):
         if isinstance(document.get(section), dict):
             for key in keys:
                 document[section].setdefault(key, None)
@@ -461,6 +564,30 @@ def _normalize_defaults(document: dict) -> None:
             except (TypeError, ValueError, RecursionError) as exc:
                 raise _fail("calibration", f"cannot fingerprint calibration: {exc}") from exc
             calibration["version"] = hashlib.sha256(canonical.encode()).hexdigest()
+        # Keep omitted fields pending. Never fill neutral values into YAML or
+        # pass them off as measured calibration in policy preflight.
+        joints = calibration.setdefault("joints", None)
+        order = document.get("joints")
+        names = order.get("canonical_order") if isinstance(order, dict) else None
+        if isinstance(joints, dict) and isinstance(names, list) and all(map(_text, names)):
+            for name in names:
+                if joints.get(name) is None:
+                    joints[name] = {}
+                if isinstance(joints[name], dict):
+                    for key in _JOINT_CALIBRATION:
+                        joints[name].setdefault(key, None)
+        io = document.get("io")
+        uses_imu = not (isinstance(io, dict) and "inputs" in io and io.get("imu") is None)
+        if uses_imu or "imu" in calibration:
+            _normalize_imu(calibration)
+
+
+def _normalize_imu(calibration):
+    if calibration.get("imu") is None:
+        calibration["imu"] = {}
+    if isinstance(calibration["imu"], dict):
+        for key in _CALIBRATION["imu"]:
+            calibration["imu"].setdefault(key, None)
 
 
 def validate_manifest(document: Any, *, path: Path | None = None) -> Manifest:
@@ -473,13 +600,39 @@ def validate_manifest(document: Any, *, path: Path | None = None) -> Manifest:
         document, control = _bind_project(document, path)
     else:
         document = deepcopy(document)
+    io = document.get("io")
+    if isinstance(io, dict) and ("inputs" in io or "outputs" in io):
+        _require(isinstance(document.get("joints"), dict) and isinstance(document.get("capabilities"), dict),
+                 "io", "mapped I/O requires joints and capabilities")
+        if "inputs" in io:
+            from ..real.mapped_inputs import normalize_inputs
+
+            normalize_inputs(document)
+        if "outputs" in io:
+            from ..real.mapped_outputs import normalize_outputs
+
+            normalize_outputs(document)
+        io.setdefault("joint_command", None)
     _normalize_defaults(document)
     pending: list[str] = []
     schema = SCHEMA.copy()
+    if isinstance(io, dict) and "inputs" in io and io["imu"] is None:
+        schema["calibration"] = "joint_calibration"
     for section in ("conditioning", "simulation"):
         if section in document:
             schema[section] = "map"
     _check_object({key: value for key, value in document.items() if key != "lifecycle"}, schema, "", pending)
+    fields = (io["joint_command"] or {}).get("fields")
+    selected = set(COMMAND_FIELDS).intersection(fields) if isinstance(fields, dict) else set()
+    if selected and selected.isdisjoint(("kp", "kd")):
+        pending = [key for key in pending if key != "limits.gains"]
+    # Keep legacy settings readable without turning them into requirements
+    # in either adapter check or the live motion preflight.
+    ignored = ("protection.stop_receipt", "io.services.stop", "io.joint_state.fields.stopped")
+    pending = [key for key in pending if not any(key == p or key.startswith(p + ".") for p in ignored)]
+    if "inputs" in io and io["imu"] is None:
+        pending = [k for k in pending if k not in ("io.imu", "io.qos.imu", "io.clocks.imu")
+                   and not k.startswith("calibration.imu.")]
     _validate_legacy_simulation(document)
     _cross_check(document)
     if document.get("conditioning") is not None:
@@ -514,8 +667,11 @@ def _check(value: Any, schema: Any, path: str, pending: list[str]) -> None:
         _check_strmap(value, path, pending)
     elif schema == "strlistmap":
         _check_strlistmap(value, path)
-    elif schema == "calibration":
-        _check_object(value, _CALIBRATION, path, pending)
+    elif schema in ("calibration", "joint_calibration"):
+        fields = _CALIBRATION
+        if schema == "joint_calibration" and isinstance(value, dict) and "imu" not in value:
+            fields = {k: v for k, v in fields.items() if k != "imu"}
+        _check_object(value, fields, path, pending)
         if value["schema"] is not None:
             _require(value["schema"] == CALIBRATION_SCHEMA, f"{path}.schema",
                      f"expected {CALIBRATION_SCHEMA}")
@@ -543,9 +699,10 @@ def _check(value: Any, schema: Any, path: str, pending: list[str]) -> None:
 
 def _check_object(value: Any, schema: dict[str, Any], path: str, pending: list[str]) -> None:
     _require(isinstance(value, dict), path, "must be a mapping")
-    if path == "io" and "services" in value:
-        # Optional for machines whose entire interface consists of topics.
-        schema = {**schema, "services": "map"}
+    if path == "io":
+        schema = {**schema, **{k: "map" for k in ("services", "inputs", "outputs") if k in value}}
+    if path == "protection" and "stop_receipt" in value:
+        schema = {**schema, "stop_receipt": "map"}
     unknown = [key for key in value if key not in schema]
     if unknown:
         raise _fail(path, f"unknown field {unknown[0]!r}")
@@ -608,12 +765,16 @@ def _cross_check(document: dict[str, Any]) -> None:
         raise _fail("adapter.interface_version",
                     f"{version} is not supported by this runtime ({ADAPTER_INTERFACE_VERSION})")
 
-    modes = document["capabilities"]["command_modes"]
-    if modes is not None:
-        _require(modes, "capabilities.command_modes", "must name at least one mode")
-        _check_names(modes, COMMAND_MODES, "capabilities.command_modes", "unknown command mode")
-
     _effort_mode(document)
+    io = document["io"]
+    command = io.get("joint_command") or {}
+    if "outputs" not in io and command.get("fields") is not None:
+        from ..real.commands import _mapping
+
+        try:
+            _mapping(command)
+        except AdapterError as exc:
+            raise ManifestError(str(exc)) from exc
     rates = document["io"]["rates"] or {}
     for name in ("control_hz", "command_hz"):
         rate = rates.get(name)

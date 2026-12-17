@@ -5,6 +5,8 @@
     {"latest", call<latest>, METH_VARARGS, nullptr},
     {"count", call<count>, METH_VARARGS, nullptr},
     {"prepare", call<prepare>, METH_VARARGS, nullptr},
+    {"bind_outputs", call<ros_output::bind>, METH_VARARGS, nullptr},
+    {"prepare_outputs", call<ros_output::prepare>, METH_VARARGS, nullptr},
     {"stream_start", call<stream_start>, METH_VARARGS, nullptr},
     {"stream_feedback", call<stream_feedback<false>>, METH_VARARGS, nullptr},
     {"stream_sample", call<stream_feedback<true>>, METH_VARARGS, nullptr},

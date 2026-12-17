@@ -998,8 +998,8 @@ class Keeper:
         if not run.exited.is_set():
             run.ended_by = by
         if run.record["mode"] == "real":
-            # Never kill the only sender while waiting for the physical stop receipt.
-            if user_stop and run.record.get("stop_mode") == "damping":
+            # Let the supervised sender finish on_stop under the device lock.
+            if user_stop:
                 from .real.monitor import heartbeat
                 heartbeat(run.process, user_stop=True)
             run.process.stdin.close()
@@ -1110,6 +1110,14 @@ class Keeper:
                             result[key] = report[key]
                     if physical and isinstance(report.get("lifecycle"), dict):
                         result["lifecycle"] = report["lifecycle"]
+                        lifecycle = result["lifecycle"]
+                        if (code == 0 and run.record.get("stop_mode") == "driver_stop"
+                                and report.get("on_stop_completed") is True
+                                and result["stop_confirmed"] is False and result["released"] is True
+                                and type(lifecycle.get("on_stop")) is int and lifecycle["on_stop"] >= 0
+                                and "failed" in lifecycle and lifecycle["failed"] is None
+                                and not report.get("damping_sent") and not report.get("cancelled_before_control")):
+                            result["on_stop_completed"] = True
                     if physical and result["stop_confirmed"] is False and result["released"] is False:
                         if report.get("damping_sent") is True:
                             if run.record.get("stop_mode") == "damping":
@@ -1138,6 +1146,7 @@ class Keeper:
             reason = "simulation stop unconfirmed"
         elif physical:
             if (not result["released"] or not (result["stop_confirmed"] or result.get("damping_sent")
+                                                or result.get("on_stop_completed")
                                                 or result.get("cancelled_before_control"))):
                 ended = "failed"
                 if result.get("control_output") == "not_attempted":

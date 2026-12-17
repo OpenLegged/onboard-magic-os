@@ -43,7 +43,7 @@ Python 3.8 和 3.9 解析到 `websockets` 13.1 和 MuJoCo 3.2 或 3.3 系列。�
 
 ## 执行内核
 
-两步安装的第 1 步会在目标机离线构建 C++ 扩展，使用目标机已有的 `c++`、支持浮点 `std::to_chars` 和 `std::from_chars` 的 C++17 标准库、对应的 CPython 开发头文件。电脑打出的通用 wheel 携带 C++ 源码。控制内核缺少构建工具或编译失败时，安装器显示提示，继续使用同一包中的 Python 执行路径。已编译的扩展若加载或完整性检查失败，安装器会中止切换。
+两步安装的第 1 步会在目标机离线构建 C++ 扩展，使用目标机已有的 `c++`、C++17 标准库和对应的 CPython 开发头文件。在 libstdc++ 9、10 上，原生 JSON 编解码器使用 CPython 的浮点转换接口。电脑打出的通用 wheel 携带 C++ 源码。控制内核缺少构建工具或编译失败时，安装器显示提示，继续使用同一包中的 Python 执行路径。已编译的扩展若加载或完整性检查失败，安装器会中止切换。
 
 安装器分别检测 ROS 1 和 ROS 2 的 C++ 开发环境。缺少相应 SDK 或工具时跳过该扩展。开始构建后若编译或导入失败，安装会在切换前中止。独立开发环境可先加载对应 ROS 的 `setup.bash`，再用运行 OMO 的 Python 执行表中的构建命令。
 
@@ -83,14 +83,15 @@ python3 -m venv ~/omo-hil-venv
 在源码仓库根目录运行以下命令。使用已安装本项目 `dev` 依赖且能导入 `rosmaster`、`rospy`、`std_msgs`、`sensor_msgs` 和 `std_srvs` 的独立环境。测试使用临时 Master、本机回环地址和模拟的设备或网页。先在未构建扩展的环境验证 Python 路径，再构建 ROS 1 扩展并复测。用 `-rs` 查看跳过的测试及原因。
 
 ```bash
-python -m pytest -rs tests/omo/test_ros1_loopback.py tests/omo/test_ros1_hil.py
+python -m pytest -rs tests/omo/test_ros1_graph.py tests/omo/test_ros1_loopback.py tests/omo/test_ros1_hil.py
 python -m omo._build_ros1
 python -m pytest -rs tests/omo/test_ros1_loopback.py tests/omo/test_ros1_hil.py tests/omo/test_ros1_stream.py
 ```
 
-- `test_ros1_loopback.py` 检查话题发现、关节与 IMU 采样、指令映射、服务停机确认和独立阻尼。
+- `test_ros1_graph.py` 检查启动时的注册核对、运行中的拓扑变化，以及 Master 查询延迟或暂时失败时的后台重试。
+- `test_ros1_loopback.py` 检查话题发现、关节与 IMU 采样、指令映射和独立阻尼。
 - `test_ros1_hil.py` 检查配对 HIL 跨进程传递状态、指令、回执和原地重置。
-- `test_ros1_stream.py` 以 500 Hz 为目标，检查周期发送、测量时间回传和停机确认。测试还会模拟关节顺序变化、人工接管、第二个发布者、图检查过期、反馈停更、目标过期、连接租约失效和驱动断连，并从接收端核对停发。
+- `test_ros1_stream.py` 以 500 Hz 为目标，检查周期发送和测量时间回传。测试还会模拟关节顺序变化、人工接管、第二个发布者、反馈停更、目标过期、连接租约失效和驱动断连，并从接收端核对停发。
 
 虚拟回环只能验证本机的软件路径。实际频率和抖动请在目标设备上通过[板端逐帧耗时](real-ros-port.md#板端逐帧耗时)核对。
 

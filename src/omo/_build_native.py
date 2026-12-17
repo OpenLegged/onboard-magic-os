@@ -42,8 +42,7 @@ def build(*, optional=False):
                 *linker, *(str(PACKAGE / "native" / name) for name in SOURCES), "-o", str(candidate),
             ], check=True)
         except subprocess.CalledProcessError:
-            # For example, some boards ship a C++ library with integer-only
-            # charconv. Never continue on a failed rebuild or a failed import.
+            # Never continue on a failed rebuild or a failed import.
             if not optional or target.exists():
                 raise
             print("OMO kernel compilation failed. Using the Python runtime.", file=sys.stderr)

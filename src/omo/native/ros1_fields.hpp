@@ -442,7 +442,7 @@ struct JointRows {
         if (!omo_joint::tuple(path, 1)) return layout.fields.size();
         return layout.find(name_of(PyTuple_GET_ITEM(path, 0)));
     }
-    bool begin(PyObject* items, PyObject* paths, Py_ssize_t count) {
+    bool begin(PyObject* items, PyObject* paths, Py_ssize_t count, const omo_joint::Columns& selected) {
         const auto index = column(root, items);
         if (index == root.fields.size()) return false;
         const auto& sequence = root.fields[index];
@@ -453,19 +453,21 @@ struct JointRows {
             const auto c = column(*layout, PyTuple_GET_ITEM(paths, i));
             if (c == layout->fields.size()) return false;
             const auto& field = layout->fields[c];
-            if (field.array() || field.kind != (i ? Kind::Real : Kind::String)) return false;
+            const auto kind = selected.order[i] == omo_joint::Name ? Kind::String : Kind::Real;
+            if (field.array() || field.kind != kind) return false;
             columns[i] = c;
         }
         rows = &data.children[index];
         size_array(sequence, *rows, count, budget);
         return true;
     }
-    bool write(Py_ssize_t i, const omo_joint::Row& row) const {
+    bool write(Py_ssize_t i, const omo_joint::Row& row, const omo_joint::Columns& selected) const {
         auto& fields = rows->children[i].children;
-        store_string(fields[columns[0]], row.name);
-        for (Py_ssize_t j = 1; j < width; ++j) {
+        for (Py_ssize_t j = 0; j < width; ++j) {
             const auto c = columns[j];
-            layout->fields[c].set_real(fields[c], row.values[j - 1]);
+            const auto source = selected.order[j];
+            if (source == omo_joint::Name) store_string(fields[c], row.name);
+            else layout->fields[c].set_real(fields[c], row.values[source]);
         }
         return true;
     }

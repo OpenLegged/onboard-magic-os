@@ -7,18 +7,18 @@ at the peer, even when a command topic has no publisher yet.
 
 from __future__ import annotations
 
-import math
+import logging
 import os
 import socket
 import threading
 from dataclasses import dataclass
+from http.client import HTTPException
 from io import BytesIO
 from urllib.parse import urlsplit
-from xmlrpc.client import ServerProxy, Transport
+from xmlrpc.client import ProtocolError, ServerProxy, Transport
 
 from botlab._compat import zip
 
-from .. import _clock as time
 from .._errors import AdapterError, AuthorityError
 
 
@@ -211,9 +211,9 @@ class Ros1Graph:
                 or subscribers.get(topic, ()).count(receiver) != 1):
             raise AuthorityError("joint_command: exclusive connection unavailable")
 
-    def watch(self, inputs, command, *, max_age, on_valid=None, on_error=None):
+    def watch(self, inputs, command, *, on_error=None):
         """Verify registrations before arming, then refresh off the control thread."""
-        return _GraphWatch(self, inputs, command, max_age, on_valid, on_error)
+        return _GraphWatch(self, inputs, command, on_error)
 
     def has_service(self, service):
         return bool(self._registrations()[2].get(service))
@@ -240,31 +240,31 @@ class Ros1Graph:
                 for _, kind in self.service_providers(key)]
 
 
-class _GraphWatch:
-    """A failed or expired graph check is terminal for this control session.
+class _MasterUnavailable(AdapterError):
+    """The Master did not deliver a snapshot. No topology change was observed."""
 
-    The initial peer inspection and TCPROS check types. During streaming the
-    Master confirms registrations and node identities in one XML-RPC round trip.
-    The watchdog owns a separate proxy, never shared with service discovery.
+
+class _GraphWatch:
+    """Detect changes to a verified graph without timing the control loop.
+
+    ROS 1 lacks a ROS 2 graph guard condition. Poll the Master in the background
+    and latch mismatches. Live feedback and TCPROS connection checks remain local.
     """
 
-    def __init__(self, node, inputs, command, max_age, on_valid, on_error):
-        if type(max_age) not in (int, float) or not math.isfinite(max_age) or max_age <= 0:
-            raise AdapterError("ROS 1 graph max_age must be positive and finite")
-        self._max_age = max_age
-        self._period = min(.05, max_age / 3)
-        self._on_valid, self._on_error = on_valid, on_error
-        self._until = math.inf
+    _period = .1
+
+    def __init__(self, node, inputs, command, on_error):
+        self._on_error = on_error
         self._error = None
         self._lock = threading.Lock()
         self._stop = threading.Event()
         self._inputs = tuple((ep["name"], ep["node"]) for ep in inputs.values())
-        self._command = (command["name"], command["node"]) if command else None
+        commands = command if isinstance(command, list) else ([command] if command else [])
+        self._commands = [(ep["name"], ep["node"]) for ep in commands]
         self._caller = node._graph_caller
         nodes = {name for _, name in self._inputs}
         nodes.add(self._caller)
-        if self._command:
-            nodes.add(self._command[1])
+        nodes.update(name for _, name in self._commands)
         if not all(isinstance(n, str) and n.startswith("/") for n in nodes):
             raise AdapterError("ROS 1 watcher requires fully qualified node names")
         self._nodes = sorted(nodes)
@@ -272,10 +272,10 @@ class _GraphWatch:
         self._uris = {n: node._graph_connections[n][0] for n in self._nodes if n in node._graph_connections}
         self._calls = [{"methodName": "getSystemState", "params": [self._caller]}]
         self._calls.extend({"methodName": "lookupNode", "params": [self._caller, n]} for n in self._nodes)
-        self._graph = Ros1Graph(self._caller, master_uri=node._graph_uri, timeout=min(.25, max_age))
+        self._graph = Ros1Graph(self._caller, master_uri=node._graph_uri)
         self._thread = threading.Thread(target=self._run, daemon=True, name="omo-ros1-graph")
         try:
-            self._refresh()
+            self._verify()
             self._thread.start()
         except BaseException as exc:
             self._graph.close_graph()
@@ -290,6 +290,8 @@ class _GraphWatch:
                 raise ValueError("incomplete Master response")
             state = _result("getSystemState", results[0][0])
             uris = [_result("lookupNode", row[0]) for row in results[1:]]
+        except (OSError, HTTPException, ProtocolError) as exc:
+            raise _MasterUnavailable(f"ROS 1 graph query failed: {exc}") from exc
         except Exception as exc:
             raise AdapterError(f"ROS 1 graph query failed: {exc}") from exc
         graph._set_registrations(state)
@@ -297,29 +299,12 @@ class _GraphWatch:
             graph.check_input(topic, source)
             if graph._registrations()[1].get(topic, ()).count(self._caller) != 1:
                 raise AdapterError(f"{topic}: lost ROS 1 subscription at {self._caller}")
-        if self._command:
-            graph.check_writer(*self._command)
+        for command in self._commands:
+            graph.check_writer(*command)
         for node, uri in zip(self._nodes, uris, strict=True):
             if (not isinstance(uri, str) or not uri.startswith("http://")
                     or self._uris.setdefault(node, uri) != uri):
                 raise AuthorityError(f"ROS 1 node identity changed: {node}")
-
-    def _refresh(self):
-        # Start the deadline before the RPC. A slow answer cannot extend a
-        # stale graph snapshot, even if no Python control tick ran meanwhile.
-        until = time.monotonic() + self._max_age
-        self._verify()
-        with self._lock:
-            if self._stop.is_set():
-                return
-            if time.monotonic() >= min(until, self._until):
-                raise self._expired()
-            if self._on_valid:
-                self._on_valid(until)
-            self._until = until
-
-    def _expired(self):
-        return AuthorityError(f"ROS 1 graph expired (max_age={self._max_age:g}s)")
 
     def _revoke(self, exc):
         # Called with the state lock held, or before the thread starts.
@@ -330,9 +315,16 @@ class _GraphWatch:
                 self._on_error()
 
     def _run(self):
+        retrying = False
         try:
             while not self._stop.wait(self._period):
-                self._refresh()
+                try:
+                    self._verify()
+                    retrying = False
+                except _MasterUnavailable as exc:
+                    if not retrying and not self._stop.is_set():
+                        logging.getLogger(__name__).warning("%s. Retrying in the background.", exc)
+                    retrying = True
         except Exception as exc:
             with self._lock:
                 self._revoke(exc)
@@ -341,11 +333,8 @@ class _GraphWatch:
 
     def check(self):
         """Fast path. Never wait for the Master, even during disconnection."""
-        with self._lock:
-            if time.monotonic() >= self._until:
-                self._revoke(self._expired())
-            if self._stop.is_set():
-                raise AuthorityError(self._error or "ROS 1 graph watch closed")
+        if self._stop.is_set():
+            raise AuthorityError(self._error or "ROS 1 graph watch closed")
 
     def close(self):
         with self._lock:

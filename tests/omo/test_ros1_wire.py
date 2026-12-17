@@ -75,7 +75,8 @@ def test_native_wire_is_little_endian_and_unpadded(wire, layout):
 
 
 def test_joint_command_directly_into_native_rows(wire, layout):
-    args = ((None, ("names",), ("axes",), (("name",), ("tau",)), (), False, Effort, ("tau",)),
+    plan = (None, ("names",), ("axes",), (("name",), ("tau",)), (), False, Effort, ("tau",), ("name", "effort"))
+    args = (plan,
             {"A": ("A", "a", -1., 0.), "B": ("B", "b", 1., 0.)},
             {"a": Effort(0.5), "b": Effort(1.5)}, {"names": ["B", "A"]})
     fields, payload = wire(layout, {"enabled": True}, args)

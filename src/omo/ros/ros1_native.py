@@ -51,11 +51,14 @@ class Ros1NativeNode(Ros1Graph, NativeNode):
     def bind_writer(self, publisher: Publisher, receiver):
         self.api.bind_writer(self.handle, publisher.index, receiver)
 
-    def watch_output(self, inputs, command, publisher, max_age):
-        def renew(until):
-            self.api.authority(self.handle, publisher.index, until)
+    def watch_output(self, inputs, commands, publishers):
+        revoke_writer = self.api.revoke_writer
 
-        return self.watch(inputs, command, max_age=max_age, on_valid=renew, on_error=lambda: renew(0.))
+        def revoke():
+            for writer in publishers:
+                revoke_writer(self.handle, writer.index)
+
+        return self.watch(inputs, commands, on_error=revoke)
 
     def enable_services(self):
         # ROS 1 inspection uses a TCPROS probe. Create the rospy context only
