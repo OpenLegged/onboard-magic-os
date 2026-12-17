@@ -1,8 +1,8 @@
 {
-  "_comment": "Cross-language project digest vectors: sha256(canonicalJson({ manifest, files })) as computed by src/domain/assets/pythonReleaseIntegrity.ts pythonReleaseProjectDigest(), its offline assembler mirror scripts/build-embed-plan.mjs projectDigest(), and OMO's botlab._project.python_release_project_digest(). OMO pins cases[0].digest as PINNED_DIGEST_HEX in tests/test_project.py. Update both sides together.",
+  "_comment": "Cross-language project digest vectors: sha256(canonicalJson({ manifest, files })) as computed by src/domain/assets/pythonReleaseIntegrity.ts pythonReleaseProjectDigest(), its offline assembler mirror scripts/build-embed-plan.mjs projectDigest(), and botlab-python _project.python_release_project_digest. cases[0] is pinned byte-for-byte in botlab-python tests/test_project.py (PINNED_DIGEST_HEX); change it on both sides together.",
   "cases": [
     {
-      "name": "nested-config-duck",
+      "name": "nested-config-duck (pinned with botlab-python)",
       "manifest": {
         "botlab": 1,
         "project": {
