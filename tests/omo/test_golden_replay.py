@@ -2,7 +2,7 @@
 
 ``tests/fixtures/processors.json`` is a byte-for-byte copy of botlab-python's
 native-runtime fixture exported from BotLab's TypeScript processors. Each of
-its 58 cases becomes a small plan whose target node is the recorded processor.
+its 61 cases becomes a small plan whose target node is the recorded processor.
 The plan is compiled with OMO's C++ kernel registered through
 ``botlab.plan_kernel.register_plan_kernel``, executed step by step with the
 recorded float32 inputs, and compared value by value with the recorded outputs.
@@ -59,6 +59,7 @@ KERNEL_UNSUPPORTED = {
     "proc-pd": "PD blends targets or takes dynamic gains",
     "proc-phase-clock": "not a built-in node type",
     "proc-policy-input": "not a built-in node type",
+    "proc-python": "not a built-in node type",
     "proc-reroute": "not a built-in node type",
     "proc-resize": "not a built-in node type",
     "proc-rule-index": "not a built-in node type",
@@ -79,7 +80,7 @@ KERNEL_UNSUPPORTED = {
 
 pytestmark = pytest.mark.skipif(
     _kernel.native is None,
-    reason="build the optional OMO extension to replay through the native plan kernel",
+    reason="build the OMO extension to replay through the native plan kernel",
 )
 
 
@@ -148,16 +149,28 @@ def _compile(case, tmp_path):
 @pytest.fixture(autouse=True)
 def neutral_inputs():
     """The golden traces were recorded with no keyboard or gamepad input."""
+    from botlab._runtime._processors._python import (
+        clear_graph_computations,
+        register_graph_computation,
+    )
+
+    # Use the same project callback as BotLab's processorGoldenExport test.
+    register_graph_computation(
+        "echo_with_frame",
+        lambda inputs, frame: [inputs[0], np.array([frame.index], dtype=np.float32)],
+        reset=lambda: None,
+    )
     previous = command_input.set_input_snapshot(())
     try:
         yield
     finally:
         command_input.restore_input_snapshot(previous)
+        clear_graph_computations()
 
 
 def test_the_fixture_is_the_frozen_bp_browser_trace():
     assert GOLDEN["version"] == 1
-    assert len(CASES) == 58
+    assert len(CASES) == 61
 
 
 def test_every_planned_unsupported_node_is_listed_explicitly(tmp_path):

@@ -19,13 +19,13 @@ from ._errors import OmoError
 
 #: The repository the dependency is fetched from and the exact commit pinned.
 BOTLAB_URL = "https://github.com/OpenLegged/botlab-python"
-BOTLAB_COMMIT = "6c0c8184c1c5cd82d67cfb673c5afa7982384321"
+BOTLAB_COMMIT = "fc0c1953befbacfc45f229ae32581650985025a5"
 #: ``botlab.__version__`` of that commit. It is also the version the BotLab
 #: browser runtime release must match; see docs/install-release.md.
 BOTLAB_VERSION = "0.4.1"
 #: SHA-256 over the packaged ``botlab`` sources of that commit (every ``.py``
 #: and ``py.typed`` under ``src/botlab``): sorted path, NUL, content digest.
-BOTLAB_SOURCE_SHA256 = "6793b16b0559d869665a35d1cfdae840161ce94d8afda49e5c586f43832cecd9"
+BOTLAB_SOURCE_SHA256 = "ab1337d3736d9c0dd985273c4370a0e6eede09117b54a0ea3bb21a554df1ea1a"
 
 #: The dependency as OMO's metadata declares it.
 REQUIREMENT = f"botlab-python @ git+{BOTLAB_URL}@{BOTLAB_COMMIT}"

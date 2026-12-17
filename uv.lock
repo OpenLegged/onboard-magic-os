@@ -594,7 +594,7 @@ wheels = [
 [[package]]
 name = "botlab-python"
 version = "0.4.1"
-source = { git = "https://github.com/OpenLegged/botlab-python?rev=6c0c8184c1c5cd82d67cfb673c5afa7982384321#6c0c8184c1c5cd82d67cfb673c5afa7982384321" }
+source = { git = "https://github.com/OpenLegged/botlab-python?rev=fc0c1953befbacfc45f229ae32581650985025a5#fc0c1953befbacfc45f229ae32581650985025a5" }
 dependencies = [
     { name = "pyyaml" },
     { name = "rfc8785" },
@@ -2357,7 +2357,7 @@ target = [
 
 [package.metadata]
 requires-dist = [
-    { name = "botlab-python", git = "https://github.com/OpenLegged/botlab-python?rev=6c0c8184c1c5cd82d67cfb673c5afa7982384321" },
+    { name = "botlab-python", git = "https://github.com/OpenLegged/botlab-python?rev=fc0c1953befbacfc45f229ae32581650985025a5" },
     { name = "botlab-python", extras = ["gateway"], marker = "extra == 'dev'" },
     { name = "botlab-python", extras = ["gateway"], marker = "extra == 'gateway'" },
     { name = "botlab-python", extras = ["runtime"], marker = "extra == 'dev'" },
