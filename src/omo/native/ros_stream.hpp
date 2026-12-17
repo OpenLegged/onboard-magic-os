@@ -34,11 +34,10 @@ struct Peer {
 
 struct StreamPort {
     ros_live::StreamWriters writers;
-    RosFeedback feedback;
+    RosFeedback& feedback;
     std::vector<Peer> peers;
-    std::atomic<bool> disconnected{false};
 
-    StreamPort(Node& n, Writer& w, PyObject* config) : writers(w), feedback(n, config) {
+    StreamPort(Node& n, Writer& w, PyObject* config, RosFeedback& inputs) : writers(w), feedback(inputs) {
         using ros_live::get;
         using ros_live::text;
         auto* io = get(config, "io");
@@ -70,7 +69,7 @@ struct StreamPort {
     }
 
     RosFeedback& connected() {
-        if (disconnected.load()) throw std::runtime_error("ROS endpoint lost or changed");
+        if (feedback.disconnected.load()) throw std::runtime_error("ROS endpoint lost or changed");
         return feedback;
     }
     void verify() { for (auto& peer : peers) peer.verify(); }

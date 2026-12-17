@@ -3,6 +3,7 @@
 #include <functional>
 #include <future>
 #include <iostream>
+#include <limits>
 #include <string>
 #include <vector>
 
@@ -182,6 +183,8 @@ static void async_receipt() {
     writer.offer(sink.image(1), monotonic() + 3);
     entered.get_future().get();
     require(!writer.take(), "queueing a target cannot confirm publication");
+    bool interrupted = false;
+    require(!writer.take(true, &interrupted) && interrupted, "blocked receipt did not yield for cancellation");
     fails([&] { writer.offer(sink.image(2), monotonic() + 1); }, "concurrent");
     release.set_value();
     sink.await(2);
@@ -271,10 +274,67 @@ static void batch(const std::string& name) {
             "a cancelled or expired batch must not finish");
 }
 
+static void slew() {
+    Sink sink;
+    Writer writer(500., 1., monotonic() + 2.);
+    const auto first = writer.submit(sink.image(1), monotonic() + 1.);
+    const double earliest = first.after + .035;
+    fails([&] { writer.offer(sink.image(2), earliest, earliest); }, "invalid");
+    writer.offer(sink.image(2), earliest + .5, earliest);
+    const auto second = writer.take(true).value();
+    writer.stop();
+    require(second.before >= earliest && second.previous.last > 1, "slew deadline ignored or repeats lost");
+    for (const auto& row : sink.rows)
+        require(row.id == 1 || row.time >= earliest, "published before slew deadline");
+}
+
+static void duration(bool pending) {
+    Sink sink;
+    // Deliberately spend more than the entire duration on the first write.
+    // Its completion, not the offer or start of publish, anchors the interval.
+    if (pending) sink.publishing = [](uint64_t sequence) {
+        if (sequence == 1) std::this_thread::sleep_for(100ms);
+    };
+    constexpr double duration_s = .06;
+    Writer writer(pending ? 1. : 5., 0., monotonic() + 5., duration_s);
+    const auto first = writer.submit(sink.image(1), monotonic() + 2.);
+    if (pending) {
+        writer.offer(sink.image(2), monotonic() + 2.);
+        require(!writer.take(true), "publication confirmed after duration");
+        require(monotonic() >= first.after + duration_s, "duration spent before first receipt");
+        require(monotonic() < first.after + .75, "waiter slept until the next slot");
+    } else {
+        // No further producer calls. The native writer must stop itself
+        // before the next regular slot, even with target timeout disabled.
+        std::this_thread::sleep_for(250ms);
+        writer.offer(sink.image(2), monotonic() + 2.);
+        require(!writer.take(true), "late target restarted completed session");
+    }
+    const auto total = writer.stop();
+    writer.check_error();
+    require(total.last == 1 && sink.rows.size() == 1 && sink.rows.front().id == 1,
+            "bounded session emitted another target or repeat");
+}
+
+static void fresh_only() {
+    Sink sink;
+    Writer writer(500., .5, monotonic() + 1., 0., false);
+    writer.submit(sink.image(1), monotonic() + .25);
+    std::this_thread::sleep_for(15ms);
+    const auto ack = writer.submit(sink.image(2), monotonic() + .25);
+    const auto total = writer.stop();
+    writer.check_error();
+    require(ack.previous.last == 1 && total.last == 2 && sink.rows.size() == 2 &&
+            sink.rows[1].id == 2, "replayed a target requiring new drive limits");
+}
+
 int main(int argc, char** argv) {
     try {
         const std::string name = argc == 2 ? argv[1] : "";
         if (name == "handoff") handoff();
+        else if (name == "slew") slew();
+        else if (name == "fresh_only") fresh_only();
+        else if (name == "duration" || name == "duration_pending") duration(name == "duration_pending");
         else if (name == "lease" || name == "target") timeout(name == "lease");
         else if (name == "in_flight") in_flight();
         else if (name == "async") async_receipt();
@@ -285,6 +345,8 @@ int main(int argc, char** argv) {
             fails([] { Writer writer(0, 0, monotonic() + 1); }, "invalid");
             fails([] { Writer writer(10, -1, monotonic() + 1); }, "invalid");
             fails([] { Writer writer(10, 0, monotonic() - 1); }, "invalid");
+            fails([] { Writer writer(10, 0, monotonic() + 1, -.1); }, "invalid");
+            fails([] { Writer writer(10, 0, monotonic() + 1, std::numeric_limits<double>::infinity()); }, "invalid");
         } else failure(name);
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';

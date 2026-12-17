@@ -19,6 +19,10 @@ def test_native_mapped_loop():
     _local_loop("sample")
 
 
+def test_native_mapped_calibration():
+    _local_loop("calibration")
+
+
 def test_native_mapped_periodic_sender():
     _local_loop("stream")
 
@@ -61,12 +65,15 @@ def _native_only_sdk():
     sys.modules["rosidl_runtime_py.utilities"] = SimpleNamespace(get_message=None)
 
 
-def _profile(prefix, *, receipt, imu):
+def _profile(prefix, *, receipt, imu, calibration=False):
     from omo.adapter import validate_manifest
     from tests.omo.test_ros_port import _profile as device_profile
 
     doc = device_profile().document
-    doc["lifecycle"]["on_stop"].insert(0, dict(action="damping", kd=.5, duration_s=.035))
+    if calibration:
+        doc["behaviors"]["hold"].update(kp={"joint0": 10, "joint1": 20}, kd={"joint0": .5, "joint1": .8})
+    else:
+        doc["lifecycle"]["on_stop"].insert(0, dict(action="damping", kd=.5, duration_s=.035))
     doc["protection"]["stop_receipt"] = None
     io = doc["io"]
     io.pop("services")
@@ -129,9 +136,14 @@ def _exercise(api, driver, readers, profile):
         report.update(action="inspect", device_id="demo")
         assert len(map_recording(profile, "demo", report)) == 3
     with RosPort(profile, "demo") as port:
+        assert port._stream is not None and port._publisher is None
         state = port.read().state
         assert state.measurements == {"pressure": (.125,)}
         assert [joint.position for joint in state.joints] == [.1, .4]
+        _wait(lambda: port.read().state.sequence > state.sequence, "native read-only feedback")
+        if profile.document["io"]["imu"]:
+            _wait(lambda: port.read().state.imu is not None, "optional monitor IMU")
+    assert port._stream is None and not port.publish_attempted
     with RosPort(profile, "demo", output=True) as port:
         assert port._transport.native
         for spec in profile.document["io"]["outputs"].values():
@@ -154,6 +166,19 @@ def _exercise(api, driver, readers, profile):
             assert payload["twist"]["angular"]["x"] == readers[index]
         port.damping_health()
         port.detach_writer()
+
+
+def _calibrate(prefix):
+    from omo.real.ros_port import RosPort
+    from tests.omo.test_live_calibration_stream import exercise_calibration
+    from tests.omo.test_ros_cpp_loop import _wait
+
+    profile = _profile(prefix, receipt=True, imu=True, calibration=True).for_live("demo", calibration=True)
+    with RosPort(profile, "demo", output=True) as port:
+        assert port._transport.native and len(port._subscriptions) == 2
+        for spec in profile.document["io"]["outputs"].values():
+            _wait(lambda spec=spec: port._node.get_subscriptions_info_by_topic(spec["topic"]), spec["topic"])
+        exercise_calibration(port, [.1, .4])
 
 
 def _stream_profile(prefix, names, case):
@@ -180,7 +205,7 @@ def _stream_profile(prefix, names, case):
     joint, command = io.pop("joint_state"), io.pop("joint_command")
     io.update(imu=None, clocks={"joint_state": "ros"}, inputs={}, outputs={})
     io["rates"]["command_hz"] = 500
-    io["freshness"].update(max_age_s=.25, max_skew_s=.04)
+    io["freshness"].update(max_age_s=.8, max_skew_s=.04)
     driver = "/" + prefix
     # Deliberately use a different binding order and model order.
     for name in reversed(names):
@@ -246,16 +271,18 @@ def _periodic(api, driver, prefix, count, case):
     def feed():
         partial_batches = 0
         while not done.wait(.005):
-            # Initially backdate every source equally. Advancing all but the
-            # last one creates real source skew without waiting for a timeout.
+            # All sources keep arriving through skew. Only freeze stops one.
             moved = advance.is_set()
-            hold = (moved and not resume.is_set()) or freeze.is_set()
-            sec, ns = divmod(time.time_ns() - (0 if moved else 90_000_000), 10**9)
+            hold = moved and not resume.is_set()
+            now = time.time_ns()
             for i, writer in enumerate(writers):
-                if hold and i == len(writers) - 1:
+                last = i == len(writers) - 1
+                if freeze.is_set() and last:
                     continue
+                advanced = moved and not (hold and last)
+                sec, ns = divmod(now - (0 if advanced else 90_000_000), 10**9)
                 message = dict(header=dict(stamp=dict(sec=sec, nanosec=ns)),
-                               vector=dict(x=i/100 + (.5 if moved else 0.), y=.1, z=.75 if moved else .25))
+                               vector=dict(x=i/100 + (.5 if advanced else 0.), y=.1, z=.75 if advanced else .25))
                 api.publish(driver, writer, api.prepare(driver, writer, message))
             if hold:
                 partial_batches += 1
@@ -312,6 +339,7 @@ def _periodic(api, driver, prefix, count, case):
                     _wait(lambda ep=ep: port._node.get_subscriptions_info_by_topic(ep["topic"]), ep["topic"])
                 sender = _arm(port)
                 guard = sender.guard
+                guard.health_s = .15
                 lease = SimpleNamespace(deadline=guard.clock() + 10.)
                 stream = sender.delegate(port, "position_pd", lease, None)
                 assert stream is not None
@@ -351,12 +379,17 @@ def _periodic(api, driver, prefix, count, case):
                     else:
                         raise AssertionError("invalid mapped target accepted")
                     repeated(0.)
-                    advance.set()
-                    assert skewed.wait(2.)
-                    _, cached, _ = port.sample()
-                    assert cached["joint_state"]["position"] == initial["joint_state"]["position"]
-                    assert cached.measurements == initial.measurements
+                    if count > 1:
+                        advance.set()
+                        assert skewed.wait(2.)
+                        # Every physical channel advanced for longer than health_s.
+                        # Only the selected observation still has its old timestamp.
+                        time.sleep(guard.health_s + .04)
+                        _, cached, _ = port.sample()
+                        assert cached["joint_state"]["position"] == initial["joint_state"]["position"]
+                        assert cached.measurements == initial.measurements
                     resume.set()
+                    advance.set()
 
                     def aligned():
                         _, sample, _ = port.sample()
@@ -375,7 +408,8 @@ def _periodic(api, driver, prefix, count, case):
                     assert api.poll(driver, 100_000_000) is None
                 finally:
                     error = stream.close()
-                assert error and ("stale" in error or "expired" in error), error
+                assert f"sender health stale on /{prefix}/{names[-1]} " in error, error
+                assert "elapsed " in error and "limit " in error, error
                 assert port.last_stream_sequence > 2
         finally:
             done.set()
@@ -407,6 +441,9 @@ def _run():
     with ThreadPoolExecutor(max_workers=1) as executor:
         worker = executor.submit(_feed, api, driver, writers, done)
         try:
+            if sys.argv[2] == "calibration":
+                _calibrate(prefix)
+                return
             for receipt, imu in ((False, False), (True, True)):
                 _exercise(api, driver, readers, _profile(prefix, receipt=receipt, imu=imu))
         finally:

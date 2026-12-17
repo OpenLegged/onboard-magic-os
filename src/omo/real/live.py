@@ -17,7 +17,7 @@ import signal
 import sys
 import threading
 from contextlib import suppress
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 
 from botlab.compat import SLOTS
@@ -25,12 +25,12 @@ from botlab.compat import SLOTS
 from .. import _clock as time
 from .._errors import AuthorityError
 from ..adapter import load_manifest
-from ..contract import CONTROL, EFFORT, CommandFrame, RobotState
+from ..contract import CONTROL, EFFORT, POSITION_PD, CommandFrame, RobotState
 from .control_log import ControlLog
 from .monitor import PULSE, USER_STOP
 from .ros_port import RosPort, require_output
 from .samples import LiveSample
-from .sender import Sender
+from .sender import Sender, measurement_deadline, measurement_time
 from .supervisor import MotionConsent, Supervisor
 from .worker import compute_worker, open_policy
 
@@ -169,9 +169,9 @@ def _send_loop(guard, port, alive, display, policy=None, sine=None, log=None):
     requested_state = queued_view = None
 
     def on_written(sent, published_at):
-        state, sequence, telemetry = queued_view
-        display(_Display(state, sent, published_at - guard.first_control_at, sender.period_s,
-                         None, sequence, telemetry, True))
+        state, sequence, telemetry, reference = queued_view
+        elapsed = sine.elapsed if sine is not None else published_at - guard.first_control_at
+        display(_Display(state, sent, elapsed, sender.period_s, reference, sequence, telemetry, True))
 
     def stop(frame):
         if not guard.manifest.lifecycle.damping:
@@ -234,16 +234,23 @@ def _send_loop(guard, port, alive, display, policy=None, sine=None, log=None):
         sender = Sender(guard, send_checked=publish if log is not None else port.send, stop=stop)
         if policy is not None:
             policy.log = log
-            stream = sender.delegate(port, policy.wire.mode, alive, log)
-            if stream is not None:
-                stream.on_written = on_written
+        if policy is not None or sine is not None:
+            mode = POSITION_PD if sine is not None else policy.wire.mode
+            stream = sender.delegate(port, mode, alive, log, per_write=sine is not None,
+                                     duration_s=sine.duration_s if sine is not None else None)
+        if stream is not None:
+            stream.on_written = on_written
         while guard.phase in ("armed", "active"):
             # Observe physical takeover even on the final tick. Neither a
             # page cancellation nor a policy exception may use older health.
             if stream is not None:
                 stream.collect()
+                # A synchronous source needs the actual first-write time before
+                # sampling again. Let the native slot pace it, never a second timer.
+                if sine is not None and stream.pending is not None and alive():
+                    stream.collect(wait=True)
             started = guard.clock()
-            snapshot = stream is None or policy.due_at(started)
+            snapshot = stream is None or sine is not None or policy.due_at(started)
             if snapshot:
                 health, recording, stamp = port.sample()
                 if log is not None:
@@ -261,9 +268,20 @@ def _send_loop(guard, port, alive, display, policy=None, sine=None, log=None):
             measured = None
             if sine is not None:
                 measured = read(recording, stamp)
-                frame = sine.tick(guard, measured[0])
+                requested_state, _, stamps, age = measured
+                sampled = measurement_time(guard.manifest, stamps, age, started)
+                due = sender.next_due
+                if stream is not None and sine.requested_at is not None:
+                    due = sine.requested_at + sender.period_s
+                frame = sine.tick(guard, requested_state)
+                if frame is not None and stream is not None:
+                    # Fresh feedback can authorize a repeat, but cannot extend
+                    # the lifetime of the measurement used to compute this target.
+                    deadline = measurement_deadline(guard.manifest, sampled)
+                    if deadline < frame.expires_at:
+                        frame = replace(frame, expires_at=deadline)
                 if frame is not None and log is not None:
-                    log.sine_result(sine.requested_at, guard.clock(), sender.next_due, measured[-1], frame.expires_at)
+                    log.sine_result(sine.requested_at, guard.clock(), due, age, frame.expires_at)
                 end = "completed" if frame is None else None
             else:
                 frame = policy.poll(guard)
@@ -291,15 +309,19 @@ def _send_loop(guard, port, alive, display, policy=None, sine=None, log=None):
             if end == "completed":
                 finish("completed", normal=True)
                 break
-            if policy is not None:
-                if stream is not None:
-                    if frame is not None:
-                        guard.submit(frame, requested_at=policy.requested_at)
-                        queued_view = requested_state, policy.sequence, policy.telemetry
-                        port.send(frame)
-                        last_step = policy.sequence
+            source = sine if sine is not None else policy
+            if stream is not None:
+                if frame is not None:
+                    command = sender.limit(frame, requested_state)
+                    guard.submit(command, requested_at=source.requested_at)
+                    last_step = policy.sequence if policy is not None else 0
+                    queued_view = (requested_state, last_step, policy.telemetry if policy else None,
+                                   frame if sine is not None else None)
+                    port.send(command)
+                if policy is not None:
                     wait(policy.deadline if policy.waiting else policy.due)
-                    continue
+                continue
+            if policy is not None:
                 if frame is None and policy.waiting and (
                     guard.sent_sequence is None or sender.period_s == policy.period_s
                 ):
@@ -309,7 +331,6 @@ def _send_loop(guard, port, alive, display, policy=None, sine=None, log=None):
                     continue
                 if measured is None:
                     measured = read(recording, stamp)
-            source = sine if sine is not None else policy
             if log is not None:
                 prepare = guard.clock()
             sent = sender.tick(health, recording=recording, stamp=stamp, frame=frame, sample=measured,

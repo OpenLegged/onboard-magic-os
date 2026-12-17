@@ -61,8 +61,9 @@ def _limiter(manifest):
     spec = dict(doc.pop("conditioning", {}))
     spec.pop("transition", None)
     spec.pop("gravity_guard", None)
-    if spec:
-        doc["conditioning"] = spec
+    if not spec:
+        return None
+    doc["conditioning"] = spec
     return Conditioner(replace(manifest, document=doc))
 
 
@@ -91,16 +92,21 @@ class Sender:
         self._held = self._requested_at = self._start = self._stamps = None
         self._applied_sequence = None
 
-    def delegate(self, port, mode, lease, log):
-        """Only targets independent of per-write drive limits can be cached."""
+    def delegate(self, port, mode, lease, log, *, per_write=False, duration_s=None):
+        """A synchronous producer can refresh drive limits at every native slot."""
         control = self.guard.manifest.control
-        if (self.guard.manifest.live_mode == "policy" and self._limiter is None
-                and not (mode == "effort" and control and control.torque_speed)
-                and hasattr(type(port), "start_stream")):
-            if "outputs" in self.guard.manifest.document["io"]:
-                return port.start_stream(lease, log, mode=mode)
-            return port.start_stream(lease, log)
-        return None
+        conditioning = self.guard.manifest.document.get("conditioning") or {}
+        repeat = "torque_speed" not in conditioning and not (mode == "effort" and control and control.torque_speed)
+        if not self.guard.manifest.live_mode or not hasattr(type(port), "start_stream"):
+            return None
+        if not repeat and not per_write:
+            return None
+        return port.start_stream(lease, log, mode=mode, duration_s=duration_s, repeat=repeat)
+
+    def limit(self, frame, state):
+        if self._limiter is not None:
+            return self._limiter.limit(frame, state)
+        return limit_drive_effort(self.guard.manifest, frame, state)
 
     @property
     def next_due(self) -> float | None:
@@ -222,8 +228,7 @@ class Sender:
             self._stamps = stamps
             # Until first publish the proposal's own expiry is binding. Every
             # repeat uses the same output deadline and the current measurement.
-            limited = (self._limiter.limit(self._held, state) if self._limiter is not None
-                       else limit_drive_effort(guard.manifest, self._held, state))
+            limited = self.limit(self._held, state)
             repeat = self._held.sequence == self._applied_sequence
             # Disabling the target timer never grants an unlimited write. Each
             # individual re-publication must still use current inputs and a finite TTL.

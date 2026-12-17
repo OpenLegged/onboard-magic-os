@@ -294,10 +294,9 @@ struct HeaderInteger {
 
 struct StreamPort {
     ros_live::StreamWriters writers;
-    RosFeedback feedback;
-    std::atomic<bool> disconnected{false};
+    RosFeedback& feedback;
     std::shared_ptr<std::atomic<bool>> group_revoked;
-    StreamPort(Node& n, Writer& w, PyObject* config) : writers(w), feedback(n, config) {
+    StreamPort(Node& n, Writer& w, PyObject* config, RosFeedback& inputs) : writers(w), feedback(inputs) {
         using ros_live::get;
         using ros_live::text;
         auto match = [](PyObject* spec, const std::string& topic, const std::string& node, const Type& schema) {
@@ -326,7 +325,7 @@ struct StreamPort {
         verify();
     }
     void verify() {
-        if (disconnected) throw std::runtime_error("ROS 1 receiver failed");
+        if (feedback.disconnected) throw std::runtime_error("ROS 1 receiver failed");
         if (writers.mapped.empty()) return writers.first.links->check();
         for (const auto& output : writers.mapped) output.writer.links->check();
     }
@@ -337,7 +336,7 @@ struct StreamPort {
         if (!group_revoked) return;
         feedback.check();
         check();
-        if (disconnected) throw std::runtime_error("ROS 1 receiver failed");
+        if (feedback.disconnected) throw std::runtime_error("ROS 1 receiver failed");
         // A lost writer invalidates the rest of this packet group permanently.
         if (group_revoked->load()) throw std::runtime_error("ROS 1 writer revoked or driver disconnected");
     }

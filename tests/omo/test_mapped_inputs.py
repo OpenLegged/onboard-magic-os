@@ -304,6 +304,53 @@ def test_different_arrival_times_of_same_measurement_keep_last_complete_frame(ro
             port.sample()
 
 
+@pytest.mark.parametrize("silent", ["/q1", "/q2"])
+def test_topic_watchdogs_advance_independently_of_the_aligned_snapshot(ros, silent):
+    from omo.real import ros_port
+
+    profile = _bench(ros, receipt=True)
+    profile.document["io"]["freshness"].update(max_age_s=.5, max_skew_s=.01)
+    with RosPort(profile, "demo", output=True) as port:
+        guard = _arm(port).guard
+        ros.pause = True
+        first, before, _ = port.sample()
+        assert set(dict(first.topic_receipts)) == {"/q1", "/q2"}  # pressure shares /q1
+        guard.health_s = .04
+        start = time.monotonic()
+        now = start + .10
+        guard.clock = lambda: now
+        with pytest.MonkeyPatch.context() as patch:
+            patch.setattr(ros_port, "time", SimpleNamespace(monotonic=guard.clock))
+            ros.callbacks["/q1"](_packet(.3, kpa=12.))
+            now += .02
+            ros.callbacks["/q2"](_packet(.4, kpa=12.))
+            health, observation, _ = port.sample()
+            assert observation["samples"] == before["samples"]  # too much skew for a new pair
+            assert dict(health.topic_receipts) == pytest.approx({"/q1": start + .10, "/q2": start + .12})
+            guard.tick(health)
+            assert guard.phase == "armed"
+            now += .045
+            ros.callbacks["/q2" if silent == "/q1" else "/q1"](_packet(.2, kpa=8.))
+            guard.tick(port.sample()[0])
+            assert guard.phase == "fault"
+            assert f"sender health stale on {silent}" in guard.reason
+            assert "limit 40.000 ms" in guard.reason
+
+
+def test_duplicate_physical_stamp_cannot_refresh_one_topic(ros):
+    with RosPort(_bench(ros), "demo", output=True) as port:
+        _arm(port)
+        ros.pause = True
+        health, _, _ = port.sample()
+        old = dict(health.topic_receipts)
+        first = port._latest["inputs.q1"]
+        ros.callbacks["/q1"](first[2])
+        ros.callbacks["/q2"](_packet(.3, time.monotonic()))
+        updated = dict(port.sample()[0].topic_receipts)
+        assert updated["/q1"] == old["/q1"]
+        assert updated["/q2"] > old["/q2"]
+
+
 def test_monitor_no_imu_maps_scalar_joints_and_named_sensor(ros):
     profile = _bench(ros)
     with RosPort(profile, "demo") as port:

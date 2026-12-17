@@ -124,7 +124,7 @@ struct Plan {
         : owner(stream), type(Py_NewRef(target)), attrs(Py_NewRef(attributes)) {
         const auto available = omo_joint::available_fields(attributes);
         require(PyType_Check(target) && available, "invalid mapped target type");
-        const auto& writers = stream->port.writers.mapped;
+        const auto& writers = stream->port->writers.mapped;
         require(!writers.empty() && omo_joint::tuple(layout, writers.size()), "mapped writer count mismatch");
         Ref seen(PySet_New(nullptr));
         require(bool(seen), "cannot allocate command joint set");
@@ -135,8 +135,8 @@ struct Plan {
     }
 
     PyObject* prepare(const std::shared_ptr<RosStream>& stream, PyObject* targets) const {
-        require(owner.lock() == stream && stream && !stream->closing, "stale mapped writer plan");
-        auto& writers = stream->port.writers.mapped;
+        require(owner.lock() == stream && stream && stream->writing(), "stale mapped writer plan");
+        auto& writers = stream->port->writers.mapped;
         Batch busy(writers);
         require(PyDict_CheckExact(targets) && PyDict_Size(targets) == joints, "mapped target count mismatch");
         Ref tokens(PyTuple_New(writers.size()));
@@ -171,7 +171,7 @@ inline PyObject* bind(PyObject* args) {
     PyObject *node, *layout, *type, *attrs;
     if (!PyArg_ParseTuple(args, "OOOO", &node, &layout, &type, &attrs)) return nullptr;
     auto stream = ::get(node).stream;
-    require(stream && !stream->closing, "no live periodic writer");
+    require(stream && stream->writing(), "no live periodic writer");
     auto plan = std::make_unique<Plan>(stream, layout, type, attrs);
     auto* result = PyCapsule_New(plan.get(), plan_name, destroy_plan);
     if (result) plan.release();

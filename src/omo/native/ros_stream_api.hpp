@@ -45,28 +45,44 @@ struct CachedTarget {
 };
 
 struct RosStream {
-    // Destruction in reverse order: the worker joins before the port dies.
-    StreamPort port;
-    omo::Periodic<CachedTarget> loop;
+    // Both uses own the same receiver. Only a command session binds a writer
+    // and starts a worker, which joins before the port and feedback die.
+    RosFeedback feedback;
+    std::optional<StreamPort> port;
+    std::optional<omo::Periodic<CachedTarget>> loop;
     std::mutex receiving;
     std::atomic<bool> closing{false};
     const bool background;
+    RosStream(Node& n, PyObject* config)
+        : feedback(n, config, true), background(true) {}
     RosStream(Node& n, Writer& w, PyObject* config, double hz, double timeout, double lease)
-        : port(n, w, config), loop(hz, timeout, lease),
+        : feedback(n, config, false), port(std::in_place, n, w, config, feedback),
+          loop(std::in_place, hz, timeout, lease, ros_feedback::seconds(config, "duration_s", 0.),
+               ros_live::get(config, "repeat", true) != Py_False),
           background(ros_live::get(config, "background_receive", true) == Py_True) {}
+    bool writing() const { return port && !closing; }
 };
 
 // Validate a new input on receipt. Only rediscover endpoints on graph events.
 // The writer sees a compact state and never traverses the ROS graph.
 bool stream_event(RosStream& stream, ReaderBuffer* reader) {
     try {
-        if (reader) return stream.port.feedback.observe(*reader);
-        stream.port.verify();
+        if (reader) return stream.feedback.observe(*reader);
+        if (stream.port) stream.port->verify();
         return true;
     } catch (...) {
-        stream.port.disconnected.store(true);
+        stream.feedback.disconnected.store(true);
         throw;
     }
+}
+
+PyObject* feedback_start(PyObject* args) {
+    PyObject *obj, *config;
+    if (!PyArg_ParseTuple(args, "OO", &obj, &config)) return nullptr;
+    auto& n = get(obj);
+    if (n.stream) throw std::runtime_error("ROS feedback already active");
+    n.stream = std::make_shared<RosStream>(n, config);
+    Py_RETURN_NONE;
 }
 
 PyObject* stream_start(PyObject* args) {
@@ -87,27 +103,27 @@ PyObject* stream_heartbeat(PyObject* args) {
     double lease;
     if (!PyArg_ParseTuple(args, "Od", &obj, &lease)) return nullptr;
     auto stream = get(obj).stream;
-    if (!stream || stream->closing) throw std::runtime_error("no live periodic writer");
-    stream->loop.heartbeat(lease);
+    if (!stream || !stream->writing()) throw std::runtime_error("no live periodic writer");
+    stream->loop->heartbeat(lease);
     Py_RETURN_NONE;
 }
 
 PyObject* stream_submit(PyObject* args) {
     PyObject *obj, *token, *fields;
     Py_ssize_t index;
-    double expiry;
-    if (!PyArg_ParseTuple(args, "OnOOd", &obj, &index, &token, &fields, &expiry)) return nullptr;
+    double expiry, earliest = 0;
+    if (!PyArg_ParseTuple(args, "OnOOd|d", &obj, &index, &token, &fields, &expiry, &earliest)) return nullptr;
     auto& n = get(obj);
     auto stream = n.stream;
     auto& w = n.writer(index);
-    if (!stream || stream->closing || &stream->port.writers.first != &w)
+    if (!stream || !stream->writing() || &stream->port->writers.first != &w)
         throw std::runtime_error("stale or mismatched periodic command");
     auto validate = [](const Writer& writer, PyObject* value) {
         if (!writer.ready || !PyLong_CheckExact(value) ||
             PyLong_AsUnsignedLongLong(value) != writer.generation || PyErr_Occurred())
             throw std::runtime_error("stale or mismatched periodic command");
     };
-    const auto& outputs = stream->port.writers.mapped;
+    const auto& outputs = stream->port->writers.mapped;
     if (outputs.empty()) {
         validate(w, token);
         w.ready = false;
@@ -120,8 +136,8 @@ PyObject* stream_submit(PyObject* args) {
             validate(outputs[i].writer, PyTuple_GET_ITEM(token, i));
         for (const auto& output : outputs) output.writer.ready = false;
     }
-    auto target = std::make_unique<CachedTarget>(stream->port, fields);
-    stream->loop.offer(std::move(target), expiry);
+    auto target = std::make_unique<CachedTarget>(*stream->port, fields);
+    stream->loop->offer(std::move(target), expiry, earliest);
     Py_RETURN_NONE;
 }
 
@@ -137,47 +153,52 @@ PyObject* first_write(const std::optional<omo::FirstWrite>& ack) {
 
 PyObject* stream_ack(PyObject* args) {
     PyObject* obj;
-    int wait;
-    if (!PyArg_ParseTuple(args, "Op", &obj, &wait)) return nullptr;
+    int wait, interruptible = 0;
+    if (!PyArg_ParseTuple(args, "Op|p", &obj, &wait, &interruptible)) return nullptr;
     auto stream = get(obj).stream;
-    if (!stream || stream->closing) throw std::runtime_error("no live periodic writer");
-    if (!wait) return first_write(stream->loop.take());
+    if (!stream || !stream->writing()) throw std::runtime_error("no live periodic writer");
+    if (!wait) return first_write(stream->loop->take());
     std::optional<omo::FirstWrite> ack;
+    bool interrupted = false;
     {
         UnlockPython release;
-        ack = stream->loop.take(true);
+        ack = stream->loop->take(true, interruptible ? &interrupted : nullptr);
     }
+    if (interrupted) Py_RETURN_FALSE;
     return first_write(ack);
 }
 
+template<bool writing>
 PyObject* stream_stop(PyObject* args) {
     PyObject* obj;
     if (!PyArg_ParseTuple(args, "O", &obj)) return nullptr;
     auto& n = get(obj);
     auto stream = n.stream;
-    if (!stream || stream->closing) throw std::runtime_error("no live periodic writer");
+    if (!stream || stream->closing || bool(stream->port) != writing)
+        throw std::runtime_error(writing ? "no live periodic writer" : "no read-only ROS feedback");
     stream->closing = true;
     omo::Writes summary;
     {
         UnlockPython release;
-        summary = stream->loop.stop();
+        if constexpr (writing) summary = stream->loop->stop();
         std::lock_guard<std::mutex> join_receiver(stream->receiving);
     }
     n.stream.reset();
+    if constexpr (!writing) Py_RETURN_NONE;
     std::string error;
-    try { stream->loop.check_error(); }
+    try { stream->loop->check_error(); }
     catch (const std::exception& e) { error = e.what(); }
     // A conversion failure at handoff must not hide a completed first write.
     PyObject* feedback = nullptr;
-    try { feedback = stream->port.feedback.sample(true); }
+    try { feedback = stream->feedback.sample(true); }
     catch (...) {}
     if (!feedback) {
         PyErr_Clear();
         feedback = Py_NewRef(Py_None);
     }
     return Py_BuildValue("(NOsNN)", write_summary(summary),
-                         stream->loop.attempted_write() ? Py_True : Py_False, error.c_str(),
-                         first_write(stream->loop.take()), feedback);
+                         stream->loop->attempted_write() ? Py_True : Py_False, error.c_str(),
+                         first_write(stream->loop->take()), feedback);
 }
 
 PyObject* poll(PyObject* args) {
@@ -196,19 +217,29 @@ PyObject* poll(PyObject* args) {
         // Reuse the port's receiver thread. Do not return to Python on every
         // sensor packet. Only latest() builds a Python snapshot, on demand.
         const auto end = steady_clock::now() + nanoseconds(timeout);
+        size_t first = n.readers.size();
         {
             UnlockPython release;
             std::lock_guard<std::mutex> lock(stream->receiving);
             try {
+                const bool watch = stream->port.has_value();
+                const bool waiting = !watch && !stream->feedback.ready();
                 while (!stream->closing && steady_clock::now() < end) {
-                    if (n.wait_ready(std::min(timeout, 2000000LL), true))
-                        n.take_ready(stream.get(), true, true);
+                    if (!n.wait_ready(std::min(timeout, 2000000LL), watch)) continue;
+                    const auto index = n.take_ready(stream.get(), watch, !waiting);
+                    // Wake a monitor waiting for its first complete snapshot
+                    // once. Subsequent packets stay entirely in C++.
+                    if (waiting && stream->feedback.ready()) {
+                        first = index;
+                        break;
+                    }
                 }
             } catch (...) {
-                stream->port.disconnected.store(true);
+                stream->feedback.disconnected.store(true);
                 throw;
             }
         }
+        if (first != n.readers.size()) return PyLong_FromSize_t(first);
         Py_RETURN_NONE;
     }
     // A stream can start or stop while the transport waits. Dispatch to
@@ -225,7 +256,7 @@ PyObject* poll(PyObject* args) {
         if (i == n.readers.size()) Py_RETURN_NONE;
         return PyLong_FromSize_t(i);
     } catch (...) {
-        if (active) active->port.disconnected = true;
+        if (active) active->feedback.disconnected = true;
         throw;
     }
 }
@@ -241,9 +272,10 @@ template<bool sample>
 PyObject* stream_feedback(PyObject* args) {
     PyObject* obj;
     if (!PyArg_ParseTuple(args, "O", &obj)) return nullptr;
-    auto& stream = get(obj).stream;
-    if (!stream || stream->closing) throw std::runtime_error("no live periodic writer");
-    auto& feedback = stream->port.connected();
+    auto stream = get(obj).stream;
+    if (!stream || stream->closing) throw std::runtime_error("no live ROS feedback");
+    if (stream->feedback.disconnected) throw std::runtime_error("ROS receiver failed");
+    auto& feedback = stream->port ? stream->port->connected() : stream->feedback;
     if constexpr (sample) return feedback.sample();
     return PyFloat_FromDouble(feedback.check().joint.received);
 }

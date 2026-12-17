@@ -5,6 +5,8 @@
 namespace ros_feedback {
 struct MappedInputs {
     static constexpr const char* columns[] = {"position", "velocity", "effort"};
+    const bool monitoring, wall_receipt;
+    const double health_s;
     std::vector<std::string> order;
     bool has_ok = false, has_manual = false, has_stopped = false;
     bool has_frame = false, has_measurement = false;
@@ -57,7 +59,7 @@ struct MappedInputs {
         int64_t newest = 0;
         std::optional<int64_t> measured;
         std::string frame;
-        bool has_frame = false, stopped = true;
+        bool has_frame = false, stopped = true, device_ok = true, manual_takeover = false;
         std::vector<double> values;
     };
 
@@ -174,7 +176,7 @@ struct MappedInputs {
             }
         }
 
-        void read(const void* msg, Packet& packet, bool receipt) {
+        void read(const void* msg, Packet& packet, bool receipt, bool monitoring) {
             const auto t = stamp ? stamp->read(msg) : 0;
             next = publication ? publication->read(msg) : t;
             if (stamp || publication)
@@ -198,8 +200,12 @@ struct MappedInputs {
                 }
                 return;
             }
-            require(!ok || ok->flag(msg), "device unavailable");
-            require(!manual || !manual->flag(msg), "manual takeover");
+            if (ok) packet.device_ok &= ok->flag(msg);
+            if (manual) packet.manual_takeover |= manual->flag(msg);
+            if (!monitoring) {
+                require(packet.device_ok, "device unavailable");
+                require(!packet.manual_takeover, "manual takeover");
+            }
             if (stopped) {
                 next_stopped = stopped->flag(msg);
                 packet.stopped &= next_stopped;
@@ -248,16 +254,17 @@ struct MappedInputs {
     struct Source {
         ReaderBuffer& reader;
         const MappedInputs& layout;
-        std::string role;
+        std::string role, topic;
         std::vector<Binding> bindings;
         // Three fixed slots let us validate duplicates without modifying either
         // the aligned generation or a newer packet waiting for its peers.
         Packet slots[3];
         size_t accepted = 0, pending = 0;
+        double expires_at = 0;
 
         Source(ReaderBuffer& reader, PyObject* ep, PyObject* vendor, MappedInputs& inputs,
                size_t source, bool receipt, std::vector<unsigned>& coverage)
-            : reader(reader), layout(inputs), role(text(get(ep, "role"))) {
+            : reader(reader), layout(inputs), role(text(get(ep, "role"))), topic(topic_name(ep, role)) {
             auto* specs = get(ep, "bindings");
             require(PyDict_Check(specs) && PyDict_Size(specs), "empty input bindings");
             Py_ssize_t pos = 0;
@@ -266,7 +273,7 @@ struct MappedInputs {
             while (PyDict_Next(specs, &pos, &key, &spec))
                 bindings.emplace_back(reader.message.fields, spec, vendor, inputs, source, receipt, count, coverage);
             for (auto& slot : slots) slot.values.resize(count);
-            if (receipt && !reader.staging) reader.staging.emplace(reader.type_name);
+            if (!reader.staging) reader.staging.emplace(reader.type_name);
         }
 
         bool push(const void* msg, double rx, int64_t wall, uint64_t seq, bool receipt) {
@@ -275,14 +282,18 @@ struct MappedInputs {
             size_t next = 0;
             while (next == accepted || next == pending) ++next;
             auto& packet = slots[next];
-            packet.time = {rx, receipt ? 0 : wall, wall, seq};
-            packet.newest = 0;
+            // A monitor without a declared sensor clock can display ROS
+            // arrival time. Its age still comes from monotonic reception.
+            packet.time = {rx, receipt && !layout.wall_receipt ? 0 : wall, wall, seq};
+            packet.newest = layout.wall_receipt ? wall : 0;
             packet.has_frame = false;
             packet.measured.reset();
             packet.stopped = true;
+            packet.device_ok = true;
+            packet.manual_takeover = false;
             bool advanced = false, duplicate = false;
             for (auto& binding : bindings) {
-                binding.read(msg, packet, receipt);
+                binding.read(msg, packet, receipt, layout.monitoring);
                 if (!binding.next) continue;
                 advanced |= binding.next > binding.last;
                 duplicate |= binding.next == binding.last;
@@ -290,7 +301,10 @@ struct MappedInputs {
             require(!packet.has_frame || !layout.required_frame || packet.frame == *layout.required_frame,
                     "feedback frame_id changed");
             if (duplicate) {
-                require(receipt && !advanced, "repeated or out-of-order sensor stamp");
+                require(!advanced, "repeated or out-of-order sensor stamp");
+                require(packet.device_ok == slots[pending].device_ok &&
+                        packet.manual_takeover == slots[pending].manual_takeover,
+                        "status changed on a duplicate stamp");
                 for (auto& binding : bindings)
                     require(binding.next_stopped == binding.last_stopped, "status changed on a duplicate stamp");
                 return false;
@@ -300,6 +314,7 @@ struct MappedInputs {
                 binding.last_stopped = binding.next_stopped;
             }
             pending = next;
+            expires_at = rx + layout.health_s;
             return true;
         }
         bool observe(bool receipt) {
@@ -341,7 +356,9 @@ struct MappedInputs {
     const std::string* frame = nullptr;
 
     MappedInputs(Node& node, PyObject* entries, PyObject* config, PyObject* command,
-                 const Imu* imu, bool receipt) {
+                 const ReaderBuffer* imu, bool receipt, double health)
+        : monitoring(!command), wall_receipt(monitoring && receipt &&
+              get(config, "receipt_clock", true) == Py_False), health_s(health) {
         auto* names = get(config, "order");
         auto* vendor = get(config, "vendor_map");
         require(PyDict_Check(vendor) && (PyTuple_Check(names) || PyList_Check(names)) &&
@@ -352,7 +369,7 @@ struct MappedInputs {
         ros_live::bind_endpoints(entries, [&](size_t index, PyObject* ep) {
             require(index < node.readers.size() && node.readers[index], "invalid feedback reader");
             auto& reader = *node.readers[index];
-            require((!imu || &reader != &imu->reader) &&
+            require(&reader != imu &&
                     std::none_of(sources.begin(), sources.end(), [&](auto& s) { return &reader == &s.reader; }),
                     "duplicate feedback reader");
             sources.emplace_back(reader, ep, vendor, *this, sources.size(), receipt, coverage);
@@ -361,6 +378,7 @@ struct MappedInputs {
         for (const auto& sensor : sensors)
             for (const auto& location : sensor.locations)
                 require(location.source != SIZE_MAX, "missing sensor component");
+        if (monitoring) return;
         require(has_measurement || !get(command, "meas_stamp", true), "missing feedback meas_stamp");
         if (get(command, "frame_id", true)) {
             Py_ssize_t length;
@@ -372,7 +390,8 @@ struct MappedInputs {
 
     // The receiver reduces only timing and status across topics. Joint arrays
     // stay in their per-source slots until a policy actually asks for a sample.
-    bool align(bool receipt, double skew, const Timing* imu, Timing& joint, int64_t& measured) {
+    bool align(bool receipt, double skew, const Timing* imu, Timing& joint, int64_t& measured,
+               InputTimes& inputs) {
         if (imu && !imu->sequence) return false;
         Timing oldest = sources.front().slots[sources.front().pending].time;
         oldest.sequence = 0;
@@ -386,9 +405,8 @@ struct MappedInputs {
             const auto& packet = source.slots[source.pending];
             const auto& t = packet.time;
             if (!t.sequence) return false;
-            oldest.received = std::min(oldest.received, t.received);
+            inputs.include(source.topic, t, source.expires_at);
             oldest.wall = std::min(oldest.wall, t.wall);
-            oldest.stamp = std::min(oldest.stamp, t.stamp);
             oldest.sequence += t.sequence;
             last_rx = std::max(last_rx, t.received);
             last_stamp = std::max(last_stamp, packet.newest);
@@ -403,6 +421,8 @@ struct MappedInputs {
                 measurement = packet.measured;
             }
         }
+        oldest.received = inputs.received;
+        oldest.stamp = inputs.stamp;
         // Several topics can echo the same device cycle. Do not mix two
         // cycles, or require unrelated sensors to change before reporting a
         // mismatch once all sources of the echoed stamp have advanced.
@@ -411,7 +431,7 @@ struct MappedInputs {
             throw std::runtime_error("inconsistent meas_stamp");
         }
         const auto& other = imu ? *imu : oldest;
-        const auto spread = receipt
+        const auto spread = receipt && !wall_receipt
             ? std::max(last_rx, other.received) - std::min(oldest.received, other.received)
             : (std::max(last_stamp, other.stamp) - std::min(oldest.stamp, other.stamp)) / 1e9;
         if (spread > skew) return false;
@@ -446,12 +466,24 @@ struct MappedInputs {
     PyObject* entry(const Timing& joint, bool receipt, int64_t measured) const {
         // Match the Python ROS stamp conversion even at Unix epoch magnitudes.
         auto to_seconds = [](int64_t ns) { return ns / 1000000000 + (ns % 1000000000) * 1e-9; };
-        Ref message(Py_BuildValue("{s:d,s:d}", "stamp", receipt ? joint.received : to_seconds(joint.stamp),
-                                  "latest_stamp", receipt ? latest_receipt : to_seconds(latest_stamp)));
+        const bool monotonic = receipt && !wall_receipt;
+        Ref message(Py_BuildValue("{s:d,s:d}", "stamp", monotonic ? joint.received : to_seconds(joint.stamp),
+                                  "latest_stamp", monotonic ? latest_receipt : to_seconds(latest_stamp)));
         if (!message) return nullptr;
         auto* obj = message.get();
-        if (has_ok && !put(obj, "device_ok", Py_NewRef(Py_True))) return nullptr;
-        if (has_manual && !put(obj, "manual_takeover", Py_NewRef(Py_False))) return nullptr;
+        if (has_ok || has_manual) {
+            bool ok = true, manual = false;
+            for (const auto& source : sources) {
+                const auto& packet = source.slots[source.accepted];
+                // The last coherent positions may predate a takeover on a
+                // faster channel. Show the fault even before the next pair.
+                const auto& latest = source.slots[source.pending];
+                ok &= packet.device_ok && latest.device_ok;
+                manual |= packet.manual_takeover || latest.manual_takeover;
+            }
+            if (has_ok && !put(obj, "device_ok", PyBool_FromLong(ok))) return nullptr;
+            if (has_manual && !put(obj, "manual_takeover", PyBool_FromLong(manual))) return nullptr;
+        }
         if (has_stopped && !put(obj, "stopped", PyBool_FromLong(stopped))) return nullptr;
         if (frame && !put(obj, "frame_id", PyUnicode_FromStringAndSize(frame->data(), frame->size())))
             return nullptr;
