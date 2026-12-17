@@ -43,6 +43,7 @@ from pathlib import Path
 
 from . import __version__
 from ._errors import OmoError
+from .acceleration import cli as acceleration
 
 _OPEN_FAILURES = (OmoError, RuntimeError, ValueError, FileNotFoundError)
 _PROFILE_HELP = "BotLab project directory or its config/sim2real.yaml file"
@@ -363,6 +364,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     from . import tasks
     tasks.register(commands)
+    acceleration.register(commands)
 
     adapter = commands.add_parser("adapter", help="inspect a BotLab project's Sim2Real profile")
     adapter_commands = adapter.add_subparsers(dest="adapter_command", required=True)
@@ -379,6 +381,7 @@ def build_parser() -> argparse.ArgumentParser:
     sim.add_argument(
         "--seconds", type=float, default=2.0, help="simulated time to run (default: 2)"
     )
+    acceleration.add_selection(sim)
     sim.set_defaults(func=_cmd_sim)
 
     ros = commands.add_parser("ros", help="run the chain over ROS 2, host and adapter apart")
@@ -392,6 +395,7 @@ def build_parser() -> argparse.ArgumentParser:
     ros_sim.set_defaults(func=_cmd_ros_sim)
     ros_host = nodes.add_parser("host", help="the control host as a node: it drives the adapter")
     ros_host.add_argument("project", help="BotLab project directory, the same one")
+    acceleration.add_selection(ros_host)
     _host_duration(ros_host)
     ros_host.add_argument("--namespace", default="/omo", help="topic namespace (default: /omo)")
     ros_host.add_argument("--managed", action="store_true", help=argparse.SUPPRESS)
@@ -425,6 +429,7 @@ def build_parser() -> argparse.ArgumentParser:
         service.add_argument("--namespace", default="/omo", help="internal ROS topic namespace")
         service.add_argument("--timeout", type=float, default=5.0, help="simulation timeout in seconds")
         service.add_argument("--inspection", type=Path, help="local read-only inspect JSON to share")
+        acceleration.add_selection(service)
         service.set_defaults(func=_cmd_ros_serve)
 
     from .sim.node import FRAME, PERIOD
@@ -460,6 +465,7 @@ def build_parser() -> argparse.ArgumentParser:
     endpoint = wire_host.add_mutually_exclusive_group(required=True)
     endpoint.add_argument("--to", help="the adapter's address, host:port")
     endpoint.add_argument("--local-fd", type=int, help=argparse.SUPPRESS)
+    acceleration.add_selection(wire_host)
     _host_duration(wire_host)
     wire_host.add_argument(
         "--timeout",
@@ -474,7 +480,8 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     try:
-        return args.func(args)
+        with acceleration.selection(getattr(args, "accelerators", None)):
+            return args.func(args)
     except OmoError as error:
         return _error(error)
 

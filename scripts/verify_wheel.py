@@ -124,6 +124,9 @@ def verify_archive(wheel: Path) -> None:
             "botlab/_cli.py", "botlab/_runtime/run.py", "botlab/sdk/__init__.py",
             "botlab/_runtime/_inference.py", "botlab/hil/artifacts.py", "botlab/hil/protocol.py",
             "botlab/hil/gateway.py", "botlab/hil/wsstream.py", "botlab/hil/_onnx.py",
+            "omo/acceleration/__init__.py", "omo/acceleration/cli.py", "omo/acceleration/runtime.py",
+            "omo/acceleration/prepare.py", "omo/acceleration/compilers.py", "omo/acceleration/bpu.py",
+            "omo/acceleration/rknn.py", "botlab/_runtime/_processors/_cpu_binding.py",
             "omo/gateway.py", "omo/__init__.py", "omo/_cli.py", "omo/__main__.py",
             "omo/_version.py", "omo/host.py", "omo/local.py", "omo/manage.py", "omo/ros/serve.py", "omo/web_sim.py",
             "omo/_kernel.py", "omo/_build_native.py", "omo/native/module.cpp", "omo/native/graph.cpp",
@@ -286,9 +289,11 @@ def main(argv: list[str] | None = None) -> int:
         run("installed", [str(python), "-I", "-c", CHECK_INSTALL, str(wheel)])
         run("omo-version", [str(omo), "--version"])
         run("omo-help", [str(python), "-I", "-m", "omo", "--help"])
+        run("omo-prepare", [str(omo), "accelerate", "prepare", "--help"])
+        run("omo-verify", [str(omo), "accelerate", "verify", "--help"])
         for label, command in (("omo-service", ["serve"]), ("omo-ros-service", ["ros", "serve"])):
             help_text = run(label, [str(omo), *command, "--help"])
-            if "--device" not in help_text or "--direct" not in help_text:
+            if not all(flag in help_text for flag in ("--device", "--direct", "--accelerator", "--no-accelerators")):
                 raise RuntimeError(f"{label} lacks controller gateway options")
         run("version", [str(cli), "--version"])
         docs_output = run("docs", [str(cli), "docs"])

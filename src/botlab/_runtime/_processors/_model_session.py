@@ -3,6 +3,9 @@
 import json
 import os
 import sys
+from contextlib import ExitStack
+
+from omo.acceleration.runtime import AcceleratorSession, open_selected, selected
 
 from .. import _deps
 from .._inference import controller_inference_info
@@ -43,7 +46,7 @@ def _native_provider_request(raw):
     if requested == "webnn":
         warning = (
             'browser model provider "webnn" has no native onnxruntime '
-            "equivalent; using automatic CUDA/CPU selection"
+            "equivalent; using the CPU provider"
         )
     return _NATIVE_PROVIDER_MAPPING[requested], warning
 
@@ -77,6 +80,10 @@ def _default_session_factory(model_bytes, providers, config):
     options.graph_optimization_level = onnxruntime.GraphOptimizationLevel.ORT_ENABLE_ALL
     if "intra_op_threads" in config:
         options.intra_op_num_threads = config["intra_op_threads"]
+    optimize_cpu = config.get("cpu_optimized") and providers == ["CPUExecutionProvider"]
+    if optimize_cpu:
+        from ._cpu_binding import bind_cpu_session, configure_cpu_options
+        configure_cpu_options(options)
     session = onnxruntime.InferenceSession(
         model_bytes, sess_options=options, providers=providers
     )
@@ -89,10 +96,12 @@ def _default_session_factory(model_bytes, providers, config):
                 f"OMO_ORT_PROVIDER={config['provider']} failed to initialize. ORT selected {active}"
             )
         session.disable_fallback()
-    return session
+    return bind_cpu_session(session) if optimize_cpu else session
 
 
 def _session_info(session):
+    if isinstance(session, AcceleratorSession):
+        return dict(session.info)
     # These are registered EPs in priority order, not per-operator placement.
     return {
         "providers": session.get_providers(),
@@ -105,8 +114,8 @@ class OnnxSessionPool:
 
     The browser preloads project model resources into a registry keyed by
     resource id; this pool is the local equivalent. The first ``get`` for an id
-    reads the model file and uses the board's explicit ORT provider if set.
-    Otherwise the project selects providers through ``_deps.select_execution_providers``,
+    reads the model file. A matching board selection takes precedence over
+    the ORT policy. All other models select providers through ``_deps.select_execution_providers``,
     including its warning for CUDA fallback. Later ``get`` calls reuse the session
     for this resource until the project closes.
     """
@@ -120,7 +129,6 @@ class OnnxSessionPool:
         session = self._sessions.get(resource_id)
         if session is not None:
             return session
-        requested, compatibility_warning = _native_provider_request(requested)
         if not isinstance(model_path, str) or not model_path.strip():
             raise ValueError(
                 f'[ModelProcessor] ONNX model resource "{resource_id}" has no model path'
@@ -132,10 +140,31 @@ class OnnxSessionPool:
             )
         with open(model_path, "rb") as handle:
             model_bytes = handle.read()
+        provider = _native_provider_request(requested)
         available = self._available_execution_providers()
-        config = controller_inference_info(available=available)
+        selections = selected()
+        config = controller_inference_info(available=available, selections=selections)
+        try:
+            session = None
+            if self._session_factory is None and selections:
+                session = open_selected(model_bytes, selections)
+            if session is None:
+                session = self._ort_session(resource_id, model_bytes, provider, available, config)
+        except Exception as error:
+            raise RuntimeError(
+                f'[ModelProcessor] ONNX model resource "{resource_id}" failed to '
+                f'load from "{model_path}": {error}'
+            ) from error
+        self._sessions[resource_id] = session
+        if self._session_factory is None:
+            print("omo-inference:", json.dumps({resource_id: _session_info(session)}), file=sys.stderr)
+        return session
+
+    def _ort_session(self, resource_id, model_bytes, provider, available, config):
+        requested, compatibility_warning = provider
         if config["provider"] == "auto":
-            if requested == "cpu":
+            # Installed hardware alone must never opt a model into acceleration.
+            if requested != "cuda":
                 available = [p for p in available if p != "CUDAExecutionProvider"]
             providers, selection_warning = _deps.select_execution_providers(available, requested)
             for warning in (compatibility_warning, selection_warning):
@@ -143,19 +172,9 @@ class OnnxSessionPool:
                     print(f'[ModelProcessor] ONNX model resource "{resource_id}": {warning}')
         else:
             providers = [config["provider"]]
-        try:
-            if self._session_factory is None:
-                session = _default_session_factory(model_bytes, providers, config)
-                print("omo-inference:", json.dumps({resource_id: _session_info(session)}), file=sys.stderr)
-            else:
-                session = self._session_factory(model_bytes, providers)
-        except Exception as error:
-            raise RuntimeError(
-                f'[ModelProcessor] ONNX model resource "{resource_id}" failed to '
-                f'load from "{model_path}": {error}'
-            ) from error
-        self._sessions[resource_id] = session
-        return session
+        if self._session_factory is not None:
+            return self._session_factory(model_bytes, providers)
+        return _default_session_factory(model_bytes, providers, config)
 
     def session_info(self):
         """Snapshot at policy startup, never in the control loop."""
@@ -176,7 +195,11 @@ class OnnxSessionPool:
         re-fetch the same resource ids against different files — a run that
         closes must not leave its sessions behind for the next one.
         """
-        self._sessions = {}
+        sessions, self._sessions = self._sessions, {}
+        with ExitStack() as stack:
+            for session in sessions.values():
+                if isinstance(session, AcceleratorSession):
+                    stack.callback(session.close)
 
 
 _SHARED_SESSION_POOL = None
