@@ -4,8 +4,8 @@ import subprocess
 import sys
 
 import pytest
-
 from botlab._compat import is_relative_to, ulp, zip
+
 from omo._clock import monotonic
 
 

@@ -9,9 +9,8 @@ from unittest.mock import Mock
 
 import numpy as np
 import pytest
+from botlab.inference import OnnxSessionPool, controller_inference_info
 
-from botlab._runtime._inference import controller_inference_info
-from botlab._runtime._processors._model_session import OnnxSessionPool
 from omo import manage
 from omo._cli import main
 from omo.acceleration import runtime

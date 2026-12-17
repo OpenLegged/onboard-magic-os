@@ -7,8 +7,6 @@ from pathlib import Path
 
 import numpy as np
 import pytest
-
-from botlab.hil import HilError
 from botlab.hil.host import HilHost
 from botlab.hil.protocol import (
     DATATYPE,
@@ -30,6 +28,8 @@ from botlab.hil.protocol import (
     version_error,
 )
 from botlab.hil.targets import save_target
+
+from botlab.hil import HilError
 
 FIXTURE = json.loads((Path(__file__).parent / "fixtures" / "hil_protocol.json").read_text())
 

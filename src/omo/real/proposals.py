@@ -5,7 +5,7 @@ from __future__ import annotations
 import math
 from dataclasses import asdict
 
-from botlab._compat import ulp
+from botlab.compat import ulp
 
 from .._errors import AdapterError
 from ..contract import POSITION_PD, Gate, JointLimits, Range

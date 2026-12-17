@@ -12,7 +12,7 @@ generic middleware, then drive the robot simulation in the page via `botlab cont
 ## 0. Link and prerequisites
 
 - The user already has the browser page; the browser side **needs nothing installed**. The only
-  local install is `onboard-magic-os` (providing the `botlab` CLI and the generic middleware).
+  local install is `botlab-python` (providing the `botlab` CLI and the generic middleware).
 - The middleware is **generic**: one command, `botlab control serve`, with no project code inside.
   The project's capability declarations (capabilities), action tables, and control experience are
   **reported by the page at pairing time**, and the middleware is built from those descriptors —
@@ -40,15 +40,16 @@ service first and install in a fresh folder.
 
 ## 2. Install the CLI and middleware
 
-Always install from the `main` branch of the [official OMO repository](https://github.com/OpenLegged/onboard-magic-os).
-The `[serve]` extra includes aiohttp for the middleware. These commands use an isolated environment
-without requiring activation, a checkout or a browser runtime archive.
+Install `botlab-python[serve]` from the `main` branch of the
+[official botlab-python repository](https://github.com/OpenLegged/botlab-python) (`[serve]` includes
+aiohttp for the middleware). OMO is not needed, and neither is a browser runtime archive. These
+commands use an isolated environment; the machine needs Python 3.10+ and git.
 
 **macOS or Linux**
 
 ```bash
 python3 -m venv .venv
-.venv/bin/python -m pip install "onboard-magic-os[serve] @ https://github.com/OpenLegged/onboard-magic-os/archive/refs/heads/main.zip"
+.venv/bin/python -m pip install "botlab-python[serve] @ git+https://github.com/OpenLegged/botlab-python.git@main"
 .venv/bin/botlab control --help
 ```
 
@@ -59,7 +60,7 @@ Open Visual Studio Developer PowerShell for your Python architecture and check t
 
 ```powershell
 py -3 -m venv .venv
-.\.venv\Scripts\python.exe -m pip install "onboard-magic-os[serve] @ https://github.com/OpenLegged/onboard-magic-os/archive/refs/heads/main.zip"
+.\.venv\Scripts\python.exe -m pip install "botlab-python[serve] @ git+https://github.com/OpenLegged/botlab-python.git@main"
 .\.venv\Scripts\botlab.exe control --help
 ```
 

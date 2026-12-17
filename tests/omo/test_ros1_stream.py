@@ -9,8 +9,8 @@ from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
+from botlab.compat import zip
 
-from botlab._compat import zip
 from omo import _clock as time
 from tests.omo.test_ros1_loopback import _device, _driver_profile, _end_output, _environment
 

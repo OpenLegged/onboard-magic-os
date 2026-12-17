@@ -5,9 +5,8 @@ from pathlib import Path
 from unittest.mock import Mock
 
 import pytest
+from botlab.inference import OnnxSessionPool, controller_inference_info, shared_session_pool
 
-from botlab._runtime._inference import controller_inference_info
-from botlab._runtime._processors._model_session import OnnxSessionPool, shared_session_pool
 from omo import manage
 from omo._errors import OmoError
 from omo.real.worker import open_policy
@@ -78,7 +77,7 @@ def test_pool_uses_configured_threads_and_reports_actual_session_once(monkeypatc
     assert pool.session_info() == {"model": {"providers": [CPU], "intra_op_threads": 2}}
     log = [line for line in capsys.readouterr().err.splitlines() if line.startswith("omo-inference: ")]
     assert len(log) == 1
-    assert json.loads(log[0].removeprefix("omo-inference: ")) == pool.session_info()
+    assert json.loads(log[0][len("omo-inference: "):]) == pool.session_info()
     pool.clear()
     assert pool.session_info() == {}
 
@@ -116,5 +115,6 @@ def test_isolated_policy_reports_actual_provider_before_driving(project, rig, mo
     (project / "identity.onnx").write_bytes(MODEL.read_bytes())
     with open_policy(project, lambda: True, rig.guard):
         line = capsys.readouterr().err.strip()
-        report = json.loads(line.removeprefix("omo-inference: "))
+        assert line.startswith("omo-inference: ")
+        report = json.loads(line[len("omo-inference: "):])
         assert list(report.values()) == [{"providers": [CPU], "intra_op_threads": 1}]

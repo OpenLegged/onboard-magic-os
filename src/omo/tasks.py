@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import fcntl
 import json
 import math
 import os
@@ -11,15 +10,15 @@ import signal
 import subprocess
 import tempfile
 import threading
-import time
 from contextlib import contextmanager
 from pathlib import Path
 
-from botlab.hil.artifacts import ProjectStore
 from botlab.hil.protocol import HilError
 
+from . import _clock as time
 from ._errors import OmoError
 from .adapter.manifest import MANIFEST_PATH, project_lifecycle
+from .hil.store import ControllerStore
 from .manage import _check_archive, _controller, _host_environment
 from .ownership_approval import require_approved
 from .real.monitor import Monitor, command, heartbeat
@@ -54,6 +53,8 @@ def _write(path, data):
 
 @contextmanager
 def _exclusive(directory):
+    import fcntl
+
     with (directory / "owner.lock").open("a") as owner:
         try:
             fcntl.flock(owner, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -109,7 +110,7 @@ class BoardTask:
         if args.seconds is not None and (not math.isfinite(args.seconds) or args.seconds <= 0):
             raise OmoError("--seconds must be a finite positive duration")
         self.directory = directory
-        self.store = ProjectStore(args.root.resolve())
+        self.store = ControllerStore(args.root.resolve())
         self.project, self.build, self.device = args.project_id, args.build_id, args.device
         self.deadline = None if args.seconds is None else time.monotonic() + args.seconds
         self.cancelled = threading.Event()
@@ -161,7 +162,7 @@ class BoardTask:
                 while not self.stopping():
                     now = time.monotonic()
                     if observer.process.poll() is not None or now >= until:
-                        raise OmoError("Fresh calibrated joint and IMU measurements required")
+                        raise OmoError("Fresh calibrated measurements required")
                     heartbeat(observer.process)
                     stamp = observer.last
                     if stamp is not None and 0 <= now - stamp < 1:
@@ -174,12 +175,18 @@ class BoardTask:
     def segment(self, folder, stop_mode):
         options = {"confirm_motion": True, "generation": self.state["generation"],
                    "stream": self.state["id"], "stop_mode": stop_mode}
-        result = {}
+        result = None
 
         def read_output():
+            nonlocal result
             for line in process.stdout:
                 if line.startswith("omo-result: "):
-                    result.update(json.loads(line.removeprefix("omo-result: ")))
+                    # Never combine flags from separate reports into a successful handoff.
+                    try:
+                        report = json.loads(line[len("omo-result: "):])
+                    except (ValueError, RecursionError):
+                        report = None
+                    result = report if result is None and isinstance(report, dict) else {}
                 elif not line.startswith("omo-live: "):
                     log.write(line)
                     log.flush()
@@ -209,9 +216,20 @@ class BoardTask:
                 if reader.ident is not None:
                     reader.join()
                 process.stdout.close()
+        result = result or {}
         self.state["result"] = result
-        if code or result.get("released") is not True or (result.get("lifecycle") or {}).get("failed"):
+        lifecycle = result.get("lifecycle", {})
+        if code or result.get("released") is not True or not isinstance(lifecycle, dict) or lifecycle.get("failed"):
             raise OmoError("Local task failed to confirm release. Inspect the task log before restart")
+        if result.get("on_stop_completed") is True:
+            if (stop_mode != "driver_stop" or result.get("stop_confirmed") is not False
+                    or type(lifecycle.get("on_stop")) is not int or lifecycle["on_stop"] < 0
+                    or "failed" not in lifecycle or lifecycle["failed"] is not None
+                    or result.get("damping_sent") or result.get("cancelled_before_control")):
+                raise OmoError("Invalid on_stop result. Inspect the task log before restart")
+            # Project handoff can end a task, but never authorizes resumption.
+            self.state["warning"] = "Output withdrawn and on_stop completed. Physical stop is unconfirmed"
+            return False
         if result.get("stop_confirmed") is True:
             return pause
         if result.get("cancelled_before_control") is True and not result.get("damping_sent"):
@@ -250,6 +268,8 @@ class BoardTask:
 
 
 def dispatch(args):
+    if os.name != "posix":
+        raise OmoError("Board task supervision requires a POSIX system")
     try:
         directory = _directory(args.root)
         if args.action == "run":

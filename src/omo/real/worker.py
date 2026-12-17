@@ -14,7 +14,8 @@ import threading
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass
 
-from botlab._compat import ulp
+from botlab.compat import ulp
+
 from botlab.hil import protocol
 
 from .. import _clock as time
@@ -60,7 +61,7 @@ def _reports(channel, steps):
 
 
 def compute_worker(folder, fd, display_fd):
-    from botlab._runtime._processors._model_session import shared_session_pool
+    from botlab.inference import shared_session_pool
 
     with socket.socket(fileno=fd) as channel, socket.socket(fileno=display_fd) as display, channel.makefile("rb") as src:
         def notice(data):

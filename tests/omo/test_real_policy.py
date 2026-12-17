@@ -63,13 +63,16 @@ def project(tmp_path, rig):
     return directory
 
 
-def test_same_joint_curves_apply_in_both_physics_engines(project):
-    a = native(project)
-    b = through_omo(project)
-    assert np.array_equal(a, b)
+def test_project_torque_speed_curves_apply_in_omo_physics(project):
+    bp = native(project)
+    omo = through_omo(project)
+    # botlab-python's own headless runner leaves torqueSpeed to OMO's limiter
+    # (Q2), so the same project differs where the curves clip a request.
+    assert not np.array_equal(bp, omo)
     # Each row is the last substep, by which time velocity has already risen.
-    assert np.all(np.max(np.abs(a[:, -2:]), axis=0) < [2, 3])
-    assert np.all(np.max(np.abs(a[:, -2:]), axis=0) > 0)
+    assert np.all(np.max(np.abs(omo[:, -2:]), axis=0) < [2, 3])
+    assert np.all(np.max(np.abs(omo[:, -2:]), axis=0) > 0)
+    assert np.any(np.abs(bp[:, -2:]) > [2, 3])
 
 
 def test_velocity_derating_and_full_braking_for_direct_effort():

@@ -3,8 +3,8 @@
 from copy import deepcopy
 
 import pytest
+from botlab.compat import zip
 
-from botlab._compat import zip
 from omo._errors import AdapterError
 from omo.real.ros_port import RosPort
 from omo.real.samples import LiveMapping, LiveSample, map_recording

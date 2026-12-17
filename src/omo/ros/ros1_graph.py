@@ -17,7 +17,7 @@ from io import BytesIO
 from urllib.parse import urlsplit
 from xmlrpc.client import ProtocolError, ServerProxy, Transport
 
-from botlab._compat import zip
+from botlab.compat import zip
 
 from .._errors import AdapterError, AuthorityError
 

@@ -18,4 +18,4 @@
 
 ## 版本和历史
 
-[归档](archive/README.md)保留旧版模型推理服务、阶段计划、性能试验和 Q1 现场记录。安装后运行 `botlab docs` 可定位随包文档。文档间的链接和模板可离线打开，源码与示例链接指向 GitHub `main`。
+[归档](archive/README.md)保留旧版模型推理服务、阶段计划、性能试验和 Q1 现场记录。安装后运行 `botlab docs` 可定位 botlab-python 的随包文档；OMO 自身文档随 wheel 安装在 `omo/docs/`。文档间的链接和模板可离线打开，源码与示例链接指向 GitHub `main`。

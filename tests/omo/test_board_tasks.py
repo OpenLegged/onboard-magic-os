@@ -2,11 +2,11 @@
 import json
 import sys
 import threading
-import time
 from types import SimpleNamespace
 
 import pytest
 
+from omo import _clock as time
 from omo import tasks
 from omo._cli import build_parser
 from omo._errors import OmoError
@@ -167,3 +167,69 @@ def test_supervisor_loss_is_never_treated_as_running(task, tmp_path):
     task.phase("running")
     state = tasks.control(task.directory, args(tmp_path, action="status"))
     assert state["phase"] == "interrupted"
+
+
+def test_task_opens_and_checks_the_selected_controller_archive(tmp_path):
+    from tests.omo.test_hil_store import publish
+    from tests.omo.test_manage import ARM, MANIFEST, pack_archive
+
+    options = args(tmp_path, project_id=MANIFEST["project"]["id"], build_id=MANIFEST["build_id"])
+    task = tasks.BoardTask(tasks._directory(tmp_path), options)
+    publish(task.store, "owner", MANIFEST, pack_archive(ARM))
+    folder = tmp_path / "workspace"
+    folder.mkdir()
+    task.unpack(folder)
+    for name, data in ARM:
+        assert (folder / name).read_bytes() == data
+
+
+def completed_handoff(**changes):
+    return {"released": True, "stop_confirmed": False, "on_stop_completed": True,
+            "lifecycle": {"on_stop": 1, "failed": None}, **changes}
+
+
+@pytest.mark.parametrize("pause", [False, True])
+@pytest.mark.parametrize("steps", [0, 1])
+def test_withdrawal_ends_task_with_warning_and_never_allows_resume(task, monkeypatch, tmp_path, pause, steps):
+    result = completed_handoff(lifecycle={"on_stop": steps, "failed": None})
+    monkeypatch.setattr(tasks, "command", lambda *args: [
+        sys.executable, "-I", "-c", SENDER, json.dumps(result),
+    ])
+    request = "pause" if pause else "stop"
+    monkeypatch.setattr(task, "requested", lambda action: action == request and task.state.get("phase") == "running")
+    task.deadline = time.monotonic() + 5
+    state = task.run()
+    assert state["phase"] == "ended" and state["generation"] == 1
+    assert state["result"] == result and "unconfirmed" in state["warning"]
+    with pytest.raises(OmoError, match="Cannot resume"):
+        tasks.control(task.directory, args(tmp_path, action="resume", task_id=state["id"]))
+    assert tasks.dispatch(args(tmp_path, action="status")) == 2
+
+
+@pytest.mark.parametrize("changes", [
+    {"released": False}, {"stop_confirmed": True}, {"stop_confirmed": None},
+    {"damping_sent": True}, {"cancelled_before_control": True}, {"on_stop_completed": False},
+    {"lifecycle": {}}, {"lifecycle": None}, {"lifecycle": {"on_stop": 1}},
+    {"lifecycle": {"on_stop": False, "failed": None}}, {"lifecycle": {"on_stop": -1, "failed": None}},
+    {"lifecycle": {"on_stop": 1, "failed": "restore"}},
+])
+def test_partial_or_contradictory_handoff_fails(task, monkeypatch, changes):
+    monkeypatch.setattr(tasks, "command", lambda *args: [
+        sys.executable, "-I", "-c", 'import sys; print("omo-result: " + sys.argv[1])',
+        json.dumps(completed_handoff(**changes)),
+    ])
+    with pytest.raises(OmoError):
+        task.run()
+    assert task.state["phase"] == "failed"
+
+
+def test_separate_summary_lines_cannot_combine_into_success(task, monkeypatch):
+    handoff = completed_handoff()
+    withdrawal = {"released": handoff.pop("released")}
+    monkeypatch.setattr(tasks, "command", lambda *args: [
+        sys.executable, "-I", "-c", 'import sys; [print("omo-result: " + arg) for arg in sys.argv[1:]]',
+        json.dumps(withdrawal), json.dumps(handoff),
+    ])
+    with pytest.raises(OmoError, match="release"):
+        task.run()
+    assert task.state["phase"] == "failed"

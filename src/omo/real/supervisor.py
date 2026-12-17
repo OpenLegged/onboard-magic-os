@@ -11,7 +11,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, replace
 from queue import Empty
 
-from botlab._compat import zip
+from botlab.compat import zip
 
 from .. import _clock as time
 from .. import authority

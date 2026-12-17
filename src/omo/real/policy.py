@@ -5,7 +5,7 @@ from __future__ import annotations
 import math
 from dataclasses import replace
 
-from botlab._compat import ulp, zip
+from botlab.compat import ulp, zip
 
 from .._errors import AdapterError, AuthorityError
 from ..adapter import load_manifest

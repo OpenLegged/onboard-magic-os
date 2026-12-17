@@ -8,12 +8,7 @@ import sys
 from pathlib import Path
 
 import pytest
-
-from botlab._project import (
-    STANDARD_PYTHON_MAIN,
-    _project_source_files,
-    python_release_project_digest,
-)
+from botlab.control_plan import ignored_project_path, is_runtime_result_file, validate_control_plan
 
 ROOT = Path(__file__).resolve().parents[2]
 EXAMPLES = ROOT / "examples"
@@ -28,20 +23,17 @@ def run_export(project, target):
 
 
 def copy_project(tmp_path, name="floating-arm"):
-    project = shutil.copytree(EXAMPLES / name, tmp_path / name)
-    (project / "main.py").write_text(STANDARD_PYTHON_MAIN)
-    return project
+    return shutil.copytree(EXAMPLES / name, tmp_path / name, ignore=shutil.ignore_patterns("__pycache__"))
 
 
 @pytest.mark.parametrize("name", ["arm", "floating-arm"])
 def test_example_export_only_carries_plan_and_referenced_models(tmp_path, name):
     source = EXAMPLES / name
     output = tmp_path / "build" / name
-    main = (source / "main.py").read_bytes()
+    files_before = {p: p.read_bytes() for p in source.rglob("*") if p.is_file()}
     result = run_export(source, output)
     assert result.returncode == 0, result.stderr
-    assert (source / "main.py").read_bytes() == main
-    assert "temporary copy" in result.stderr
+    assert {p: p.read_bytes() for p in source.rglob("*") if p.is_file()} == files_before
 
     files = {"control-plan.json"}
     if name == "floating-arm":
@@ -50,13 +42,18 @@ def test_example_export_only_carries_plan_and_referenced_models(tmp_path, name):
         assert (output / model).read_bytes() == (source / model).read_bytes()
     assert {f.relative_to(output).as_posix() for f in output.rglob("*") if f.is_file()} == files
 
-    document = json.loads((output / "control-plan.json").read_bytes())
+    # Validate the exported digest against the actual, unmodified project text.
+    sources = {}
+    for path, data in files_before.items():
+        relative = path.relative_to(source)
+        if relative.parts[0] == "assets" or ignored_project_path(relative):
+            continue
+        text = data.decode("utf-8")
+        if not is_runtime_result_file(relative.as_posix(), text):
+            sources[relative.as_posix()] = text
+    document = validate_control_plan((output / "control-plan.json").read_bytes(), sources)
     if name == "arm":
         assert document == json.loads(Path(__file__).with_name("arm.json").read_text())
-    sources = _project_source_files(source)
-    sources["main.py"] = STANDARD_PYTHON_MAIN
-    expected = python_release_project_digest(document["manifest"], sources)
-    assert document["compiledController"]["projectDigest"] == expected
 
 
 def test_standard_project_skips_unused_assets_and_preserves_nested_model_path(tmp_path):
@@ -73,7 +70,6 @@ def test_standard_project_skips_unused_assets_and_preserves_nested_model_path(tm
     output = tmp_path / "export"
     result = run_export(source, output)
     assert result.returncode == 0, result.stderr
-    assert "temporary copy" not in result.stderr
     assert (output / "assets/models/negate.onnx").is_file()
     assert not (output / "assets/unused.onnx").exists()
     assert not (output / "controller.py").exists()
@@ -90,10 +86,21 @@ def test_existing_destination_is_never_reused(tmp_path):
 
 
 def test_same_directory_name_does_not_authorize_rewriting_the_entrypoint(tmp_path):
-    source = shutil.copytree(EXAMPLES / "arm", tmp_path / "arm")
+    source = copy_project(tmp_path, "arm")
+    # The former example entry point has nonstandard import order. Even an
+    # identically named directory must go through the SDK's normal validation.
+    entry = source / "main.py"
+    entry.write_text(
+        "from controller import create_controller\n\n"
+        "from botlab import Simulation\n\n"
+        "sim = Simulation.from_project()\n"
+        "sim.run(create_controller(sim))\n"
+    )
+    before = entry.read_bytes()
     output = tmp_path / "out"
     result = run_export(source, output)
     assert result.returncode != 0 and "standard" in result.stderr
+    assert entry.read_bytes() == before
     assert not output.exists()
 
 

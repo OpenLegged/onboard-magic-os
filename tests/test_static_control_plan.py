@@ -5,19 +5,19 @@ import runpy
 from contextlib import closing
 
 import pytest
-
-from botlab import open_headless
 from botlab._control_plan import PLAN_FILE, validate_control_plan
 from botlab._errors import BotLabError
 from botlab._project import load_project, python_release_project_digest
 from botlab._release import _compiled_plan
+
+from botlab import open_headless
 from omo.botlab_project import CompiledProject
 from omo.contract import IDLE, InputStatus, RobotState
 from tests.omo.conftest import browser_info
 
 pytest.importorskip("onnxruntime")
 pytest.importorskip("mujoco")
-from tests.test_headless import IDENTITY_ONNX, _pendulum_project  # noqa: E402
+from tests.controller_sample import IDENTITY_ONNX, _pendulum_project  # noqa: E402
 
 
 @pytest.fixture

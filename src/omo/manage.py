@@ -52,19 +52,19 @@ from functools import partial
 from importlib import metadata
 from pathlib import Path
 
-from botlab.hil.artifacts import (
-    MAX_CONTROLLER_BYTES,
-    MAX_CONTROLLER_FILES,
-    UPLOAD_OPS,
-    ProjectStore,
-    dispatch_upload,
-)
 from botlab.hil.protocol import HilError
 
 from . import __version__, authority, plan_contract
 from . import _clock as time
 from ._errors import AuthorityError, OmoError
 from .adapter.manifest import MANIFEST_PATH, project_lifecycle
+from .hil.store import (
+    MAX_CONTROLLER_BYTES,
+    MAX_CONTROLLER_FILES,
+    UPLOAD_OPS,
+    ControllerStore,
+    dispatch_upload,
+)
 from .ownership_approval import ApprovalRequired, PendingApproval, require_approved
 
 #: The topic a request travels on, and the two the device answers on.
@@ -287,7 +287,7 @@ def _controller(manifest: dict) -> dict:
     return manifest
 
 
-def _check_archive(store: ProjectStore, manifest: dict, where: Path | None = None,
+def _check_archive(store: ControllerStore, manifest: dict, where: Path | None = None,
                    *, target: str = "hil") -> None:
     entry, = manifest["resources"]
     path = store.object_path(entry["sha256"])
@@ -305,10 +305,13 @@ def _check_archive(store: ProjectStore, manifest: dict, where: Path | None = Non
 
 def _check_plan(path: Path, deployment: dict, target: str) -> None:
     """Read only text from a previously checked tar. No project imports during admission."""
-    from botlab._control_plan import PLAN_FILE, validate_control_plan
-    from botlab._errors import BotLabError
-    from botlab._project import _ignored_project_path
-    from botlab._runtime._results import is_runtime_result_file
+    from botlab.control_plan import (
+        PLAN_FILE,
+        BotLabError,
+        ignored_project_path,
+        is_runtime_result_file,
+        validate_control_plan,
+    )
 
     paths = set()
     texts = {}
@@ -318,7 +321,7 @@ def _check_plan(path: Path, deployment: dict, target: str) -> None:
             for item in archive:
                 paths.add(item.name)
                 if item.name.startswith("assets/") or (
-                    item.name != PLAN_FILE and _ignored_project_path(Path(item.name))
+                    item.name != PLAN_FILE and ignored_project_path(Path(item.name))
                 ):
                     continue
                 total += item.size
@@ -404,8 +407,9 @@ def _version() -> str:
 
 def _runtime_record() -> dict:
     """Identify the running environment, even when two builds share a version."""
+    from botlab.inference import controller_inference_info
+
     from botlab import __version__ as sdk
-    from botlab._runtime._inference import controller_inference_info
 
     from ._kernel import KERNEL_NAME
 
@@ -530,7 +534,7 @@ class Keeper:
         grace: float = GRACE_S,
     ) -> None:
         self._bus = bus
-        self._store = ProjectStore(root.resolve())
+        self._store = ControllerStore(root.resolve())
         self._runs = self._store.root / "runs"
         self._command = command or (
             lambda folder, seconds, wait: host_command(folder, seconds, wait, namespace)

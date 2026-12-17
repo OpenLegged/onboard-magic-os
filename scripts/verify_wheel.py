@@ -71,7 +71,6 @@ MJCF = '''<mujoco>
 '''
 CHECK_INSTALL = '''
 import importlib.metadata
-import importlib.util
 import json
 import sys
 from pathlib import Path
@@ -84,61 +83,91 @@ import websockets
 from botlab.hil import gateway, protocol
 from omo.gateway import serve_controller
 from omo._kernel import native
+from omo._pin import BOTLAB_VERSION, REQUIREMENT, verify as verify_botlab
 
-root = Path(botlab.__file__).resolve().parent
-assert Path(sys.prefix).resolve() in root.parents, root
+prefix = Path(sys.prefix).resolve()
+omo_root = Path(omo.__file__).resolve().parent
+botlab_root = Path(botlab.__file__).resolve().parent
+assert prefix in omo_root.parents, omo_root
+assert Path(native.__file__).resolve().parent == omo_root
+assert callable(native.Plan) and callable(native.joint_command)
+assert prefix in botlab_root.parents, botlab_root
+assert botlab_root != omo_root, (botlab_root, omo_root)
+pinned = verify_botlab()
+assert pinned["version"] == botlab.__version__ == BOTLAB_VERSION, (pinned, botlab.__version__)
 dist = importlib.metadata.distribution("onboard-magic-os")
 assert dist.version == omo.__version__, (dist.version, omo.__version__)
-for package in (botlab, omo):
-    assert Path(package.__file__).resolve() == Path(dist.locate_file(package.__name__ + "/__init__.py")).resolve()
-assert Path(native.__file__).resolve().parent == Path(omo.__file__).resolve().parent
-assert callable(native.Plan) and callable(native.joint_command)
-assert not any("botlab-python" in requirement.lower() for requirement in dist.requires or ())
-try:
-    importlib.metadata.distribution("botlab-python")
-except importlib.metadata.PackageNotFoundError:
-    pass
-else:
-    raise AssertionError("botlab-python would overlap with the OMO wheel")
+requirements = list(dist.requires or ())
+assert REQUIREMENT in requirements, (REQUIREMENT, requirements)
+omo_files = {file.as_posix() for file in dist.files or ()}
+if any(name == "botlab" or name.startswith("botlab/") for name in omo_files):
+    raise AssertionError("the OMO wheel must not bundle botlab/")
+assert Path(dist.locate_file("omo/__init__.py")).resolve() == Path(omo.__file__).resolve()
+botlab_dist = importlib.metadata.distribution("botlab-python")
+assert botlab_dist.version == BOTLAB_VERSION, (botlab_dist.version, BOTLAB_VERSION)
+assert Path(botlab_dist.locate_file("botlab/__init__.py")).resolve() == Path(botlab.__file__).resolve()
 direct = json.loads(dist.read_text("direct_url.json"))
 assert not direct.get("dir_info", {}).get("editable"), direct
 assert direct["url"] == Path(sys.argv[1]).as_uri(), direct
 assert "archive_info" in direct, direct
 scripts = {item.name: item.value for item in dist.entry_points if item.group == "console_scripts"}
-assert scripts == {
-    "omo": "omo._cli:main",
+assert scripts == {"omo": "omo._cli:main"}, scripts
+botlab_scripts = {item.name: item.value for item in botlab_dist.entry_points if item.group == "console_scripts"}
+assert botlab_scripts == {
     "botlab": "botlab._cli:main",
-}, scripts
+    "botlab-agent": "botlab.hil.agent:main",
+    "botlab-hil-gateway": "botlab.hil.gateway:main",
+}, botlab_scripts
 assert protocol.VERSION == 2 and callable(serve_controller) and callable(gateway.make_server)
-assert importlib.util.find_spec("botlab.hil.agent") is None
 for name in ("component-reference.md", "decision-table.md", "error-guide.md"):
-    assert (root / "docs" / name).is_file(), name
-assert not any(root.rglob("*.wasm*")), "core wheel contains a WASM runtime"
-assert not (root / "ui").exists(), "the package ships no UI; the browser runtime is a separate cache"
-print(json.dumps({"package": str(root), "version": dist.version, "botlab": botlab.__version__,
+    assert (omo_root / "docs" / name).is_file(), name
+    assert (botlab_root / "docs" / name).is_file(), name
+assert not any(omo_root.rglob("*.wasm*")), "core wheel contains a WASM runtime"
+assert not (omo_root / "ui").exists(), "the package ships no UI; the browser runtime is a separate cache"
+print(json.dumps({"package": str(omo_root), "botlab": str(botlab_root),
+                  "version": dist.version, "botlab_version": botlab.__version__,
                   "mujoco": mujoco.__version__, "direct_url": direct}, indent=2))
 '''
 
 
+def _dist_info_file(archive: zipfile.ZipFile, names: set[str], filename: str) -> str:
+    matches = [
+        name for name in names
+        if name.count("/") == 1 and name.startswith("onboard_magic_os-")
+        and name.endswith(f".dist-info/{filename}")
+    ]
+    if len(matches) != 1:
+        raise ValueError(f"wheel must have exactly one onboard_magic_os .dist-info/{filename}")
+    return matches[0]
+
+
 def verify_archive(wheel: Path) -> bool:
     """Verify the archive and report whether the installer must compile the kernel."""
+    import configparser
+    from email.parser import Parser
+
+    from omo._pin import REQUIREMENT
+
     with zipfile.ZipFile(wheel) as archive:
         names = set(archive.namelist())
-        required = {f"botlab/docs/{name}" for name in DOCS}
+        bundled = sorted(name for name in names if name.startswith("botlab/"))
+        if bundled:
+            raise ValueError(f"the OMO wheel must not bundle botlab/: {bundled[0]}")
+        required = {f"omo/docs/{name}" for name in DOCS}
         required.update({
-            "botlab/_cli.py", "botlab/_runtime/run.py", "botlab/sdk/__init__.py",
-            "botlab/_runtime/_inference.py", "botlab/hil/artifacts.py", "botlab/hil/protocol.py",
-            "botlab/hil/gateway.py", "botlab/hil/wsstream.py", "botlab/hil/_onnx.py",
             "omo/acceleration/__init__.py", "omo/acceleration/cli.py", "omo/acceleration/runtime.py",
             "omo/acceleration/prepare.py", "omo/acceleration/compilers.py", "omo/acceleration/bpu.py",
-            "omo/acceleration/rknn.py", "botlab/_runtime/_processors/_cpu_binding.py",
-            "omo/gateway.py", "omo/__init__.py", "omo/_cli.py", "omo/__main__.py",
-            "omo/_version.py", "omo/host.py", "omo/local.py", "omo/manage.py", "omo/ros/serve.py", "omo/web_sim.py",
+            "omo/acceleration/rknn.py", "omo/gateway.py",
+            "omo/__init__.py", "omo/_cli.py", "omo/__main__.py",
+            "omo/_version.py", "omo/_pin.py", "omo/_plan_kernel.py", "omo/_prepared.py",
+            "omo/host.py", "omo/local.py", "omo/manage.py", "omo/ros/serve.py", "omo/web_sim.py",
+            "omo/hil/__init__.py", "omo/hil/agent.py", "omo/hil/gateway.py", "omo/hil/store.py",
+            "omo/sim/limits.py",
             "omo/_kernel.py", "omo/_build_native.py", "omo/native/module.cpp", "omo/native/graph.cpp",
-            "omo/native/clip.cpp", "omo/native/stateful.cpp", "botlab/_runtime/_static_plan.py",
+            "omo/native/clip.cpp", "omo/native/stateful.cpp",
             "omo/native/math.cpp", "omo/native/columns.cpp", "omo/native/wire.cpp", "omo/native/observations.cpp",
             "omo/native/joints.cpp", "omo/native/joint_state.cpp", "omo/_build_ros.py",
-            "botlab/_compat.py", "botlab/_websocket.py", "omo/_clock.py",
+            "omo/_clock.py",
             "omo/native/python_compat.hpp", "omo/native/joint_command.hpp", "omo/native/ros_joint_command.hpp",
             "omo/native/ros.cpp", "omo/native/ros_fields.hpp", "omo/ros/native.py",
             "omo/ros/ros1.py", "omo/ros/ros1_graph.py", "omo/ros/ros1_fields.py",
@@ -149,8 +178,6 @@ def verify_archive(wheel: Path) -> bool:
             "omo/native/periodic.hpp", "omo/native/ros_stream.hpp", "omo/native/ros_command_header.hpp",
             "omo/native/ros_feedback.hpp", "omo/real/stream.py", "omo/real/step_wire.py",
             "omo/native/ros_mapped_feedback.hpp", "omo/native/ros_output_plan.hpp",
-            "omo/native/ros_mapping.hpp", "omo/native/ros_reader.hpp", "omo/native/ros2_values.hpp",
-            "omo/native/ros_stream_api.hpp", "omo/native/ros_methods.inc", "omo/native/ros_module.hpp",
             "omo/real/mapped_inputs.py", "omo/real/mapped_outputs.py",
         })
         binaries = {name for name in names if name.endswith((".so", ".pyd", ".dylib"))}
@@ -162,11 +189,20 @@ def verify_archive(wheel: Path) -> bool:
             raise ValueError("platform wheel must contain only the matching omo._native binary")
         if any(".wasm" in name for name in names):
             raise ValueError("core wheel must not contain WASM runtimes (including compressed copies)")
-        if any(name.startswith("botlab/ui/") for name in names):
+        if any(name.startswith(("omo/ui/", "botlab/ui/")) for name in names):
             raise ValueError("the wheel ships no UI snapshot; the browser runtime is a separate archive")
-        for module in ("agent", "backends", "devices", "host", "service", "targets", "worker"):
-            if f"botlab/hil/{module}.py" in names:
-                raise ValueError(f"wheel contains legacy model-service module: botlab/hil/{module}.py")
+        metadata_name = _dist_info_file(archive, names, "METADATA")
+        metadata = Parser().parsestr(archive.read(metadata_name).decode("utf-8"))
+        requirements = [line.strip() for line in metadata.get_all("Requires-Dist") or ()]
+        if REQUIREMENT not in requirements:
+            raise ValueError(f"wheel metadata must require the pinned botlab-python: {REQUIREMENT}")
+        entry_name = _dist_info_file(archive, names, "entry_points.txt")
+        entry_points = configparser.ConfigParser(interpolation=None)
+        entry_points.optionxform = str
+        entry_points.read_string(archive.read(entry_name).decode("utf-8"))
+        scripts = dict(entry_points["console_scripts"]) if entry_points.has_section("console_scripts") else {}
+        if scripts != {"omo": "omo._cli:main"}:
+            raise ValueError(f"wheel console scripts must be only omo, got {sorted(scripts.items())}")
         missing = required - names
         if missing:
             raise ValueError(f"wheel is missing required files: {', '.join(sorted(missing))}")
@@ -251,6 +287,8 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("wheel", type=Path)
     parser.add_argument("--out", required=True, type=Path, help="new directory for evidence and venv")
+    parser.add_argument("--botlab-wheel", type=Path,
+                        help="use a local wheel of the pinned botlab-python dependency in place of Git")
     parser.add_argument("--source-wheel", action="store_true", help="check the CLI, OMO and headless MuJoCo without a browser runtime")
     parser.add_argument("--browser-runtime", type=Path,
                         help="separate version-matched runtime archive; required without --source-wheel")
@@ -265,6 +303,9 @@ def main(argv: list[str] | None = None) -> int:
     uv = shutil.which("uv")
     if uv is None:
         parser.error("uv must be installed and available on PATH")
+    dependency = args.botlab_wheel.resolve() if args.botlab_wheel else None
+    if dependency is not None and (not dependency.is_file() or not dependency.match("botlab_python-*.whl")):
+        parser.error("--botlab-wheel must name an existing botlab_python wheel")
     build_kernel = verify_archive(wheel)
     digest = hashlib.sha256(wheel.read_bytes()).hexdigest()
     runtime = args.browser_runtime.resolve() if args.browser_runtime else None
@@ -306,7 +347,14 @@ def main(argv: list[str] | None = None) -> int:
         suffix = ".exe" if os.name == "nt" else ""
         cli = bin_dir / f"botlab{suffix}"
         omo = bin_dir / f"omo{suffix}"
-        run("install", [uv, "pip", "install", "--python", str(python), f"{wheel}[runtime]"])
+        install = [uv, "pip", "install", "--python", str(python)]
+        if dependency is not None:
+            # Reproduce the offline install. CHECK_INSTALL still checks metadata,
+            # the selected SDK version and the digest of its installed sources.
+            run("install-botlab", [*install, f"botlab-python[runtime] @ {dependency.as_uri()}"])
+            run("install", [*install, "--no-deps", str(wheel)])
+        else:
+            run("install", [*install, f"{wheel}[runtime]"])
         if build_kernel:
             run("build-kernel", [str(python), "-I", "-m", "omo._build_native"])
         run("installed", [str(python), "-I", "-c", CHECK_INSTALL, str(wheel)])
@@ -318,10 +366,17 @@ def main(argv: list[str] | None = None) -> int:
             help_text = run(label, [str(omo), *command, "--help"])
             if not all(flag in help_text for flag in ("--device", "--direct", "--accelerator", "--no-accelerators")):
                 raise RuntimeError(f"{label} lacks controller gateway options")
+        run("agent", [str(bin_dir / f"botlab-agent{suffix}"), "--help"])
+        run("gateway", [str(bin_dir / f"botlab-hil-gateway{suffix}"), "--help"])
         run("version", [str(cli), "--version"])
-        docs_output = run("docs", [str(cli), "docs"])
-        if not all(name in docs_output for name in DOCS):
-            raise RuntimeError("botlab docs did not list every bundled reference")
+        run("botlab-docs", [str(cli), "docs"])
+        docs_output = run("omo-docs", [
+            str(python), "-I", "-c",
+            "from pathlib import Path; import omo; "
+            "print('\\n'.join(sorted(p.name for p in (Path(omo.__file__).resolve().parent / 'docs').glob('*.md'))))",
+        ])
+        if not all(name in docs_output.splitlines() for name in DOCS):
+            raise RuntimeError("OMO wheel did not bundle every reference doc under omo/docs")
         if "installed: False" not in run("ui-status", [str(cli), "ui", "status"]):
             raise RuntimeError("botlab ui status reported a runtime before any was imported")
         project = out / "project"

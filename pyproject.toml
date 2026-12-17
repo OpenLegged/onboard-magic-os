@@ -27,9 +27,14 @@ classifiers = [
   "Programming Language :: Python :: 3.13",
   "Topic :: Scientific/Engineering :: Artificial Intelligence",
 ]
+# The `botlab` package (SDK, native runtime, HIL agent and gateway) has one
+# source: botlab-python. OMO ships none of it and depends on one exact commit.
+# Bump the commit on every line that names it and `BOTLAB_COMMIT` in
+# src/omo/_pin.py together; docs/install-release.md says how.
 dependencies = [
   "PyYAML>=6.0",
   "rfc8785>=0.1.4,<0.2",
+  "botlab-python @ git+https://github.com/OpenLegged/botlab-python@4ff8ca243100560ac0c8849a1da518a567103e77",
 ]
 
 [project.urls]
@@ -37,35 +42,31 @@ Homepage = "https://github.com/OpenLegged/onboard-magic-os"
 Repository = "https://github.com/OpenLegged/onboard-magic-os"
 
 [project.scripts]
+# `botlab`, `botlab-agent` and `botlab-hil-gateway` are botlab-python's entry
+# points and arrive with that dependency.
 omo = "omo._cli:main"
-botlab = "botlab._cli:main"
 
 [project.optional-dependencies]
-# `botlab control serve`: the generic browser-pairing middleware. The client
-# CLI stays stdlib-only; aiohttp enters the process only in the serve branch.
-serve = ["aiohttp>=3.9"]
-# Native simulation via `botlab run`: native MuJoCo physics +
-# onnxruntime inference (CPU out of the box; GPU needs onnxruntime-gpu with
-# matching CUDA). Without these the CLI still compiles and packages projects.
-runtime = [
-  "numpy>=1.24",
-  # Newer sdists may resolve on 3.9 but require a separate native SDK.
-  "mujoco>=3.2,<3.4; python_version < '3.10'",
-  "mujoco>=3.2; python_version >= '3.10'",
-  "onnxruntime>=1.18",
-  "websockets>=13.1,!=14.*,!=15.*",
-]
+# The same extras as botlab-python, each adding that package's extra of the
+# same name to the pinned base dependency above.
+target = ["botlab-python[target]"]
+gateway = ["botlab-python[gateway]"]
+serve = ["botlab-python[serve]"]
+runtime = ["botlab-python[runtime]"]
 dev = [
   "pytest>=8.0",
   "ruff>=0.6",
   "onboard-magic-os[runtime]",
   "onboard-magic-os[serve]",
-  # Enables the packaging-time ONNX asset validation in dev/CI; without it
-  # botlab build packages model bytes as-is.
+  "onboard-magic-os[gateway]",
+  "onboard-magic-os[target]",
   "onnx>=1.16",
-  # tests/test_native_run.py reads pyproject.toml without tomllib before 3.11.
   "tomli>=2.0.1; python_version < '3.11'",
 ]
+
+[tool.hatch.metadata]
+# The pinned botlab-python commit is a direct reference (PEP 508).
+allow-direct-references = true
 
 [tool.hatch.version]
 path = "src/omo/_version.py"
@@ -75,28 +76,17 @@ path = "src/omo/_version.py"
 exclude = ["src/omo/*.so", "src/omo/*.pyd"]
 
 [tool.hatch.build.targets.wheel]
-packages = ["src/omo", "src/botlab"]
-# OMO owns the board endpoint. Ship only the shared gateway, wire and storage
-# utilities from the SDK's HIL package, without the legacy model-service stack.
-exclude = [
-  "src/omo/*.so",
-  "src/botlab/hil/agent.py",
-  "src/botlab/hil/backends.py",
-  "src/botlab/hil/devices.py",
-  "src/botlab/hil/host.py",
-  "src/botlab/hil/service.py",
-  "src/botlab/hil/targets.py",
-  "src/botlab/hil/worker.py",
-]
+packages = ["src/omo"]
 
 [tool.hatch.build.targets.wheel.hooks.custom]
 path = "hatch_build.py"
 
 # The package ships no UI: the editor/WASM runtime is a separate versioned
-# archive cached on demand. docs/ rides along as botlab/docs so local AI
-# agents can read it after pip install.
+# archive cached on demand. OMO's docs ride along as omo/docs so local AI
+# agents can read them after pip install; botlab/docs belongs to the
+# botlab-python wheel.
 [tool.hatch.build.targets.wheel.force-include]
-docs = "botlab/docs"
+docs = "omo/docs"
 
 [tool.hatch.build.targets.sdist]
 include = [
@@ -119,25 +109,12 @@ target-version = "py38"
 [tool.ruff.lint]
 select = ["E", "F", "W", "I", "UP", "B"]
 ignore = [
-  # The vendored SDK mirrors BotLab's browser source; keep its style verbatim.
   "E501",
 ]
 
 [tool.ruff.lint.per-file-ignores]
-# The vendored SDK mirrors BotLab's browser source; keep its style verbatim.
-"src/botlab/sdk/**" = ["E", "F", "W", "I", "UP", "B"]
-# Native buffers intentionally zip to their shared width, matching the browser
-# execution contract. Existing positional zip behavior is retained on migration.
-"src/botlab/_runtime/_motion.py" = ["B905"]
-"src/botlab/_runtime/_physics.py" = ["B007", "B905"]
-"src/botlab/_runtime/_physics_ctrl.py" = ["B007", "B905"]
-"src/botlab/_runtime/_executor.py" = ["B007"]
-"src/botlab/_runtime/_processors/_math.py" = ["B905"]
-"src/botlab/_runtime/_processors/_model.py" = ["B905"]
-"src/botlab/_runtime/_processors/_output.py" = ["B905"]
-"src/botlab/_runtime/golden_check.py" = ["B905"]
-# These tests exercise arbitrary display-thread failures and cleanup propagation.
-"tests/runtime/test_display.py" = ["B017"]
+# Project loading and digest validation require the canonical SDK entry point.
+"examples/*/main.py" = ["I001"]
 
 [tool.pytest.ini_options]
 markers = ["e2e: browser end-to-end acceptance tests"]

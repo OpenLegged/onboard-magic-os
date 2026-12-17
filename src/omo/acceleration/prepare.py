@@ -9,6 +9,8 @@ import tempfile
 from contextlib import closing
 from pathlib import Path
 
+from botlab.compat import zip
+
 from .compilers import create_compiler, inspect_onnx_ports
 from .runtime import AcceleratorSession, digest, file_digest, load_artifact
 

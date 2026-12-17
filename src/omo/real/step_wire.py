@@ -11,7 +11,7 @@ import math
 import struct
 from operator import attrgetter, itemgetter
 
-from botlab._compat import zip
+from botlab.compat import zip
 
 from .._errors import AuthorityError
 from .._kernel import native

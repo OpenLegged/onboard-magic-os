@@ -67,8 +67,8 @@ class SimNode:
             project.physics.data,
             target_id=target_id,
             decimation=project.decimation,
-            torque_speed=project.physics.torque_speed,
-            limit_pd_target_to_joint_range=project.physics.limit_pd_target_to_joint_range,
+            torque_speed=project.torque_speed,
+            limit_pd_target_to_joint_range=project.limit_pd_target_to_joint_range,
         )
         self.period = project.decimation * float(project.physics.model.opt.timestep)
         if not self.period > 0:

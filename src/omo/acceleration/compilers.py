@@ -9,14 +9,13 @@ import subprocess
 import tempfile
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Protocol, runtime_checkable
+from typing import Any, Dict, List, Protocol, runtime_checkable
 
 import yaml
-
-from botlab.hil._onnx import require_embedded_tensors
+from botlab.hil.onnx import require_embedded_tensors
 
 COMPILER_ENTRY_POINT_GROUP = "botlab.hil.compilers"
-Ports = list[dict[str, Any]]
+Ports = List[Dict[str, Any]]
 
 
 @dataclass(frozen=True)
@@ -256,7 +255,11 @@ class BpuCompiler:
 
 def discover_compilers() -> dict[str, Any]:
     found = {"rknn": RknnCompiler, "bpu": BpuCompiler}
-    for entry in importlib.metadata.entry_points(group=COMPILER_ENTRY_POINT_GROUP):
+    try:
+        entries = importlib.metadata.entry_points(group=COMPILER_ENTRY_POINT_GROUP)
+    except TypeError:  # Python 3.8 and 3.9 return a mapping grouped by name.
+        entries = importlib.metadata.entry_points().get(COMPILER_ENTRY_POINT_GROUP, ())
+    for entry in entries:
         if entry.name:
             found.setdefault(entry.name, entry)
     return found

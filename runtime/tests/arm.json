@@ -39,7 +39,7 @@
       "simulator": "mujoco",
       "requiredNodeTypes": ["obs-constant", "obs-dof-pos", "obs-dof-vel", "out-mujoco", "proc-action-hook", "proc-pd"]
     },
-    "projectDigest": "79aae1adc9c411d168111d697d0281e67a9388fd47011ad48bb245b5e5135590",
+    "projectDigest": "542e03ca74ad4adb42358454e0e4745f430f79f6a3189fb708c452cf29dd412a",
     "plan": {
       "version": 1,
       "robot": "assets/robot.xml",

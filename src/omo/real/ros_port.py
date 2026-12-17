@@ -10,7 +10,7 @@ from dataclasses import dataclass
 from functools import partial
 from pathlib import Path
 
-from botlab._compat import zip
+from botlab.compat import zip
 
 from .. import _clock as time
 from .._errors import AdapterError, AuthorityError

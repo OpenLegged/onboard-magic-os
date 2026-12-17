@@ -9,9 +9,8 @@ from pathlib import Path
 
 import pytest
 import yaml
+from botlab.compat import zip
 
-from botlab._project import STANDARD_PYTHON_MAIN, evict_project_modules, load_project
-from botlab._release import _compiled_plan
 from omo._errors import AdapterError
 from omo.adapter.manifest import load_manifest
 from omo.contract import IDLE, POSITION_PD, ImuSample, InputStatus, JointSample, RobotState, torque
@@ -24,23 +23,16 @@ requires_onnx = pytest.mark.skipif(os.environ.get("OMO_RUNTIME_ONNX") != "1", re
 
 
 def project(tmp_path, name="arm"):
-    path = shutil.copytree(ROOT / "examples" / name, tmp_path / name, ignore=shutil.ignore_patterns("__pycache__"))
-    # The example entry points differ only in import order from the release compiler's template.
-    (path / "main.py").write_text(STANDARD_PYTHON_MAIN, encoding="utf-8")
-    return path
+    return shutil.copytree(ROOT / "examples" / name, tmp_path / name, ignore=shutil.ignore_patterns("__pycache__"))
 
 
 def compile_plan(path):
-    original_path = sys.path[:]
-    try:
-        compiled = _compiled_plan(load_project(path))
-        assert compiled is not None
-        plan = path / "control-plan.json"
-        plan.write_bytes(compiled[1])
-        return plan
-    finally:
-        sys.path[:] = original_path
-        evict_project_modules(path)
+    # Compile in a fresh interpreter. The native process receives only the
+    # exported directory, separate from the Python replay and its source tree.
+    output = path.parent / "export"
+    subprocess.run([sys.executable, str(ROOT / "runtime/export_plan.py"), path, output],
+                   cwd=ROOT, timeout=20, check=True)
+    return output / "control-plan.json"
 
 
 def run_cli(command, plan, samples=()):

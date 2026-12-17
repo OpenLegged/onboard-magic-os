@@ -20,7 +20,7 @@ from contextlib import suppress
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
-from botlab._compat import SLOTS
+from botlab.compat import SLOTS
 
 from .. import _clock as time
 from .._errors import AuthorityError

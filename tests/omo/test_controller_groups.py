@@ -11,7 +11,7 @@ from omo.botlab_project import CompiledProject, ProjectNotSupported
 from omo.contract import BOTLAB
 from omo.sim import SimAdapter
 from tests.omo.conftest import browser_info, browser_state
-from tests.test_native_run_multirobot import _project
+from tests.omo.test_robot_scope import _project
 
 pytest.importorskip("mujoco")
 pytest.importorskip("onnxruntime")
@@ -131,6 +131,7 @@ def test_group_local_and_hil_match_on_the_same_inputs(tmp_path):
 
     path = _pair(tmp_path, "raw", "raw")
     with open_headless(path) as native:
+        native.session.register_scene_event_receiver(lambda event: None)
         first = native.step()
         assert first.control.tolist() == [3.25, 5.25]
         native.reset()
@@ -172,13 +173,30 @@ def test_foreign_last_action_in_a_compiled_group_is_rejected(tmp_path):
         CompiledProject(_project(tmp_path, source))
 
 
-def test_single_plan_cannot_silently_read_a_foreign_robot_at_offset_zero(tmp_path):
+def test_single_plan_foreign_robot_reference_reads_its_own_scope(tmp_path):
+    """A single plan's explicit robot reference is scoped by bp's robot_scope,
+    not read at the origin robot's offset zero."""
     source = CONTROLLER.replace(
         'return [controller(second, "SECOND_MODE"), controller(first, "FIRST_MODE")]',
         'return controller(first, "raw")',
     )
-    with pytest.raises(RuntimeError, match='references robot "second", which has no scene offsets'):
-        CompiledProject(_project(tmp_path, source))
+    path = _project(tmp_path, source)
+    with closing(CompiledProject(path)) as project:
+        qvel_bindings = [b for b in project.session.observation_bindings()
+                         if b["type"] == "obs-qvel" and b["data"].get("robot") == "second"]
+        assert qvel_bindings and qvel_bindings[0]["qvelOffset"] == 7
+        sim = _sim(project)
+        state = browser_state(sim.snapshot())
+        qpos, qvel = list(state.qpos), list(state.qvel)
+        qvel[0], qvel[7] = 0.5, 0.25
+        sensor, = project.web_subscription()["sensors"]
+        state = replace(state, qpos=tuple(qpos), qvel=tuple(qvel), parameters={"bias": 0.0},
+                        sensors={sensor["id"]: (struct.pack("<3f", 1., 0., 3.),)})
+        result = project.compute(state, simulation=True)
+        # base_height(2) + qpos[0](0) + base_lin_vel.x(qvel[0]=0.5)
+        # + joint_pos(0) + last_action(0) + bias(0) + shared x (second base x = 1.0)
+        # + second.qvel([0]) at qvel[7] (0.25) = 3.75; reading qvel[0] would give 4.0.
+        assert list(result.control) == [3.75]
 
 
 def test_custom_group_hil_reads_one_scene_and_the_correct_robot_slice(tmp_path):

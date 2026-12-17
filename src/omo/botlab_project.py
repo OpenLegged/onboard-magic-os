@@ -12,10 +12,14 @@ from contextlib import ExitStack
 from typing import TYPE_CHECKING
 
 from ._errors import AdapterError, OmoError
+from ._kernel import check as check_kernel
+from ._kernel import install as install_kernel
+from ._kernel import required as kernel_required
 from .gravity_guard import load_gravity_guard, policy_gravity
 from .hil_subscription import simulation_fields
 from .observations import Observations
 from .output import BrowserOutput, OutputLayout
+from .sim import limits as simulation_limits
 
 if TYPE_CHECKING:
     from botlab import ControllerOutput
@@ -31,6 +35,16 @@ def _finite_values(values):
             and type(value) in (int, float) and math.isfinite(value)}
 
 
+def _page_plays_the_scene(event) -> None:
+    """The scene receiver a project registers with its botlab-python session.
+
+    ``Simulation.emit_scene()`` needs a simulator-side scene; the page is
+    that for web HIL, and it receives the events with the step's telemetry
+    (``CompiledProject.telemetry``), so there is nothing to do as they come.
+    """
+    del event
+
+
 class CompiledProject:
     """A BotLab project opened for compute-only stepping.
 
@@ -38,11 +52,32 @@ class CompiledProject:
     graph consumes normalized samples supplied by the caller.
     """
 
-    def __init__(self, directory):
+    def __init__(self, directory, *, require_native=None):
+        """Open the project for compute-only stepping.
+
+        ``require_native`` fails the open unless the C++ kernel runs every
+        control plan; ``None`` takes it from ``OMO_REQUIRE_NATIVE_KERNEL``.
+        """
         from botlab import open_headless
 
+        # Plans are described for the kernel as they compile: it is attached first.
+        install_kernel()
         self._gravity_guard = load_gravity_guard(directory)
         self._run = open_headless(directory)
+        try:
+            self._run.session.register_scene_event_receiver(_page_plays_the_scene)
+            # The preset checks and the torque-speed limiter are OMO's, not the
+            # adapter's: they go on the physics botlab-python built.
+            self.torque_speed, self.limit_pd_target_to_joint_range = simulation_limits.install(
+                self.physics, directory, self.robot_resources,
+            )
+            self.kernel = check_kernel(
+                self._run.session,
+                require_native=kernel_required() if require_native is None else require_native,
+            )
+        except BaseException:
+            self._run.close()
+            raise
         self._measurement_plan = ExitStack()
         self._result = None
         self._step_index = 0
@@ -64,6 +99,11 @@ class CompiledProject:
     def physics(self):
         """The project's ``MujocoPhysics``: the model and data the adapter wraps."""
         return self._run.physics
+
+    @property
+    def session(self):
+        """The botlab-python session that runs the controller."""
+        return self._run.session
 
     @property
     def control_hz(self) -> int:
@@ -109,7 +149,9 @@ class CompiledProject:
         else:
             if session.has_custom_controller:
                 raise ProjectNotSupported("a joint backend requires a static controller output")
-            self.output = OutputLayout(model, session._control_payload(), info)
+            # The first control payload's shape before any step: the layout
+            # the joint backend maps.
+            self.output = OutputLayout(model, session.control_payload(), info)
         self.observations = Observations(model, self.output, session.observation_bindings(), web=web)
         self.observations.sim_fields.update(session.controller_fields())
 
@@ -145,8 +187,22 @@ class CompiledProject:
 
     def web_subscription(self):
         """Tell the page which user inputs and simulation samples this project reads."""
+        session = self._run.session
+        plans = [
+            {"owner": plan["owner"], "nodes": [
+                {
+                    **node,
+                    # The step writes its evaluated command vector into the
+                    # binding declaration; that runtime value is not part of
+                    # the page's subscription.
+                    "data": {key: value for key, value in node["data"].items() if key != "values"},
+                }
+                for node in plan["nodes"]
+            ]}
+            for plan in session.command_plans()
+        ]
         return self.observations.subscription.describe(
-            self._run.session.command_plans(), self._run.manifest["parameters"],
+            plans, self._run.manifest["parameters"],
         )
 
     @property

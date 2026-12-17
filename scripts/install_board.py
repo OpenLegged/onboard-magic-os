@@ -17,6 +17,9 @@ from pathlib import Path
 from urllib.request import urlopen
 
 ARCHIVE = "https://github.com/OpenLegged/onboard-magic-os/archive/refs/heads/main.zip"
+BOTLAB_REQUIREMENT = re.compile(
+    r"botlab-python\s*@\s*git\+(https?://[^\s@]+)@([0-9a-f]{40})"
+)
 PROBE = """
 import json, os, platform, sys, sysconfig, venv
 print(json.dumps(dict(os=sys.platform, machine=platform.machine(),
@@ -65,6 +68,25 @@ def single(folder: Path, pattern: str) -> Path:
     return files[0]
 
 
+def botlab_source(wheel: Path) -> str:
+    """Archive URL of the botlab-python commit pinned in the OMO wheel metadata."""
+    with zipfile.ZipFile(wheel) as archive:
+        metadata = [
+            name for name in archive.namelist()
+            if name.startswith("onboard_magic_os-") and name.endswith(".dist-info/METADATA")
+        ]
+        if len(metadata) != 1:
+            raise ValueError(f"Expected one OMO METADATA in {wheel}")
+        text = archive.read(metadata[0]).decode("utf-8")
+    matches = BOTLAB_REQUIREMENT.findall(text)
+    if len(matches) != 1:
+        raise ValueError(f"OMO wheel must pin exactly one botlab-python git commit: {matches}")
+    url, commit = matches[0]
+    if url.endswith(".git"):
+        url = url[:-4]
+    return f"{url.rstrip('/')}/archive/{commit}.zip"
+
+
 def prepare(folder: Path, tags: list[str], revision: str | None = None) -> None:
     """Build the application and take both remote helpers from the same snapshot."""
     ref = revision or "main"
@@ -83,11 +105,18 @@ def prepare(folder: Path, tags: list[str], revision: str | None = None) -> None:
     wheel = single(folder, "onboard_magic_os-*.whl")
     wheels = folder / "wheels"
     wheels.mkdir()
+    botlab_archive = folder.parent / "botlab-python.zip"
+    with urlopen(botlab_source(wheel), timeout=90) as response, botlab_archive.open("wb") as output:
+        shutil.copyfileobj(response, output)
+    # botlab-python is pure Python: one wheel serves every board platform.
+    subprocess.run([*pip, "wheel", "--no-deps", "--wheel-dir", wheels, botlab_archive], check=True)
+    botlab_wheel = single(wheels, "botlab_python-*.whl")
     subprocess.run([*pip, "download", "--dest", wheels, "--only-binary=:all:", *tags,
-                    f"{wheel}[runtime]", "pip"], check=True)
+                    f"botlab-python[runtime] @ {botlab_wheel.resolve().as_uri()}", "pip"], check=True)
     # pip download can copy its local input alongside the dependencies.
     (wheels / wheel.name).unlink(missing_ok=True)
     single(wheels, "pip-*.whl")
+    single(wheels, "botlab_python-*.whl")
 
 
 def apply_command(folder: Path, device: str | None = None) -> str:

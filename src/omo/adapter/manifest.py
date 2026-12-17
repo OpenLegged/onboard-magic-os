@@ -23,8 +23,7 @@ from pathlib import Path
 from typing import Any
 
 import yaml
-
-from botlab._compat import is_relative_to, zip
+from botlab.compat import is_relative_to, zip
 
 from .._errors import AdapterError, ManifestError
 from ..torque_speed import TorqueSpeed, load_simulation_limits

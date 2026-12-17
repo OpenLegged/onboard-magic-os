@@ -23,11 +23,12 @@ def test_browser_contract_matches_the_engine_checkout():
     if not engine.is_dir() and not checkout and os.getenv("BOTLAB_REQUIRE_ENGINE_REPO") != "1":
         pytest.skip("Run with BOTLAB_ENGINE_REPO to compare the live SDK and wire contract")
     golden = engine / "src/domain/hil/golden/omo-controller.json"
+    if not golden.is_file():
+        message = f"BotLab checkout has no OMO controller golden at {golden}"
+        if os.getenv("BOTLAB_REQUIRE_ENGINE_REPO") == "1":
+            pytest.fail(message)
+        pytest.skip(message)
     assert json.loads(golden.read_text()) == json.loads(FIXTURE.read_text())
-    processors = engine / "src/domain/python/golden/processors.json"
-    assert processors.read_bytes() == FIXTURE.with_name("processors.json").read_bytes(), (
-        "Refresh the native processor fixture after regenerating BotLab's TypeScript traces"
-    )
 
 
 def test_browser_and_host_exchange_the_same_mixed_step():

@@ -87,7 +87,11 @@ def create_backend(name, options):
     elif name == "bpu":
         from .bpu import create_backend as factory
     else:
-        matches = list(importlib.metadata.entry_points(group="botlab.hil.backends", name=name))
+        group = "botlab.hil.backends"
+        try:
+            matches = list(importlib.metadata.entry_points(group=group, name=name))
+        except TypeError:  # Python 3.8 and 3.9 lack keyword selection.
+            matches = [ep for ep in importlib.metadata.entry_points().get(group, ()) if ep.name == name]
         if len(matches) != 1:
             raise ValueError(f"Expected one installed botlab.hil.backends plugin for {name!r}")
         factory = matches[0].load()

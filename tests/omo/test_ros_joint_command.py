@@ -4,7 +4,8 @@ import sys
 
 
 def _exercise(convert):
-    from botlab._compat import zip
+    from botlab.compat import zip
+
     from omo.adapter import CALIBRATION_SCHEMA, Manifest
     from omo.contract import CONTROL, EFFORT, POSITION_PD, CommandFrame, Effort, PositionPd
     from omo.real.commands import CommandEncoder
@@ -80,7 +81,8 @@ if __name__ == "__main__":
     if not __debug__:
         raise RuntimeError("conversion tests require Python assertions")
     sys.path.insert(0, sys.argv[1])
-    from botlab._compat import zip
+    from botlab.compat import zip
+
     from omo import _ros_native
 
     def compare(*args):

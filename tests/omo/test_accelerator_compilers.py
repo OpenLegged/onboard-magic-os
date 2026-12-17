@@ -136,7 +136,7 @@ def test_bpu_compiler_isolates_openexplorer_workspace(monkeypatch, tmp_path, mar
         assert argv[5] == "registry:5000/oe:v1" and argv[-1].startswith(tool)
         assert kwargs["timeout"] == 600
         assert argv[4].endswith(":/work")
-        work = Path(argv[4].removesuffix(":/work"))
+        work = Path(argv[4][:-len(":/work")])
         mounts.append(work)
         cfg = yaml.safe_load((work / "config.yaml").read_text())
         assert cfg["model_parameters"]["march"] == march

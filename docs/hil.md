@@ -116,7 +116,7 @@ omo serve --device board --direct --listen 192.168.1.20:50060 --root ~/botlab-di
 
 ### Browser access over SSH
 
-[板卡连接脚本](https://github.com/OpenLegged/onboard-magic-os/blob/main/scripts/board_services.py)和[配对网关](https://github.com/OpenLegged/onboard-magic-os/blob/main/src/botlab/hil/gateway.py)使用两条各有用途的连接。
+[板卡连接脚本](https://github.com/OpenLegged/onboard-magic-os/blob/main/scripts/board_services.py)和[配对网关](https://github.com/OpenLegged/onboard-magic-os/blob/main/src/omo/hil/gateway.py)使用两条各有用途的连接。
 
 1. SSH 第 2 步将本机 `127.0.0.1:50060` 转发到板卡回环端口，并在板上运行 `board_services.py connect --origin`。脚本用板端内部凭据连接 `/session/<device>`，发送一个精确的网页来源，收到 `ready` 后保持该连接。来源由协议、主机和非默认端口组成，只接受 HTTPS 或回环 HTTP，不能含路径、查询或片段。
 2. 网页连接 `/device/<device>`，网关按设备和浏览器的 `Origin` 检查当前授权。首帧为二进制 HIL `hello`。网页发现 `omo` 后发送 `{"op":"pipe.open","name":"omo"}`。成功后，部署管理和仿真复用这条连接。浏览器无需板端凭据。此次授权仅适用于指定设备和来源。
@@ -127,7 +127,7 @@ omo serve --device board --direct --listen 192.168.1.20:50060 --root ~/botlab-di
 
 ### 项目身份与部署协议
 
-- [版本库](https://github.com/OpenLegged/onboard-magic-os/blob/main/src/botlab/hil/artifacts.py)按 `project_id` 归组。保留项目的 `botlab.identity.json`。配套网页优先采用 `botlab.yaml` 中显式声明的 ID，内置示例可另有稳定的 `deploymentId`。部署 ID 由 1 至 80 个英文字母、数字、下划线或连字符组成。
+- [版本库](https://github.com/OpenLegged/onboard-magic-os/blob/main/src/omo/hil/store.py)（基于 botlab-python 的 `botlab.hil.artifacts`）按 `project_id` 归组。保留项目的 `botlab.identity.json`。配套网页优先采用 `botlab.yaml` 中显式声明的 ID，内置示例可另有稳定的 `deploymentId`。部署 ID 由 1 至 80 个英文字母、数字、下划线或连字符组成。
 - 清单声明 `execution_kind=controller`、`backend=omo`。`build_id` 是对去除自身字段后的规范化清单计算的 SHA-256，覆盖 `project_digest` 和资源摘要。控制器构建带一个项目归档，归档 SHA-256 用于对象校验和去重。归档上限为 512 MiB、4096 个文件，根目录须有 `main.py` 和 `controller.py`。
 - [管理服务](https://github.com/OpenLegged/onboard-magic-os/blob/main/src/omo/manage.py)处理 `projects.stage`。缺少的对象通过 `blob.put` 分块上传，再用 `projects.commit` 提交，取消使用 `projects.cancel`。无论已部署还是新上传，网页都通过 `projects.load` 确认所选版本，以设备返回的 `current_build_id` 为准。每个项目只有一个当前版本。
 - 网页 HIL 以 `project_id` 和 `build_id` 发出 `start`，省略 `seconds`。服务核验清单和归档，在本次运行的私有临时目录中展开项目并启动控制器，结束后清理。命令行可用 `--seconds` 做定长对照。真实设备输出另走绑定设备与采集会话的启动请求。

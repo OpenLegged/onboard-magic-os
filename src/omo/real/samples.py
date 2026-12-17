@@ -6,7 +6,7 @@ import math
 from itertools import chain
 from operator import is_, itemgetter
 
-from botlab._compat import zip
+from botlab.compat import zip
 
 from .._errors import AdapterError
 from .._kernel import native

@@ -8,7 +8,7 @@ from dataclasses import dataclass
 from numbers import Real
 from pathlib import Path
 
-from botlab._compat import SLOTS, is_relative_to
+from botlab.compat import SLOTS, is_relative_to
 
 from ._errors import AdapterError
 
@@ -123,9 +123,9 @@ def runtime_with_field(project: str | Path | None, field: str) -> dict:
         text = path.read_text(encoding="utf-8")
         if field not in text:
             return {}  # Unrelated projects may use a different runtime file format.
-        from botlab.sdk._config import _parse_restricted_yaml
+        from botlab import parse_restricted_yaml
 
-        runtime = _parse_restricted_yaml("config/runtime.yaml", text)
+        runtime = parse_restricted_yaml("config/runtime.yaml", text)
     except (OSError, ValueError) as exc:
         raise AdapterError(f"Cannot read config/runtime.yaml: {exc}") from exc
     return runtime if isinstance(runtime, dict) and field in runtime else {}

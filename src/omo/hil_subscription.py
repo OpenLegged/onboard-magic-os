@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import json
 
-from botlab._compat import zip
+from botlab.compat import zip
 
 from ._errors import AdapterError
 from .contract import SIM_DATA_SHAPES
@@ -20,17 +20,17 @@ SCENE_NODES = (
 
 
 def _query_fields(query):
-    from botlab._runtime._observations import _queries as sdk
+    from botlab import observations
 
-    if query in sdk._ROW_QUERIES:
-        field = sdk._ROW_QUERIES[query][1]
-        if field in sdk.SNAPSHOT_FIELDS:
+    if query in observations.ROW_QUERIES:
+        field = observations.ROW_QUERIES[query][1]
+        if field in observations.SNAPSHOT_FIELDS:
             raise AdapterError(f"{query} requires unavailable contact snapshot {field}")
-    elif query in sdk._SENSOR_QUERIES:
+    elif query in observations.SENSOR_QUERIES:
         field = "sensordata"
     else:
-        field = (sdk._RAW_QUERIES.get(query) or sdk._JOINT_QUERIES.get(query)
-                 or sdk._SCALAR_ENTITY_QUERIES.get(query))
+        field = (observations.RAW_QUERIES.get(query) or observations.JOINT_QUERIES.get(query)
+                 or observations.SCALAR_ENTITY_QUERIES.get(query))
     if field in ("qpos", "qvel"):
         return set()
     if field not in SIM_DATA_SHAPES:
@@ -51,10 +51,7 @@ def _sensor(binding):
     if binding.get("namePrefix"):
         data["namePrefix"] = binding["namePrefix"]
     if binding["type"] == "obs-camera":
-        from botlab._runtime._observations._camera_config import (
-            camera_frame_size,
-            camera_output_mode,
-        )
+        from botlab.observations import camera_frame_size, camera_output_mode
 
         width, height = camera_frame_size(data)
         data.update(width=width, height=height, outputMode=camera_output_mode(data))

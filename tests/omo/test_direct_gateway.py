@@ -10,10 +10,10 @@ from contextlib import closing
 from unittest.mock import Mock
 
 import pytest
-
-from botlab.hil import gateway
 from botlab.hil.protocol import HilError
 from botlab.hil.wsstream import WebSocketStream
+
+from botlab.hil import gateway
 from omo import authority, transport, wire
 from omo._cli import main
 from omo._errors import OmoError
@@ -22,12 +22,12 @@ from omo.bus import INFO, STATE
 from omo.ownership_approval import fingerprint
 from omo.ros import runtime, serve
 from tests.omo.conftest import complete_document
+from tests.omo.gateway_support import DEVICE, TOKEN, browser_socket, expect_close
 from tests.omo.test_board_gateway import open_pipe
 from tests.omo.test_browser_ownership import ask
 from tests.omo.test_local_hil_run import check_controller_restart
 from tests.omo.test_ownership_approval import ID, cli, deploy
 from tests.omo.test_web_sim import BROWSER, INITIAL
-from tests.test_hil_gateway import DEVICE, TOKEN, browser_socket, expect_close
 
 HOST = "192.168.42.5"
 AUTH = json.dumps({"type": "gateway-auth", "token": TOKEN})
@@ -36,7 +36,7 @@ BEARER = [("Authorization", f"Bearer {TOKEN}")]
 
 @pytest.fixture
 def direct(monkeypatch, tmp_path):
-    from websockets.sync import server as ws
+    from botlab import _websocket as ws
 
     bind = ws.serve
 
@@ -144,7 +144,7 @@ def test_direct_token_precedes_hello_and_claiming_device(direct, monkeypatch):
 def test_direct_never_binds_wildcard_public_or_hostname(host, tmp_path):
     with pytest.raises(OmoError, match="private LAN"):
         serve.run((host, 0), tmp_path, local=True, device=DEVICE, direct=True)
-    service = gateway.Gateway(TOKEN, local=(DEVICE, None), direct=True)
+    service = gateway.Gateway(TOKEN, local=(DEVICE, lambda stream: None), direct=True)
     with pytest.raises(HilError, match="private LAN"):
         gateway.make_server(service, host, 0)
 
@@ -156,12 +156,12 @@ def test_network_binding_requires_explicit_mode_device_and_token(tmp_path, monke
     with pytest.raises(OmoError, match="loopback"):
         serve.run((HOST, 0), tmp_path, local=True, device=DEVICE)
     with pytest.raises(HilError, match="loopback"):
-        gateway.make_server(gateway.Gateway(TOKEN, local=(DEVICE, None)), HOST, 0)
+        gateway.make_server(gateway.Gateway(TOKEN, local=(DEVICE, lambda stream: None)), HOST, 0)
     with pytest.raises(HilError, match="built-in"):
         gateway.Gateway(TOKEN, direct=True)
     for token in ("", " ", "short", " " + TOKEN, "X" * 513):
         with pytest.raises(HilError, match="token"):
-            gateway.Gateway(token, local=(DEVICE, None), direct=True)
+            gateway.Gateway(token, local=(DEVICE, lambda stream: None), direct=True)
     monkeypatch.delenv("BOTLAB_HIL_GATEWAY_TOKEN", raising=False)
     monkeypatch.setattr(sys.stderr, "isatty", lambda: False)
     with pytest.raises(OmoError, match="BOTLAB_HIL_GATEWAY_TOKEN"):

@@ -4,12 +4,12 @@ from __future__ import annotations
 
 from functools import lru_cache
 
-from botlab._project import POLICY_CONTROLLER_PLAN_VERSION, SIMULATION_ENGINE_ABI_VERSION
+from botlab.control_plan import POLICY_CONTROLLER_PLAN_VERSION, SIMULATION_ENGINE_ABI_VERSION
 
 from ._errors import AdapterError
 from .real.measurements import _MEASURED, _requires_simulation
 
-# Embedded at build time so a board can be installed offline.
+# Browser SDK contract. The full runtime dependency is pinned separately in _pin.
 SDK_REVISION = "a573996263712ef828b4effd400d62a72d8f56ee"
 
 
@@ -18,7 +18,7 @@ def _static_nodes():
     # The gateway can also run without the simulation extras. Never advertise
     # graph support in that configuration. Model and device checks still apply.
     try:
-        from botlab._runtime._processors import build_registry
+        from botlab.control_plan import build_registry
         return tuple(sorted(set(build_registry()) - {"proc-python"}))
     except ImportError:
         return ()

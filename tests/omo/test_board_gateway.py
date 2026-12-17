@@ -6,9 +6,9 @@ import socket
 import threading
 
 import pytest
-
 from botlab.hil.protocol import receive, send
 from botlab.hil.wsstream import WebSocketStream
+
 from omo import transport, wire
 from omo._errors import OmoError
 from omo.bus import INFO, STATE
@@ -16,8 +16,8 @@ from omo.contract import WEB_PROTOCOL
 from omo.gateway import serve_controller
 from omo.manage import REPLY, REQUEST, Keeper
 from omo.ros import serve
+from tests.omo.gateway_support import DEVICE, TOKEN, browser_socket, expect_close, session_socket
 from tests.omo.test_web_sim import BROWSER, INITIAL
-from tests.test_hil_gateway import DEVICE, TOKEN, browser_socket, expect_close, session_socket
 
 
 def test_board_gateway_requires_local_authorization(monkeypatch, tmp_path):

@@ -13,8 +13,8 @@ from pathlib import Path
 
 import pytest
 import yaml
-
 from botlab.hil.wsstream import WebSocketStream
+
 from omo import AuthorityError, authority, transport, wire
 from omo.adapter.manifest import project_lifecycle
 from omo.bus import COMMAND, INFO, RECEIPT, RESET, STATE
@@ -23,11 +23,11 @@ from omo.manage import EVENT, REPLY, REQUEST
 from omo.ownership_approval import fingerprint, review
 from omo.ros import serve
 from tests.omo.conftest import ARM_CONTROLLER, write_arm_project
+from tests.omo.gateway_support import DEVICE, TOKEN, browser_socket, session_socket
 from tests.omo.test_board_gateway import open_pipe
 from tests.omo.test_manage import deploy_as_the_page
 from tests.omo.test_web_sim import BROWSER, INITIAL
 from tests.omo.test_wire import spin_until
-from tests.test_hil_gateway import DEVICE, TOKEN, browser_socket, session_socket
 
 
 @pytest.fixture

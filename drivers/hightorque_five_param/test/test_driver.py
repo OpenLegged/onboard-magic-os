@@ -157,7 +157,7 @@ class DriverTest(unittest.TestCase):
                 }.get(case, now)
                 self.command.publish(bad)
                 # A silently dropped frame would only time out after 250 ms.
-                self.wait(lambda: self.stops == stops + 1, "immediate malformed frame rejection", 0.18)
+                self.wait(lambda stops=stops: self.stops == stops + 1, "immediate malformed frame rejection", 0.18)
                 self.command.publish(buffered)  # Valid payload, generated before the fault.
                 self.assert_silent(1)
                 self.check_applied(valid)  # No partial replacement, even for a bad last slot.

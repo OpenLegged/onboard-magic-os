@@ -32,7 +32,7 @@ CLI 的错误全部是硬失败：缺什么、哪条契约破了、字段名是�
 | `carries no compiled plan (no compiled.json)` | 工程含 `Signal.action(modify=...)` 或自定义 `Controller.step()`，编不出计划，拼不出站点用的 `release.zip`（项目包 + 根级 `compiled.json`）；`botlab build --site` 需要它。也可能是把纯项目包（`botlab build` 的产物，本来就不带计划）直接喂给了 `--site` | `botlab build`（不带 `--site`）产出的项目包可导入编辑器运行；要网页 embed 得把控制器改写成纯 Signal 表达式，再用 `--site` 出 `release.zip` |
 | `compiled plan was captured from different project sources` | `--site` 读到的 `release.zip` 里源码与 `compiled.json` 对不上（编译后改过包） | 重新 `botlab build --site`，不要手工改包 |
 | `entry "…" is not listed in botlab.project.json` | `--site` 读到的 zip 里有清单没列的条目：手工往 release.zip / 项目包里塞了文件 | 重新 `botlab build --site`；项目包只由 `botlab build` / 编辑器产出 |
-| `Browser runtime v… is not installed and no download source is configured` / `BotLab UI is missing index.html under …` | 本机没有与 CLI 同版本的浏览器 runtime（wheel 不带 UI，runtime 是独立的版本匹配归档） | 先在 BotLab 仓 `npm run build`，再 `botlab ui sync --botlab <BotLab 路径>`；或 `botlab ui fetch --archive botlab-browser-runtime-<version>.zip`（也可设 `BOTLAB_RUNTIME_URL` 走镜像） |
+| `Browser runtime v… is not installed and no download source is configured` / `BotLab UI is missing index.html under …` | 本机没有与已安装 `botlab-python` 的 `botlab.__version__` 匹配的浏览器 runtime（wheel 不带 UI，runtime 是独立的版本匹配归档；OMO 固定的 botlab-python 当前为 0.4.1） | 先在 BotLab 仓 `npm run build`，再 `botlab ui sync --botlab <BotLab 路径>`；或 `botlab ui fetch --archive botlab-browser-runtime-<version>.zip`（也可设 `BOTLAB_RUNTIME_URL` 走镜像）。版本号必须与 `botlab --version` 一致 |
 
 ## SDK 构图期（import controller 时）
 
@@ -57,7 +57,7 @@ CLI 的错误全部是硬失败：缺什么、哪条契约破了、字段名是�
 | `Invalid Python release package: package size must be between` / `ZIP central directory` / `duplicate archive entry` / `total uncompressed content exceeds` | 包为空、超过 200 MB，或 zip 本身坏（被截断、条目重名、加密、ZIP64） | 重新 `botlab build`；检查代理是否改写字节（gzip 透明解压等） |
 | `Invalid Python release package: it carries no compiled plan` | 页面拿到的 `release.zip` 里没有 `compiled.json`：工程是逐帧 Python（`action(modify=…)` / 自定义 `Controller.step()`），或者把纯项目包（`botlab build` 的产物）当成了 `release.zip`；embed 里没有 Python | 这种包只能导入编辑器运行；要 embed 就把控制器改写成 Signal 表达式，再用 `botlab build --site` 出站点 |
 | `Compiled App does not match the project files` / `compiled controllers require the standard main.py entrypoint` | `compiled.json` 不是从包里的源码编译的，或 `main.py` 不是标准入口 | 重新 `botlab build --site`，不要手工拼包；`main.py` 用标准四行 |
-| `Unsupported or invalid BotLab project archive` / `Unsupported BotLab project runtime` | 包的格式 / 版本不对：不是 `botlab-project` version 1（编辑器「保存项目」「发布」与 `botlab build` 写的唯一格式；旧版 `botlab-python` 自己写的 v2 已删） | 两端同批升级后重新出包；旧版 `botlab-python` 产出的包读不了 |
+| `Unsupported or invalid BotLab project archive` / `Unsupported BotLab project runtime` | 包的格式 / 版本不对：不是 `botlab-project` version 1（编辑器「保存项目」「发布」与 `botlab build` 写的唯一格式；旧版 `botlab-python` 自己写的 v2 已删；OMO 直接使用 `botlab-python` 的工程包读取器） | 两端同批升级后重新出包；旧版 `botlab-python` 产出的包读不了 |
 | `engine ABI` | 浏览器 runtime 与 plan 编译期版本差代 | `botlab ui sync` / `botlab ui fetch` 重装与 CLI 同版本的 runtime |
 | 仿真黑屏 + 控制台 WebGL 报错 | 浏览器无硬件 WebGL | 换 Chrome/Edge，查 `chrome://gpu` |
 

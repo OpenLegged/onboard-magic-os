@@ -1,0 +1,356 @@
+"""The paired gateway: botlab-python's, plus the SSH browser session.
+
+botlab-python's ``Gateway`` pairs coordinators with agents that dial in, and
+can serve one built-in device itself (``local=(device_id, serve_stream)``);
+the board service ``omo serve --device`` uses only that. What this subclass
+adds is how a browser is let in. botlab-python's gateway takes a browser's
+token from a leading text frame; here a browser shows no credential at all.
+The SSH helper (``board_services.py connect --origin``) connects to
+``/session/<device>`` with the token, names exactly one web origin, and stays
+connected: that origin may connect to the device for as long as the helper
+does. When the last helper for a device and origin goes, the grant is revoked
+and the connections that used it are closed — frames they already had queued
+are refused too.
+
+``python -m omo.hil.gateway`` runs this gateway standalone (a relay, without a
+built-in device) for a board whose agent dials out; ``botlab-hil-gateway`` is
+botlab-python's and knows no sessions.
+"""
+from __future__ import annotations
+
+import argparse
+import ipaddress
+import os
+import re
+import secrets
+import sys
+from pathlib import Path
+
+from botlab.hil.gateway import RECV_TIMEOUT, Gateway, make_server
+from botlab.hil.protocol import (
+    GATEWAY_LOOPBACK_HOSTS,
+    LEASE_RELEASE_CLOSE_CODE,
+    MAX_FRAME_BYTES,
+    HilError,
+)
+from botlab.hil.wsstream import WebSocketStream
+
+__all__ = ["BoardGateway", "make_server", "valid_browser_origin"]
+
+AUTH_TIMEOUT = 5
+GATEWAY_UNIT = "botlab-hil-gateway.service"
+
+
+def valid_browser_origin(origin: str) -> bool:
+    """Accept one serialized HTTPS origin or a loopback HTTP origin."""
+    if not isinstance(origin, str):
+        return False
+    match = re.fullmatch(
+        r"(https?)://([a-z0-9.-]{1,253}|\[[a-f0-9:]{2,39}\])(?::([1-9][0-9]{0,4}))?", origin)
+    if not match or (match[3] and int(match[3]) > 65535):
+        return False
+    scheme, host, _ = match.groups()
+    if host.startswith("[") or re.fullmatch("[0-9.]+", host):
+        try:
+            address = ipaddress.ip_address(host.strip("[]"))
+        except ValueError:
+            return False
+        if str(address) != host.strip("[]"):
+            return False
+        return scheme == "https" or address.is_loopback
+    if not all(re.fullmatch("[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?", label)
+               for label in host.split(".")):
+        return False
+    return scheme == "https" or host == "localhost"
+
+
+def _parse_path(path: str) -> tuple[str, str] | None:
+    if not path.startswith("/"):
+        return None
+    parts = path.split("/")
+    if len(parts) != 3 or parts[1] not in ("agent", "device", "session") or not parts[2]:
+        return None
+    return parts[1], parts[2]
+
+
+class _Grant:
+    """One device and origin, shared only by identical authorizations."""
+
+    def __init__(self):
+        self.owners = 0
+        self.hosts = set()
+
+
+class _LocalStream(WebSocketStream):
+    """A revoked grant invalidates both WebSocket and partially read stream data."""
+
+    def __init__(self, websocket, grant, stopped):
+        super().__init__(websocket)
+        self.grant = grant
+        self.stopped = stopped
+
+    def check_lease(self):
+        """Reject messages already queued by a protocol reader when the grant ended."""
+        if self.stopped.is_set() or (self.grant is not None and not self.grant.owners):
+            raise OSError("gateway session ended")
+
+    def recv(self, bufsize):
+        self.check_lease()
+        data = super().recv(bufsize)
+        self.check_lease()  # The grant may have ended while recv was blocked.
+        return data
+
+    def sendall(self, data):
+        self.check_lease()
+        if len(data) > MAX_FRAME_BYTES:
+            raise OSError("gateway frame exceeds the frame limit")
+        super().sendall(data)
+
+
+class BoardGateway(Gateway):
+    """Pair with resident agents or one built-in (device_id, serve_stream) handler,
+    and let browsers in only through an SSH-authorized session."""
+
+    def __init__(self, token: str, *, local=None):
+        """``local``: ``(device_id, serve_stream)`` — the device this gateway
+        serves itself; ``serve_stream`` is called with the coordinator's stream
+        and owns its state and cleanup."""
+        super().__init__(token, local=local)
+        self.grants: dict[tuple[str, str], _Grant] = {}
+
+    # -- websockets.sync.server plumbing -----------------------------------
+
+    def handler(self, websocket):
+        route = _parse_path(websocket.request.path)
+        if route is None:
+            websocket.close(1008, "unknown gateway path")
+            return
+        channel, device = route
+        headers = websocket.request.headers.get_all("Authorization")
+        origins = websocket.request.headers.get_all("Origin")
+        if len(origins) > 1 or (origins and not valid_browser_origin(origins[0])):
+            websocket.close(1008, "invalid browser origin")
+            return
+        if channel == "device" and not headers:
+            if origins:
+                self._device(websocket, device, origin=origins[0])
+            else:
+                websocket.close(1008, "invalid browser origin")
+            return
+        if len(headers) != 1 or not secrets.compare_digest(
+                headers[0].encode("utf-8", "surrogatepass"), f"Bearer {self.token}".encode()):
+            websocket.close(1008, "invalid gateway token")
+            return
+        if self.local is not None and (device != self.local[0] or channel == "agent"):
+            websocket.close(1008, "unknown device" if device != self.local[0] else "agent registration disabled")
+            return
+        if channel == "session":
+            self._session(websocket, device)
+        elif channel == "agent":
+            self._agent(websocket, device)
+        else:
+            self._device(websocket, device)
+
+    def _session(self, websocket, device: str) -> None:
+        """An SSH helper: one origin for this device, for as long as it stays."""
+        try:
+            origin = websocket.recv(timeout=AUTH_TIMEOUT)
+        except TimeoutError:
+            websocket.close(1008, "gateway authentication timeout")
+            return
+        except Exception:
+            return
+        if not valid_browser_origin(origin):
+            websocket.close(1008, "invalid browser origin")
+            return
+        key = device, origin
+        with self.lock:
+            grant = self.grants.setdefault(key, _Grant())
+            grant.owners += 1
+        try:
+            websocket.send("ready")
+            websocket.recv()  # only ping/pong and close are allowed after registration
+        except Exception:
+            return
+        finally:
+            with self.lock:
+                grant.owners -= 1
+                if not grant.owners:
+                    del self.grants[key]
+                hosts = tuple(grant.hosts) if not grant.owners else ()
+            for host in hosts:
+                host.close(1008, "gateway session ended")
+        websocket.close(1008, "unexpected session data")
+
+    def _device(self, websocket, device, *, origin: str | None = None):
+        # Imported as late as `serve` in make_server(): the module stays importable
+        # without the websockets extra.
+        from websockets.exceptions import ConnectionClosedOK
+
+        # Resolve an origin grant and claim the device atomically with
+        # respect to revocation. Never close a client while holding this lock.
+        error = None
+        with self.lock:
+            grant = self.grants.get((device, origin)) if origin is not None else None
+            agent = self.agents.get(device)
+            if origin is not None and grant is None:
+                error = "browser session unavailable"
+            elif agent is None or agent.closed.is_set():
+                error = "unknown device"
+            elif agent.host is not None:
+                error = "device busy"
+            else:
+                agent.host = websocket
+                if grant is not None:
+                    grant.hosts.add(websocket)
+        if error:
+            websocket.close(1008, error)
+            return
+        released = False
+        try:
+            if self.local is not None:
+                # The built-in device's own loop owns the connection until it
+                # returns; a transport or protocol error is how it ended. Its
+                # callback owns the agent state's cleanup.
+                try:
+                    self.local[1](_LocalStream(websocket, grant, agent.closed))
+                except (OSError, EOFError, HilError):
+                    pass
+                return
+            while not agent.closed.is_set():
+                try:
+                    message = websocket.recv(timeout=RECV_TIMEOUT)
+                except TimeoutError:
+                    continue
+                except ConnectionClosedOK:
+                    # A completed close handshake is a deliberate disconnect;
+                    # the agent should redial now, not back off.
+                    released = True
+                    break
+                except Exception:
+                    break
+                if grant is not None and not grant.owners:
+                    break  # discard a queued frame after revocation
+                if isinstance(message, str):
+                    websocket.close(1008, "binary frames required")
+                    break
+                try:
+                    agent.websocket.send(message)
+                except Exception:
+                    break
+        finally:
+            # A leaving coordinator still ends the device link — the HIL lease
+            # is per agent connection, exactly like the TCP transport. A clean
+            # goodbye asks the agent to redial at once; anything abnormal
+            # leaves the agent its retry-interval backoff.
+            with self.lock:
+                if grant is not None:
+                    grant.hosts.discard(websocket)
+                agent.host = None
+                if self.local is None:
+                    agent.closed.set()
+            websocket.close()
+            if self.local is None:
+                agent.websocket.close(
+                    LEASE_RELEASE_CLOSE_CODE if released else 1011,
+                    "coordinator disconnected")
+
+
+def _install(options) -> int:
+    """Install the gateway as a systemd user service with a pinned token.
+
+    A service must not generate a fresh random token per restart — that would
+    silently invalidate every enrolled agent — so the token is pinned from
+    BOTLAB_HIL_GATEWAY_TOKEN or an interactive prompt into a 0600 env file.
+    """
+    import getpass
+
+    from botlab.hil.service import check_env_token, install_service
+
+    token = check_env_token("BOTLAB_HIL_GATEWAY_TOKEN",
+                            os.environ.get("BOTLAB_HIL_GATEWAY_TOKEN")
+                            or getpass.getpass("Gateway token to pin: "))
+    exec_argv = [sys.executable, "-m", "omo.hil.gateway",
+                 "--host", options.host, "--port", str(options.port)]
+    try:
+        summary = install_service(
+            GATEWAY_UNIT, "BotLab HIL device gateway",
+            exec_argv, Path.home() / ".config/botlab/gateway-token.env",
+            {"BOTLAB_HIL_GATEWAY_TOKEN": token}, enable_linger=options.enable_linger)
+    except HilError as exc:
+        print(f"omo.hil.gateway install: {exc}", file=sys.stderr)
+        return 1
+    print(f"Installed {summary['unit']} with a pinned token ({summary['env_file']}, 0600)")
+    print(f"  unit:  {summary['unit_file']}")
+    print(f"  starts at login; logs: journalctl --user -u {summary['unit']} -f")
+    if summary["autostart"]:
+        print("  autostart at boot: yes (lingering enabled)")
+    else:
+        print("  autostart at boot: no — a user service only starts at login.")
+        print("  to start at boot without a login, run: sudo loginctl enable_linger $USER")
+    return 0 if summary["linger_error"] is None else 1
+
+
+def _uninstall(options) -> int:
+    from botlab.hil.service import uninstall_service
+
+    try:
+        summary = uninstall_service(GATEWAY_UNIT, Path.home() / ".config/botlab/gateway-token.env")
+    except HilError as exc:
+        print(f"omo.hil.gateway uninstall: {exc}", file=sys.stderr)
+        return 1
+    print(f"Removed {summary['unit']} and {summary['env_file']}")
+    return 0
+
+
+def main(argv=None) -> int:
+    argv = list(sys.argv[1:] if argv is None else argv)
+    if argv[:1] in (["install"], ["uninstall"]):
+        install = argv[0] == "install"
+        parser = argparse.ArgumentParser(
+            prog=f"python -m omo.hil.gateway {argv[0]}",
+            description=("Install" if install else "Remove")
+                      + " the gateway as a systemd user service with a pinned token")
+        parser.add_argument("--host", default="127.0.0.1", choices=GATEWAY_LOOPBACK_HOSTS,
+                            help="loopback bind address; use SSH forwarding for remote clients")
+        parser.add_argument("--port", type=int, default=50060)
+        if install:
+            parser.add_argument("--enable-linger", action="store_true",
+                                help="also enable user lingering so the service starts at "
+                                     "boot without a login (may need sudo)")
+        options = parser.parse_args(argv[1:])
+        return (_install if install else _uninstall)(options)
+    parser = argparse.ArgumentParser(
+        prog="python -m omo.hil.gateway",
+        description="Relay HIL device traffic for board agents dialing out")
+    parser.add_argument("--host", default="127.0.0.1", choices=GATEWAY_LOOPBACK_HOSTS,
+                        help="loopback bind address; use SSH forwarding for remote clients")
+    parser.add_argument("--port", type=int, default=50060)
+    parser.add_argument("--print-token", action="store_true",
+                        help="print the shared token at startup (operator channel only)")
+    options = parser.parse_args(argv)
+    token = os.environ.get("BOTLAB_HIL_GATEWAY_TOKEN") or secrets.token_urlsafe(32)
+    gateway = BoardGateway(token)
+    try:
+        server = make_server(gateway, options.host, options.port)
+    except OSError as error:
+        print(f"Gateway cannot listen on {options.host}:{options.port}: {error}", file=sys.stderr)
+        return 2
+    port = server.socket.getsockname()[1]
+    host = f"[{options.host}]" if ":" in options.host else options.host
+    print(f"BotLab HIL gateway: ws://{host}:{port}", file=sys.stderr, flush=True)
+    print(f"Agent enrollment: python -m omo.hil.agent connect --gateway ws://{host}:{port} "
+          f"--device <id>", file=sys.stderr, flush=True)
+    if options.print_token:
+        print(f"Token: {token}", file=sys.stderr, flush=True)
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        server.shutdown()
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

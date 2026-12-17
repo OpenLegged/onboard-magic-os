@@ -1,7 +1,8 @@
 # 组件速查表（AI 编码词汇表）
 
 下表列出编写 `controller.py` 常用的 `botlab` 接口。完整签名见 BotLab 仓库
-`docs/api/` 和 OMO 的 `src/botlab/sdk/`。
+`docs/api/` 和 [botlab-python](https://github.com/OpenLegged/botlab-python) 的
+`src/botlab/sdk/`（OMO 不再镜像 SDK）。
 
 ## 资源构造器（模块顶层调用，声明进 manifest）
 

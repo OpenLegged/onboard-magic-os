@@ -9,10 +9,10 @@ from dataclasses import replace
 import pytest
 import yaml
 
-from botlab.hil.artifacts import ProjectStore
 from omo._cli import main
 from omo._errors import AuthorityError
 from omo.adapter import validate_manifest
+from omo.hil.store import ControllerStore
 from omo.manage import pack_archive
 from omo.ownership_approval import fingerprint, require_approved
 from tests.omo.conftest import complete_document
@@ -27,7 +27,7 @@ def deploy(root, doc, *, extra=b""):
     if doc:
         files.append(("config/sim2real.yaml", yaml.safe_dump(doc).encode()))
     manifest = controller_manifest(files)
-    store = ProjectStore(root)
+    store = ControllerStore(root)
     path = manifest["resources"][0]["path"]
     store.deploy({"manifest": manifest, "files": {path: base64.b64encode(pack_archive(files)).decode()}})
     store.select(ID, manifest["build_id"])
@@ -92,7 +92,7 @@ def test_changed_commands_require_review_of_the_selected_build(deployment, capsy
     require_approved(root, ID, changed)
     with pytest.raises(AuthorityError):
         require_approved(root, ID, replace(changed, command_timeout_s=12.0))
-    ProjectStore(root).select(ID, unchanged["build_id"])
+    ControllerStore(root).select(ID, unchanged["build_id"])
     with pytest.raises(AuthorityError):
         require_approved(root, ID, original)
     assert cli(root, "--approve", sha) == 0

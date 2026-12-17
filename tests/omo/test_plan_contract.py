@@ -2,12 +2,12 @@ import base64
 from types import SimpleNamespace
 
 import pytest
-
-from botlab import open_headless
 from botlab._project import PLAN_FILE, load_project
 from botlab._release import _compiled_plan
 from botlab.hil.artifacts import build_digest
 from botlab.hil.protocol import HilError
+
+from botlab import open_headless
 from omo._errors import AdapterError
 from omo.manage import Keeper, Refused, pack_archive
 from omo.plan_contract import capabilities, require_target
@@ -61,8 +61,8 @@ def test_abi_and_controller_groups():
 @pytest.fixture
 def plan_archive(tmp_path):
     """Build an actual static graph, including an identity file and binary model."""
+    from tests.controller_sample import CONTROLLER, IDENTITY_ONNX, _pendulum_project
     from tests.omo.test_manage import controller_manifest
-    from tests.test_headless import CONTROLLER, IDENTITY_ONNX, _pendulum_project
 
     def build(*, simulation_only=False, stale=None, missing=None, **overrides):
         folder = _pendulum_project(tmp_path / "project", IDENTITY_ONNX)

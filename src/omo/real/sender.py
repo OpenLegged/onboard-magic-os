@@ -9,7 +9,7 @@ from __future__ import annotations
 import math
 from dataclasses import replace
 
-from botlab._compat import ulp, zip
+from botlab.compat import ulp, zip
 
 from .. import _clock as time
 from .._errors import AdapterError, AuthorityError

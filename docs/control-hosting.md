@@ -111,7 +111,7 @@ developer credentials** (the middleware token, shared out of band):
   origin in the descriptor, `--print-token` for the operator channel. The
   browser panel connects to `wss://<public>/runtime` with the same token.
 
-Acceptance for M1 is encoded in `tests/test_control_remote.py`: enrollment,
+Acceptance for M1 is encoded in `tests/omo/test_control_remote.py`: enrollment,
 pinned-identity control, restart refusal until re-enrollment, identity-pin
 mismatch, self-signed rejection without the CA, and multi-instance selection —
 all over real TLS with a generated dev CA. Genuine cross-machine acceptance
@@ -130,12 +130,17 @@ relay is documented in the [legacy archive](archive/model-service.md).
 
 ## Frozen by these suites
 
-- `tests/test_control_protocol.py` — frozen constants, envelope validation,
+- `tests/omo/test_control_protocol.py` — frozen constants, envelope validation,
   extension surface, `project_key`.
-- `tests/test_control_cli.py` — client identity, retry and restart refusal
+- `tests/omo/test_control_cli.py` — client identity, retry and restart refusal
   semantics (dedup, eviction, control generation, unsafe discovery).
 - `tests/omo/test_board_gateway.py` and `tests/omo/test_direct_gateway.py`
   cover the controller handshake, SSH authorization and token access.
+- `tests/omo/test_hil_gateway.py` — H1 functional tier: relay transparency,
+  exclusive pairing, takeover, SSH authorization and revocation, stale-session rejection and loopback endpoint rules.
+- `tests/omo/test_hil_pipe.py` — byte pipes: bytes carried unframed both ways, a
+  refused open keeps the connection, a pipe's end closes the coordinator and
+  the agent redials at once, pipe configuration.
 - microduck-project `tests/test_control_api.py`, `tests/test_control_service.py`
   — middleware conformance, including extension-surface and frozen-envelope
   rejection tests.

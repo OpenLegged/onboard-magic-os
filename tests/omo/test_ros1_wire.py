@@ -10,8 +10,8 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+from botlab.compat import zip
 
-from botlab._compat import zip
 from omo.contract import Effort
 from omo.ros.ros1_fields import message_schema
 

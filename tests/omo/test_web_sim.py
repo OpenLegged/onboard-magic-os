@@ -4,8 +4,8 @@ import json
 from dataclasses import replace
 
 import pytest
-
 from botlab._compat import zip
+
 from omo import transport
 from omo._errors import OmoError
 from omo.bus import COMMAND, INFO, RECEIPT, RESET, STATE, MemoryBus

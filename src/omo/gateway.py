@@ -4,8 +4,8 @@ from __future__ import annotations
 
 import platform
 
-from botlab._runtime._inference import controller_inference_info
 from botlab.hil.protocol import VERSION, receive, send
+from botlab.inference import controller_inference_info
 
 from .contract import WEB_PROTOCOL
 

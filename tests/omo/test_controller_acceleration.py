@@ -3,15 +3,15 @@
 import hashlib
 import json
 import os
-import time
 from contextlib import closing
 from pathlib import Path
 
 import numpy as np
 import pytest
+from botlab.inference import shared_session_pool
 
 from botlab import open_headless
-from botlab._runtime._processors._model_session import shared_session_pool
+from omo import _clock as time
 from omo import manage
 from omo.acceleration.prepare import verify
 from omo.botlab_project import CompiledProject
@@ -19,14 +19,13 @@ from omo.contract import CONTROL
 from omo.real.sender import latest_sample
 from omo.real.worker import open_policy
 from omo.sim import SimAdapter
+from tests.controller_sample import IDENTITY_ONNX, NEGATE_ONNX, _project
 from tests.omo.test_accelerator_drivers import attr
 from tests.omo.test_accelerator_drivers import hbm as hbm
 from tests.omo.test_accelerator_drivers import lite as lite
 from tests.omo.test_real_policy import project as project
 from tests.omo.test_real_sender import stamp
 from tests.omo.test_real_supervisor import rig as rig
-from tests.runtime.test_control_contract import _project
-from tests.test_headless import IDENTITY_ONNX, NEGATE_ONNX
 from tests.test_static_control_plan import deployed as deployed
 
 
@@ -86,11 +85,11 @@ def test_operator_selection_drives_static_plan_and_releases_handles(
         controller.prepare()
         controller.reset()
         state = SimAdapter(controller.physics.model, controller.physics.data).snapshot()
-        for calls, gain in enumerate((0.25, 0.75), start=1):
+        for gain in (0.25, 0.75):
             result = controller.compute(state, simulation=True, parameters={"gain": gain})
             assert result.action.tolist() == [gain]
             telemetry = controller.telemetry()
-            assert telemetry["calls"] == calls and telemetry["inference_ms"] > 0
+            assert telemetry["calls"] == 1 and telemetry["inference_ms"] > 0
         (info,) = shared_session_pool().session_info().values()
         assert info["backend"] == backend
         assert info["onnx_sha256"] == hashlib.sha256(IDENTITY_ONNX).hexdigest()
@@ -130,8 +129,9 @@ def create_controller(sim):
     return Custom(robot)
 """)
     with open_headless(folder) as run:
-        step = run.step()
-        assert step.control.tolist() == [0.625]
+        run.step()
+        step = run.last_output
+        assert list(step.control) == [0.625]
         assert step.calls == 1 and step.inference_ms > 0
     hbm.run.assert_called_once()
     hbm.release.assert_called_once_with()
@@ -165,7 +165,8 @@ class HB_HBMRuntime:
         return {"policy": {"action": feeds["policy"]["obs"]}}
 """)
     src = Path(manage.__file__).resolve().parents[1]
-    monkeypatch.setenv("PYTHONPATH", os.pathsep.join((str(tmp_path), str(src))))
+    paths = [str(tmp_path), str(src), os.getenv("PYTHONPATH")]
+    monkeypatch.setenv("PYTHONPATH", os.pathsep.join(filter(None, paths)))
     path = project / "controller.py"
     source = path.read_text().replace("import Robot", "import Robot, Model, concat")
     source = source.replace(
@@ -176,7 +177,8 @@ class HB_HBMRuntime:
     rig.guard.clock = time.monotonic
     with open_policy(project, lambda: True, rig.guard) as policy:
         line = capsys.readouterr().err.strip()
-        (info,) = json.loads(line.removeprefix("omo-inference: ")).values()
+        assert line.startswith("omo-inference: ")
+        (info,) = json.loads(line[len("omo-inference: "):]).values()
         assert info["backend"] == "bpu"
         first = {**rig.report, "samples": rig.report["samples"][:1]}
         policy.request(rig.guard, latest_sample(rig.guard.manifest, "demo", first, stamp(4)), rig.guard.clock())
@@ -188,3 +190,23 @@ class HB_HBMRuntime:
             time.sleep(0.001)
         assert frame and frame.kind == CONTROL, policy.end
         assert policy.telemetry["calls"] == 1 and policy.telemetry["inference_ms"] > 0
+
+
+def test_accelerator_plugin_discovery_with_legacy_metadata(monkeypatch):
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    from omo.acceleration import compilers, runtime
+
+    compiler = SimpleNamespace(compile=Mock())
+    backend = Mock()
+    plugins = {
+        "botlab.hil.compilers": [SimpleNamespace(name="other", load=lambda: lambda: compiler)],
+        "botlab.hil.backends": [
+            SimpleNamespace(name="unrelated", load=lambda: pytest.fail("unexpected backend")),
+            SimpleNamespace(name="other", load=lambda: lambda: backend),
+        ],
+    }
+    monkeypatch.setattr(compilers.importlib.metadata, "entry_points", lambda: plugins)
+    assert compilers.create_compiler("other") is compiler
+    assert runtime.create_backend("other", {}) is backend

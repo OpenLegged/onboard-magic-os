@@ -54,10 +54,14 @@ def test_command_readback_and_metrics_are_current_even_when_onnx_skips(tmp_path)
         assert first["calls"] == 1 and first["inference_ms"] > 0
         project.compute(state, simulation=True)
         second = project.telemetry()
-        assert second == {**first, "readback": {"gain": 0}, "metrics": {"input": 0, "prediction": 1}}
+        assert second == {
+            **first, "readback": {"gain": 0}, "metrics": {"input": 0, "prediction": 1},
+            "calls": 0, "inference_ms": 0.0,
+        }
         assert first["metrics"]["input"] == 1
         project.compute(state, simulation=True)
-        assert project.telemetry()["calls"] == 2
+        third = project.telemetry()
+        assert third["calls"] == 1 and third["inference_ms"] > 0
         project.reset(reset_physics=False)
         assert project.telemetry() == EMPTY
 
@@ -105,7 +109,8 @@ def test_policy_gate_and_two_stages_count_only_active_successful_calls(tmp_path,
         assert project.telemetry()["calls"] == 2
         assert project.telemetry()["inference_ms"] == pytest.approx(1.2)
         project.compute(state, simulation=True, parameters={"gain": 0})
-        assert project.telemetry()["calls"] == 2
+        assert project.telemetry()["calls"] == 0
+        assert project.telemetry()["inference_ms"] == 0.0
 
 
 def test_failed_run_is_not_counted(tmp_path, monkeypatch):
@@ -115,7 +120,7 @@ def test_failed_run_is_not_counted(tmp_path, monkeypatch):
     with arm(tmp_path, 'actor(value, call_id="actor")') as (project, state):
         project.compute(state, simulation=True)
         before = project.telemetry()
-        processor = project._run.session._executor.get_processor("actor")
+        processor = project._run.session.compiled_plans()[0]["executor"].get_processor("actor")
         monkeypatch.setattr(processor._runtime.session, "run", fail)
         with pytest.raises(ValueError, match="test inference failed"):
             project.compute(state, simulation=True)

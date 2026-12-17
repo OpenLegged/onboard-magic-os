@@ -6,7 +6,6 @@ from unittest.mock import Mock
 
 import numpy as np
 import pytest
-
 from botlab._runtime._processors._cpu_binding import bind_cpu_session, configure_cpu_options
 
 ort = pytest.importorskip("onnxruntime")

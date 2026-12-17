@@ -1,0 +1,173 @@
+"""Exercise the two-machine install without a network, a real home, or systemd."""
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+import subprocess
+import sys
+import zipfile
+from pathlib import Path
+
+import pytest
+
+from omo._pin import BOTLAB_COMMIT, REQUIREMENT
+from scripts import install_board as board
+from scripts import install_release
+
+LINUX = dict(os="linux", machine="aarch64", implementation="cpython", python=[3, 10],
+             free_threaded=False, libc="glibc 2.35")
+
+
+@pytest.mark.parametrize("name", ["a@-host", "root@x;y", "a@x:10", "a@x/y", "a@a\n", "a@b@c",
+                                  "a@.host", "a b@pc", "-oProxyCommand=x", "host", "a@$(date)"])
+def test_bad_destination(name):
+    with pytest.raises(argparse.ArgumentTypeError):
+        board.destination(name)
+
+
+def test_probe_uses_target_tags():
+    assert board.destination("user-2@board.local") == "user-2@board.local"
+    assert board.destination("user@192.0.2.1") == "user@192.0.2.1"
+    tags = board.wheel_tags(LINUX)
+    assert "cp310" in tags and "manylinux_2_35_aarch64" in tags
+    assert "manylinux_2_36_aarch64" not in tags
+    assert "manylinux_2_28_aarch64" in tags and "manylinux2014_aarch64" in tags
+    x86 = board.wheel_tags(dict(LINUX, machine="x86_64", python=[3, 12]))
+    assert "cp312" in x86 and "manylinux_2_17_x86_64" in x86
+    for minor in (8, 9):
+        tags = board.wheel_tags(dict(LINUX, python=[3, minor], libc="glibc 2.31"))
+        assert f"cp3{minor}" in tags and f"3.{minor}" in tags
+        assert "manylinux_2_31_aarch64" in tags and "manylinux_2_32_aarch64" not in tags
+    for wrong in (dict(os="darwin"), dict(libc=None), dict(libc="glibc 2.12"),
+                  dict(machine="armv7"), dict(python=[3, 7]), dict(free_threaded=True)):
+        with pytest.raises(ValueError):
+            board.wheel_tags({**LINUX, **wrong})
+
+
+def _omo_wheel(path: Path, requirement: str | None = None) -> None:
+    requirement = requirement or REQUIREMENT
+    with zipfile.ZipFile(path, "w") as archive:
+        archive.writestr(
+            "onboard_magic_os-0.1.dist-info/METADATA",
+            "Metadata-Version: 2.1\nName: onboard-magic-os\nVersion: 0.1\n"
+            f"Requires-Dist: {requirement}\n",
+        )
+
+
+def test_botlab_source_reads_the_pinned_commit(tmp_path):
+    wheel = tmp_path / "onboard_magic_os-0.1-py3-none-any.whl"
+    _omo_wheel(wheel)
+    assert board.botlab_source(wheel) == (
+        "https://github.com/OpenLegged/botlab-python/archive/"
+        f"{BOTLAB_COMMIT}.zip"
+    )
+    _omo_wheel(wheel, "botlab-python>=0.4.1")
+    with pytest.raises(ValueError, match="pin exactly one botlab-python"):
+        board.botlab_source(wheel)
+
+
+@pytest.mark.parametrize("device", [None, "lab-3"])
+@pytest.mark.parametrize("revision", [None, "a" * 40])
+def test_download_and_stage_same_revision(monkeypatch, tmp_path, device, revision):
+    source = tmp_path / "source.zip"
+    with zipfile.ZipFile(source, "w") as archive:
+        for name in ("install_release.py", "board_services.py"):
+            archive.writestr(f"onboard-magic-os-{revision or 'main'}/scripts/{name}", name)
+    botlab = tmp_path / "botlab.zip"
+    botlab.write_bytes(b"botlab source")
+    calls = []
+
+    def snapshot(url, timeout):
+        if url == f"https://github.com/OpenLegged/onboard-magic-os/archive/{revision or 'refs/heads/main'}.zip":
+            return source.open("rb")
+        assert url == (
+            "https://github.com/OpenLegged/botlab-python/archive/"
+            f"{BOTLAB_COMMIT}.zip"
+        )
+        return botlab.open("rb")
+
+    def run(args, **kw):
+        calls.append(args)
+        assert kw["check"]
+        if "wheel" in args:
+            folder = Path(args[args.index("--wheel-dir") + 1])
+            if folder.name == "wheels":
+                assert str(args[-1]).endswith("botlab-python.zip")
+                (folder / "botlab_python-0.4.1-py3-none-any.whl").write_bytes(b"botlab")
+            else:
+                assert kw["env"]["OMO_BOARD_BUNDLE"] == "1"
+                _omo_wheel(folder / "onboard_magic_os-0.1-py3-none-any.whl")
+        elif "download" in args:
+            folder = Path(args[args.index("--dest") + 1])
+            assert folder.name == "wheels" and "cp310" in args and "--only-binary=:all:" in args
+            botlab_requirement = [
+                value for value in args
+                if str(value).startswith("botlab-python[runtime] @ file://")
+            ]
+            assert len(botlab_requirement) == 1
+            assert botlab_requirement[0].endswith("botlab_python-0.4.1-py3-none-any.whl")
+            assert args[-1] == "pip"
+            (folder / "pip-25-py3-none-any.whl").write_bytes(b"pip")
+        elif args[0] == "scp":
+            folder = Path(kw["cwd"]) / args[-2]
+            assert args[-1] == "run@board.local:."
+            assert (folder / "board_services.py").read_text() == "board_services.py"
+            assert (folder / "install_release.py").read_text() == "install_release.py"
+            assert (folder / "wheels/botlab_python-0.4.1-py3-none-any.whl").is_file()
+            manifest = install_release.manifest(install_release.dependencies(folder / "wheels"))
+            assert "botlab_python-0.4.1" in manifest
+            assert hashlib.sha256(manifest.encode()).hexdigest() in board.apply_command(folder)
+        else:
+            assert args[:3] == ["ssh", "-T", "run@board.local"]
+            command = args[-1]
+            if device:
+                assert command.count(f"--device {device}") == 2
+            else:
+                assert "--device" not in command
+            assert "https:" not in command and "pip install" not in command and " info" not in command
+            assert command.index("preflight") < command.index("install_release.py") < command.index("board_services.py install")
+
+    monkeypatch.setattr(board, "urlopen", snapshot)
+    monkeypatch.setattr(subprocess, "check_output", lambda *a, **k: json.dumps(LINUX))
+    monkeypatch.setattr(subprocess, "run", run)
+    board.install("run@board.local", device, revision)
+    assert [c[0] for c in calls] == [sys.executable, sys.executable, sys.executable, "scp", "ssh"]
+
+
+@pytest.mark.skipif(os.name == "nt", reason="Linux board shell")
+@pytest.mark.parametrize("conflict", [False, True])
+def test_remote_transaction_order_and_cleanup(tmp_path, conflict):
+    folder = tmp_path / ".omo-upload-example"
+    folder.mkdir()
+    (folder / "wheels").mkdir()
+    (folder / "wheels/pip-25-py3-none-any.whl").write_bytes(b"pip")
+    (folder / "wheels/botlab_python-0.4.1-py3-none-any.whl").write_bytes(b"botlab")
+    (folder / "onboard_magic_os-0.1-py3-none-any.whl").write_bytes(b"omo")
+    audit = tmp_path / "calls"
+    for name in ("install_release.py", "board_services.py"):
+        (folder / name).write_text(
+            "import sys\n"
+            f"with open({str(audit)!r},'a') as f: print(sys.argv[0],sys.argv[1],file=f)\n"
+            f"if {conflict} and sys.argv[1]=='preflight': sys.exit(32)\n"
+        )
+    result = subprocess.run(["sh", "-c", board.apply_command(folder)], cwd=tmp_path)
+    assert not folder.exists()
+    assert result.returncode == (32 if conflict else 0)
+    assert audit.read_text().splitlines() == ["board_services.py preflight"] + (
+        [] if conflict else ["install_release.py install", "board_services.py install"])
+
+
+def test_refuse_invalid_probe_before_download(monkeypatch):
+    monkeypatch.setattr(subprocess, "check_output", lambda *a, **k: json.dumps(dict(LINUX, os="other")))
+    monkeypatch.setattr(board, "prepare", lambda *a: pytest.fail("unexpected download"))
+    with pytest.raises(ValueError, match="Linux"):
+        board.install("user@host")
+
+
+@pytest.mark.parametrize("device", ["", "-bad", "bad id", "A" * 65, "robot;id", "设备"])
+def test_invalid_device_before_network(monkeypatch, device):
+    monkeypatch.setattr(subprocess, "check_output", lambda *a, **k: pytest.fail("unexpected SSH"))
+    with pytest.raises(ValueError, match="1-64"):
+        board.install("user@host", device)

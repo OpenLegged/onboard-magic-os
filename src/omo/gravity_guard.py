@@ -6,7 +6,7 @@ import csv
 import math
 from pathlib import Path
 
-from botlab._compat import is_relative_to, zip
+from botlab.compat import is_relative_to, zip
 
 from ._errors import AdapterError
 from .contract import _number

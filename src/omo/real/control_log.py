@@ -8,7 +8,7 @@ from collections import deque
 from dataclasses import dataclass, fields
 from pathlib import Path
 
-from botlab._compat import SLOTS
+from botlab.compat import SLOTS
 
 from ..contract import _number
 
