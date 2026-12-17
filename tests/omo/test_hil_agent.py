@@ -7,9 +7,9 @@ import subprocess
 from pathlib import Path
 
 import pytest
+from botlab.hil import service
 from botlab.hil.protocol import HilError
 
-from botlab.hil import service
 from omo.hil import agent as agent_module
 from omo.hil.agent import main as agent_main
 from omo.hil.store import ControllerStore

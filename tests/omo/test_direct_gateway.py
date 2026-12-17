@@ -10,10 +10,10 @@ from contextlib import closing
 from unittest.mock import Mock
 
 import pytest
+from botlab.hil import gateway
 from botlab.hil.protocol import HilError
 from botlab.hil.wsstream import WebSocketStream
 
-from botlab.hil import gateway
 from omo import authority, transport, wire
 from omo._cli import main
 from omo._errors import OmoError

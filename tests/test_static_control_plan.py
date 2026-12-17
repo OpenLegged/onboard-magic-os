@@ -5,12 +5,12 @@ import runpy
 from contextlib import closing
 
 import pytest
+from botlab import open_headless
 from botlab._control_plan import PLAN_FILE, validate_control_plan
 from botlab._errors import BotLabError
 from botlab._project import load_project, python_release_project_digest
 from botlab._release import _compiled_plan
 
-from botlab import open_headless
 from omo.botlab_project import CompiledProject
 from omo.contract import IDLE, InputStatus, RobotState
 from tests.omo.conftest import browser_info

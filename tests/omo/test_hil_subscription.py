@@ -210,9 +210,8 @@ def scans(tmp_path):
 
 
 def test_native_scans_sample_each_substep_and_reprime_on_reset(scans):
-    from botlab._project import load_project
-
     from botlab import open_headless
+    from botlab._project import load_project
 
     plan = load_project(scans).compiled_plan
     rows = next(n for n in plan["nodes"] if n["type"] == "obs-sensor-samples")

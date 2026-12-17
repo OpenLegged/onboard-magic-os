@@ -23,11 +23,11 @@ from pathlib import Path
 
 import numpy as np
 import pytest
+from botlab import Frame, command_input, load_motion
 from botlab.compat import zip
 from botlab.control_plan import build_registry
 from botlab.plan_kernel import PlanExecutor, register_plan_kernel, registered_plan_kernel
 
-from botlab import Frame, command_input, load_motion
 from omo import _kernel
 
 FIXTURE = Path(__file__).parents[1] / "fixtures/processors.json"

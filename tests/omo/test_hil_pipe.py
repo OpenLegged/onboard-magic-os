@@ -15,10 +15,10 @@ import threading
 import time
 
 import pytest
+from botlab.hil import wsstream
 from botlab.hil.agent import serve_stream
 from botlab.hil.protocol import HilError, receive, send
 
-from botlab.hil import wsstream
 from omo.hil import agent as agent_module
 from omo.hil.agent import PIPE_ENDED, BoardAgent
 from omo.hil.agent import main as agent_main

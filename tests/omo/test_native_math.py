@@ -2,8 +2,8 @@
 
 import numpy as np
 import pytest
-
 from botlab._runtime._processors import _math, _temporal
+
 from omo._kernel import native as _native
 
 

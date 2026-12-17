@@ -2,12 +2,12 @@ import base64
 from types import SimpleNamespace
 
 import pytest
+from botlab import open_headless
 from botlab._project import PLAN_FILE, load_project
 from botlab._release import _compiled_plan
 from botlab.hil.artifacts import build_digest
 from botlab.hil.protocol import HilError
 
-from botlab import open_headless
 from omo._errors import AdapterError
 from omo.manage import Keeper, Refused, pack_archive
 from omo.plan_contract import capabilities, require_target

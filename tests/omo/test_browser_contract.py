@@ -73,6 +73,7 @@ def test_web_project_does_not_enter_the_joint_adapter(tmp_path, monkeypatch, kin
     pytest.importorskip("mujoco")
     pytest.importorskip("onnxruntime")
     from botlab import ControllerOutput
+
     from omo.sim import mujoco_adapter
 
     source = ARM_CONTROLLER.replace("target=constant", "control=constant")

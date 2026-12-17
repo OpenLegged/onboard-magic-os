@@ -25,9 +25,9 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 import pytest
+from botlab import open_headless
 from botlab._compat import zip
 
-from botlab import open_headless
 from omo import transport
 from omo.botlab_project import CompiledProject
 from omo.contract import ACTIVE, IDLE, AdapterInfo, Gate, InputStatus, RobotState, check_frame
@@ -43,7 +43,6 @@ def _scene_inputs(run, patch):
     """Supply the scene channels that the standalone robot model lacks."""
     import mujoco
     import numpy as np
-
     from botlab._runtime import _observations
 
     fill = _observations.fill_observation
@@ -180,9 +179,8 @@ def _replay(project, info, sub, samples, resets, messages):
 
 def _record_pd(patch):
     """Compare each PD node with BotLab's own independent TypeScript implementation."""
-    from botlab._runtime._processors._pd import PDProcessor
-
     from botlab import PD_COLUMNS
+    from botlab._runtime._processors._pd import PDProcessor
 
     nodes = {}
     init, reset, compute = PDProcessor.init, PDProcessor.reset, PDProcessor.compute

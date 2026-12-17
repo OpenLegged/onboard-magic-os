@@ -14,10 +14,12 @@ from functools import wraps
 
 import numpy as np
 import pytest
+from botlab import Frame
 
 # These have no public replacement: tests inspect built-in processors and
 # their description builder directly.
 from botlab._runtime._plan_description import describe_step
+from botlab._runtime._processors import build_registry
 from botlab.plan_description import (
     PLAN_DESCRIPTION_VERSION,
     AffineOp,
@@ -34,8 +36,6 @@ from botlab.plan_description import (
 )
 from botlab.plan_kernel import PlanExecutor, PlanKernelUnsupported, register_plan_kernel
 
-from botlab import Frame
-from botlab._runtime._processors import build_registry
 from omo import _kernel
 from omo._plan_kernel import NativeKernel, _operation
 

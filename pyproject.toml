@@ -112,6 +112,10 @@ ignore = [
   "E501",
 ]
 
+[tool.ruff.lint.isort]
+# A migrated checkout can retain empty src/botlab directories.
+known-third-party = ["botlab"]
+
 [tool.ruff.lint.per-file-ignores]
 # Project loading and digest validation require the canonical SDK entry point.
 "examples/*/main.py" = ["I001"]

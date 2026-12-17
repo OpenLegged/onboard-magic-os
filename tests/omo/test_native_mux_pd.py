@@ -2,8 +2,8 @@
 
 import numpy as np
 import pytest
-
 from botlab._runtime._processors import _parts, _pd
+
 from omo._kernel import native
 
 pytestmark = pytest.mark.skipif(native is None, reason="optional extension not built")

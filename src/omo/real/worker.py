@@ -15,7 +15,6 @@ from contextlib import contextmanager
 from dataclasses import asdict, dataclass
 
 from botlab.compat import ulp
-
 from botlab.hil import protocol
 
 from .. import _clock as time

@@ -17,10 +17,10 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import pytest
+from botlab.hil import artifacts
 from botlab.hil.artifacts import build_digest
 from botlab.hil.protocol import HilError
 
-from botlab.hil import artifacts
 from omo.hil.agent import BoardAgent
 from omo.hil.store import (
     MAX_CONTROLLER_BYTES,

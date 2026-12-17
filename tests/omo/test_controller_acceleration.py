@@ -8,9 +8,9 @@ from pathlib import Path
 
 import numpy as np
 import pytest
+from botlab import open_headless
 from botlab.inference import shared_session_pool
 
-from botlab import open_headless
 from omo import _clock as time
 from omo import manage
 from omo.acceleration.prepare import verify

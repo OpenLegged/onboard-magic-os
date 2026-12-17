@@ -407,9 +407,8 @@ def _version() -> str:
 
 def _runtime_record() -> dict:
     """Identify the running environment, even when two builds share a version."""
-    from botlab.inference import controller_inference_info
-
     from botlab import __version__ as sdk
+    from botlab.inference import controller_inference_info
 
     from ._kernel import KERNEL_NAME
 

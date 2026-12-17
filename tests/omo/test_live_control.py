@@ -5,8 +5,8 @@ from dataclasses import replace
 from unittest.mock import Mock
 
 import pytest
-
 from botlab.hil import protocol
+
 from omo._errors import AuthorityError
 from omo.real import live
 from omo.real.commands import CommandEncoder
