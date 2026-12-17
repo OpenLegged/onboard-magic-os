@@ -36,6 +36,12 @@ def bench(rig):
     return rig
 
 
+def _effort_output(bench):
+    command = bench.doc["io"]["joint_command"]
+    command["fields"] = {k: command["fields"][k] for k in ("stamp", "sequence", "name", "effort")}
+    command["units"] = {"effort": "Nm"}
+
+
 def start(bench):
     bench.guard.manifest = validate_manifest(bench.doc)
     return Sender(arm(bench), send=bench.send, stop=bench.halt)
@@ -149,6 +155,7 @@ def test_receipt_age_counts_mapping_once_but_includes_the_time_to_write(bench, m
 
 
 def test_held_frame_uses_current_vendor_order_and_independent_send_sequence(bench):
+    _effort_output(bench)
     sender = start(bench)
     bench.frame = control(target_id="demo", expires_at=0.08, mode=EFFORT)
     assert sender.period_s == 0.01
@@ -188,6 +195,8 @@ def test_command_ticks_tolerate_jitter_without_catching_up_missed_writes(bench):
 @pytest.mark.parametrize(("mode", "field"), [(POSITION_PD, "q_des"), (EFFORT, "tau")])
 def test_held_command_ticks_leave_the_policy_slew_interval_intact(bench, mode, field):
     bench.doc["io"]["rates"]["command_hz"] = 500
+    if mode == EFFORT:
+        _effort_output(bench)
     sender = start(bench)
     frame = control(target_id="demo", expires_at=0.08, mode=mode)
     sender.tick(recording=bench.first, stamp=stamp(4), frame=frame)
@@ -222,6 +231,7 @@ def test_drive_effort_is_rechecked_at_each_send_even_without_policy_updates(benc
     bench.doc["conditioning"] = {
         "torque_speed": {j: {"max_effort": 5, "rated_speed": 2, "no_load_speed": 4} for j in joints},
     }
+    _effort_output(bench)
     sender = start(bench)
     frame = control(target_id="demo", expires_at=0.08, mode=EFFORT)
     sender.tick(recording=bench.first, stamp=stamp(4), frame=frame)
@@ -403,7 +413,8 @@ def test_encoding_cannot_outlive_the_measurement(bench, monkeypatch):
 @pytest.mark.parametrize("bad", ["encode", "error", "unconfirmed", "late"])
 def test_no_confirmation_on_failed_command_and_no_retry(bench, bad):
     if bad == "encode":
-        bench.doc["io"]["joint_command"]["fields"]["name"] = "tau"
+        # Valid destination, but the live sample has no frame ID to echo.
+        bench.doc["io"]["joint_command"]["fields"]["frame_id"] = "header.frame_id"
     elif bad == "error":
         bench.send.side_effect = OSError("port unavailable")
     elif bad == "unconfirmed":
@@ -515,6 +526,7 @@ def test_held_pd_command_stops_on_bad_feedback(bench, mode, bad):
 @pytest.mark.parametrize("mode", ["zero", "feedforward"])
 def test_position_pd_effort_mode_leaves_direct_effort_unchanged(bench, mode):
     bench.doc["io"]["joint_command"]["effort_mode"] = mode
+    _effort_output(bench)
     sender = start(bench)
     frame = control(target_id="demo", expires_at=0.08, mode=EFFORT)
     sender.tick(recording=bench.first, stamp=stamp(4), frame=frame)

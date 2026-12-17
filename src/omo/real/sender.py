@@ -95,6 +95,8 @@ class Sender:
         if (self.guard.manifest.live_mode == "policy" and self._limiter is None
                 and not (mode == "effort" and control and control.torque_speed)
                 and hasattr(type(port), "start_stream")):
+            if "outputs" in self.guard.manifest.document["io"]:
+                return port.start_stream(lease, log, mode=mode)
             return port.start_stream(lease, log)
         return None
 

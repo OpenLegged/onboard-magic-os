@@ -252,7 +252,6 @@ def test_disconnect_cancels_sender_before_a_new_browser_can_take_over(local, mon
 
 def _damping(doc, *, backup=False):
     doc["lifecycle"]["on_stop"].insert(0, dict(action="damping", kd=.5, duration_s=.035))
-    doc["capabilities"]["command_modes"] = ["position_pd"]
     if not backup:
         del doc["io"]["services"]["stop"]
         del doc["io"]["joint_state"]["fields"]["stopped"]
@@ -368,17 +367,17 @@ def test_feedback_is_optional_for_damping_and_live_motion(absent, ros):
 
 
 @pytest.mark.parametrize("invalid", ["effort", "sender_watchdog", "hal_or_hardware_watchdog"])
-def test_damping_mode_preserves_the_protection_and_position_requirements(invalid):
+def test_damping_requires_full_output_fields_and_verified_protection(invalid):
     from omo._errors import AdapterError, ManifestError
     from omo.adapter import validate_manifest
     from omo.real.ros_port import require_output
     doc = _damping(_profile().document)
     if invalid == "effort":
-        doc["capabilities"]["command_modes"] = ["effort"]
+        doc["io"]["joint_command"].update(fields={"effort": "effort"}, units={"effort": "Nm"})
     else:
         doc["protection"][invalid]["verified"] = False
     with pytest.raises(ManifestError if invalid == "effort" else AdapterError,
-                       match="position_pd" if invalid == "effort" else invalid):
+                       match="damping requires" if invalid == "effort" else invalid):
         require_output(validate_manifest(doc), "demo")
 
 
@@ -415,7 +414,6 @@ def test_calibration_outside_preset_preserves_sensor_targets(ros, tmp_path, monk
     bench = _first_calibration()
     doc["robot"]["model_asset"] = bench["robot"]["model_asset"]
     doc["lifecycle"] = bench["lifecycle"]
-    doc["capabilities"]["command_modes"] = ["position_pd"]
     if not calibrated:
         doc.pop("calibration")
     profile = validate_manifest(doc, path=path)

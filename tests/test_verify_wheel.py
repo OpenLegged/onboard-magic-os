@@ -31,6 +31,10 @@ def _wheel(tmp_path: Path, *, missing_doc: bool = False, missing_omo: bool = Fal
         "omo/native/ros.cpp", "omo/native/ros_fields.hpp", "omo/ros/native.py",
         "omo/native/periodic.hpp", "omo/native/ros_stream.hpp", "omo/native/ros_command_header.hpp",
         "omo/native/ros_feedback.hpp", "omo/real/stream.py", "omo/real/step_wire.py",
+        "omo/native/ros_mapped_feedback.hpp", "omo/native/ros_output_plan.hpp",
+        "omo/native/ros_mapping.hpp", "omo/native/ros_reader.hpp", "omo/native/ros2_values.hpp",
+        "omo/native/ros_stream_api.hpp", "omo/native/ros_methods.inc", "omo/native/ros_module.hpp",
+        "omo/real/mapped_inputs.py", "omo/real/mapped_outputs.py",
     ]
     if missing_omo:
         names = [name for name in names if not name.startswith("omo/")]
@@ -81,6 +85,10 @@ def test_gate_rejects_the_standalone_model_service(tmp_path, module):
     "omo/native/ros.cpp", "omo/native/ros_fields.hpp", "omo/ros/native.py",
     "omo/native/periodic.hpp", "omo/native/ros_stream.hpp", "omo/native/ros_command_header.hpp",
     "omo/native/ros_feedback.hpp", "omo/real/stream.py", "omo/real/step_wire.py",
+    "omo/native/ros_mapped_feedback.hpp", "omo/native/ros_output_plan.hpp",
+    "omo/native/ros_mapping.hpp", "omo/native/ros_reader.hpp", "omo/native/ros2_values.hpp",
+    "omo/native/ros_stream_api.hpp", "omo/native/ros_methods.inc", "omo/native/ros_module.hpp",
+    "omo/real/mapped_inputs.py", "omo/real/mapped_outputs.py",
 ])
 def test_gate_requires_the_plan_compiler_and_its_kernels(tmp_path, name):
     with pytest.raises(ValueError, match=name):

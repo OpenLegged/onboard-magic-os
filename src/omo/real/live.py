@@ -40,18 +40,20 @@ def packet(state, calibrated=True, warnings=(), available=True, joint_coordinate
         "joints": {j.name: {"position": j.position, "velocity": j.velocity, "effort": j.effort}
                    for j in state.joints},
         "imu": asdict(state.imu) if state.imu is not None else None,
+        **({"measurements": state.measurements} if state.measurements else {}),
     }
 
 
 def shadow(frame, manifest, elapsed, period):
     targets = {}
+    feedforward = manifest.feedforward_joints
     for name, value in frame.targets:
         if frame.mode == EFFORT:
             targets[name] = {"effort": value.tau}
         else:
             targets[name] = {
                 "position": value.q_des, "velocity": value.dq_des, "kp": value.kp, "kd": value.kd,
-                "effort": 0 if manifest.effort_mode == "zero" else value.tau_ff,
+                "effort": value.tau_ff if name in feedforward else 0,
                 "min": value.tau_min, "max": value.tau_max,
             }
     return {"mode": frame.mode, "time": elapsed, "period": period, "targets": targets}

@@ -12,13 +12,14 @@ from pathlib import Path
 
 from .._errors import AdapterError, AuthorityError
 from ..adapter import Manifest
-from ..contract import CONTROL, IDLE, POSITION_PD, STOP, InputStatus, RobotState
+from ..contract import CONTROL, IDLE, POSITION_PD, STOP, InputStatus, Receipt, RobotState
 from ..ros.bus import require_ros
 from ..ros.endpoints import RosEndpoints
 from ..ros.native import Publisher, open_node
 from ..ros.runtime import include_system_packages
-from .commands import CommandEncoder, _check_paths, _mapping
+from .commands import CommandEncoder, _check_paths, _command_mapping, fill_command
 from .graph import INPUTS, _describe_peer, _node_name, describe, inspect_graph
+from .mapped_inputs import InputMap
 from .reader import ros_qos
 from .ros_fields import make_command_builder, make_state_reader
 from .samples import LiveMapping, LiveSample, _field, _imu, _joints, _timestamp, sample_times
@@ -27,6 +28,7 @@ from .supervisor import Health, Supervisor
 from .timing import deadline_error
 
 _HEALTH = ("device_ok", "manual_takeover")
+_STATUS = (*_HEALTH, "stopped")
 _NO_VALUES = object()
 
 
@@ -61,15 +63,31 @@ def _nonnegative(value, path):
     return value
 
 
+class MissingStopInterface(AdapterError):
+    """The adapter cannot request and independently confirm a physical stop."""
+
+
 def require_output(manifest: Manifest, device_id: str, *, calibration=False) -> Manifest:
     """Resolve one operation without modifying the project or inventing hardware feedback."""
     manifest = manifest.for_live(device_id, calibration=calibration)
     doc = manifest.document
     io = doc["io"]
-    pending = manifest.output_pending
+    # The read-only manifest permits omitted output interfaces. Report these
+    # together with its unverified entries, even on the first observation.
+    absent = []
+    stop = (io.get("services") or {}).get("stop")
+    if manifest.uses_stop_service and stop is None:
+        absent.append("io.services.stop")
+    fields = (io.get("joint_state") or {}).get("fields")
+    status = _STATUS if manifest.uses_stop_service else _HEALTH
+    if manifest.uses_stop_service and (not isinstance(fields, dict) or not fields.get("stopped")):
+        absent.append("io.joint_state.fields.stopped")
+    pending = dict.fromkeys((*manifest.output_pending, *absent))
     if pending:
-        raise AdapterError("device profile still pending: " + ", ".join(pending))
-    fields = (io.get("joint_state") or {}).get("fields") or {}
+        message = "device profile still pending: " + ", ".join(pending)
+        if absent:
+            raise MissingStopInterface(message)
+        raise AdapterError(message)
     if not device_id or (not manifest.permits_sensor_coordinates(device_id)
                          and (not manifest.calibration or manifest.calibration["device_id"] != device_id)):
         raise AdapterError("calibration.device_id does not match the device")
@@ -86,6 +104,14 @@ def require_output(manifest: Manifest, device_id: str, *, calibration=False) -> 
         _nonnegative(protection["sender_watchdog"]["target_timeout_s"], "protection.sender_watchdog.target_timeout_s")
     for key in ("max_age_s", "max_skew_s"):
         _nonnegative(io["freshness"].get(key), f"io.freshness.{key}")
+    if manifest.uses_stop_service:
+        receipt = protection["stop_receipt"]
+        _positive(receipt, "protection.stop_receipt.timeout_s")
+        if not receipt.get("accepted"):
+            raise AdapterError("protection.stop_receipt.accepted: missing response field")
+        _check_paths([receipt["accepted"]])
+        if not isinstance(stop, dict) or not isinstance(stop.get("request", {}), dict):
+            raise AdapterError("io.services.stop: expected a verified stop service and request")
     if manifest.lifecycle.damping:
         from .damping import validate_damping
         validate_damping(manifest)
@@ -98,10 +124,9 @@ def require_output(manifest: Manifest, device_id: str, *, calibration=False) -> 
         raise AdapterError("; ".join(issues))
     if io["qos"]["joint_command"]["durability"] != "volatile":
         raise AdapterError("io.qos.joint_command.durability: command history must be volatile")
-    _check_paths(fields[k] for k in _HEALTH if k in fields)
+    _check_paths(fields[k] for k in status if k in fields)
     try:
-        for mode in doc["capabilities"]["command_modes"]:
-            _mapping(io["joint_command"], mode)
+        _command_mapping(doc)
     except (KeyError, TypeError) as exc:
         raise AdapterError(f"io.joint_command: invalid fields or units: {exc}") from exc
     if calibration:
@@ -116,7 +141,6 @@ class Reading:
     calibrated: bool
     warnings: tuple[str, ...]
     available: bool = True
-    joint_coordinates: str = "sensor"
 
 
 def _discover_publishers(node, topic, deadline):
@@ -159,6 +183,29 @@ def _match(endpoint, peers):
     return endpoint["qos"] or {**qos, "depth": 1}
 
 
+class _Publishers:
+    """Validate and construct every message before the first ROS write."""
+
+    def __init__(self, publishers, builders):
+        self.publishers, self.builders = publishers, builders
+
+    def prepare(self, values):
+        if not isinstance(values, dict) or values.keys() != self.publishers.keys():
+            raise AdapterError("mapped outputs do not match the configured topics")
+        return tuple((pub, self.builders[key](values[key])) for key, pub in self.publishers.items())
+
+    def publish(self, prepared, recheck):
+        # A blocked middleware write can consume the remaining time budget.
+        for sent, (publisher, message) in enumerate(prepared):
+            try:
+                if sent:
+                    recheck()
+                publisher.publish(message)
+            except Exception as exc:
+                raise AuthorityError(f"mapped command interrupted after {sent}/{len(prepared)} "
+                                     f"publish calls: {exc}") from exc
+
+
 class RosPort:
     """One receiver per input, one latest sample each. Only the sender can write."""
 
@@ -169,14 +216,20 @@ class RosPort:
         elif output:
             manifest = require_output(manifest, device_id, calibration=manifest.live_mode == "calibration")
         self.manifest, self.device_id = manifest, device_id
-        self._corrections = manifest.corrections_for(device_id)
         self.io = manifest.document["io"]
         self.output, self.timeout = output or damping_only, timeout
         self.publish_attempted = False
         self.damping_only = damping_only
         self.endpoints = {e["role"]: e for e in describe(manifest, joints_only=damping_only)["endpoints"]}
         layout = manifest.document["joints"]
-        if ("joint_state" not in self.endpoints or not layout["vendor_map"]
+        self._mapped = self._joint_map = None
+        self._physical = None
+        self._progress = {}
+        if "inputs" in self.io:
+            self._mapped = InputMap(self.endpoints.values(), layout["vendor_map"])
+            self._joint_map = InputMap(describe(manifest, joints_only=True)["endpoints"],
+                                       layout["vendor_map"])
+        if (("joint_state" not in self.endpoints and not self._mapped) or not layout["vendor_map"]
                 or not layout["canonical_order"] or layout["state_space"] != "joint"
                 or layout["transmission_plugin"] != "identity"):
             raise AdapterError("missing joint_state or joint-space identity mapping")
@@ -190,7 +243,7 @@ class RosPort:
         self._closing = threading.Event()
         self._failure = None
         self._node = self._thread = self._transport = None
-        self._publisher = self._guard = None
+        self._publisher = self._guard = self._stop_request = None
         self._inspected = False
 
     def __enter__(self):
@@ -213,25 +266,35 @@ class RosPort:
                 node.enable_services()
             self._subscribe(get_message)
             if self.output:
-                kind = self.io["joint_command"]["type"]
-                self._command = kind if self._transport.native else get_message(kind)
-                if self._transport.native:
-                    node.api.check_message(kind)
+                if "outputs" in self.io:
+                    from .mapped_outputs import output_endpoints
+
+                    self._commands = {key: self._command_type(spec, get_message)
+                                      for key, spec in output_endpoints(self.io).items()}
                 else:
-                    self._build_command = make_command_builder(
-                        self._command, self.io["joint_command"]["fields"], reuse_rows=True,
-                    )
+                    self._command, self._build_command = self._command_type(self.io["joint_command"], get_message)
                 if not self.damping_only:
                     self._encode_command = CommandEncoder(self.manifest)
-                    modes = self.manifest.document["capabilities"]["command_modes"]
+                    modes = self.manifest.controller_modes
                     if self.manifest.live_mode == "calibration" or len(modes) == 1:
                         mode = POSITION_PD if self.manifest.live_mode == "calibration" else modes[0]
                         self._encode_command.prepare(self.device_id, mode)
+            if self.output and not self.damping_only and self.manifest.uses_stop_service:
+                from rosidl_runtime_py.utilities import get_service
+
+                stop = self.io["services"]["stop"]
+                service = get_service(stop["type"])
+                self._request = fill_command(service.Request(), stop.get("request", {}))
+                self._client = node.create_client(service, stop["service"])
+                if not self._client.wait_for_service(timeout_sec=self.timeout):
+                    raise AdapterError("io.services.stop: stop service unavailable")
+                self._check_service()
             # With one latest-only input, take the next state directly in
-            # the send loop. Multiple inputs need a spinner.
+            # the send loop. Multiple inputs and service replies need a spinner.
             if not (self.output and not (self._transport.native and self.manifest.live_mode == "policy")
                     and self._inputs.keys() == {"joint_state"}
-                    and self._inputs["joint_state"]["qos"]["depth"] == 1):
+                    and self._inputs["joint_state"]["qos"]["depth"] == 1
+                    and (self.damping_only or not self.manifest.uses_stop_service)):
                 self._thread = threading.Thread(target=self._spin, daemon=True, name="omo-ros")
                 self._thread.start()
             return self
@@ -251,14 +314,21 @@ class RosPort:
         if self._ros.ok():
             self._ros.shutdown()
 
+    def _command_type(self, spec, get_message):
+        kind = spec["type"]
+        if self._transport.native:
+            self._node.api.check_message(kind)
+            return kind, None
+        command = get_message(kind)
+        return command, make_command_builder(command, spec.get("fields"), reuse_rows=True)
+
     def _subscribe(self, get_message):
         deadline = time.monotonic() + self.timeout
         self._inputs = {}
         self._readers = {}
         self._subscriptions = {}
-        for role in INPUTS:
-            ep = self.endpoints.get(role)
-            if not ep:
+        for role, ep in self.endpoints.items():
+            if ep["direction"] != "read":
                 continue
             try:
                 peers = _discover_publishers(self._node, ep["name"], deadline)
@@ -286,7 +356,7 @@ class RosPort:
             joint, imu = self._node.api.stream_sample(self._node.handle)
             return {"joint_state": joint} if imu is None or joints_only else {"joint_state": joint, "imu": imu}
         return {role: entry for role, index in self._subscriptions.items()
-                if (not joints_only or role == "joint_state") and (entry := self._node.latest(index)) is not None}
+                if (not joints_only or role != "imu") and (entry := self._node.latest(index)) is not None}
 
     def _callback(self, role):
         sequence = 0
@@ -319,7 +389,21 @@ class RosPort:
 
     def _snapshot(self, after=None, *, joints_only=False):
         # Never wait on sensor arrival or inference in an armed sender tick.
-        required = self._inputs if self.output and not joints_only else ("joint_state",)
+        if self._stream is not None:
+            # The C++ receiver owns the physical channels and their age.
+            # Fetch only its last coherent snapshot, once per policy request.
+            if self._failure:
+                raise AdapterError(f"ROS receiver failed: {self._failure}")
+            latest = self._entries(joints_only)
+            received = {k: v[0] if self.manifest.receipt_clock else v[1] * 1e-9 for k, v in latest.items()}
+            raw = {"received_s": max(received.values()), "received_by_role_s": received,
+                   **{k: v[2] for k, v in latest.items()}}
+            if self._mapped and "measurements" in raw["joint_state"]:
+                raw["measurements"] = raw["joint_state"]["measurements"]
+            return latest, raw
+        mapping = self._joint_map if joints_only else self._mapped
+        required = self._inputs if self.output and not joints_only else (
+            mapping.sources if mapping else ("joint_state",))
 
         def ready():
             entries = self._entries(joints_only)
@@ -346,14 +430,14 @@ class RosPort:
             if self._failure:
                 raise AdapterError(f"ROS receiver failed: {self._failure}")
             latest = self._entries(joints_only).copy()
-        if any(k not in latest or (after is not None and latest[k][0] <= after) for k in required):
-            raise AdapterError("ROS measurement timeout")
+        for key in required:
+            if key not in latest or (after is not None and latest[key][0] <= after):
+                detail = f": {key} ({self._inputs[key]['name']})" if mapping else ""
+                raise AdapterError("ROS measurement timeout" + detail)
         for role, ep in self._inputs.items():
-            if joints_only and role != "joint_state":
+            if joints_only and role not in required:
                 latest.pop(role, None)
                 continue
-            if self._stream is not None:
-                continue  # C++ tracks the bound endpoints on ROS graph events.
             try:
                 _match(ep, self._node.get_publishers_info_by_topic(ep["name"]))
             except AdapterError:
@@ -362,15 +446,81 @@ class RosPort:
                 latest.pop(role, None)
         received = {k: v[0] if self.manifest.receipt_clock else v[1] // 10**9 + (v[1] % 10**9) * 1e-9
                     for k, v in latest.items()}
+        if mapping:
+            return self._assemble(mapping, latest, received, joints_only=joints_only)
         return latest, {
             "received_s": max(received.values()), "received_by_role_s": received,
             **{k: v[2] if self._transport.native else self._readers[k](v[2]) for k, v in latest.items()},
         }
 
+    def _assemble(self, mapping, latest, received, *, joints_only=False):
+        # Preserve the age of a repeated publication. Other joints must not
+        # renew the lifetime of this packet simply by continuing to arrive.
+        receipt = self.io["clocks"] is None
+        messages = {k: v[2] if self._transport.native else self._readers[k](v[2])
+                    for k, v in latest.items()}
+        for role in mapping.sources:
+            if receipt:
+                latest[role], messages[role] = self._mapped_receipt(role, latest[role], messages[role])
+                received[role] = latest[role][0] if self.manifest.receipt_clock else latest[role][1] * 1e-9
+        max_skew = (self.io["freshness"] or {}).get("max_skew_s")
+        aligned = None
+        if self.output and not joints_only:
+            # _pair checks skew across the entire set (including IMU) and
+            # can retain an earlier aligned sample without renewing its age.
+            max_skew = None
+            if self._inspected and self._paired:
+                aligned = self._paired[1].get("source_received_s")
+        raw, measurements, markers = mapping.snapshot(
+            messages, received, receipt=receipt, max_skew=max_skew, previous=self._progress, aligned=aligned,
+        )
+        self._progress.update(markers)
+        if self._transport.native and not self._inspected and self.output:
+            self._physical = latest.copy()
+        if measurements:
+            raw["measurements"] = measurements
+        entries = [latest[role] for role in mapping.sources]
+        joint = (min(e[0] for e in entries), min(e[1] for e in entries),
+                 raw["joint_state"], sum(e[3] for e in entries))
+        result = {"joint_state": joint}
+        if "imu" in latest:
+            result["imu"] = latest["imu"]
+        return result, raw
+
+    def _mapped_receipt(self, role, entry, message):
+        old = self._accepted.get(role)
+        if old and entry[3] == old[0][3]:
+            return old[:2]
+        markers = self._markers(role, message)
+        if old and old[2] is None:
+            old = self._accepted[role] = old[0], old[1], self._markers(role, old[1])
+        if markers and old and markers == old[2]:
+            # Faults and takeover flags on a duplicate must still be honored.
+            for spec in self._inputs[role]["bindings"].values():
+                for key in _STATUS:
+                    path = spec["fields"].get(key)
+                    if path and _field(message, path) != _field(old[1], path):
+                        raise AdapterError(f"{role}: status changed on a duplicate stamp")
+            return old[:2]
+        if markers and old and any(a <= b for a, b in zip(markers, old[2], strict=True)):
+            raise AdapterError(f"{role}: repeated or out-of-order sensor stamp")
+        self._accepted[role] = entry, message, markers
+        return entry, message
+
+    def _markers(self, role, message):
+        markers = []
+        for spec in self._inputs[role]["bindings"].values():
+            fields = spec["fields"]
+            path = fields.get("publish_stamp", fields.get("stamp"))
+            if path:
+                markers.append(_timestamp(message, {"stamp": path}))
+        return markers
+
     def _hardware(self, joint):
         fields = self.io["joint_state"]["fields"]
+        keys = _STATUS if self.output and not self.damping_only and self.manifest.uses_stop_service else _HEALTH
         status = {}
-        for key in _HEALTH:
+        for key in keys:
             if key not in fields:
                 continue
             value = _field(joint, fields[key])
@@ -380,31 +530,24 @@ class RosPort:
         return status.get("device_ok"), status.get("manual_takeover")
 
     def read(self) -> Reading:
-        """Use the same per-field conversion as the measured-origin calibration run."""
+        """Monitor independent of takeover. Unknown calibration stays in sensor coordinates."""
         latest, raw = self._snapshot(after=0.0)
         now = time.monotonic()
         configured = (self.io["freshness"] or {}).get("max_age_s", self.timeout)
         age = _nonnegative(configured, "io.freshness.max_age_s") or math.inf
         if not 0 <= now - latest["joint_state"][0] <= age:
             raise AdapterError("stale or future joint_state")
-        doc, corrections = self.manifest.document, self._corrections
-        profile = corrections.joint_profile
+        doc, calibration = self.manifest.document, self.manifest.calibration
+        calibrated = bool(calibration and calibration["device_id"] == self.device_id)
         warnings = list(self.warnings)
-        if profile is None:
-            warnings.append("Uncalibrated joints in sensor coordinates")
-        elif corrections.joint_coordinates == "partial":
-            warnings.append("Partial joint calibration. Only configured directions and zero offsets are applied.")
-        if "imu" in self._inputs and not corrections.complete:
-            if corrections.imu is None:
-                warnings.append("Uncalibrated IMU in sensor coordinates")
-            elif any(k.startswith("calibration.imu.") for k in self.manifest.pending):
-                warnings.append("Partial IMU calibration. Only configured rotation and biases are applied.")
+        if not calibrated:
+            warnings.append("Uncalibrated measurements in sensor coordinates")
         clocks = self.io["clocks"] or {}
-        if not self.io["freshness"] or any(clocks.get(k) != "ros" for k in self._inputs):
+        if not self.io["freshness"] or any(clocks.get(k) != "ros" for k in self.manifest.input_roles):
             warnings.append("Measurement clock or freshness unverified")
         try:
             joints = _joints(raw["joint_state"], self.io["joint_state"], doc["joints"],
-                             profile["joints"] if profile else None, raw=profile is None)
+                             calibration["joints"] if calibrated else None, raw=not calibrated)
             stamp = _timestamp(raw["joint_state"], self.io["joint_state"]["fields"])
         except (KeyError, TypeError, ValueError, OverflowError, AttributeError) as error:
             raise AdapterError(f"io.joint_state: invalid mapping: {error}") from error
@@ -433,16 +576,31 @@ class RosPort:
                     skew = (self.io["freshness"] or {}).get("max_skew_s")
                     if imu_stamp <= 0 or not 0 <= self._now_ns() * 1e-9 - imu_stamp <= age:
                         raise AdapterError("stale or future measurement")
-                    if clocks.get("joint_state") == "ros" and skew is not None and abs(stamp - imu_stamp) > skew:
-                        raise AdapterError("excessive sensor skew")
-                imu = _imu(raw["imu"], self.io["imu"], corrections.imu, raw=corrections.imu is None)
+                    if clocks.get("joint_state") == "ros" and skew is not None:
+                        newest = raw["joint_state"]["latest_stamp"] if self._mapped else stamp
+                        if max(newest, imu_stamp) - min(stamp, imu_stamp) > skew:
+                            raise AdapterError("excessive sensor skew")
+                imu = _imu(raw["imu"], self.io["imu"], calibration["imu"] if calibrated else None,
+                           raw=not calibrated)
             except (AdapterError, KeyError, TypeError, ValueError, OverflowError, AttributeError) as exc:
                 warnings.append(f"imu: {exc}")
         elif "imu" in self._inputs:
             warnings.append("imu: waiting for sensor measurement")
-        inputs = (InputStatus("joint_state", True), InputStatus("imu", imu is not None))
-        state = RobotState(self.device_id, 1, latest["joint_state"][3], stamp, IDLE, joints, inputs, imu)
-        return Reading(state, corrections.complete, tuple(warnings), available, corrections.joint_coordinates)
+        inputs = tuple(InputStatus(role, role != "imu" or imu is not None) for role in self.manifest.input_roles)
+        state = RobotState(self.device_id, 1, latest["joint_state"][3], stamp, IDLE, joints, inputs, imu,
+                           measurements=raw.get("measurements"))
+        return Reading(state, calibrated, tuple(warnings), available)
+
+    def _check_service(self):
+        # A ROS service client addresses a name, not a specific provider.
+        spec = self.io["services"]["stop"]
+        providers = []
+        for name, namespace in self._node.get_node_names_and_namespaces():
+            for service, types in self._node.get_service_names_and_types_by_node(name, namespace):
+                if service == spec["service"]:
+                    providers.extend((f"{namespace.rstrip('/')}/{name}", kind) for kind in types)
+        if providers != [(spec["node"], spec["type"])] or not self._client.service_is_ready():
+            raise AuthorityError("missing, ambiguous or unexpected stop service")
 
     def inspect_health(self):
         """Called by Supervisor after takeover, before arming. No command is sent."""
@@ -452,13 +610,21 @@ class RosPort:
         inspect_graph(self._node, report)
         if report["differences"]:
             raise AdapterError("; ".join(report["differences"]))
-        ep = self.endpoints["joint_command"]
-        _match(ep, self._node.get_subscriptions_info_by_topic(ep["name"]))
-        self._publisher = self._transport.publisher(self._command, ep["name"], ros_qos(ep["qos"]))
-        if self._transport.native:
-            self._build_command = self._publisher.prepare
-        if not self._transport.wait_for_receiver(self._publisher, self.timeout, interval=.01):
-            raise AdapterError("joint_command: no matched receiver")
+        if not self.damping_only and self.manifest.uses_stop_service:
+            self._check_service()
+        mapped = "outputs" in self.io
+        commands = self._commands if mapped else {"joint_command": (self._command, self._build_command)}
+        publishers, builders = {}, {}
+        for key, (command, build) in commands.items():
+            ep = self.endpoints[key]
+            _match(ep, self._node.get_subscriptions_info_by_topic(ep["name"]))
+            pub = self._transport.publisher(command, ep["name"], ros_qos(ep["qos"]))
+            publishers[key], builders[key] = pub, pub.prepare if self._transport.native else build
+        for key, pub in publishers.items():
+            if not self._transport.wait_for_receiver(pub, self.timeout, interval=.01):
+                raise AdapterError(f"{key}: no matched receiver")
+        self._publisher = _Publishers(publishers, builders) if mapped else publishers["joint_command"]
+        self._build_command = self._publisher.prepare if mapped else builders["joint_command"]
         if self.damping_only:
             # Discard transient history and wait for a live state after discovery.
             self._snapshot(after=time.monotonic())
@@ -482,14 +648,14 @@ class RosPort:
         self._guard = guard
         self._mapping = LiveMapping(guard.manifest, guard.target)
 
-    def start_stream(self, lease, log):
+    def start_stream(self, lease, log, *, mode=None):
         if not self._transport.native:
             return None
         from .stream import CommandStream
         if self._stream is not None or self._guard is None or self.manifest.live_mode != "policy":
             raise AuthorityError("periodic writer requires an armed policy")
         self._check_writer()
-        self._stream = CommandStream(self, self._guard, lease, log)
+        self._stream = CommandStream(self, self._guard, lease, log, mode=mode)
         return self._stream
 
     def _stop_stream(self):
@@ -497,20 +663,32 @@ class RosPort:
             self._stream.close()
 
     def _check_writer(self):
-        ep = self.endpoints["joint_command"]
+        if isinstance(self._publisher, _Publishers):
+            for key, pub in self._publisher.publishers.items():
+                self._check_endpoint(self.endpoints[key], pub)
+        else:
+            self._check_endpoint(self.endpoints["joint_command"], self._publisher)
+
+    def _check_endpoint(self, ep, publisher):
         publishers = self._node.get_publishers_info_by_topic(ep["name"])
         if (len(publishers) != 1 or _node_name(publishers[0]) != self._node.get_fully_qualified_name()
                 or publishers[0].topic_type != ep["type"]
-                or self._publisher.get_subscription_count() < 1):
+                or publisher.get_subscription_count() < 1):
             raise AuthorityError("joint_command: exclusive connection unavailable")
         _match(ep, self._node.get_subscriptions_info_by_topic(ep["name"]))
 
     def _adopt_feedback(self, feedback):
         # Decode the stamp lazily on the next update, never during close.
+        if self._mapped:
+            self._accepted = {role: (entry, entry[2], None) for role, entry in feedback.items()
+                              if entry is not None}
+            return
         self._accepted = {role: (entry, entry[2], None) for role, entry in zip(INPUTS, feedback, strict=False)
                           if entry is not None}
 
     def _receipt(self, role, entry, message):
+        if self._mapped and role == "joint_state":
+            return entry, message  # checked individually before aggregation
         # A publication stamp may prove progress, never measurement time.
         previous = self._accepted.get(role)
         if previous and entry[3] == previous[0][3]:
@@ -549,16 +727,23 @@ class RosPort:
                 latest[role], raw[role] = self._receipt(role, latest[role], raw[role])
                 raw["received_by_role_s"][role] = latest[role][0]
             raw["received_s"] = max(raw["received_by_role_s"].values())
+            if self._mapped:
+                raw["received_s"] = max(raw["received_s"], max(raw["source_received_s"].values()))
         stamps = sample_times(self.manifest, raw)
         freshness = self.io["freshness"]
         oldest, newest = min(stamps), max(stamps)
+        if self._mapped:
+            newest = max(newest, raw["joint_state"]["latest_stamp"])
         age, skew = freshness["max_age_s"], freshness["max_skew_s"]
-        if self._paired and 0 < oldest <= newest <= now and newest > oldest + skew:
+        unaligned = newest > oldest + skew or (self._mapped and raw["joint_state"].get("meas_stamp", 0) is None)
+        if self._paired and (not self._mapped or self._inspected) and 0 < oldest <= newest <= now and unaligned:
             # An asynchronous update can temporarily leave one topic ahead.
             # The previous pair keeps its original age and health deadline.
             latest, raw = self._paired
             stamps = sample_times(self.manifest, raw)
             oldest, newest = min(stamps), max(stamps)
+            if self._mapped:
+                newest = max(newest, raw["joint_state"]["latest_stamp"])
         issue = None
         if not 0 < oldest <= newest <= now:
             issue = "unset or future measurement"
@@ -589,7 +774,7 @@ class RosPort:
             health, latest, raw = self._pair(latest, raw, sec + ns * 1e-9)
         else:
             health = self._native_health(latest["joint_state"][0])
-        if health.inputs_fresh and "imu" in latest:
+        if health.inputs_fresh and ("imu" in latest or self._mapped):
             # This is also the portable fallback immediately after closing
             # a native stream, before stop or damping.
             self._paired = latest, raw
@@ -630,7 +815,12 @@ class RosPort:
             if started is None:
                 started = guard.clock()
         encoder = self._encode_command
-        if values is _NO_VALUES and isinstance(self._publisher, Publisher) and isinstance(encoder, CommandEncoder):
+        if self._stream is not None and isinstance(self._publisher, _Publishers):
+            if values is not _NO_VALUES and values != encoder.encode_checked(
+                    frame, joint_state=self._source, stamp=self._stamp, sequence=frame.sequence):
+                raise AuthorityError("encoded values do not match the pending frame")
+            message = self._stream.prepare_outputs(frame)
+        elif values is _NO_VALUES and isinstance(self._publisher, Publisher) and isinstance(encoder, CommandEncoder):
             message = encoder.prepare_checked(frame, joint_state=self._source, stamp=self._stamp,
                                               prepare=self._publisher.prepare)
         else:
@@ -644,6 +834,15 @@ class RosPort:
             # the actual first publish, not when Python stages the image.
             self._stream.submit(message, frame)
             return True
+        self._before_publish(guard, frame, started)
+        self.publish_attempted = True
+        if isinstance(self._publisher, _Publishers):
+            self._publisher.publish(message, lambda: self._before_publish(guard, frame, started))
+        else:
+            self._transport.publish(self._publisher, message)
+        return True
+
+    def _before_publish(self, guard, frame, started):
         guard.tick()
         if guard.pending is not frame:
             raise AuthorityError(guard.reason or "supervisor revoked the write")
@@ -656,9 +855,6 @@ class RosPort:
             raise AuthorityError("future measurement before publish")
         if not now <= deadline:
             raise AuthorityError(deadline_error("measurement expired before publish", self._oldest, now, deadline))
-        self.publish_attempted = True
-        self._transport.publish(self._publisher, message)
-        return True
 
     def damping_health(self):
         """Use the same joint generation as the joint-only damping loop."""
@@ -680,18 +876,58 @@ class RosPort:
     def detach_writer(self):
         """Withdraw only OMO's publisher. This does not attest to physical stop."""
         self._stop_stream()
-        if self._publisher is None or not self._node.destroy_publisher(self._publisher):
+        writers = (self._publisher.publishers.values() if isinstance(self._publisher, _Publishers)
+                   else (self._publisher,))
+        if self._publisher is None or not all([self._node.destroy_publisher(p) for p in writers]):
             raise AuthorityError("could not remove OMO writer")
         self._publisher = None
 
     def stop(self, frame):
-        """Terminate ROS output before the supervisor runs project commands."""
+        """A successful send only means the stop request was dispatched."""
         self._stop_stream()
-        guard = self._pending(frame, STOP)
-        if guard.manifest.lifecycle.damping:
-            # Normal damping runs in the live loop. A fault permits only
-            # the existing passive fallback, never the subsequent commands.
-            guard.abort_output(frame, self.damp, self.detach_writer)
+        if self._guard is None:
+            raise AuthorityError("no armed sender")
+        if not self.manifest.uses_stop_service:
+            self._guard.abort_output(frame, self.damp, self.detach_writer)
             return False
-        guard.finish_commands(frame, self.detach_writer)
+        self._check_service()
+        # The latest status can change during service discovery or a policy
+        # failure. In particular, an operator may already have taken over.
+        health, _, _ = self._sample()
+        self._guard.tick(health)
+        self._pending(frame, STOP)
+        if self._stop_request is not None:
+            raise AuthorityError("stop already requested")
+        self._stop_request = frame, self._client.call_async(self._request)
         return True
+
+    def confirm_stop(self):
+        """Require service acceptance AND a newer physical stop measurement."""
+        guard = self._guard
+        if not self._stop_request or not guard.stop_sent or guard.phase != "stopping":
+            raise AuthorityError("no supervised stop awaiting confirmation")
+        frame, future = self._stop_request
+        fields = self.io["joint_state"]["fields"]
+        accepted = self.manifest.document["protection"]["stop_receipt"]["accepted"]
+        acknowledged_at = None
+        while guard.phase == "stopping":
+            health, recording, _ = self._sample()
+            guard.tick(health)
+            if guard.phase != "stopping":
+                break
+            if acknowledged_at is None and future.done():
+                if _field(self._convert(future.result()), accepted) is not True:
+                    raise AuthorityError("stop refused by the device")
+                acknowledged_at = self._now_ns() * 1e-9, time.monotonic()
+            joint = recording["samples"][0]["joint_state"]
+            if (acknowledged_at is not None and health.inputs_fresh
+                    and (self.manifest.receipt_clock or _timestamp(joint, fields) > acknowledged_at[0])
+                    and health.stamp > acknowledged_at[1]
+                    and _field(joint, fields["stopped"]) is True):
+                receipt = Receipt(True, frame.sequence, None, guard.clock(), frame.target_id,
+                                  frame.generation, frame.session, STOP)
+                # The old writer must disappear before the supervisor restores the vendor.
+                self.detach_writer()
+                return receipt, True
+            time.sleep(min(0.005, guard.confirmation_s / 10))
+        raise AuthorityError(guard.reason or "physical stop unconfirmed")

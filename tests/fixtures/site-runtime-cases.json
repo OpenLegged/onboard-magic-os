@@ -1,5 +1,5 @@
 {
-  "_comment": "Conformance vectors shared by BotLab scripts/build-embed-plan.mjs and botlab-python src/botlab/_site.py (mirrored by scripts/sync_sdk.py). `components` are the `when` tables of SITE_RUNTIME_COMPONENTS in vite-plugin-site-runtime.ts; each case maps release resources to the facts the runtime selects engine builds from and to the component ids a release needs. Edit here, then run sync_sdk.py in botlab-python.",
+  "_comment": "Conformance vectors shared by BotLab's scripts/build-embed-plan.mjs and OMO's src/botlab/_site.py. The components field mirrors the when tables of SITE_RUNTIME_COMPONENTS in vite-plugin-site-runtime.ts. Each case maps resources to runtime facts and required component IDs. Edit here, then run python scripts/sync_sdk.py --botlab ../BotLab from the OMO repository.",
   "components": {
     "mujoco:single-threaded": {
       "mujocoWasmVariant": [

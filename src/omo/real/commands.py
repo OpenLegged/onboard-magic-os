@@ -11,13 +11,14 @@ import re
 from .._errors import AdapterError
 from .._kernel import native
 from ..adapter import CALIBRATION_SCHEMA, Manifest
+from ..adapter.manifest import COMMAND_FIELDS
 from ..contract import CONTROL, EFFORT, POSITION_PD, TARGET_TYPES, CommandFrame, Effort, _malformed
 from .samples import _field, _number, _scale
 
 _PATH = re.compile(r"[a-z][a-z0-9_]*(?:\.[a-z][a-z0-9_]*)*")
+_OUTPUT_PATH = re.compile(_PATH.pattern, re.ASCII | re.IGNORECASE)
 _HEADER = ("stamp", "sequence", "frame_id", "meas_stamp")
-_EFFORT = ("name", "effort")
-_PD = (*_EFFORT, "position", "velocity", "kp", "kd")
+_SI = dict(effort="Nm", position="rad", velocity="rad/s", kp="Nm/rad", kd="Nm/(rad/s)")
 _TARGET_FIELDS = {
     POSITION_PD: ("q_des", "dq_des", "kp", "kd", "tau_ff", "tau_min", "tau_max"),
     EFFORT: ("tau",),
@@ -31,10 +32,11 @@ def _put(data, path, value):
     data[key] = value
 
 
-def _check_paths(paths):
+def _check_paths(paths, *, mapped=False):
+    pattern = _OUTPUT_PATH if mapped else _PATH
     seen = set()
     for path in paths:
-        if not isinstance(path, str) or not _PATH.fullmatch(path):
+        if not isinstance(path, str) or not pattern.fullmatch(path):
             raise AdapterError(f"invalid ROS field path {path!r}")
         if any(path == key or path.startswith(key + ".") or key.startswith(path + ".")
                for key in seen):
@@ -86,20 +88,28 @@ def _names(source, state):
     return names
 
 
-def _mapping(spec, mode):
-    fields, units = spec["fields"], spec["units"]
-    columns = _PD if mode == POSITION_PD else _EFFORT
-    if (not isinstance(fields, dict) or not set(columns) <= fields.keys()
-            or fields.keys() - {*_HEADER, *_PD, "items"}):
-        raise AdapterError(f"io.joint_command.fields: incomplete or unknown fields for {mode}")
-    if not isinstance(units, dict) or units.keys() != fields.keys() - {*_HEADER, "name", "items"}:
-        raise AdapterError("io.joint_command.units must match the declared numeric fields")
+def _command_mapping(document):
+    io = document["io"]
+    return _mapping(io["joint_command"], mapped="outputs" in io)
+
+
+def _mapping(spec, *, mapped=False):
+    fields = spec["fields"]
+    prefix = "" if mapped else "io.joint_command."
+    if (not isinstance(fields, dict) or not fields.keys() & set(COMMAND_FIELDS)
+            or fields.keys() - {*_HEADER, *COMMAND_FIELDS, "name", "items"}):
+        raise AdapterError(f"{prefix}fields: incomplete or unknown command fields")
+    columns = tuple(k for k in ("name", *COMMAND_FIELDS) if k in fields)
+    defaults = {k: v for k, v in _SI.items() if k in fields}
+    units = spec.get("units", defaults)
+    if not isinstance(units, dict) or units.keys() != defaults.keys():
+        raise AdapterError(f"{prefix}units must match the declared numeric fields")
     if "items" in fields:
-        _check_paths(fields[k] for k in (*_HEADER, "items") if k in fields)
-        _check_paths(fields[k] for k in _PD if k in fields)
+        _check_paths((fields[k] for k in (*_HEADER, "items") if k in fields), mapped=mapped)
+        _check_paths((fields[k] for k in ("name", *COMMAND_FIELDS) if k in fields), mapped=mapped)
     else:
-        _check_paths(fields.values())
-    if units["effort"] != "Nm":
+        _check_paths(fields.values(), mapped=mapped)
+    if "effort" in units and units["effort"] != "Nm":
         raise AdapterError("joint command effort must be in Nm")
     factors = {}
     for key, rad, deg in (
@@ -111,22 +121,26 @@ def _mapping(spec, mode):
     return fields, columns, factors
 
 
-def _row(name, target, sign, zero, factors, effort_mode, keys):
+def _row(name, target, sign, zero, factors, effort_mode, columns):
+    row = {"name": name} if "name" in columns else {}
     if isinstance(target, Effort):
-        return {keys[0]: name, keys[1]: sign * target.tau}
+        row["effort"] = sign * target.tau
+        return row
     if target.kp < 0 or target.kd < 0 or target.tau_min > target.tau_max:
         raise AdapterError(f"{name}: invalid PD gains or torque bounds")
     # q_body = sign * (q_sensor_rad - zero). Angular units scale gains
     # inversely to angles. The direction sign applies to velocity and torque.
-    label, effort, position, velocity, kp, kd = keys
-    return {
-        label: name,
-        position: _number((sign * target.q_des + zero) / factors["position"]),
-        velocity: _number(sign * target.dq_des / factors["velocity"]),
-        effort: sign * target.tau_ff if effort_mode == "feedforward" else 0.0,
-        kp: _number(target.kp * factors["kp"]),
-        kd: _number(target.kd * factors["kd"]),
-    }
+    if "position" in columns:
+        row["position"] = _number((sign * target.q_des + zero) / factors["position"])
+    if "velocity" in columns:
+        row["velocity"] = _number(sign * target.dq_des / factors["velocity"])
+    if "effort" in columns:
+        row["effort"] = sign * target.tau_ff if effort_mode == "feedforward" else 0.0
+    if "kp" in columns:
+        row["kp"] = _number(target.kp * factors["kp"])
+    if "kd" in columns:
+        row["kd"] = _number(target.kd * factors["kd"])
+    return row
 
 
 def _pack_rows(fields, columns, result, rows):
@@ -160,13 +174,14 @@ class CommandEncoder:
             raise AdapterError("missing or unsupported device calibration")
         if not raw and calibration["device_id"] != target_id:
             raise AdapterError("command target does not match calibration device_id")
-        if mode not in (POSITION_PD, EFFORT) or mode not in (doc["capabilities"]["command_modes"] or ()):
+        if mode not in (POSITION_PD, EFFORT) or mode not in manifest.controller_modes:
             raise AdapterError(f"unsupported joint command mode {mode!r}")
         layout = doc["joints"]
         if (layout["state_space"] != "joint" or layout["command_space"] != "joint"
                 or layout["transmission_plugin"] != "identity"):
             raise AdapterError("only explicit joint-space identity transmission is supported")
-        fields, columns, factors = _mapping(doc["io"]["joint_command"], mode)
+        fields, columns, factors = _command_mapping(doc)
+        self._attrs = _TARGET_FIELDS[mode]
         canonical = set(layout["canonical_order"])
         vendor = layout["vendor_map"]
         if set(vendor) != canonical or (not raw and set(calibration["joints"]) != canonical):
@@ -186,13 +201,20 @@ class CommandEncoder:
         # Parallel arrays and nested row fields use the generic packer.
         self._binding = None
         self._flat = "items" in fields and all("." not in fields[k] for k in columns)
-        self._keys = tuple(fields[k] for k in columns) if self._flat else columns
         self._fields, self._columns, self._factors = dict(fields), columns, factors
         self._source = dict(doc["io"]["joint_state"]["fields"])
         self._effort_mode = manifest.effort_mode
         self._canonical, self._by_name = canonical, by_name
         self._names, self._ordered = None, ()
         self._plan = None
+        self._outputs = None
+        if "outputs" in doc["io"]:
+            from .mapped_outputs import OutputMap
+
+            self._outputs = OutputMap(doc)
+            self._by_joint = {row[1]: row for row in by_name.values()}
+            self._binding = (target_id, mode)
+            return
         paths = ("name", "items") if "items" in self._source else ("name",)
         if (getattr(native, "joint_command", None) is not None
                 and all(type(name) is str and name.strip() for name in by_name)
@@ -204,8 +226,8 @@ class CommandEncoder:
                 tuple(self._source["name"].split(".")),
                 tuple(fields["items"].split(".")) if "items" in fields else None,
                 tuple(tuple(fields[k].split(".")) for k in columns),
-                tuple(factors[k] for k in columns[2:]),
-                self._effort_mode == "feedforward", TARGET_TYPES[mode], _TARGET_FIELDS[mode],
+                tuple(factors[k] for k in columns if k not in ("name", "effort")),
+                self._effort_mode == "feedforward", TARGET_TYPES[mode], self._attrs, columns,
             )
         self._binding = (target_id, mode)
 
@@ -214,6 +236,27 @@ class CommandEncoder:
         if problem:
             raise AdapterError(problem)
         return self.encode_checked(frame, joint_state=joint_state, stamp=stamp, sequence=sequence)
+
+    def native_outputs(self, target_id, mode, state, endpoints):
+        """Freeze the verified selectors, gains and unit conversions before the first decision."""
+        if self._binding != (target_id, mode):
+            self.prepare(target_id, mode)
+        packets = []
+        if endpoints.keys() != self._outputs.packets.keys():
+            raise AdapterError("mapped output endpoints changed before streaming")
+        for role in endpoints:
+            header, parts = self._outputs.packets[role]
+            # Validate all echoed metadata, including its type, before arming
+            # the writer. Timestamps are refreshed by C++ for every publish.
+            _header(header, self._source, state, {"sec": 0, "nanosec": 0}, 0)
+            frame_id = None
+            if "frame_id" in header:
+                frame_id = _field(state, self._source.get("frame_id", header["frame_id"]))
+            layouts = tuple((scalar, tuple(self._by_joint[name] for name in keys), fields, factors,
+                             effort_mode == "feedforward")
+                            for scalar, keys, fields, _, factors, effort_mode in parts)
+            packets.append((header.get("frame_id"), frame_id, layouts))
+        return tuple(packets), TARGET_TYPES[mode], self._attrs
 
     def prepare_checked(self, frame: CommandFrame, *, joint_state, stamp, prepare):
         """Stage a supervised command directly in the native publisher's buffer."""
@@ -249,12 +292,15 @@ class CommandEncoder:
                 self._names = names
             if not complete:
                 raise AdapterError("targets, calibration and mapping must cover each canonical joint once")
+            if self._outputs is not None:
+                def row(key, factors, columns, effort_mode):
+                    name, _, sign, zero = self._by_joint[key]
+                    return _row(name, targets[key], sign, zero, factors, effort_mode, columns)
+
+                return self._outputs.encode(joint_state, stamp, sequence, row)
             result = _header(self._fields, self._source, joint_state, stamp, sequence)
-            rows = [_row(name, targets[key], sign, zero, self._factors, self._effort_mode, self._keys)
+            rows = [_row(name, targets[key], sign, zero, self._factors, self._effort_mode, self._columns)
                     for name, key, sign, zero in self._ordered]
-            if self._flat:
-                _put(result, self._fields["items"], rows)
-                return result
             return _pack_rows(self._fields, self._columns, result, rows)
         except (KeyError, TypeError, ValueError, OverflowError, AttributeError) as error:
             raise AdapterError(f"invalid or missing joint command mapping: {error}") from error

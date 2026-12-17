@@ -38,7 +38,12 @@ class _Session:
 
 
 def _layout(manifest):
-    return dict(names=list(manifest.document["joints"]["canonical_order"]), roles=list(manifest.input_roles))
+    inputs = manifest.document["io"].get("inputs") or {}
+    # JSON lists preserve both the declared dimensions and the negotiated wire order.
+    sizes = {spec["sensor"]: spec["size"] for spec in inputs.values() if "sensor" in spec}
+    measurements = [[key, size] for key, size in sizes.items()]
+    return dict(names=list(manifest.document["joints"]["canonical_order"]),
+                roles=list(manifest.input_roles), measurements=measurements)
 
 
 def _reports(channel, steps):
@@ -65,7 +70,7 @@ def compute_worker(folder, fd, display_fd):
             with DevicePolicy(folder, live=True) as policy:
                 project = policy.controller.project
                 layout = _layout(policy.controller.manifest)
-                wire = StepWire(layout["names"], layout["roles"], project.output.mode)
+                wire = StepWire(mode=project.output.mode, **layout)
                 steps = queue.Queue(maxsize=2)
                 threading.Thread(target=_reports, args=(display, steps), daemon=True).start()
                 gc.collect()  # finish project loading before the first timed step
@@ -134,9 +139,9 @@ def open_policy(folder, alive, guard):
                         raise AuthorityError(reply.get("error", "policy unavailable"))
                     layout = _layout(guard.manifest)
                     if (any(reply[key] != value for key, value in layout.items())
-                            or reply["mode"] not in guard.manifest.document["capabilities"]["command_modes"]):
+                            or reply["mode"] not in guard.manifest.controller_modes):
                         raise AuthorityError("policy and sender layouts differ")
-                    wire = StepWire(layout["names"], layout["roles"], reply["mode"])
+                    wire = StepWire(mode=reply["mode"], **layout)
                     # The isolated worker has no stdout or stderr. Record only
                     # session metadata before takeover, off the timed step path.
                     if reply.get("inference"):

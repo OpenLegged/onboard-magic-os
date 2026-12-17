@@ -151,7 +151,7 @@ def test_a_vendor_name_that_is_not_verified_is_pending():
     ("adapter.id", "Example", "must use lower-case"),
     ("adapter.id", "", "must be a non-empty string"),
     ("adapter.interface_version", True, "must be an integer"),
-    ("capabilities.command_modes", "position_pd", "must be a list of non-empty strings"),
+    ("capabilities.sensors", "joint_state", "must be a list of non-empty strings"),
     ("limits.position", [1, 2], "must be a mapping"),
     ("lifecycle.command_timeout_s", 0, "must be a positive number"),
     ("lifecycle.command_timeout_s", float("inf"), "must be a positive number"),
@@ -167,6 +167,14 @@ def test_wrong_shape_is_an_error(path, value, problem):
         validate_manifest(document)
 
 
+@pytest.mark.parametrize("value", [None, [], ["position"], ["position_pd", "effort"]])
+def test_removed_command_modes_are_rejected_even_with_valid_fields(value):
+    document = complete_document()
+    document["capabilities"]["command_modes"] = value
+    with pytest.raises(ManifestError, match="capabilities: unknown field 'command_modes'"):
+        validate_manifest(document)
+
+
 def test_unknown_field_is_an_error():
     document = complete_document()
     document["adapter"]["nickname"] = "dex"
@@ -176,8 +184,6 @@ def test_unknown_field_is_an_error():
 
 @pytest.mark.parametrize(("change", "message"), [
     (lambda d: set_field(d, "adapter.interface_version", 2), "2 is not supported by this runtime"),
-    (lambda d: set_field(d, "capabilities.command_modes", ["torque"]), "unknown command mode 'torque'"),
-    (lambda d: set_field(d, "capabilities.command_modes", []), "must name at least one mode"),
     (lambda d: set_field(d, "joints.canonical_order", ["hip", "hip"]), "must not repeat a joint"),
     (lambda d: set_field(d, "joints.vendor_map", {"hip": "Hip"}), "joint without a vendor name 'knee'"),
     (lambda d: set_field(d, "joints.vendor_map", {"hip": "Hip", "knee": "Knee", "toe": "Toe"}),
@@ -224,8 +230,10 @@ def test_damping_requires_matching_real_position_pd_profile_even_for_hil(tmp_pat
     path.write_text(yaml.safe_dump({"lifecycle": doc["lifecycle"]}))
     with pytest.raises(ManifestError, match="missing"):
         project_lifecycle(path)
-    for modes in (["effort"], ["position_pd", "effort"], None):
-        doc["capabilities"]["command_modes"] = modes
+    for missing in ("position", "velocity", "effort", "kp", "kd"):
+        doc["io"]["joint_command"]["fields"] = {
+            k: k for k in ("position", "velocity", "effort", "kp", "kd") if k != missing
+        }
         path.write_text(yaml.safe_dump(doc))
         with pytest.raises(ManifestError, match="position_pd"):
             project_lifecycle(path)
@@ -256,7 +264,6 @@ def test_damping_has_same_bound_profile_and_receipt_rules_in_hil_and_real(tmp_pa
 def test_damping_approval_covers_inherited_joint_order(tmp_path):
     path = profile_path(tmp_path)
     doc = yaml.safe_load((EXAMPLE / "config/sim2real.yaml").read_text())
-    doc["capabilities"]["command_modes"] = ["position_pd"]
     doc["lifecycle"]["on_stop"] = [DAMPING]
     path.write_text(yaml.safe_dump(doc))
     (tmp_path / "config/runtime.yaml").write_text((EXAMPLE / "config/runtime.yaml").read_text())

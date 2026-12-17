@@ -151,6 +151,51 @@ def _exercise():
     assert feedback_pair == (api.latest(host, state_rx), None)
     idle()
 
+    # Device-side gains. The native binding must only read q, dq and tau_ff,
+    # including when a single periodic packet covers all 22 joints.
+    from types import SimpleNamespace
+
+    attrs = ("q_des", "dq_des", "kp", "kd", "tau_ff", "tau_min", "tau_max")
+    rows = tuple((name, name, -1., .125) for name in names)
+    feedback()
+    api.stream_start(host, tx, dict(config, writers=[(tx, command)]), hz, 0., time.monotonic() + 5.)
+    try:
+        part = (False, rows, columns, dict(position=1., velocity=1.), True)
+        packet = ("header.frame_id", "bench", (part,))
+        plan = api.bind_outputs(host, (packet,), SimpleNamespace, attrs)
+        target = SimpleNamespace(q_des=.5, dq_des=.25, tau_ff=-.125)
+        tokens = api.prepare_outputs(host, plan, dict.fromkeys(names, target))
+        api.stream_submit(host, tx, tokens, None, time.monotonic() + 2.)
+        assert api.stream_ack(host, True)
+        for _ in range(2):
+            msg = receive(rx)
+            assert msg["name"] == names and msg["position"] == [-.375] * len(names)
+            assert msg["velocity"] == [-.25] * len(names) and msg["effort"] == [.125] * len(names)
+    finally:
+        _, attempted, error, _, _ = api.stream_stop(host)
+    assert attempted and not error
+    idle()
+
+    # A position array alone uses exactly the same native periodic path.
+    feedback()
+    position = dict(command, fields={"position": "position"})
+    api.stream_start(host, tx, dict(config, writers=[(tx, position)]), hz, 0., time.monotonic() + 5.)
+    try:
+        part = (False, rows, position["fields"], {"position": 1.}, True)
+        plan = api.bind_outputs(host, ((None, None, (part,)),), SimpleNamespace, attrs)
+        tokens = api.prepare_outputs(host, plan, dict.fromkeys(names, SimpleNamespace(q_des=.5)))
+        api.stream_submit(host, tx, tokens, None, time.monotonic() + 2.)
+        assert api.stream_ack(host, True)
+        for _ in range(2):
+            msg = receive(rx)
+            assert msg["position"] == [-.375] * len(names)
+            assert msg["name"] == msg["velocity"] == msg["effort"] == []
+            assert msg["header"]["stamp"] == {"sec": 0, "nanosec": 0}
+    finally:
+        _, attempted, error, _, _ = api.stream_stop(host)
+    assert attempted and not error
+    idle()
+
     # Echo measurement time while retaining a cached target. A change of
     # feedback joint order must invalidate that image even without a new target.
     command["fields"] = dict(columns, meas_stamp="header.stamp")
@@ -193,6 +238,62 @@ def _exercise():
     finally:
         (last, *_), attempted, error, _, _ = api.stream_stop(host)
     assert attempted and last >= b and "control link lost" in error
+    idle()
+
+    # Three writers, three layouts. A JointState shares the Image timestamp
+    # and a MultiArray shares the Image's synthetic sequence field.
+    img_tx, img_rx, image = endpoints("image", "sensor_msgs/msg/Image",
+                                      dict(sequence="height", stamp="header.stamp"), output=True)
+    writers = [(tx, dict(command, fields={"stamp": "header.stamp"})),
+               (seq_tx, io["joint_command"]), (img_tx, image)]
+
+    def reject(operation, *args):
+        try:
+            operation(*args)
+        except (RuntimeError, ValueError):
+            return
+        raise AssertionError("accepted an invalid periodic batch")
+
+    def prepare_batch():
+        return (api.prepare(host, tx, joint_message(.375)),
+                api.prepare(host, seq_tx, {"data": [.625]}),
+                api.prepare(host, img_tx, {"width": 8}))
+
+    feedback()
+    for wrong in ([], writers[::-1], writers + writers[:1], [(tx, image)]):
+        reject(api.stream_start, host, tx, dict(config, writers=wrong), hz, 0., time.monotonic() + 5.)
+    # An invalid last header cannot result in a partial write.
+    invalid = [*writers[:-1], (img_tx, dict(image, fields={"stamp": "missing"}))]
+    api.stream_start(host, tx, dict(config, writers=invalid), hz, 0., time.monotonic() + 5.)
+    try:
+        reject(api.stream_submit, host, tx, prepare_batch(), None, time.monotonic() + 2.)
+        assert api.poll(peer, 50_000_000) is None
+    finally:
+        assert not api.stream_stop(host)[1]
+    api.stream_start(host, tx, dict(config, writers=writers), 5., 0., time.monotonic() + 5.)
+    try:
+        tokens = prepare_batch()
+        deadline = time.monotonic() + 2.
+        for bad in (tokens[0], tokens[:-1], (*tokens[:-1], tokens[-1] - 1)):
+            reject(api.stream_submit, host, tx, bad, None, deadline)
+        reject(api.stream_submit, host, seq_tx, tokens, None, deadline)
+        reject(api.stream_submit, host, tx, tokens, {}, deadline)
+        api.stream_submit(host, tx, tokens, None, deadline)
+        assert api.stream_ack(host, True)[0][0] == 0
+        reject(api.stream_submit, host, tx, tokens, None, deadline)
+        for seq in (1, 2):
+            packets = {}
+            while len(packets) < 3:
+                index = api.poll(peer, 1_000_000_000)
+                assert index is not None and index not in packets
+                packets[index] = api.latest(peer, index)[2]
+            assert packets[rx]["position"][0] == .375 and packets[seq_rx]["data"] == [.625]
+            assert packets[img_rx]["width"] == 8
+            assert packets[seq_rx]["layout"]["data_offset"] == packets[img_rx]["height"] == seq
+            assert packets[img_rx]["header"]["stamp"] == packets[rx]["header"]["stamp"]
+    finally:
+        (last, *_), attempted, error, pending, _ = api.stream_stop(host)
+    assert attempted and last >= 2 and not error and pending is None
     idle()
 
     # Simulate a driver publishing an IMU stamp twice before the policy
