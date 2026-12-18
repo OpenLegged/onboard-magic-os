@@ -72,13 +72,14 @@ _loaded = None  # the codec once loaded, or why it cannot be
 
 
 def load() -> Frames | None:
-    """The frame codec, or ``None`` where it cannot be loaded: it needs Python 3.10, and an
-    interpreter older than that has no BotLab page to serve."""
+    """The frame codec, or ``None`` where it cannot be imported: then this board has no BotLab
+    page to serve, and :func:`missing` says why. The pinned botlab-python imports on every Python
+    OMO supports, so one that does not is a broken pin or install, not an old interpreter."""
     global _loaded
     if _loaded is None:
         try:
             from botlab.hil import omob
-        except Exception as error:  # ImportError, or syntax a 3.8 interpreter rejects
+        except Exception as error:  # ImportError, or a module that does not finish importing
             _loaded = f"{type(error).__name__}: {error}"
         else:
             _loaded = Frames(omob)
@@ -86,7 +87,7 @@ def load() -> Frames | None:
 
 
 def missing() -> str | None:
-    """Why :func:`load` answers ``None`` on this interpreter, when it does."""
+    """Why :func:`load` answers ``None`` on this board, when it does."""
     load()
     return _loaded if isinstance(_loaded, str) else None
 

@@ -43,8 +43,10 @@ from omo.contract import (
 )
 from omo.wire import WireBus, omob
 
+# Not a skip: OMO supports Python 3.8+, and the pinned botlab-python imports its codec on every one
+# of them. A codec that does not import is a broken pin or install, and skipping here hid that.
 if omob.load() is None:
-    pytest.skip(f"the OMOB v1 codec cannot be loaded here: {omob.missing()}", allow_module_level=True)
+    pytest.fail(f"the OMOB v1 codec cannot be loaded: {omob.missing()}", pytrace=False)
 
 pytest.importorskip("PIL.Image")
 

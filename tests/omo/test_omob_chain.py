@@ -34,8 +34,8 @@ from tests.omo.test_hil_subscription import CONTROLLER
 from tests.omo.test_omob_wire import decoded, floats, jpeg
 from tests.omo.test_web_sim import BROWSER, INITIAL
 
-if omob.load() is None:
-    pytest.skip(f"the OMOB v1 codec cannot be loaded here: {omob.missing()}", allow_module_level=True)
+if omob.load() is None:  # a broken pin or install, never a reason to skip (see test_omob_wire.py)
+    pytest.fail(f"the OMOB v1 codec cannot be loaded: {omob.missing()}", pytrace=False)
 
 pytest.importorskip("mujoco")
 pytest.importorskip("onnxruntime")

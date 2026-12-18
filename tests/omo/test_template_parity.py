@@ -522,8 +522,8 @@ FLOAT32_PARAMETERS = {"g1-wbc"}
 
 
 def test_template_web_hil_matches_native(template, input_state, monkeypatch):
-    if omob.load() is None:
-        pytest.skip(f"the OMOB v1 codec cannot be loaded here: {omob.missing()}")
+    if omob.load() is None:  # a broken pin or install, never a reason to skip (see test_omob_wire.py)
+        pytest.fail(f"the OMOB v1 codec cannot be loaded: {omob.missing()}")
     pytest.importorskip("PIL.Image")
     if template.name in FLOAT32_PARAMETERS:
         pytest.xfail("OMOB v1 carries parameters as float32: this template's default leaves its range")
