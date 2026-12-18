@@ -58,6 +58,7 @@ from . import __version__, authority, plan_contract
 from . import _clock as time
 from ._errors import AuthorityError, OmoError
 from .adapter.manifest import MANIFEST_PATH, project_lifecycle
+from .bus import MANAGE_EVENT, MANAGE_REPLY, MANAGE_REQUEST
 from .hil.store import (
     MAX_CONTROLLER_BYTES,
     MAX_CONTROLLER_FILES,
@@ -68,9 +69,9 @@ from .hil.store import (
 from .ownership_approval import ApprovalRequired, PendingApproval, require_approved
 
 #: The topic a request travels on, and the two the device answers on.
-REQUEST = "omo/manage/request"
-REPLY = "omo/manage/reply"
-EVENT = "omo/manage/event"
+REQUEST = MANAGE_REQUEST
+REPLY = MANAGE_REPLY
+EVENT = MANAGE_EVENT
 
 #: One deployment chunk as it travels: raw bytes in base64 inside a JSON
 #: envelope, a third larger than the bytes — a quarter of the bus's longest

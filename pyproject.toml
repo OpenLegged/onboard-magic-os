@@ -52,7 +52,13 @@ omo = "omo._cli:main"
 target = ["botlab-python[target]"]
 gateway = ["botlab-python[gateway]"]
 serve = ["botlab-python[serve]"]
-runtime = ["botlab-python[runtime]", "cryptography>=42"]
+runtime = [
+  "botlab-python[runtime]",
+  "cryptography>=42",
+  # The BotLab page sends a camera's RGB as JPEG (OMOB v1); the frame codec
+  # decodes it with the first of PyTurboJPEG, OpenCV and Pillow it finds.
+  "Pillow>=10",
+]
 dev = [
   "pytest>=8.0",
   "ruff>=0.6",

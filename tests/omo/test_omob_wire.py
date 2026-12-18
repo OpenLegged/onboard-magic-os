@@ -1,0 +1,513 @@
+"""BotLab's wire on the page link (OMOB v1): what the page sends is read as
+the contract, what the host sends is read by the page, OMO's own JSON peers
+are served as before, and what is not a frame ends the link.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import io
+import json
+import os
+import socket
+import threading
+import time
+from dataclasses import replace
+from pathlib import Path
+
+import numpy as np
+import pytest
+
+from omo import transport
+from omo._errors import OmoError
+from omo.bus import (
+    COMMAND,
+    DETACH,
+    INFO,
+    MANAGE_EVENT,
+    MANAGE_REPLY,
+    MANAGE_REQUEST,
+    RECEIPT,
+    RESET,
+    STATE,
+)
+from omo.contract import (
+    ACTIVE,
+    CONTROL,
+    SIMULATION_INPUTS,
+    STOP,
+    AdapterInfo,
+    CommandFrame,
+    Receipt,
+    RobotState,
+)
+from omo.wire import WireBus, omob
+
+if omob.load() is None:
+    pytest.skip(f"the OMOB v1 codec cannot be loaded here: {omob.missing()}", allow_module_level=True)
+
+pytest.importorskip("PIL.Image")
+
+GOLDEN = Path(__file__).parents[1] / "fixtures/omob-v1.json"
+BROWSER = AdapterInfo.browser(nq=3, nv=2, nu=2, control_period=0.02, timestep=0.005)
+SESSION = "s" * 36  # as long as the golden's
+TELEMETRY = {"metrics": {"speed": 0.25}, "readback": {}, "calls": 1,
+             "inference_ms": 1.5, "compute_ms": 0.25, "receipt_ms": None}
+
+
+def soon(done, seconds: float = 5.0) -> None:
+    """Wait for what another thread does."""
+    limit = time.monotonic() + seconds
+    while not done():
+        assert time.monotonic() < limit, "it never happened"
+        time.sleep(0.002)
+
+
+@contextlib.contextmanager
+def linked(*, page_wire: bool = True):
+    """Two buses over one socket pair, each spun in its own thread: the page's
+    and the service's. The page speaks BotLab's wire unless said otherwise."""
+    left, right = socket.socketpair()
+    page, service = WireBus(page_wire=page_wire), WireBus()
+    page.attach(left)
+    service.attach(right)
+    threads = [threading.Thread(target=bus.spin_forever, daemon=True) for bus in (page, service)]
+    for thread in threads:
+        thread.start()
+    try:
+        yield page, service
+    finally:
+        page.close()
+        service.close()
+        for thread in threads:
+            thread.join(5)
+
+
+def floats(*values) -> bytes:
+    return np.asarray(values, dtype="<f4").tobytes()
+
+
+def f32(value) -> float:
+    """A number as the wire carries it."""
+    return float(np.float32(value))
+
+
+def jpeg(pixels, width: int, height: int) -> bytes:
+    """A camera's RGB as the page puts it on the wire: u8 pixels, JPEG-encoded."""
+    from PIL import Image
+
+    out = io.BytesIO()
+    Image.fromarray(np.asarray(pixels, dtype=np.uint8).reshape(height, width, 3)).save(out, "JPEG", quality=92)
+    return out.getvalue()
+
+
+def decoded(frame: bytes) -> bytes:
+    """What the controller reads of an RGB JPEG: its pixels, normalized."""
+    from PIL import Image
+
+    with Image.open(io.BytesIO(frame)) as image:
+        return (np.asarray(image.convert("RGB"), dtype="<f4") / np.float32(255)).tobytes()
+
+
+RGB = jpeg([[0, 255, 0], [0, 0, 64]], 2, 1)
+DEPTH = np.asarray([32768, 65535], dtype="<u2")
+SCAN = floats(1, 0.5)
+DEPTH_READ = floats(f32(32768 / 65535), 1.0)
+
+
+def page_state(**change) -> RobotState:
+    """A state as BotLab's page shows a 2x1 RGBD camera on a gimbal, a depth
+    camera that tells its frame's age, and a float sensor."""
+    return replace(
+        RobotState(
+            "sim", 1, 0, 0.0, "idle", (), SIMULATION_INPUTS, None, None,
+            qpos=(0.1, -0.25, 1e-7), qvel=(0.0, 3.5),
+            controls=({"type": "keys", "pressed": ["KeyW"]},),
+            sensors={
+                "scan": (SCAN,),
+                "front": (
+                    {"kind": "jpeg", "width": 2, "height": 1, "data": RGB, "channel": 1,
+                     "gimbal": {"pan": 0.25, "tilt": -0.5}},
+                    {"kind": "depth16", "width": 2, "height": 1, "data": DEPTH, "channel": 2,
+                     "depth_scale": 10.0},
+                ),
+                "down": (
+                    {"kind": "depth16", "width": 2, "height": 1, "data": DEPTH, "channel": 2,
+                     "depth_scale": 4.0, "age_steps": 2},
+                ),
+            },
+        ),
+        **change,
+    )
+
+
+class Link:
+    """A page's link and a host's, joined in one process: what either writes
+    the other reads, for as long as the test needs."""
+
+    def __init__(self):
+        self.page = omob.OmobLink(omob.load())
+        self.host = omob.OmobLink(omob.load())
+
+    def _cross(self, writer, reader, messages):
+        arrived = []
+        for topic, message in messages:
+            for frame in writer.encode(topic, message):
+                reader.receive(bytearray(frame), arrived)
+        return [payload for _, payload, _ in arrived]
+
+    def sent(self, *messages):
+        """What the host reads of what the page publishes."""
+        return self._cross(self.page, self.host, messages)
+
+    def answered(self, *messages):
+        """What the page reads of what the host publishes."""
+        return self._cross(self.host, self.page, messages)
+
+
+# -- the wire a link speaks -----------------------------------------------------
+
+
+def test_the_page_wire_is_recognized_in_the_first_bytes_and_kept_for_that_peer():
+    with linked() as (page, service):
+        seen = []
+        service.subscribe(INFO, seen.append)
+        text = transport.encode_info(BROWSER)
+        page.publish(INFO, text, keep=True)
+        soon(lambda: seen)
+        assert seen == [text]
+        assert isinstance(service._link, omob.OmobLink)
+
+
+def test_a_service_that_served_the_page_serves_its_own_peers_next():
+    service = WireBus()
+    service.listen("127.0.0.1", 0)
+    seen = []
+    service.subscribe(INFO, seen.append)
+    spinning = threading.Thread(target=service.spin_forever, daemon=True)
+    spinning.start()
+    text = transport.encode_info(BROWSER)
+    try:
+        page = WireBus(page_wire=True)
+        page.dial("127.0.0.1", service.port)
+        page.publish(INFO, text, keep=True)
+        soon(lambda: seen)
+        page.close()
+        soon(lambda: not service.connected)
+
+        peer = WireBus()  # omo wire sim, omo ros relay: the JSON envelope
+        peer.dial("127.0.0.1", service.port)
+        peer.publish(INFO, text, keep=True)
+        soon(lambda: len(seen) == 2)
+        assert seen == [text, text]
+        assert service._link is None
+    finally:
+        service.close()
+        spinning.join(5)
+
+
+def test_a_json_peer_is_read_as_before():
+    with linked(page_wire=False) as (page, service):
+        seen = []
+        service.subscribe(INFO, seen.append)
+        text = transport.encode_info(BROWSER)
+        page.publish(INFO, text, keep=True)
+        soon(lambda: seen)
+        assert seen == [text]
+        assert service._link is None
+
+
+@pytest.mark.parametrize("name, header", [
+    ("version", bytes([2, 0, 1, 32])),  # not v1
+    ("type", bytes([1, 0, 0x7F, 32])),  # a type v1 does not define
+    ("flags", bytes([1, 0x40, 1, 32])),  # a bit v1 reserves
+])
+def test_what_is_not_a_frame_ends_the_link_and_says_why(name, header):
+    link, arrived = omob.OmobLink(omob.load()), []
+    with pytest.raises(OmoError, match=name):
+        link.receive(bytearray(omob.MAGIC + header + bytes(24)), arrived)
+
+    class Stream:
+        closed = False
+
+        def settimeout(self, value):
+            pass
+
+        def recv(self, size):
+            if Stream.closed:
+                raise AssertionError("the link was read after it ended")
+            return omob.MAGIC + header + bytes(24)
+
+        def close(self):
+            Stream.closed = True
+
+    bus = WireBus()
+    bus.subscribe(STATE, lambda state: pytest.fail("nothing of that frame is a state"))
+    bus.serve_peer(Stream())  # ended as a link is: quietly, and for good
+    assert Stream.closed and not bus.connected
+
+
+def test_a_frame_cut_anywhere_is_read_whole():
+    page = omob.OmobLink(omob.load())
+    wire = b"".join(
+        page.encode(INFO, transport.encode_info(BROWSER), keep=True) + page.encode(STATE, page_state())
+    )
+    for cut in (1, 3, 7, 64, len(wire)):
+        link, arrived, buffer = omob.OmobLink(omob.load()), [], bytearray()
+        for start in range(0, len(wire), cut):
+            buffer += wire[start:start + cut]
+            link.receive(buffer, arrived)
+        assert [topic for topic, _, _ in arrived] == [INFO, STATE]
+
+
+def test_a_frame_that_is_not_all_there_yet_is_no_frame_yet():
+    page = omob.OmobLink(omob.load())
+    link, arrived, buffer = omob.OmobLink(omob.load()), [], bytearray()
+    frame = page.encode(STATE, page_state())[-1]
+    buffer += frame[:31]  # not even a header
+    link.receive(buffer, arrived)
+    buffer += frame[31:40]  # a header that promises more than came
+    link.receive(buffer, arrived)
+    assert arrived == []
+    buffer += frame[40:]
+    link.receive(buffer, arrived)
+    assert [topic for topic, _, _ in arrived] == [STATE]
+
+
+# -- what the page sends --------------------------------------------------------
+
+
+def test_what_the_page_sends_is_read_as_the_contract():
+    with linked() as (page, service):
+        seen = {topic: [] for topic in (INFO, STATE, RECEIPT, MANAGE_REQUEST, DETACH)}
+        for topic, got in seen.items():
+            service.subscribe(topic, got.append)
+        state = page_state(sequence=7, stamp=1.5, status=ACTIVE, session="s", paused=True)
+        receipt = Receipt(True, 7, None, 1.5, "sim", 1, "s", CONTROL)
+        page.publish(INFO, transport.encode_info(BROWSER), keep=True)
+        page.publish(STATE, state)
+        page.publish(RECEIPT, receipt)
+        page.publish(MANAGE_REQUEST, json.dumps({"id": 9, "op": "status"}))
+        page.publish(DETACH, "{}")
+        soon(lambda: seen[DETACH])
+
+        assert seen[INFO] == [transport.encode_info(BROWSER)]
+        assert seen[RECEIPT] == [receipt]
+        assert json.loads(seen[MANAGE_REQUEST][0]) == {"id": 9, "op": "status"}
+        assert seen[DETACH] == ["{}"]
+        [got] = seen[STATE]
+        # The wire carries float32; the rest is the state as it was sent, with every sensor.
+        assert replace(got, sensors=None) == replace(
+            state, sensors=None, qpos=tuple(map(f32, state.qpos)), qvel=tuple(map(f32, state.qvel)),
+        )
+        assert list(got.sensors) == ["scan", "front", "down"]
+
+
+def test_a_camera_arrives_as_the_controller_reads_it():
+    [state] = Link().sent((STATE, page_state()))
+    assert state.sensors["scan"] == (SCAN,)
+    # Each image by its channel, then the gimbal angles.
+    assert state.sensors["front"] == (decoded(RGB), DEPTH_READ, floats(0.25, -0.5))
+    # A depth frame's age follows the image.
+    assert state.sensors["down"] == (DEPTH_READ, floats(2))
+
+
+def test_sensors_are_kept_for_their_generation_and_their_state_is_told_with_them():
+    link = Link()
+    # A device that restarted sends its sensors first: its first state is told with them.
+    [state] = link.sent((STATE, page_state(generation=5, sequence=1)))
+    assert state.sensors["scan"] == (SCAN,)
+    # A state that brings no new sample — a sensor read at a rate, a camera between frames — is told
+    # with the last one.
+    [state] = link.sent((STATE, page_state(generation=5, sequence=2, sensors=None)))
+    assert state.sensors["scan"] == (SCAN,)
+    # A new generation clears them: nothing of the old one is news once more.
+    [state] = link.sent((STATE, replace(page_state(generation=6), sensors={"scan": (floats(9,),)})))
+    assert state.sensors == {"scan": (floats(9,),)}
+    # A state queued from before the reset borrows nothing from after it, and what came for it
+    # replaces nothing of the new generation's.
+    [stale, state] = link.sent(
+        (STATE, page_state(generation=5, sequence=3, sensors={"scan": (floats(1,),)})),
+        (STATE, page_state(generation=6, sequence=1, sensors=None)),
+    )
+    assert (stale.generation, stale.sensors) == (5, None)
+    assert state.sensors == {"scan": (floats(9,),)}
+
+
+def test_a_state_with_a_number_that_is_not_finite_says_so_with_an_invalid_input():
+    [state] = Link().sent((STATE, page_state(qpos=(float("nan"), 0.0, 0.0))))
+    assert [item.name for item in state.inputs if not item.valid] == [transport.UNREADABLE]
+
+
+def test_a_jpeg_that_is_not_one_ends_the_link():
+    link = Link()
+    state = page_state(sensors={"front": ({"kind": "jpeg", "width": 2, "height": 1, "data": b"\xff\xd8\xff\xd9",
+                                           "channel": 1},)})
+    with pytest.raises(OmoError, match="JPEG"):
+        link.sent((STATE, state))
+
+
+def test_parameters_are_named_by_the_reset_that_declared_them():
+    link = Link()
+    # The page sends parameter values in the order the reset declared the names.
+    [reset, state] = link.sent(
+        (RESET, transport.encode_reset(1, project={"plans": [], "fields": [], "parameters": ["speed", "gain"]})),
+        (STATE, page_state(parameters={"gain": 2, "speed": 0.5})),
+    )
+    assert reset == '{"generation":1,"project":{"plans":[],"fields":[],"parameters":["speed","gain"]}}'
+    assert state.parameters == {"speed": 0.5, "gain": 2.0}
+
+
+def test_a_state_with_parameters_no_reset_declared_is_not_read_as_one():
+    # No page sends that: the frame is written for the codec alone.
+    state = page_state()
+    frame = omob.load().frames.encode_omo_state_frame({
+        "target_id": "sim", "generation": 1, "sequence": 0, "stamp": 0.0, "status": "idle",
+        "inputs": [{"name": "simulation", "valid": True}], "qpos": state.qpos, "qvel": state.qvel,
+        "parameters": [0.5],
+    })
+    arrived = []
+    Link().host.receive(bytearray(frame), arrived)
+    [state] = [payload for _, payload, _ in arrived]
+    assert state.parameters is None
+    assert [item.name for item in state.inputs if not item.valid] == [transport.UNREADABLE]
+
+
+# -- what the host sends --------------------------------------------------------
+
+
+def read_frames(sock, count: int) -> list:
+    """Whole frames off the raw socket, as the page's own codec splits them."""
+    reader, whole = omob.load().frames.OmoWireReader(), []
+    while len(whole) < count:
+        whole += reader.push(sock.recv(65536))
+    return whole
+
+
+def test_what_the_host_publishes_is_what_the_page_reads():
+    left, right = socket.socketpair()
+    right.settimeout(5)
+    host = WireBus(page_wire=True)  # the side that speaks first says which wire it speaks
+    host.attach(left)
+    spinning = threading.Thread(target=host.spin_forever, daemon=True)
+    spinning.start()
+    frame = CommandFrame("sim", 1, "s", "omo", "run", 1, 0.06, mode="botlab", output={
+        "ctrl": [0.125, -0.25], "substepPd": {"target": [0.5], "ctrlIndices": [1]},
+    })
+    subscription = {"plans": [], "fields": [], "parameters": ["speed"]}
+    try:
+        host.publish(COMMAND, transport.encode_frame(frame, telemetry=TELEMETRY))
+        host.publish(COMMAND, transport.encode_frame(CommandFrame("sim", 1, "s", "omo", "run", 1, float("inf"), STOP, "", ())))
+        host.publish(RESET, transport.encode_reset(1, project=subscription))
+        host.publish(MANAGE_REPLY, json.dumps({"id": 9, "ok": True}))
+        host.publish(MANAGE_EVENT, json.dumps({"event": "run.ended"}))
+        got = read_frames(right, 6)
+    finally:
+        host.close()
+        spinning.join(5)
+
+    assert bytes(got[0].bytes[:4]) == omob.MAGIC  # not the JSON envelope's length
+    assert [item.header.type for item in got] == [2, 22, 2, 17, 19, 20]  # command, telemetry, stop, reset, reply, event
+    command, telemetry, stop, reset, reply, event = got
+    assert (command.header.seq, command.header.generation) == (1, 1)
+    assert (telemetry.header.seq, telemetry.header.generation) == (1, 1)  # the command it belongs to
+    assert telemetry.document == TELEMETRY
+    assert stop.header.seq == 1 and omob.load().frames.decode_omo_command_frame(stop.bytes).mode == ""
+    assert reset.header.generation == 1
+    assert (reply.header.seq, reply.document) == (9, {"id": 9, "ok": True})
+    assert (event.header.seq, event.document) == (0, {"event": "run.ended"})
+
+    # Read as the page reads it, a command is the frame its host published.
+    page, arrived = omob.OmobLink(omob.load()), []
+    for item in got:
+        page.receive(bytearray(item.bytes), arrived)
+    assert [topic for topic, _, _ in arrived] == [COMMAND, COMMAND, RESET, MANAGE_REPLY, MANAGE_EVENT]
+    wire, shown = transport.decode_web_command(arrived[0][1])
+    assert wire == frame and shown == TELEMETRY
+    ended, shown = transport.decode_web_command(arrived[1][1])
+    assert (ended.kind, ended.expires_at, shown) == (STOP, float("inf"), None)
+    assert transport.decode_web_reset(arrived[2][1]) == (1, subscription)
+
+
+def test_a_command_that_promised_telemetry_must_be_followed_by_it():
+    link = Link()
+    frame = CommandFrame("sim", 1, "s", "omo", "run", 1, 0.06, mode="botlab", output={"ctrl": [0.5]})
+    command, telemetry = link.host.encode(COMMAND, transport.encode_frame(frame, telemetry=TELEMETRY))
+    arrived = []
+    link.page.receive(bytearray(command), arrived)
+    assert arrived == []  # the page holds it until the telemetry it announced
+    with pytest.raises(OmoError, match="telemetry"):
+        link.page.receive(bytearray(command), arrived)
+    reset = link.host.encode(RESET, transport.encode_reset(1))[0]  # a reset in between waits its turn
+    link.page.receive(bytearray(reset), arrived)
+    link.page.receive(bytearray(telemetry), arrived)
+    assert [topic for topic, _, _ in arrived] == [RESET, COMMAND]
+    assert transport.decode_web_command(arrived[1][1]) == (frame, TELEMETRY)
+
+
+def test_a_telemetry_no_command_announced_ends_the_link():
+    link = Link()
+    telemetry = link.host.encode(COMMAND, transport.encode_frame(
+        CommandFrame("sim", 1, "s", "omo", "run", 1, 0.06, mode="botlab", output={"ctrl": [0.5]}), telemetry=TELEMETRY,
+    ))[1]
+    with pytest.raises(OmoError, match="telemetry"):
+        link.page.receive(bytearray(telemetry), [])
+
+
+def test_what_does_not_travel_on_the_page_wire_is_refused_by_name():
+    page = omob.OmobLink(omob.load())
+    with pytest.raises(OmoError, match="does not travel"):
+        page.encode("omo/other/topic", "{}")
+    with pytest.raises(OmoError, match="names no id"):
+        page.encode(MANAGE_REQUEST, json.dumps({"op": "status"}))
+
+
+# -- BotLab's golden ------------------------------------------------------------
+
+
+def test_omo_reads_the_frames_botlab_wrote():
+    root = GOLDEN.parents[2]
+    checkout = os.getenv("BOTLAB_CHECKOUT") or os.getenv("BOTLAB_ENGINE_REPO")
+    engine = Path(checkout) if checkout else root.parent / "BotLab"
+    if engine.is_dir() or checkout or os.getenv("BOTLAB_REQUIRE_ENGINE_REPO") == "1":
+        golden = engine / "src/domain/hil/golden/omob-v1.json"
+        assert golden.is_file(), f"BotLab checkout has no OMOB v1 golden at {golden}"
+        assert json.loads(golden.read_text()) == json.loads(GOLDEN.read_text())
+    written = {name: bytes.fromhex(hexed) for name, hexed in json.loads(GOLDEN.read_text())["frames"].items()}
+    link, arrived = omob.OmobLink(omob.load()), []
+    # A telemetry frame is read only behind the command that announced it. The sensor frames are the
+    # codec's own vectors — their JPEG is four marker bytes, no image — and are no page's output.
+    for name in ("info", "reset", "manage_request", "state", "state_with_controls", "receipt",
+                 "command", "telemetry", "command_targets", "stop"):
+        link.receive(bytearray(written[name]), arrived)
+    assert [topic for topic, _, _ in arrived] == [
+        INFO, RESET, MANAGE_REQUEST, STATE, STATE, RECEIPT, COMMAND, COMMAND, COMMAND,
+    ]
+    info, reset, request, state, controlled, receipt, command, targets, stop = [item[1] for item in arrived]
+    assert info == '{"target_id":"sim","dimensions":{"nq":3,"nv":2,"nu":2},"protocol":3}'
+    assert transport.decode_web_reset(reset) == (2, None)
+    assert json.loads(request) == {"id": 9, "op": "status"}
+    assert (state.target_id, state.generation, state.sequence, state.stamp) == ("仿真器", 2, 7, 1e-07)
+    assert (state.status, state.paused, state.reason, state.session) == ("stopped", True, "stop command 9", SESSION)
+    # A parameter no reset named cannot be read; the rest of the state still is.
+    assert [(item.name, item.valid) for item in state.inputs] == [("simulation", True), ("pad", False), ("state", False)]
+    assert state.qpos == (0.125, -0.25, 1.0000000116860974e-07)
+    assert state.qvel == (0.5, 0.0)
+    assert state.sim_data == {"ctrl": (0.25, 0.5), "xquat": (1.0, 0.0, 0.0, 0.0)}
+    assert state.parameters is None
+    # As on the JSON wire, the page's keys reach the contract as the SDK orders them.
+    assert controlled.controls == ({"type": "keys", "pressed": ["ArrowUp", "KeyW"]},)
+    assert receipt == Receipt(True, 1, "stale generation", 0.5, "sim", 2, SESSION, CONTROL)
+    wire, shown = transport.decode_web_command(command)
+    assert wire == CommandFrame("sim", 2, "s", "omo", "run", 1, 0.04, mode="botlab", output={
+        "ctrl": [0.125, -0.25],
+        "substepPd": {"target": [0.5], "kps": [8.0], "kds": [1.0], "effortMin": [-4.0], "effortMax": [4.0],
+                      "ctrlIndices": [1], "qposIndices": [1], "qvelIndices": [1]},
+    })
+    assert shown is None  # the vector's telemetry names no timings: no display is made of it
+    # A target with fields missing is left as it came, for the gate to name.
+    assert transport.decode_web_command(targets)[0].targets == (
+        ["hip", {"q_des": f32(0.3), "kp": 10.0}], ["knee", {"tau": f32(0.7)}],
+    )
+    ended, _ = transport.decode_web_command(stop)
+    assert (ended.kind, ended.mode, ended.sequence, ended.expires_at) == (STOP, "", 2, float("inf"))

@@ -285,12 +285,14 @@ def populate(release: Path, wheel: Path, links: Path, args: argparse.Namespace) 
         # wheelhouse's botlab-python (with the runtime extras OMO's runtime
         # extra names) first, then OMO without resolving that requirement;
         # verify() checks the pinned sources after installation.
-        # The direct channel is an OMO runtime dependency. Derive its version
-        # constraint from the candidate so older releases remain installable.
-        crypto = sorted({item.partition(";")[0].strip() for item in requirements
-                         if item.startswith("cryptography>=")})
+        # What OMO's runtime extra names besides botlab-python is OMO's own
+        # dependency: the direct channel, and the JPEG decoder the BotLab page's
+        # camera frames need. Derive them from the candidate so older releases
+        # remain installable.
+        own = sorted({item.partition(";")[0].strip() for item in requirements
+                      if "extra == 'runtime'" in item and not item.startswith("botlab-python")})
         subprocess.run(
-            [*offline, "--only-binary=:all:", *crypto, f"botlab-python[runtime] @ {botlab.as_uri()}"],
+            [*offline, "--only-binary=:all:", *own, f"botlab-python[runtime] @ {botlab.as_uri()}"],
             env=env, cwd=release, check=True, stdout=sys.stderr,
         )
         subprocess.run(

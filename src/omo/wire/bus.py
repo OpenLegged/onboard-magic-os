@@ -9,6 +9,13 @@ naming its topic and carrying its text unchanged. The envelope is the
 wire's; the text is :mod:`omo.transport`'s, so no sample is written by two
 rules.
 
+That is OMO's own wire. The BotLab page speaks another, OMOB v1
+(:mod:`omo.wire.omob`), and nothing else: a link reads which of the two the
+peer speaks in the peer's first four bytes and keeps to it for that peer. On
+either, a publisher publishes and a subscriber is called with the same
+topics and, for the control plane, the same text; the data plane of the
+page's wire arrives as the contract's own objects.
+
 Who reaches whom: :meth:`WireBus.listen` waits for the peer,
 :meth:`WireBus.dial` goes to it and :meth:`WireBus.attach` takes a stream
 somebody else already made — a socket pair, a WebSocket. A bus that listens
@@ -33,6 +40,7 @@ from botlab.hil.protocol import MAX_FRAME_BYTES
 from .._errors import OmoError
 from .._kernel import native
 from ..bus import INFO, STATE
+from .omob import OmobLink, load, missing, speaks_omob
 
 _LENGTH = struct.Struct("!I")
 _decode_json = json.JSONDecoder().decode
@@ -114,20 +122,26 @@ class WireBus:
     does when the adapter's process is gone. ``publish`` may be called from
     any thread; ``spin`` from one."""
 
-    def __init__(self) -> None:
+    def __init__(self, *, page_wire: bool = False) -> None:
         self._lock = threading.Lock()  # one writer at a time, from whichever thread
         self._stream = None
         self.connection = 0  # distinct even when a browser reconnects immediately
         self._listener: socket.socket | None = None
-        self._sent: dict[str, bytes] = {}  # the last message of each ON_CONNECT topic
+        self._sent: dict[str, list[bytes]] = {}  # the last message of each ON_CONNECT topic
         self._latest: dict[str, str] = {}  # the last kept message of a topic, sent or received
-        self._subscribers: dict[str, list[Callable[[str], None]]] = {}
-        # (topic, text, kept, published here), not yet handed over
-        self._frames: deque[tuple[str, str, bool, bool]] = deque()
+        self._subscribers: dict[str, list[Callable[..., None]]] = {}
+        # (topic, text, kept, published here), not yet handed over. The text is the JSON wire's
+        # document, or — on the page's wire — the data plane's decoded object.
+        self._frames: deque[tuple] = deque()
         self._buffer = bytearray()  # read, not yet a whole message
         self._timers: list[list] = []  # [period, callback, due]
         self._closed = False
         self._gone: str | None = None  # why there is no peer and will be none
+        #: Whether this side speaks BotLab's wire before it heard the peer. The BotLab page always
+        #: speaks first, so a bus that serves one needs no such thing: it is how OMO plays the page.
+        self._speaks_page_wire = page_wire
+        # The peer's wire: BotLab's (omo.wire.omob.OmobLink) once the peer spoke it, or the JSON envelope.
+        self._link = self._page_link() if page_wire else None
 
     @property
     def now(self) -> float:
@@ -244,28 +258,40 @@ class WireBus:
                 return
             self.connection += 1
             self._stream = stream
+            self._link = self._page_link() if self._speaks_page_wire else None  # each peer says which wire it speaks
             for topic in ON_CONNECT:
-                if topic in self._sent:
-                    self._write(self._sent[topic])
+                for frame in self._sent.get(topic, ()):
+                    self._write(frame)
 
     # -- the bus -------------------------------------------------------------
 
-    def publish(self, topic: str, text: str, *, keep: bool = False,
-                expected_connection: int | None = None) -> None:
-        frame = encode(topic, text, keep=keep)
+    def publish(
+        self, topic: str, text, *, keep: bool = False, expected_connection: int | None = None
+    ) -> None:
+        frames = self._encode(topic, text, keep)
         with self._lock:
             # Encoding a large reply can span a reconnect. Never send it to
             # the next page, even if that page has reused the same request ID.
             if expected_connection is not None and not self.is_current(expected_connection):
                 return
             if topic in ON_CONNECT or keep:
-                self._sent[topic] = frame
+                self._sent[topic] = frames
             if keep:
                 self._latest[topic] = text
             if self._subscribers.get(topic):
                 self._frames.append((topic, text, keep, True))  # told here too, in a spin
             if self._stream is not None:
-                self._write(frame)
+                for frame in frames:
+                    self._write(frame)
+
+    def _encode(self, topic: str, text, keep: bool) -> list[bytes]:
+        """The frames that carry one publication on the peer's wire. On the
+        JSON envelope the message is its text, as it always was; on BotLab's
+        a state is more than one frame (:mod:`omo.wire.omob`)."""
+        link = self._link
+        if link is None:
+            return [encode(topic, text, keep=keep)]
+        return link.encode(topic, text, keep=keep)
 
     def subscribe(
         self, topic: str, callback: Callable[[str], None], *, keep: bool = False
@@ -357,18 +383,34 @@ class WireBus:
         if not chunk:
             self._lost("the peer closed the connection")
             return False
-        if native is not None and not self._buffer and len(chunk) - _LENGTH.size <= MAX_FRAME:
+        link = self._link
+        if link is None and native is not None and not self._buffer and len(chunk) - _LENGTH.size <= MAX_FRAME:
             frame = native.decode_envelope(chunk)
             if frame is not NotImplemented:
                 self._frames.append((*frame, False))
                 return True
         self._buffer += chunk
         try:
-            while (frame := decode(self._buffer)) is not None:
-                self._frames.append((*frame, False))
+            if link is None and speaks_omob(self._buffer):
+                link = self._link = self._page_link()
+            if link is None:
+                while (frame := decode(self._buffer)) is not None:
+                    self._frames.append((*frame, False))
+            else:
+                arrived = []
+                link.receive(self._buffer, arrived)
+                self._frames.extend((*message, False) for message in arrived)
         except OmoError as error:
             self._lost(str(error))
         return True
+
+    @staticmethod
+    def _page_link() -> OmobLink:
+        """The link to a peer on BotLab's wire, or why there is none on this interpreter."""
+        frames = load()
+        if frames is None:
+            raise OmoError(f"the peer speaks OMOB v1 and its codec cannot be loaded: {missing()}")
+        return OmobLink(frames)
 
     def _lost(self, why: str) -> None:
         with self._lock:
