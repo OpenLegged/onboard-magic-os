@@ -25,7 +25,7 @@
 
 网页用户只需在板卡安装 `onboard-magic-os`。电脑如需[本地 SDK 和 CLI](sdk-cli.md)，可安装同一个发行包。BotLab 在已配对设备上检测到 `omo` 管道后启用[完整控制器 HIL](hil.md)。既有部署可查阅[旧模型 Agent 手册](archive/model-service.md)或[分机调试记录](archive/model-service.md#分机调试)。
 
-以下入口共用 Python 3.8+ 和 OMO 的 `runtime` 依赖，包括固定提交的 `botlab-python[runtime]` 和用于[加密直连](board-channel.md)的 `cryptography>=42`。持续集成覆盖标准 CPython 3.8 至 3.13。3.8、3.9 主要面向依赖旧系统 Python 的板卡。新环境建议选用仍在维护、与设备 ROS 和消息包兼容的 Python 版本。
+以下入口共用 Python 3.8+ 和 OMO 的 `runtime` 依赖，包括固定提交的 `botlab-python[runtime]`、用于[加密直连](board-channel.md)的 `cryptography>=42`，以及解码网页相机 JPEG 的 `Pillow>=10`。持续集成覆盖标准 CPython 3.8 至 3.13，网页 HIL 的 OMOB v1 线协议也在其中。3.8、3.9 主要面向依赖旧系统 Python 的板卡。新环境建议选用仍在维护、与设备 ROS 和消息包兼容的 Python 版本。
 
 Python 3.8 和 3.9 解析到 `websockets` 13.1 和 MuJoCo 3.2 或 3.3 系列。离线安装还要求目标架构、解释器 ABI 和 glibc 版本对应的二进制包齐全。板端按目标 Python 的头文件重新编译 C++ 扩展，不能直接复制其他 Python 版本的扩展。
 
@@ -46,7 +46,7 @@ Python 3.8 和 3.9 解析到 `websockets` 13.1 和 MuJoCo 3.2 或 3.3 系列。�
 
 `omo --version` 显示发行版本。核对板卡实际安装内容时，查看 `~/.omo/runtime/current/release.json` 的 `id`，它由 Python ABI、wheel 摘要和依赖集合摘要决定。同一个版本号可以对应多次构建。`botlab --version` 用于匹配本地网页运行时归档。板卡上的项目以 `project_id` 分组，`build_id` 标识每个部署版本。
 
-已有 `from botlab import ...` 项目可沿用原入口。`botlab` 包（SDK、原生运行时、HIL Agent/Gateway 与 `botlab`/`botlab-agent`/`botlab-hil-gateway` 命令）由 botlab-python 提供；OMO 固定依赖它的一个提交（当前 `0.4.1`，`a5cb2c41`）。请使用独立虚拟环境，不要在同一环境中另装不同版本的 `botlab-python`。
+已有 `from botlab import ...` 项目可沿用原入口。`botlab` 包（SDK、原生运行时、HIL Agent/Gateway 与 `botlab`/`botlab-agent`/`botlab-hil-gateway` 命令）由 botlab-python 提供；OMO 固定依赖它的一个提交（当前 `0.4.1`，`205f594c`）。请使用独立虚拟环境，不要在同一环境中另装不同版本的 `botlab-python`。
 
 ## 执行内核
 
@@ -90,7 +90,7 @@ Python 3.8 和 3.9 解析到 `websockets` 13.1 和 MuJoCo 3.2 或 3.3 系列。�
 python3 -m venv ~/omo-hil-venv
 ~/omo-hil-venv/bin/python -m pip install \
   "onboard-magic-os[runtime] @ https://github.com/OpenLegged/onboard-magic-os/archive/refs/heads/main.zip" \
-  "botlab-python[runtime] @ git+https://github.com/OpenLegged/botlab-python@a5cb2c41c481c7a5f85b5a0cd1fa975588691fdc"
+  "botlab-python[runtime] @ git+https://github.com/OpenLegged/botlab-python@e98302728eac772b9a85a2ac5a60edf21b7156d1"
 ~/omo-hil-venv/bin/omo --version
 ~/omo-hil-venv/bin/botlab --version
 ```
@@ -131,23 +131,23 @@ cd onboard-magic-os
 
 构建电脑需要 Python 3.8+、pip、uv 和 git。以下命令使用新的目录，并假设目标为 Linux aarch64、CPython 3.10.18、glibc 2.31。请按板端实际补丁版本、ABI 和 glibc 调整，如 `--python-version 3.8.20 --abi cp38`。电脑本机验证可以省略全部 `--python-version`、`--abi`、`--implementation` 和 `--platform` 参数。
 
-除了 OMO 源码，还要同一固定提交的 botlab-python 源码。OMO wheel 的 METADATA 声明 `Requires-Dist: botlab-python @ git+https://github.com/OpenLegged/botlab-python@a5cb2c41c481c7a5f85b5a0cd1fa975588691fdc`；板卡离线安装器需要依赖目录中恰好有一个 `botlab_python-*.whl`。直接对 OMO wheel 执行 `pip download` 会把该 Git 依赖解析成源码归档，因此先单独构建 botlab-python wheel，再用它下载运行依赖。跨版本下载时，pip 可能按电脑的 Python 判断环境标记。下方显式加入 OMO 需要的 `cryptography` 及跨版本易漏的 `cffi` 和 `typing-extensions`。
+除了 OMO 源码，还要同一固定提交的 botlab-python 源码。OMO wheel 的 METADATA 声明 `Requires-Dist: botlab-python @ git+https://github.com/OpenLegged/botlab-python@e98302728eac772b9a85a2ac5a60edf21b7156d1`；板卡离线安装器需要依赖目录中恰好有一个 `botlab_python-*.whl`。直接对 OMO wheel 执行 `pip download` 会把该 Git 依赖解析成源码归档，因此先单独构建 botlab-python wheel，再用它下载运行依赖。跨版本下载时，pip 可能按电脑的 Python 判断环境标记。下方显式加入 OMO 需要的 `cryptography` 及跨版本易漏的 `cffi` 和 `typing-extensions`。
 
 ```bash
 mkdir -p bundle/wheels botlab-python
 OMO_BOARD_BUNDLE=1 uv build --wheel --out-dir bundle
 wheel=$(echo bundle/onboard_magic_os-*.whl)
 cp scripts/install_release.py scripts/board_services.py bundle/
-curl -fL -o botlab-python.zip https://github.com/OpenLegged/botlab-python/archive/a5cb2c41c481c7a5f85b5a0cd1fa975588691fdc.zip
+curl -fL -o botlab-python.zip https://github.com/OpenLegged/botlab-python/archive/e98302728eac772b9a85a2ac5a60edf21b7156d1.zip
 unzip -q botlab-python.zip -d botlab-python
-uv build --wheel --out-dir bundle/wheels botlab-python/botlab-python-a5cb2c41c481c7a5f85b5a0cd1fa975588691fdc
+uv build --wheel --out-dir bundle/wheels botlab-python/botlab-python-e98302728eac772b9a85a2ac5a60edf21b7156d1
 botlab_uri=$(python3 -c 'import pathlib, sys; print(pathlib.Path(sys.argv[1]).resolve().as_uri())' bundle/wheels/botlab_python-*.whl)
 python3 -m pip download --dest bundle/wheels --only-binary=:all: \
   --python-version 3.10.18 --abi cp310 --implementation cp \
   --platform manylinux2014_aarch64 --platform manylinux_2_17_aarch64 \
   --platform manylinux_2_27_aarch64 --platform manylinux_2_28_aarch64 \
   --platform manylinux_2_31_aarch64 \
-  "cryptography>=42" cffi "typing-extensions>=4.13.2" \
+  "cryptography>=42" cffi "typing-extensions>=4.13.2" "Pillow>=10" \
   "botlab-python[runtime] @ $botlab_uri" pip
 shasum -a 256 "$wheel"
 python3 bundle/install_release.py digest bundle/wheels

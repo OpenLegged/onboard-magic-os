@@ -12,7 +12,7 @@ from dataclasses import replace
 
 from . import transport
 from ._errors import AdapterError
-from .bus import COMMAND, INFO, RECEIPT, RESET, STATE
+from .bus import COMMAND, DETACH, INFO, RECEIPT, RESET, STATE
 from .contract import (
     FAULT,
     IDLE,
@@ -42,7 +42,7 @@ class WebSimulation:
         page.subscribe(INFO, self._describe)
         page.subscribe(STATE, self._observe)
         page.subscribe(RECEIPT, self._receipt)
-        page.subscribe("omo/sim/detach", self._detach)
+        page.subscribe(DETACH, self._detach)
         if bus is not None:
             bus.subscribe(COMMAND, self._command)
             bus.subscribe(RESET, self._reset)
@@ -129,6 +129,8 @@ class WebSimulation:
             self._emit(INFO, info)
 
     def _observe(self, text):
+        """A state off the page link: its JSON text, or — on BotLab's wire —
+        the state itself, with the sensors read for it."""
         with self._lock:
             info = self.info
             if info is None or not self._connected():
@@ -137,7 +139,7 @@ class WebSimulation:
             base = previous
             if previous and self._offset:
                 base = replace(previous, generation=previous.generation - self._offset)
-            state = transport.decode_state(text, previous=base)
+            state = text if isinstance(text, RobotState) else transport.decode_state(text, previous=base)
             if state.target_id != info.target_id:
                 return
             if previous is None:
@@ -190,9 +192,10 @@ class WebSimulation:
             self._epoch = generation
             self.state = replace(state, generation=generation) if self._offset else state
             self._seen = time.monotonic()
-            # Resolve references here, ahead of any lossy ROS publication.
+            # Resolve references here, ahead of any lossy ROS publication. A state that came as
+            # text can go on as it came when nothing in it was resolved.
             rewrite = self._offset or self._reason or state.sensors or state.parameters
-            self._publish_state(None if rewrite else text)
+            self._publish_state(text if isinstance(text, str) and not rewrite else None)
 
     def _publish_state(self, original=None):
         try:
@@ -248,7 +251,7 @@ class WebSimulation:
 
     def _receipt(self, text):
         with self._lock:
-            response = transport.decode_receipt(text)
+            response = text if isinstance(text, Receipt) else transport.decode_receipt(text)
             if (response is None or response.generation is None
                     or self._pending is None or not self._connected()):
                 return

@@ -171,6 +171,55 @@ def _limits(value, joints) -> dict[str, JointLimits]:
     return limits
 
 
+#: What a page's description is made of on this, its protocol.
+_PAGE = frozenset({"target_id", "protocol", "modes", "control_period", "timestep", "dimensions"})
+#: What a page running BotLab's binary wire adds to it: the wire it speaks and the camera encodings
+#: it has and, with ``protocol_minor``, the clocks it can run on. This host commands in lockstep,
+#: which needs none of them: they are checked, and read no further.
+_PAGE_WIRE = frozenset({
+    "wire", "camera_encodings", "protocol_minor", "clock_modes", "default_clock_mode", "max_step_substeps",
+})
+
+
+def _page_wire(document) -> str | None:
+    """The name of what a page added that is not understood, or ``None``."""
+    if "wire" in document and not _text(document["wire"]):
+        return "wire"
+    encodings = document.get("camera_encodings")
+    if "camera_encodings" in document and not (isinstance(encodings, list) and all(map(_text, encodings))):
+        return "camera_encodings"
+    if "protocol_minor" in document and not _count(document["protocol_minor"]):
+        return "protocol_minor"
+    modes = document.get("clock_modes")
+    if "clock_modes" in document and not (
+        isinstance(modes, list) and modes and all(map(_text, modes)) and len(set(modes)) == len(modes)
+    ):
+        return "clock_modes"
+    if "default_clock_mode" in document and document["default_clock_mode"] not in (modes or []):
+        return "default_clock_mode"
+    if "max_step_substeps" in document and not (
+        _count(document["max_step_substeps"]) and document["max_step_substeps"] > 0
+    ):
+        return "max_step_substeps"
+    return None
+
+
+def _clock(value) -> bool:
+    """The clock a host asks a page to run on, as the page reads it: lockstep, with an optional
+    default number of physics steps a period; or realtime at a state rate, a command held for a time."""
+    if not isinstance(value, dict) or value.get("mode") not in ("lockstep", "realtime"):
+        return False
+    if value["mode"] == "lockstep":
+        return not value.keys() - {"mode", "default_substeps"} and (
+            "default_substeps" not in value
+            or (_count(value["default_substeps"]) and value["default_substeps"] > 0)
+        )
+    return value.keys() == {"mode", "state_rate_hz", "command_timeout_s"} and all(
+        _number(value[name]) is not None and value[name] > 0
+        for name in ("state_rate_hz", "command_timeout_s")
+    )
+
+
 def decode_info(text: str) -> AdapterInfo:
     """The adapter's description. Raises :class:`AdapterError` naming the
     field that is not understood: nothing can be driven without it."""
@@ -182,8 +231,11 @@ def decode_info(text: str) -> AdapterInfo:
     if _count(protocol) and protocol == WEB_PROTOCOL:
         dimensions = document.get("dimensions")
         if (target_id != "sim" or modes != [BOTLAB]
-                or document.keys() - {"target_id", "protocol", "modes", "control_period", "timestep", "dimensions"}):
+                or document.keys() - _PAGE - _PAGE_WIRE):
             raise AdapterError("web HIL requires BotLab project outputs")
+        problem = _page_wire(document)
+        if problem is not None:
+            raise AdapterError(f"the adapter's description is not understood: {problem}")
         if (_number(period) is None or _number(step) is None or not 0 < step <= period):
             raise AdapterError("invalid simulation control_period/timestep")
         if (not isinstance(dimensions, dict) or dimensions.keys() != {"nq", "nv", "nu"}
@@ -243,6 +295,11 @@ def _input_parser():
     from botlab.display import parse_input_snapshot
 
     return parse_input_snapshot
+
+
+def decode_controls(value) -> tuple:
+    """The page's user input as the contract carries it. Raises for what is not a snapshot."""
+    return _input_parser()(value)
 
 
 def _sensor_buffers(document, previous):
@@ -352,7 +409,7 @@ def decode_state(text: str, *, previous: RobotState | None = None) -> RobotState
             bad = True
         else:
             try:
-                controls = _input_parser()(document["controls"])
+                controls = decode_controls(document["controls"])
             except (ImportError, ValueError, OverflowError):
                 bad = True
     # Only the ordered page connection may reuse a slot. Internal subscribers
@@ -568,7 +625,8 @@ def decode_reset(text: str) -> int | None:
 
 
 def decode_web_reset(text: str) -> tuple[int, dict | None] | None:
-    """The browser also accepts the controller's input and observation subscription."""
+    """The browser also accepts the controller's input and observation subscription, and the clock
+    the host asks it to run on."""
     document = _object(text)
     generation = document.get("generation")
     if not _count(generation):
@@ -577,7 +635,9 @@ def decode_web_reset(text: str) -> tuple[int, dict | None] | None:
         return generation, None
     project = document.get("project")
     if (len(document) != 2 or not isinstance(project, dict) or not {"plans", "fields"} <= project.keys()
-            or project.keys() - {"plans", "fields", "robot", "sensors", "parameters", "motionReset"}):
+            or project.keys() - {"plans", "fields", "robot", "clock", "sensors", "parameters", "motionReset"}):
+        return None
+    if "clock" in project and not _clock(project["clock"]):
         return None
     if "motionReset" in project:
         spec = project["motionReset"]
