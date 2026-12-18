@@ -21,7 +21,7 @@ already includes the kernel. The ROS 1 and ROS 2 transport extensions are option
 # In a clean Python 3.8+ virtual environment on the computer
 python -m pip install \
   "onboard-magic-os @ https://github.com/OpenLegged/onboard-magic-os/archive/refs/heads/main.zip" \
-  "botlab-python @ git+https://github.com/OpenLegged/botlab-python@a5cb2c41c481c7a5f85b5a0cd1fa975588691fdc"
+  "botlab-python @ git+https://github.com/OpenLegged/botlab-python@205f594c1f81614fdc267a3c4a9942f55f5a2b53"
 # Prepare the matching browser runtime as described under Browser runtime.
 cd my-robot-project
 botlab run
@@ -302,7 +302,7 @@ smoke tests, no runtime archive needed).
 # In a clean Python 3.8+ virtual environment on the computer
 python -m pip install \
   "onboard-magic-os[runtime] @ https://github.com/OpenLegged/onboard-magic-os/archive/refs/heads/main.zip" \
-  "botlab-python[runtime] @ git+https://github.com/OpenLegged/botlab-python@a5cb2c41c481c7a5f85b5a0cd1fa975588691fdc"
+  "botlab-python[runtime] @ git+https://github.com/OpenLegged/botlab-python@205f594c1f81614fdc267a3c4a9942f55f5a2b53"
 BOTLAB_STEPS=500 botlab run my-robot-project --headless
 ```
 
