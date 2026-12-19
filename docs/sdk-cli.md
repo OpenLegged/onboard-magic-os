@@ -101,8 +101,7 @@ After setup, run these commands on the board. If your shell cannot find
 
 The installer supplies `--direct-token-file` to `omo serve --device ID`.
 Without that file option, a standalone paired gateway listens on loopback
-only. Legacy `--direct` sends data in plain text and supports deployment and
-simulation only. Never enter the new token in a legacy client.
+only. No OMO service takes a browser's token in plain text any more.
 
 ## Project structure
 

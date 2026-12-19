@@ -4,7 +4,7 @@ BotLab 用一个设备会话串联只读采集和真机输出。板端采集进�
 
 ROS 1 和 ROS 2 均通过 [`RosEndpoints`](https://github.com/OpenLegged/onboard-magic-os/blob/main/src/omo/ros/endpoints.py) 管理订阅、发布和回调。[HIL](hil.md) 通过[仿真话题](hil.md#统一状态与指令)与网页同步步进。真机按 [`sim2real.yaml`](sim2real.md) 直接映射原厂节点、话题和消息类型，按板端时钟运行。切换 ROS 版本不改变控制器接口、采集流程、控制权交接或停止流程。整体分工见 [OMO 架构](architecture.md)。
 
-[新版板卡服务](omo-assistant.md)通过 SSH 隧道或局域网 / USB 直连提供相同的真机功能。两者共用设备锁，切换前须停止任务、核对结果并断开当前连接。新连接需重新采集和确认动作。旧版独立 `--direct` 仅支持部署和仿真。
+[新版板卡服务](omo-assistant.md)通过 SSH 隧道或局域网 / USB 直连提供相同的真机功能。两者共用设备锁，切换前须停止任务、核对结果并断开当前连接。新连接需重新采集和确认动作。
 
 ## 调试任务生命周期
 

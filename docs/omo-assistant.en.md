@@ -100,7 +100,7 @@ Both methods use the same service, and the user can switch to the other at any t
 
 3. Ask the user to open **Hardware → Add device** in BotLab, enter the device ID and the WS address, save and click **Connect**, and to allow local network access when the browser prompts. The token field can stay empty: its default is `botworld`. For a board with a token of the user's own, or with the random token an earlier installer generated, the user enters what `Direct token` shows.
 
-The token never travels on the network: the page and the board derive keys from it and encrypt and authenticate messages over `ws://`. Never enter it under **Use legacy direct access**: that route sends the token in plain text.
+The token never travels on the network: the page and the board derive keys from it and encrypt and authenticate messages over `ws://`.
 
 ### SSH tunnel
 
@@ -146,7 +146,6 @@ Use only a trusted computer, board and website. Scripts on the paired origin can
 | Port or service conflict on the board | On the board, use `ss -ltnp` to check port 50060 on loopback and private addresses and `systemctl --user list-units --all 'botlab-*' 'omo-hil*'` to identify existing gateway and Agent services. Confirm their purpose and migration plan before making changes. Preserve existing configuration and credentials. |
 | Direct connection fails | Run the step 2 command again and check the device ID, the WS address and `Direct token`. A random token from an earlier installer has to be entered by hand; left empty, the page tries `botworld`. Confirm that the computer can reach port 50060 on the address, that the browser may access the local network, and that the BotLab page was opened over HTTPS or a loopback address. After a network change, check `omo status` and update the WS address. When it still fails, use the SSH tunnel. |
 | Changing the direct token | Stop OMO as described under Upgrade or “OMO is active” below, repeat step 1 with `--token NEWTOKEN`, then start and connect as in step 2. |
-| Legacy `--direct` | Stop the separate legacy service before upgrading. It only supports deployment and simulation. OMO leaves `~/botlab-direct` separate. Redeploy projects from a trusted workspace. |
 | Robot debugging cannot load a message type | The OMO service did not load the workspace that defines the message. Run `omo status` on the board to see the recorded ROS environment. When it is missing or wrong, repeat step 1 with `--ros-setup <full path of that workspace's setup.bash>`. Stop a running service first as described in the next row. |
 | Upgrade or “OMO is active” | Older installations need this one-time update to the connection helper. Stop the project in BotLab, wait for confirmation, disconnect and press Ctrl+C in the tunnel terminal if using SSH. On the computer, run `ssh user@board.local 'systemctl --user stop omo-hil.target'`, then repeat step 1 from an empty directory and connect with step 2. |
 | Disconnect or reconnect | Stop the project, wait for confirmation and disconnect. For SSH, press Ctrl+C in the tunnel terminal to end forwarding and revoke the current website authorization. Disconnecting leaves the service running. If services stop or SSH drops, repeat only step 2 and check the last run's status before starting again. |

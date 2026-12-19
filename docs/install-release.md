@@ -33,7 +33,6 @@ Python 3.8 和 3.9 解析到 `websockets` 13.1 和 MuJoCo 3.2 或 3.3 系列。�
 | --- | --- | --- |
 | `omo serve --device ID --direct-token-file 文件路径` | 安装器自动配置，同时支持回环 SSH 和私网直连，端口 `50060` | 支持 ROS 1 和 ROS 2，未安装 ROS 时使用本地进程通道 |
 | `omo serve --device ID` | 自管回环网关，默认监听 `127.0.0.1:50060` | 同上 |
-| `omo serve --device ID --direct --listen 私网IP:端口` | [旧版独立服务](hil.md#从旧版直连迁移)，明文令牌，仅用于隔离网络中的部署和仿真 | 同上 |
 | `omo serve`（无设备 ID） | 控制器本地管道，默认监听 `127.0.0.1:8766` | 本地进程通道 |
 | `omo ros serve`（无设备 ID） | 控制器 ROS 管道，默认监听 `127.0.0.1:8766` | 需要 ROS 1 或 ROS 2 及对应的 Python 运行时和 `std_msgs` |
 | `omo sim PROJECT --seconds 1` | 用本机 MuJoCo 离线验证项目 | 无需配对或 ROS |
