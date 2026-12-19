@@ -9,7 +9,7 @@ metadata:
 
 # RDK X5 板卡补充指南
 
-当前 OMO 按[板卡安装与配对指南](../../docs/hil-assistant.md)操作，安装时使用项目固定版本的 botlab-python。配对服务 `omo serve` 经 HIL v2 握手打开 `omo` 控制器管道。下方现场记录来自旧版模型 Agent，尚未覆盖当前 OMO 在这块板卡上的安装和运行。
+当前 OMO 按[板卡安装与配对指南](../../docs/omo-assistant.md)操作，安装时使用项目固定版本的 botlab-python。配对服务 `omo serve` 经 HIL v2 握手打开 `omo` 控制器管道。下方现场记录来自旧版模型 Agent，尚未覆盖当前 OMO 在这块板卡上的安装和运行。
 
 ## 识别与组网
 

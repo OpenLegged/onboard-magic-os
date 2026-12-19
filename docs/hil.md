@@ -2,7 +2,7 @@
 
 网页 HIL 把完整控制器交给 OMO。**板卡运行项目 Python、控制图与模型推理，BotLab 网页负责场景、物理步进和显示。** 网页等到本周期的控制输出才推进仿真。网络或板卡变慢时，完成同一个动作需要更长的实际时间。
 
-首次使用请看[两步安装指南](hil-assistant.md)或 [English guide](hil-assistant.en.md)。开发者可直接查看[连接与授权](#browser-access-over-ssh)、[部署协议](#项目身份与部署协议)和[同步步进](#时钟与调度)。
+首次使用请看[两步安装指南](omo-assistant.md)或 [English guide](omo-assistant.en.md)。开发者可直接查看[连接与授权](#browser-access-over-ssh)、[部署协议](#项目身份与部署协议)和[同步步进](#时钟与调度)。
 
 ## 选择运行方式
 
@@ -46,7 +46,7 @@ omo start
 
 手动运行的 `omo serve --device ID --direct --listen 私网IP:端口` 是旧版独立服务，明文传输令牌和项目，仅用于可信隔离网络中的部署和仿真。它禁用真机调试、启停授权和带启停步骤的项目运行，仍可执行项目 Python 代码。请勿向它提供新版令牌。
 
-停止旧服务后按[安装指南](hil-assistant.md)升级并连接。旧目录 `~/botlab-direct` 不会合并到 `~/botlab`，请从可信工作区重新部署项目。
+停止旧服务后按[安装指南](omo-assistant.md)升级并连接。旧目录 `~/botlab-direct` 不会合并到 `~/botlab`，请从可信工作区重新部署项目。
 
 ### 选择构建版本
 

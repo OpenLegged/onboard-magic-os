@@ -1,6 +1,22 @@
-# Install OMO on an offline Linux board and connect BotLab
+# OMO usage guide (for AI assistants)
 
-[中文](hil-assistant.md)
+[中文](omo-assistant.md)
+
+> This is the document that the AI prompt in BotLab's setup guide points to: the prompt is one sentence, and everything else is written here. The reader is an AI assistant the user has delegated the task to. Following this guide installs OMO on a board and connects BotLab; it then covers deploying projects, web HIL and robot debugging. Each topic in depth is linked under Further reading.
+
+OMO deploys BotLab projects to a Linux board and runs their controller, control plan and models there. Once the board is installed you can deploy projects only, run web HIL, or debug the real robot through the project's `config/sim2real.yaml`.
+
+## What an AI assistant must do
+
+Use only the SSH target supplied by the user. Never guess an ID or origin, or read credential files. Installation and pairing require no project execution or lifecycle approval.
+
+- **Before installing**: ask in one message for any missing username or address and whether the user wants a custom device ID. Skip choices the user has already made.
+- **ROS environment**: when the board has ROS, add `--ros-setup <absolute path>` to the install command with the ROS environment script the robot's software actually uses (the vendor workspace's `setup.bash`); the installer never looks for it. You can find the path in the environment of the vendor's ROS node processes on the board (`CMAKE_PREFIX_PATH`, `AMENT_PREFIX_PATH`, `COLCON_PREFIX_PATH`); whether to confirm it with the user is your call. Without it the installed OMO serves web HIL only, and installing again with `--ros-setup` adds ROS. On an upgrade, omitting `--ros-setup` keeps the recorded path. Never change an `OMO_ROS_SETUP` the user session already provides. See ROS environment in step 1.
+- **After installing**: return the actual device ID and connection instructions.
+- **SSH tunnel**: return the WebSocket URL and the complete SSH command. Use the actual web origin from the BotLab prompt. Accept only HTTPS or loopback HTTP origins, including just the scheme, host and nondefault port. If the origin is missing or invalid, direct the user to copy the second command from the web page.
+- **Direct (LAN / USB)**: you can check the device ID and addresses with `omo status`. Have the user run `omo token` in a private interactive terminal on the board and enter the token in BotLab. Never run that command or read or forward the token yourself.
+
+## Before you start
 
 **Install once, then connect over SSH or directly over LAN or USB networking.** The computer running BotLab downloads the packages and transfers them over SSH. The board needs no internet access. You can start without OMO or a source checkout on the computer. Replace `user@board.local` in every command with the board's SSH username and hostname or IPv4 address. Omit passwords and port numbers.
 
@@ -75,7 +91,7 @@ To check the service status, device ID, addresses and recorded ROS environment w
 2. In a **private interactive terminal on the board**, run `omo token`. It shows the device ID and existing direct token without starting the service. In **Add device**, enter the `Device ID`, the selected WS address and the full `Direct token` starting with `omo1.`. Save and click **Connect**. Allow local network access when prompted. You need no SSH tunnel or Linux password. The page keeps the token in memory. Enter it again after reloading.
 3. Use the token only on a trusted BotLab page with the [new direct connection](board-channel.md). BotLab and OMO authenticate and encrypt control messages at the application layer over `ws://`. They do not use WSS or send the token. Older clients may send credentials in plain text. Keep the token out of legacy connections, chats, logs and AI tools.
 
-### After connecting
+## 3. After connecting
 
 Both connections share one device ID, the projects and run history in `~/botlab`, project approvals and an exclusive device lock. Before switching, stop the task, wait for confirmation and disconnect the active client.
 
@@ -95,11 +111,7 @@ Only approve a trusted project. On first use of a project's [lifecycle steps](si
 
 Use only a trusted computer, board and website. Scripts on the paired origin can submit approvals. SSH authorizes a specific website, but local processes can forge the `Origin` header. Anyone with the direct token can deploy and run code. The board generates and retains its internal credentials. Hardware credentials never enter the BotLab project. Restrict access with a firewall and keep the board port off the public internet.
 
-**For AI assistants**
-
-Use only the SSH target supplied by the user. Ask in one message for any missing username or address and whether the user wants a custom device ID. Skip choices the user has already made. After installation, return the actual device ID and connection instructions. For direct access, you can check the device ID and addresses with `omo status`. Have the user run `omo token` in a private interactive terminal on the board and enter the token in BotLab. Never run that command or read or forward the token yourself. For SSH, return the WebSocket URL and the complete SSH command. Use the actual web origin from the BotLab prompt. Accept only HTTPS or loopback HTTP origins, including just the scheme, host and nondefault port. If the origin is missing or invalid, direct the user to copy the second command from the web page. Never guess an ID or origin, or read credential files. When the board has ROS, add `--ros-setup <absolute path>` to the install command with the ROS environment script the robot's software actually uses (the vendor workspace's `setup.bash`); the installer never looks for it. You can find the path in the environment of the vendor's ROS node processes on the board (`CMAKE_PREFIX_PATH`, `AMENT_PREFIX_PATH`, `COLCON_PREFIX_PATH`); whether to confirm it with the user is your call. Without it the installed OMO serves web HIL only, and installing again with `--ros-setup` adds ROS. On an upgrade, omitting `--ros-setup` keeps the recorded path. Never change an `OMO_ROS_SETUP` the user session already provides. Installation and pairing require no project execution or lifecycle approval.
-
-### Troubleshooting
+## 4. Troubleshooting
 
 | Situation | What to do |
 | --- | --- |
@@ -114,3 +126,10 @@ Use only the SSH target supplied by the user. Ask in one message for any missing
 | Upgrade or “OMO is active” | Older installations need this one-time update to the connection helper. Stop the project in BotLab, wait for confirmation, disconnect and press Ctrl+C in the tunnel terminal if using SSH. On the computer, run `ssh user@board.local 'systemctl --user stop omo-hil.target'`, then repeat step 1 from an empty directory and connect with step 2. |
 | Disconnect or reconnect | Stop the project, wait for confirmation and disconnect. For SSH, press Ctrl+C in the tunnel terminal to end forwarding and revoke the current website authorization. Disconnecting leaves the service running. If services stop or SSH drops, repeat only step 2 and check the last run's status before starting again. |
 | Linger is disabled | The system may stop user services after the last login ends. Step 2 starts them on demand. For automatic startup at boot without login, enable autostart for `omo-hil.target` and ask the administrator to enable lingering for this account with `loginctl enable-linger`. |
+
+## Further reading
+
+- [Web HIL](hil.md) and the [direct-access protocol](board-channel.md)
+- [Device profiles](sim2real.md), [robot debugging](real-ros-port.md), and [installation and releases](install-release.md) (dependencies, offline deployment, upgrades and rollback)
+- [Control the page from a CLI](control-assistant.md), [Python SDK and CLI](sdk-cli.md), [error guide](error-guide.md)
+- [Documentation index](README.md)

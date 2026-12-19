@@ -1,6 +1,6 @@
 # OMO 文档索引
 
-[架构与数据流](architecture.md)说明运行位置、进程分工和控制周期。首次连接请使用[中文安装指南](hil-assistant.md)或 [English setup guide](hil-assistant.en.md)。
+[架构与数据流](architecture.md)说明运行位置、进程分工和控制周期。安装、连接和日常使用按 [OMO 使用帮助（AI 助手专用）](omo-assistant.md)或 [OMO usage guide (for AI assistants)](omo-assistant.en.md)操作。
 
 ## 部署与调试
 
