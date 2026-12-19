@@ -32,7 +32,7 @@ CLI 的错误全部是硬失败：缺什么、哪条契约破了、字段名是�
 | `carries no compiled plan (no compiled.json)` | 工程含 `Signal.action(modify=...)` 或自定义 `Controller.step()`，编不出计划，拼不出站点用的 `release.zip`（项目包 + 根级 `compiled.json`）；`botlab build --site` 需要它。也可能是把纯项目包（`botlab build` 的产物，本来就不带计划）直接喂给了 `--site` | `botlab build`（不带 `--site`）产出的项目包可导入编辑器运行；要网页 embed 得把控制器改写成纯 Signal 表达式，再用 `--site` 出 `release.zip` |
 | `compiled plan was captured from different project sources` | `--site` 读到的 `release.zip` 里源码与 `compiled.json` 对不上（编译后改过包） | 重新 `botlab build --site`，不要手工改包 |
 | `entry "…" is not listed in botlab.project.json` | `--site` 读到的 zip 里有清单没列的条目：手工往 release.zip / 项目包里塞了文件 | 重新 `botlab build --site`；项目包只由 `botlab build` / 编辑器产出 |
-| `Browser runtime v… is not installed and no download source is configured` / `BotLab UI is missing index.html under …` | 本机没有与已安装 `botlab-python` 的 `botlab.__version__` 匹配的浏览器 runtime（wheel 不带 UI，runtime 是独立的版本匹配归档；OMO 固定的 botlab-python 当前为 0.4.1） | 先在 BotLab 仓 `npm run build`，再 `botlab ui sync --botlab <BotLab 路径>`；或 `botlab ui fetch --archive botlab-browser-runtime-<version>.zip`（也可设 `BOTLAB_RUNTIME_URL` 走镜像）。版本号必须与 `botlab --version` 一致 |
+| `Browser runtime v… is not installed and no download source is configured` / `BotLab UI is missing index.html under …` | 本机没有与已安装 `botlab-python` 的 `botlab.__version__` 匹配的浏览器 runtime（wheel 不带 UI，runtime 是独立的版本匹配归档；版本号以 `botlab --version` 为准） | 先在 BotLab 仓 `npm run build`，再 `botlab ui sync --botlab <BotLab 路径>`；或 `botlab ui fetch --archive botlab-browser-runtime-<version>.zip`（也可设 `BOTLAB_RUNTIME_URL` 走镜像）。版本号必须与 `botlab --version` 一致 |
 
 ## SDK 构图期（import controller 时）
 

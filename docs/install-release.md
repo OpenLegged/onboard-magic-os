@@ -25,7 +25,7 @@
 
 网页用户只需在板卡安装 `onboard-magic-os`。电脑如需[本地 SDK 和 CLI](sdk-cli.md)，可安装同一个发行包。BotLab 在已配对设备上检测到 `omo` 管道后启用[完整控制器 HIL](hil.md)。既有部署可查阅[旧模型 Agent 手册](archive/model-service.md)或[分机调试记录](archive/model-service.md#分机调试)。
 
-以下入口共用 Python 3.8+ 和 OMO 的 `runtime` 依赖，包括固定提交的 `botlab-python[runtime]`、用于[加密直连](board-channel.md)的 `cryptography>=42`，以及解码网页相机 JPEG 的 `Pillow>=10`。持续集成覆盖标准 CPython 3.8 至 3.13，网页 HIL 的 OMOB v1 线协议也在其中。3.8、3.9 主要面向依赖旧系统 Python 的板卡。新环境建议选用仍在维护、与设备 ROS 和消息包兼容的 Python 版本。
+以下入口共用 Python 3.8+ 和 OMO 的 `runtime` 依赖，包括固定 tag 的 `botlab-python[runtime]`、用于[加密直连](board-channel.md)的 `cryptography>=42`，以及解码网页相机 JPEG 的 `Pillow>=10`。持续集成覆盖标准 CPython 3.8 至 3.13，网页 HIL 的 OMOB v1 线协议也在其中。3.8、3.9 主要面向依赖旧系统 Python 的板卡。新环境建议选用仍在维护、与设备 ROS 和消息包兼容的 Python 版本。
 
 Python 3.8 和 3.9 解析到 `websockets` 13.1 和 MuJoCo 3.2 或 3.3 系列。离线安装还要求目标架构、解释器 ABI 和 glibc 版本对应的二进制包齐全。板端按目标 Python 的头文件重新编译 C++ 扩展，不能直接复制其他 Python 版本的扩展。
 
@@ -46,7 +46,7 @@ Python 3.8 和 3.9 解析到 `websockets` 13.1 和 MuJoCo 3.2 或 3.3 系列。�
 
 `omo --version` 显示发行版本。核对板卡实际安装内容时，查看 `~/.omo/runtime/current/release.json` 的 `id`，它由 Python ABI、wheel 摘要和依赖集合摘要决定。同一个版本号可以对应多次构建。`botlab --version` 用于匹配本地网页运行时归档。板卡上的项目以 `project_id` 分组，`build_id` 标识每个部署版本。
 
-已有 `from botlab import ...` 项目可沿用原入口。`botlab` 包（SDK、原生运行时、HIL Agent/Gateway 与 `botlab`/`botlab-agent`/`botlab-hil-gateway` 命令）由 botlab-python 提供；OMO 固定依赖它的一个提交（当前 `0.4.1`，`205f594c`）。请使用独立虚拟环境，不要在同一环境中另装不同版本的 `botlab-python`。
+已有 `from botlab import ...` 项目可沿用原入口。`botlab` 包（SDK、原生运行时、HIL Agent/Gateway 与 `botlab`/`botlab-agent`/`botlab-hil-gateway` 命令）由 botlab-python 提供；OMO 固定依赖它的一个 tag（当前 `dev-20261219`）。请使用独立虚拟环境，不要在同一环境中另装不同版本的 `botlab-python`。
 
 ## 执行内核
 
@@ -90,12 +90,12 @@ Python 3.8 和 3.9 解析到 `websockets` 13.1 和 MuJoCo 3.2 或 3.3 系列。�
 python3 -m venv ~/omo-hil-venv
 ~/omo-hil-venv/bin/python -m pip install \
   "onboard-magic-os[runtime] @ https://github.com/OpenLegged/onboard-magic-os/archive/refs/heads/main.zip" \
-  "botlab-python[runtime] @ git+https://github.com/OpenLegged/botlab-python@e98302728eac772b9a85a2ac5a60edf21b7156d1"
+  "botlab-python[runtime] @ git+https://github.com/OpenLegged/botlab-python@dev-20261219"
 ~/omo-hil-venv/bin/omo --version
 ~/omo-hil-venv/bin/botlab --version
 ```
 
-安装时 pip 会按 `pyproject.toml` 中固定的 Git 提交获取 botlab-python，请先安装 Git。板端的控制器入口为 `omo serve`。
+安装时 pip 会按 `pyproject.toml` 中固定的 Git tag 获取 botlab-python，请先安装 Git。板端的控制器入口为 `omo serve`。
 
 pip 安装源码时会自动构建内核。在仓库中开发时，执行 `uv sync --locked --extra dev`。修改 C++ 源文件后，可用 `uv run --no-sync python -m omo._build_native` 在开发环境中重建内核，随后重启程序。
 
@@ -131,16 +131,16 @@ cd onboard-magic-os
 
 构建电脑需要 Python 3.8+、pip、uv 和 git。以下命令使用新的目录，并假设目标为 Linux aarch64、CPython 3.10.18、glibc 2.31。请按板端实际补丁版本、ABI 和 glibc 调整，如 `--python-version 3.8.20 --abi cp38`。电脑本机验证可以省略全部 `--python-version`、`--abi`、`--implementation` 和 `--platform` 参数。
 
-除了 OMO 源码，还要同一固定提交的 botlab-python 源码。OMO wheel 的 METADATA 声明 `Requires-Dist: botlab-python @ git+https://github.com/OpenLegged/botlab-python@e98302728eac772b9a85a2ac5a60edf21b7156d1`；板卡离线安装器需要依赖目录中恰好有一个 `botlab_python-*.whl`。直接对 OMO wheel 执行 `pip download` 会把该 Git 依赖解析成源码归档，因此先单独构建 botlab-python wheel，再用它下载运行依赖。跨版本下载时，pip 可能按电脑的 Python 判断环境标记。下方显式加入 OMO 需要的 `cryptography` 及跨版本易漏的 `cffi` 和 `typing-extensions`。
+除了 OMO 源码，还要同一 tag 的 botlab-python 源码。OMO wheel 的 METADATA 声明 `Requires-Dist: botlab-python @ git+https://github.com/OpenLegged/botlab-python@dev-20261219`；板卡离线安装器需要依赖目录中恰好有一个 `botlab_python-*.whl`。直接对 OMO wheel 执行 `pip download` 会把该 Git 依赖解析成源码归档，因此先单独构建 botlab-python wheel，再用它下载运行依赖。跨版本下载时，pip 可能按电脑的 Python 判断环境标记。下方显式加入 OMO 需要的 `cryptography` 及跨版本易漏的 `cffi` 和 `typing-extensions`。
 
 ```bash
 mkdir -p bundle/wheels botlab-python
 OMO_BOARD_BUNDLE=1 uv build --wheel --out-dir bundle
 wheel=$(echo bundle/onboard_magic_os-*.whl)
 cp scripts/install_release.py scripts/board_services.py bundle/
-curl -fL -o botlab-python.zip https://github.com/OpenLegged/botlab-python/archive/e98302728eac772b9a85a2ac5a60edf21b7156d1.zip
+curl -fL -o botlab-python.zip https://github.com/OpenLegged/botlab-python/archive/dev-20261219.zip
 unzip -q botlab-python.zip -d botlab-python
-uv build --wheel --out-dir bundle/wheels botlab-python/botlab-python-e98302728eac772b9a85a2ac5a60edf21b7156d1
+uv build --wheel --out-dir bundle/wheels botlab-python/botlab-python-dev-20261219
 botlab_uri=$(python3 -c 'import pathlib, sys; print(pathlib.Path(sys.argv[1]).resolve().as_uri())' bundle/wheels/botlab_python-*.whl)
 python3 -m pip download --dest bundle/wheels --only-binary=:all: \
   --python-version 3.10.18 --abi cp310 --implementation cp \
@@ -226,14 +226,14 @@ python3 -I board_services.py install
 
 ### 升级 botlab-python 版本
 
-`botlab` 包只在 [botlab-python](https://github.com/OpenLegged/botlab-python) 维护。OMO 固定一个精确提交而不是版本范围，因为 botlab-python 的分支会在保持同一版本号（当前 `0.4.1`）时继续移动，而语言包版本还必须与 BotLab 网页使用的浏览器 runtime 版本一致（runtime 缓存目录和 manifest 校验都取 `botlab.__version__`）。升级时按以下顺序进行：
+`botlab` 包只在 [botlab-python](https://github.com/OpenLegged/botlab-python) 维护。OMO 固定一个精确的 tag，而不是版本范围：tag 是给人看的名字，`uv.lock` 记录它指向的提交。不能只写版本号，因为 botlab-python 的分支曾在保持同一版本号时继续移动，而语言包版本还必须与 BotLab 网页使用的浏览器 runtime 版本一致（runtime 缓存目录和 manifest 校验都取 `botlab.__version__`）。升级时按以下顺序进行：
 
-1. 在 botlab-python 选定提交，确认其 `botlab.__version__` 对应的 BotLab 浏览器 runtime 已发布并可用；BotLab 已通过 submodule 引用 botlab-python。
-2. 同步更新 OMO 中所有引用该提交的位置：`pyproject.toml` 的 `botlab-python @ git+...`、`src/omo/_pin.py` 的 `BOTLAB_COMMIT`、`BOTLAB_VERSION` 和 `BOTLAB_SOURCE_SHA256`（以及 `REQUIREMENT` 自动派生值）。源码摘要计算方式为 `omo._pin.source_sha256(<botlab-python>/src/botlab)`，覆盖 `botlab` 包下所有 `.py` 与 `.py.typed`；`tests/omo/test_verify_wheel.py` 会核对 `pyproject.toml` 与 `_pin.py` 一致。
+1. 在 botlab-python 选定或打好 tag。tag 只打在已合入受保护分支的提交上：dev 上的联调点用 `dev-日期`，正式发布用 `v` 加版本号；打好后不再移动。确认该提交的 `botlab.__version__` 对应的 BotLab 浏览器 runtime 已发布并可用；BotLab 已通过 submodule 引用 botlab-python 的同一提交。
+2. 同步更新 OMO 中所有引用该 tag 的位置：`pyproject.toml` 的 `botlab-python @ git+...` 和 `src/omo/_pin.py` 的 `BOTLAB_TAG`、`BOTLAB_COMMIT`、`BOTLAB_VERSION`、`BOTLAB_SOURCE_SHA256`（`REQUIREMENT` 由 tag 自动派生）。`BOTLAB_COMMIT` 填 tag 指向的提交。源码摘要计算方式为 `omo._pin.source_sha256(<botlab-python>/src/botlab)`，覆盖 `botlab` 包下所有 `.py` 与 `.py.typed`；`tests/omo/test_pin.py` 会核对 `pyproject.toml`、`uv.lock` 与 `_pin.py` 一致。
 3. 运行 `uv lock` 更新 `uv.lock`，确认 `uv sync --locked --extra dev` 可用。
 4. 在支持的最低 Python（3.8）和最新版本上运行 ruff 与 `tests/omo`；修改了公开接口或私有 import 时同步更新 `src/omo` 中的调用点和报告中的私有依赖清单。
 5. 检查 OMO 是否仍能从 botlab-python 的公共接口完成构建；若使用了新的私有模块，评估是否可以上游补齐公共扩展点。
-6. 刷新说明和安装文档中的版本号（`README.md`、`docs/install-release.md` 等），并按[候选 wheel 验收](sdk-cli.md#candidate-wheel-acceptance)流程重新验证。板卡安装器会从 OMO wheel 的 METADATA 解析固定提交并自动构建对应 botlab-python wheel，手动离线流程见[手动准备离线包](#手动准备离线包进阶)。
+6. 刷新说明和安装文档里的 tag（`README.md`、`docs/install-release.md` 等），并按[候选 wheel 验收](sdk-cli.md#candidate-wheel-acceptance)流程重新验证。板卡安装器会从 OMO wheel 的 METADATA 解析固定的 tag 或提交，并自动构建对应 botlab-python wheel，手动离线流程见[手动准备离线包](#手动准备离线包进阶)。
 
 `_pin.verify()` 允许离线安装的 botlab-python wheel 没有 `direct_url.json` 的 commit 字段，但仍强制核对版本与源码摘要；从 git 安装时会同时核对提交。
 
@@ -282,4 +282,4 @@ export OMO_TEST_WHEELHOUSE=/path/to/wheels
 python -m pytest tests/omo/test_install_release.py tests/omo/test_install_release_migration.py -rs
 ```
 
-依赖目录需包含固定提交的 `botlab_python-*.whl`、`cryptography>=42` 及当前 Python ABI 所需的全部依赖。测试在临时目录安装旧包和两个摘要不同的 OMO 包，经本机回环网关检查旧服务迁移、控制器握手、重启、重复安装、摘要错误、回退及原文件保留。它只重启测试进程，不调用 systemd、不连接板卡。目标机开机自启和真实用户配置迁移需另行验收。
+依赖目录需包含固定 tag 的 `botlab_python-*.whl`、`cryptography>=42` 及当前 Python ABI 所需的全部依赖。测试在临时目录安装旧包和两个摘要不同的 OMO 包，经本机回环网关检查旧服务迁移、控制器握手、重启、重复安装、摘要错误、回退及原文件保留。它只重启测试进程，不调用 systemd、不连接板卡。目标机开机自启和真实用户配置迁移需另行验收。

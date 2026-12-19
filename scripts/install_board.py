@@ -17,9 +17,9 @@ from pathlib import Path
 from urllib.request import urlopen
 
 ARCHIVE = "https://github.com/OpenLegged/onboard-magic-os/archive/refs/heads/main.zip"
-BOTLAB_REQUIREMENT = re.compile(
-    r"botlab-python\s*@\s*git\+(https?://[^\s@]+)@([0-9a-f]{40})"
-)
+# A pinned revision is a tag name or a complete commit SHA.
+GIT_REF = r"(?:[0-9a-f]{40}|[0-9A-Za-z][0-9A-Za-z._-]*)"
+BOTLAB_REQUIREMENT = re.compile(rf"botlab-python\s*@\s*git\+(https?://[^\s@]+)@({GIT_REF})")
 PROBE = """
 import json, os, platform, sys, sysconfig, venv
 print(json.dumps(dict(os=sys.platform, machine=platform.machine(),
@@ -72,7 +72,7 @@ def single(folder: Path, pattern: str) -> Path:
 
 
 def botlab_source(wheel: Path) -> str:
-    """Archive URL of the botlab-python commit pinned in the OMO wheel metadata."""
+    """Archive URL of the botlab-python tag or commit pinned in the OMO wheel metadata."""
     with zipfile.ZipFile(wheel) as archive:
         metadata = [
             name for name in archive.namelist()
@@ -83,7 +83,7 @@ def botlab_source(wheel: Path) -> str:
         text = archive.read(metadata[0]).decode("utf-8")
     matches = BOTLAB_REQUIREMENT.findall(text)
     if len(matches) != 1:
-        raise ValueError(f"OMO wheel must pin exactly one botlab-python git commit: {matches}")
+        raise ValueError(f"OMO wheel must pin exactly one botlab-python tag or commit: {matches}")
     url, commit = matches[0]
     if url.endswith(".git"):
         url = url[:-4]
@@ -152,8 +152,8 @@ def apply_command(folder: Path, device: str | None = None) -> str:
 
 
 def install(host: str, device: str | None = None, revision: str | None = None) -> None:
-    if revision is not None and not re.fullmatch("[0-9a-f]{40}", revision):
-        raise ValueError("OMO revision must be a complete commit SHA")
+    if revision is not None and not re.fullmatch(GIT_REF, revision):
+        raise ValueError("OMO revision must be a complete commit SHA or a tag name")
     host = destination(host)
     if device is not None and not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_-]{0,63}", device):
         raise ValueError("Use 1-64 ASCII letters, digits, underscores or hyphens, with no leading hyphen")
@@ -181,7 +181,7 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("host", type=destination, help="SSH destination, e.g. user@board.local")
     parser.add_argument("--device", help="Device ID. Keep the stored ID or generate one if omitted.")
-    parser.add_argument("--revision", help="install the exact OMO commit tested with the browser")
+    parser.add_argument("--revision", help="install the OMO tag or commit tested with the browser")
     args = parser.parse_args()
     if sys.version_info < (3, 8):  # noqa: UP036 - bootstrap before the package is installed
         for name in ("python3.12", "python3.13", "python3.11", "python3.10", "python3.14", "python3.9", "python3.8"):

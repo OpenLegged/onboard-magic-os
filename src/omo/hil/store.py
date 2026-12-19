@@ -73,9 +73,13 @@ def validate_manifest(value):
     botlab-python's, applied to the same document read as a model service.
     What differs is checked first: the backend, whole-number frequencies,
     exactly one ``archive`` resource named ``project`` with its file count, and
-    the archive size cap.
+    the archive size cap. ``omo`` is reserved for controllers: a model-service
+    manifest may not name it as its backend.
     """
     if not isinstance(value, dict) or value.get("execution_kind") != CONTROLLER:
+        if isinstance(value, dict) and value.get("backend") == "omo":
+            # botlab-python takes any backend name here; on this board it names a controller.
+            raise HilError("The omo backend requires a controller deployment")
         return botlab_validate_manifest(value)
     if "models" in value or value.get("backend") != "omo":
         raise HilError("Controller deployments require the omo backend and an archive resource")

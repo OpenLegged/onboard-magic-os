@@ -13,7 +13,7 @@ Use matching versions of OMO and BotLab. The updated setup guide offers both con
 
 ## 1. Install OMO on the board
 
-When BotLab links to this guide at a 40-character commit SHA, use that revision for both downloads. Substitute the SHA for `main` in the API and raw URLs below and append `--revision SHA` to the installer command, using the same SHA.
+When BotLab links to this guide at a revision (a tag or a 40-character commit SHA), use that revision for both downloads. Substitute it for `main` in the API and raw URLs below and append `--revision <revision>` to the installer command, using the same revision.
 
 Open a terminal in an **empty directory on your computer** and copy the entire block for your operating system. The first install generates a device ID starting with `omo-` followed by 16 random hexadecimal characters. For a custom ID, add `--device ID` after `user@board.local` on the line that runs Python. Use 1–64 ASCII letters, digits, underscores or hyphens. The ID cannot start with `-`. Upgrades keep the original ID and reject a conflicting ID.
 

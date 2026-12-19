@@ -42,9 +42,10 @@ def _inspection(path: Path) -> dict:
 
 def _gateway(device, port, root, wire, *, direct_host=None, direct_token_file=None):
     """Both authorized routes lead only to the OMO controller pipe."""
-    from botlab.hil.gateway import Gateway, make_server
+    from botlab.hil.gateway import Gateway
 
     from ..gateway import serve_controller
+    from ..hil.gateway import make_server
 
     if not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_-]{0,63}", device):
         raise OmoError("invalid device ID")

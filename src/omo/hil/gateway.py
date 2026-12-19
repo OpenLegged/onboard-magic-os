@@ -26,7 +26,8 @@ import secrets
 import sys
 from pathlib import Path
 
-from botlab.hil.gateway import RECV_TIMEOUT, Gateway, make_server
+from botlab.hil import gateway as botlab_gateway
+from botlab.hil.gateway import RECV_TIMEOUT, Gateway
 from botlab.hil.protocol import (
     GATEWAY_LOOPBACK_HOSTS,
     LEASE_RELEASE_CLOSE_CODE,
@@ -39,6 +40,19 @@ __all__ = ["BoardGateway", "make_server", "valid_browser_origin"]
 
 AUTH_TIMEOUT = 5
 GATEWAY_UNIT = "botlab-hil-gateway.service"
+
+
+def make_server(gateway, host, port):
+    """botlab-python's server behind one rule of OMO's own: outside direct mode
+    a gateway binds loopback only.
+
+    botlab-python also lets any token-authenticated relay bind a private
+    LAN/USB address. A device OMO exposes gets a network listener only through
+    the explicit ``--direct`` choice, with its own token and warning.
+    """
+    if not gateway.direct and host not in GATEWAY_LOOPBACK_HOSTS:
+        raise HilError("Gateway requires a loopback address; use SSH forwarding for remote clients")
+    return botlab_gateway.make_server(gateway, host, port)
 
 
 def valid_browser_origin(origin: str) -> bool:
