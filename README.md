@@ -7,13 +7,13 @@ OMO 把 BotLab 项目部署到 Linux 板卡上，运行项目的控制器、控�
 - **[可选硬件加速](docs/acceleration.md)**　按模型选择 RKNN、RDK BPU 或 CPU，对照验证后由使用者启用。
 - **[真机调试](docs/real-ros-port.md)**　从工具箱启动数据采集或关节标定，也可以在板卡上运行项目。进入模式本身不会采集数据或启动电机。
 
-[文档索引](docs/README.md) · [当前架构](docs/architecture.md) · [机型配置](docs/sim2real.md) · [English setup](docs/hil-assistant.en.md) · [Python SDK and CLI](docs/sdk-cli.md)
+[文档索引](docs/README.md) · [当前架构](docs/architecture.md) · [机型配置](docs/sim2real.md) · [English guide](docs/omo-assistant.en.md) · [Python SDK and CLI](docs/sdk-cli.md)
 
 ## 两步连接 BotLab
 
 **板卡安装一次，连接时选择 SSH 隧道或局域网 / USB 直连。** 两种方式共用一个 OMO 服务、设备 ID、`~/botlab` 项目目录和设备锁。连接后都可部署、运行 HIL 和调试真机。切换前先停止任务，等板卡确认后断开当前连接。
 
-打开「硬件 → 添加设备 → 安装引导」，在手动安装区填写板卡的 SSH 地址。以下是 macOS 和 Linux 示例，请把 `user@board.local` 换成实际地址。Windows PowerShell、环境要求和排错见[安装指南](docs/hil-assistant.md)。
+打开「硬件 → 添加设备 → 安装引导」，在手动安装区填写板卡的 SSH 地址。以下是 macOS 和 Linux 示例，请把 `user@board.local` 换成实际地址。Windows PowerShell、环境要求和排错见 [OMO 使用帮助（AI 助手专用）](docs/omo-assistant.md)。
 
 **1. 在电脑的空目录中执行安装命令。** 优先复制安装引导指定版本的命令。下面的示例从 GitHub `main` 下载并通过 SSH 安装到板卡。首次安装自动生成设备 ID，也可在命令末尾添加 `--device ID`。安装器在板上编译并验证必装的 [C++ 计算内核](docs/install-release.md#执行内核)。请提前准备 C++17 编译器和匹配的 CPython 开发头文件。首次安装完成后服务保持停止。
 

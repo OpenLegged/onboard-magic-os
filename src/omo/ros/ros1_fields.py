@@ -31,7 +31,9 @@ def _resolve(kind, category):
     except (ImportError, AttributeError, ValueError, OSError) as exc:
         raise AdapterError(f"cannot load ROS 1 {category} {kind}: {exc}") from exc
     if cls is None:
-        raise AdapterError(f"cannot load ROS 1 {category} {kind} in this workspace")
+        raise AdapterError(f"cannot load ROS 1 {category} {kind} in this workspace. Set OMO_ROS_SETUP "
+                           "to the setup.bash of a workspace that defines it, or install again with "
+                           "install_board.py --ros-setup <setup.bash>")
     return cls
 
 

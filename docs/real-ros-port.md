@@ -4,7 +4,7 @@ BotLab 用一个设备会话串联只读采集和真机输出。板端采集进�
 
 ROS 1 和 ROS 2 均通过 [`RosEndpoints`](https://github.com/OpenLegged/onboard-magic-os/blob/main/src/omo/ros/endpoints.py) 管理订阅、发布和回调。[HIL](hil.md) 通过[仿真话题](hil.md#统一状态与指令)与网页同步步进。真机按 [`sim2real.yaml`](sim2real.md) 直接映射原厂节点、话题和消息类型，按板端时钟运行。切换 ROS 版本不改变控制器接口、采集流程、控制权交接或停止流程。整体分工见 [OMO 架构](architecture.md)。
 
-[新版板卡服务](hil-assistant.md)通过 SSH 隧道或局域网 / USB 直连提供相同的真机功能。两者共用设备锁，切换前须停止任务、核对结果并断开当前连接。新连接需重新采集和确认动作。旧版独立 `--direct` 仅支持部署和仿真。
+[新版板卡服务](omo-assistant.md)通过 SSH 隧道或局域网 / USB 直连提供相同的真机功能。两者共用设备锁，切换前须停止任务、核对结果并断开当前连接。新连接需重新采集和确认动作。旧版独立 `--direct` 仅支持部署和仿真。
 
 ## 调试任务生命周期
 
@@ -85,7 +85,9 @@ OMO 使用 Python 3.8+。请确认运行 OMO 的解释器可以导入所选 ROS 
 2. 服务设置了 `ROS_DISTRO` 时使用 `/opt/ros/<发行版>/setup.bash`。
 3. 若只有一个 `/opt/ros/*/setup.bash`，自动选用它。若有多个安装且未指定环境，配对服务会提示指定 `OMO_ROS_SETUP`。加载失败会报告错误。
 
-需要自定义环境时，可在板端运行 OMO 的用户目录中创建 `~/.config/environment.d/90-omo-ros.conf`。下例选择 ROS 1，路径和 Master 端口按实际环境填写。用户级 systemd 重新加载环境后，新启动的服务读取这些变量。请保持安装器管理的服务单元及 `board.env` 原样，安装器会拒绝服务覆盖文件。
+由[板卡安装器](omo-assistant.md#1-把-omo-安装到板卡)管理的服务把第 1 条要加载的脚本记在 `~/.omo/runtime/ros.env`，并写进服务单元。它由安装时的 `--ros-setup` 给出，应是机器人实际使用的 ROS 环境脚本的绝对路径；安装器不自动查找，不改动用户会话已有的 `OMO_ROS_SETUP`，也不会安装原厂消息包。
+
+不经安装器、需要自定义环境时，可在板端运行 OMO 的用户目录中创建 `~/.config/environment.d/90-omo-ros.conf`。下例选择 ROS 1，路径和 Master 端口按实际环境填写。用户级 systemd 重新加载环境后，新启动的服务读取这些变量。请保持安装器管理的服务单元及 `board.env` 原样，安装器会拒绝服务覆盖文件。
 
 ```ini
 OMO_ROS_VERSION=1

@@ -5,6 +5,7 @@ import argparse
 import hashlib
 import json
 import os
+import shlex
 import subprocess
 import sys
 import zipfile
@@ -78,7 +79,8 @@ def test_botlab_source_reads_the_pinned_tag(tmp_path):
 
 @pytest.mark.parametrize("device", [None, "lab-3"])
 @pytest.mark.parametrize("revision", [None, "a" * 40, "dev-20261219"])
-def test_download_and_stage_same_revision(monkeypatch, tmp_path, device, revision, capsys):
+@pytest.mark.parametrize("ros_setup", [None, "/opt/vendor_ws/install/setup.bash"])
+def test_download_and_stage_same_revision(monkeypatch, tmp_path, device, revision, ros_setup, capsys):
     source = tmp_path / "source.zip"
     with zipfile.ZipFile(source, "w") as archive:
         for name in ("install_release.py", "board_services.py"):
@@ -135,13 +137,20 @@ def test_download_and_stage_same_revision(monkeypatch, tmp_path, device, revisio
                 assert command.count(f"--device {device}") == 2
             else:
                 assert "--device" not in command
+            if ros_setup:
+                # The operator's choice reaches preflight and install, quoted for the board shell.
+                assert command.count(f"--ros-setup {shlex.quote(ros_setup)}") == 2
+                assert command.index("--ros-setup") < command.index("install_release.py")
+                assert command.rindex("--ros-setup") > command.index("install_release.py")
+            else:
+                assert "--ros-setup" not in command
             assert "https:" not in command and "pip install" not in command and " info" not in command
             assert command.index("preflight") < command.index("install_release.py") < command.index("board_services.py install")
 
     monkeypatch.setattr(board, "urlopen", snapshot)
     monkeypatch.setattr(subprocess, "check_output", lambda *a, **k: json.dumps(LINUX))
     monkeypatch.setattr(subprocess, "run", run)
-    board.install("run@board.local", device, revision)
+    board.install("run@board.local", device, revision, ros_setup)
     output = capsys.readouterr().out
     assert all(part in output for part in ("omo start", "omo status", "omo token", ".local/bin"))
     assert "board_services.py" not in output and "--show-token" not in output
@@ -190,3 +199,11 @@ def test_invalid_device_before_network(monkeypatch, device):
     monkeypatch.setattr(subprocess, "check_output", lambda *a, **k: pytest.fail("unexpected SSH"))
     with pytest.raises(ValueError, match="1-64"):
         board.install("user@host", device)
+
+
+@pytest.mark.parametrize("ros_setup", ["", "ws/install/setup.bash", "~/ws/install/setup.bash",
+                                       "/ws/setup\n.bash", "$HOME/ws/install/setup.bash"])
+def test_invalid_ros_setup_before_network(monkeypatch, ros_setup):
+    monkeypatch.setattr(subprocess, "check_output", lambda *a, **k: pytest.fail("unexpected SSH"))
+    with pytest.raises(ValueError, match="absolute setup.bash path on the board"):
+        board.install("user@host", ros_setup=ros_setup)

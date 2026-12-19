@@ -79,7 +79,7 @@ policy-specific behavior.
 
 ## Hardware-in-the-loop
 
-Follow the [two-step board setup](hil-assistant.en.md) to connect a paired
+Follow the [two-step board setup](omo-assistant.en.md) to connect a paired
 OMO device to BotLab. [Web HIL](hil.md) runs the complete controller on OMO
 and steps physics in the browser. Check the project's startup and shutdown
 steps before running it. These steps may affect a physical robot, including

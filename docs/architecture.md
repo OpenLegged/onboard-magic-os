@@ -2,7 +2,7 @@
 
 OMO 是运行在电脑或机载板卡上的 BotLab 项目运行时。**同一个项目运行时可以连接网页仿真或真机，单次运行只选一个控制目标。** 项目描述控制逻辑和机型映射，OMO 管理部署、计算和设备通信，BotLab 网页负责交互与显示。
 
-本文描述仓库当前的实现。安装见[两步连接](hil-assistant.md)，配置字段见 [Sim2Real 契约](sim2real.md)，分版本的性能数据和早期设计见[归档](archive/README.md)。
+本文描述仓库当前的实现。安装见[两步连接](omo-assistant.md)，配置字段见 [Sim2Real 契约](sim2real.md)，分版本的性能数据和早期设计见[归档](archive/README.md)。
 
 ## 先看控制回路在哪里
 
