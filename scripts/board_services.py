@@ -7,6 +7,10 @@ systemctl --user stop omo-hil.target and repeat the installation. Installation
 preserves the target's login startup setting. Use start on the board or connect
 in an SSH terminal. Only connect grants temporary SSH browser access.
 Status and token never start the controller or change its configuration.
+Real-robot debugging needs the vendor messages, so the service loads one trusted
+setup.bash first. --ros-setup names it; without it an earlier record is kept, or
+the first message workspace on the board in alphabetical order is taken and the
+others are listed.
 """
 from __future__ import annotations
 
@@ -22,6 +26,8 @@ import subprocess
 import sys
 import tempfile
 import time
+from contextlib import contextmanager
+from dataclasses import dataclass, field
 from pathlib import Path
 
 TARGET = "omo-hil.target"
@@ -35,6 +41,9 @@ ENDPOINT = f"ws://{ADDRESS}"
 DEVICE = r"[A-Za-z0-9_][A-Za-z0-9_-]{0,63}"
 HEADER = "# OMO HIL board service manager\n"
 PROC = Path("/proc")
+ROS_RECORD = "ros.env"
+# Vendor workspaces are looked for below the home directory and here.
+ROS_ROOTS = (Path("/opt"),)
 
 
 def digest(value: str) -> str:
@@ -55,7 +64,8 @@ def atomic_write(path: Path, data: str, *, create: bool = False) -> None:
             os.replace(staged, path)
 
 
-def read_private(path: Path) -> str:
+@contextmanager
+def _private(path: Path):
     # Validate the same descriptor we read. Don't follow symlinks or block on a FIFO.
     fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     with os.fdopen(fd, "rb") as file:
@@ -63,6 +73,11 @@ def read_private(path: Path) -> str:
         if (not stat.S_ISREG(metadata.st_mode) or metadata.st_uid != os.getuid()
                 or stat.S_IMODE(metadata.st_mode) != 0o600 or metadata.st_nlink != 1):
             raise ValueError(f"Expected a private, owner-only 0600 file at {path}")
+        yield file
+
+
+def read_private(path: Path) -> str:
+    with _private(path) as file:
         return file.read(1024).decode("ascii", errors="replace")
 
 
@@ -83,12 +98,156 @@ def direct_token(path: Path, internal: str | None) -> str:
     return match[1]
 
 
-def unit_files(root: Path, release: Path, device: str) -> dict[str, str]:
+def recorded_ros(root: Path) -> str | None:
+    """The environment script an earlier installation recorded for the service."""
+    path = root / ROS_RECORD
+    if not path.is_symlink() and not path.exists():
+        return None
+    with _private(path) as file:
+        text = file.read(4097).decode("utf-8")
+    match = re.fullmatch(r"OMO_ROS_SETUP=(.+)\n", text)
+    if not match or not match[1].startswith("/") or not match[1].isprintable():
+        raise ValueError(f"Invalid OMO ROS environment record at {path}, refusing to replace it")
+    return match[1]
+
+
+def ros_setup(value: str) -> str:
+    """An operator-named script: absolute, free of control characters and present."""
+    if not value.startswith("/") or not value.isprintable() or not Path(value).is_file():
+        raise ValueError(f"ROS setup must be an existing absolute file path on the board: {value!r}")
+    return value
+
+
+def session_ros() -> str | None:
+    """OMO_ROS_SETUP the administrator already exports to user services."""
+    return next((line.partition("=")[2] for line in systemctl("show-environment").splitlines()
+                 if line.startswith("OMO_ROS_SETUP=")), None)
+
+
+_SPACES = ("install", "install_isolated", "devel")
+_LAYOUTS = ("", "*/")  # merged: share/<package>; isolated: <package>/share/<package>
+_MESSAGES = ("share/*/msg/*.msg", "share/*/srv/*.srv", "share/*/action/*.action",
+             "lib/python3*/dist-packages/*/msg/*.py", "lib/python3*/site-packages/*/msg/*.py",
+             "local/lib/python3*/dist-packages/*/msg/*.py")
+
+
+def _dirs(path: Path) -> list[Path]:
+    try:
+        return sorted(child for child in path.iterdir()
+                      if not child.name.startswith(".") and child.is_dir())
+    except OSError:
+        return []
+
+
+def _defines_messages(space: Path) -> bool:
+    return any(next(space.glob(layout + message), None) is not None
+               for layout in _LAYOUTS for message in _MESSAGES)
+
+
+def ros_workspaces(home: Path | None = None) -> list[str]:
+    """One setup.bash per catkin or colcon workspace that defines messages.
+    Two directory levels below the home directory and ROS_ROOTS are looked at."""
+    home = Path.home() if home is None else home
+    first = [*_dirs(home), *(child for root in ROS_ROOTS for child in _dirs(root))]
+    setups = set()
+    for workspace in [*first, *(grand for child in first for grand in _dirs(child))]:
+        for name in _SPACES:  # An installed space wins over the devel space beside it.
+            space = workspace / name
+            if (space / "setup.bash").is_file() and _defines_messages(space):
+                setups.add(str(space / "setup.bash"))
+                break
+    return sorted(setups)
+
+
+ROS_SCRIPT = 'source "$1" >&2 || exit 3; shift; exec "$@"'
+ROS_PROBE = "from omo.ros.runtime import require_ros; require_ros()"
+
+
+def ros_usable(release: Path, setup: str) -> str | None:
+    """Why OMO's interpreter cannot load ROS from this environment, or None when it can."""
+    try:
+        done = subprocess.run(
+            ["/bin/bash", "--noprofile", "--norc", "-c", ROS_SCRIPT, "omo-ros", setup,
+             str(release / "bin/python"), "-c", ROS_PROBE],
+            env={"PATH": "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+                 "HOME": str(Path.home()), "PYTHONNOUSERSITE": "1"},
+            stdin=subprocess.DEVNULL, capture_output=True, text=True, errors="replace", timeout=180)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return str(exc) or "timed out"
+    if not done.returncode:
+        return None
+    lines = [line.strip() for line in done.stderr.splitlines() if line.strip()]
+    return (lines[-1] if lines else f"exit code {done.returncode}")[:300]
+
+
+@dataclass
+class RosEnvironment:
+    """What the service loads before ROS, and where that choice came from."""
+
+    previous: str | None  # recorded by an earlier installation
+    setup: str | None = None
+    source: str | None = None  # option, detected, recorded or environment
+    candidates: list[str] = field(default_factory=list)
+    notes: list[str] = field(default_factory=list)
+
+
+def ros_environment(root: Path, release: Path | None, option: str | None) -> RosEnvironment:
+    """The operator's script, the earlier record, or a message workspace.
+
+    With several workspaces the first in alphabetical order is taken and the
+    notes list the others. A variable the administrator already exports to user
+    services is never overridden. A new choice is tried with the installed
+    interpreter, when the release is there: one the operator named must work,
+    a detected one that does not give OMO a ROS runtime is skipped for the next."""
+    ros = RosEnvironment(previous=recorded_ros(root))
+    if option is not None:
+        ros.setup, ros.source = ros_setup(option), "option"
+    elif ros.previous is not None and Path(ros.previous).is_file():
+        ros.setup, ros.source = ros.previous, "recorded"
+        return ros
+    elif session := session_ros():
+        ros.source = "environment"
+        ros.notes.append(f"OMO: ROS environment {session} is set for user sessions, not by the "
+                         "installer, and was left unchanged. To keep it over reboots, install "
+                         "again with --ros-setup.")
+    else:
+        if ros.previous is not None:
+            ros.notes.append(f"OMO: the ROS environment recorded earlier, {ros.previous}, "
+                             "no longer exists.")
+        ros.candidates = ros_workspaces()
+        ros.setup, ros.source = (ros.candidates[0], "detected") if ros.candidates else (None, None)
+    if release is not None and ros.source == "option":
+        if reason := ros_usable(release, ros.setup):
+            raise ValueError(f"ROS setup {ros.setup} gives this OMO no ROS runtime: {reason}")
+    elif release is not None and ros.source == "detected":
+        for candidate in ros.candidates:  # Alphabetical order decides between several.
+            ros.setup = candidate
+            if not (reason := ros_usable(release, candidate)):
+                break
+            ros.notes.append(f"OMO: ROS workspace {candidate} was skipped: {reason}")
+        else:
+            ros.notes.append("OMO: no ROS message workspace on the board gives this OMO a ROS "
+                             "runtime, none was selected.")
+            ros.setup = ros.source = None
+    if ros.source == "detected":
+        ros.notes.append(f"OMO: ROS environment set to {ros.setup}, " + (
+            "the only ROS message workspace found on the board."
+            if len(ros.candidates) == 1 else
+            "the first of several in alphabetical order:\n  " + "\n  ".join(ros.candidates)
+            + "\nTo use another one, install again with --ros-setup followed by its path."))
+    elif ros.source == "option":
+        ros.notes.append(f"OMO: ROS environment set to {ros.setup}.")
+    return ros
+
+
+def unit_files(root: Path, release: Path, device: str, ros: str | None = None) -> dict[str, str]:
     # Pin automatic restarts to the verified release even if current moves.
     command = [release / "bin/omo", "serve", "--device", device, "--listen", ADDRESS,
                "--root", Path.home() / "botlab", "--direct-token-file", root / "direct.token"]
     start = " ".join(json.dumps(str(part).replace("%", "%%").replace("$", "$$"), ensure_ascii=False)
                      for part in command)
+    # The service sources this trusted script before ROS. It brings the vendor messages.
+    environment = ["Environment=OMO_ROS_SETUP=" + json.dumps(ros.replace("%", "%%"), ensure_ascii=False)] if ros else []
     files = {
         TARGET: ("[Unit]\nDescription=OMO board services\n"
                  f"Wants={CONTROLLER}\n\n[Install]\nWantedBy=default.target\n"),
@@ -96,6 +255,7 @@ def unit_files(root: Path, release: Path, device: str) -> dict[str, str]:
             "[Unit]", "Description=OMO board controller", f"PartOf={TARGET}", "",
             "[Service]", "Type=exec", "UMask=0077", "Environment=PYTHONNOUSERSITE=1",
             "EnvironmentFile=" + str(root / "board.env").replace("%", "%%"),
+            *environment,
             "UnsetEnvironment=PYTHONPATH PYTHONHOME", "UnsetEnvironment=BOTLAB_HIL_TOKEN",
             # Let the keeper interrupt its host and finish any handoff before
             # systemd kills remaining processes in the service's cgroup.
@@ -273,7 +433,9 @@ def manage(root: Path, args: argparse.Namespace) -> dict:
     check_existing(storage, device)
     # On a new board only install assigns an automatic ID. Preflight checks
     # for conflicts without publishing a temporary ID or writing any units.
-    files = unit_files(root, release, device or "")
+    # It reports the ROS environment the same way; only install tries and records it.
+    ros = ros_environment(root, None if args.op == "preflight" else release, args.ros_setup)
+    files = unit_files(root, release, device or "", ros.setup)
     changed, states, retired = inspect_units(folder, files, env)
     changed |= new_direct
     for name, state in states.items():
@@ -286,7 +448,8 @@ def manage(root: Path, args: argparse.Namespace) -> dict:
     else:
         check_free(PORT)
     report = {"device": device, "gateway": ENDPOINT, "target": TARGET,
-              "release": release.name, "changed": changed or need_link}
+              "release": release.name, "changed": changed or need_link,
+              "ros_setup": ros.setup, "ros_setup_source": ros.source, "ros_candidates": ros.candidates}
     if args.op == "preflight":
         return report
     if internal is None:
@@ -295,6 +458,12 @@ def manage(root: Path, args: argparse.Namespace) -> dict:
                      f"BOTLAB_HIL_TOKEN={token}\n", create=True)
     if new_direct:
         atomic_write(direct, f"omo1.{secrets.token_urlsafe(32)}\n", create=True)
+    if ros.setup != ros.previous:
+        record = root / ROS_RECORD
+        if ros.setup is None:
+            record.unlink()
+        else:
+            atomic_write(record, f"OMO_ROS_SETUP={ros.setup}\n", create=ros.previous is None)
     if changed:
         folder.mkdir(parents=True, exist_ok=True)
         for name, setting in retired.items():
@@ -313,11 +482,13 @@ def manage(root: Path, args: argparse.Namespace) -> dict:
     if need_link:
         launcher.parent.mkdir(parents=True, exist_ok=True)
         launcher.symlink_to(root / "current/bin/omo")
+    for note in ros.notes:
+        print(note, file=sys.stderr)
     return {**report, "token_file": str(env), "direct_token_file": str(direct)}
 
 
 def ensure_services(root: Path, device: str) -> None:
-    files = unit_files(root, installed_release(root), device)
+    files = unit_files(root, installed_release(root), device, recorded_ros(root))
     deadline = time.monotonic() + 20
     # Stopping the target can return before its members finish stopping.
     while True:
@@ -403,7 +574,8 @@ def board_status(root: Path) -> None:
             raise ValueError("Expected a user-owned OMO controller unit")
         unit = file.read(65536)
     match = re.search(rf' "--device" "({DEVICE})" ', unit)
-    if not match or unit != unit_files(root, installed_release(root), match[1])[CONTROLLER]:
+    ros = recorded_ros(root)
+    if not match or unit != unit_files(root, installed_release(root), match[1], ros)[CONTROLLER]:
         raise ValueError("OMO services do not match the installed release. Run step 1 again.")
     service = status(CONTROLLER, timeout=3)
     if (service.get("LoadState") != "loaded" or service.get("DropInPaths")
@@ -414,6 +586,8 @@ def board_status(root: Path) -> None:
     state = labels.get(service.get("ActiveState"), "unknown")
     print(f"OMO: {state}")
     connection_details(match[1])
+    if ros:
+        print(f"ROS environment: {ros}")
     if state in ("stopped", "failed"):
         print("Run omo start to bring the service online.")
     print("To view the direct token, run omo token in a private terminal.")
@@ -464,6 +638,9 @@ def main(argv=None) -> int:
         cmd = commands.add_parser(name)
         cmd.add_argument("--root", type=Path, default=Path("~/.omo/runtime"))
         cmd.add_argument("--device", help="Use this ID or keep the stored ID (random on first install)")
+        cmd.add_argument("--ros-setup", help="ROS environment for the service: an absolute setup.bash "
+                                             "path on the board. Keep the recorded one or take the first "
+                                             "message workspace in alphabetical order if omitted")
         if name == "preflight":
             cmd.add_argument("--sha256", required=True)
             cmd.add_argument("--wheelhouse-sha256", required=True)
