@@ -128,7 +128,8 @@ def prepare(folder: Path, tags: list[str], revision: str | None = None) -> None:
     single(wheels, "botlab_python-*.whl")
 
 
-def apply_command(folder: Path, device: str | None = None, ros_setup: str | None = None) -> str:
+def apply_command(folder: Path, device: str | None = None, ros_setup: str | None = None,
+                  token: str | None = None) -> str:
     """The target only sees local wheels. Supply digests independently over SSH."""
     wheel = single(folder, "onboard_magic_os-*.whl")
     wheels = folder / "wheels"
@@ -140,6 +141,8 @@ def apply_command(folder: Path, device: str | None = None, ros_setup: str | None
     options = ["--device", device] if device is not None else []
     if ros_setup is not None:
         options += ["--ros-setup", ros_setup]
+    if token is not None:
+        options += ["--token", token]
     # The upload directory is a random, one-use name under the SSH user's home.
     commands = [
         ["cd", folder.name],
@@ -154,7 +157,7 @@ def apply_command(folder: Path, device: str | None = None, ros_setup: str | None
 
 
 def install(host: str, device: str | None = None, revision: str | None = None,
-            ros_setup: str | None = None) -> None:
+            ros_setup: str | None = None, token: str | None = None) -> None:
     if revision is not None and not re.fullmatch(GIT_REF, revision):
         raise ValueError("OMO revision must be a complete commit SHA or a tag name")
     host = destination(host)
@@ -163,6 +166,9 @@ def install(host: str, device: str | None = None, revision: str | None = None,
     # A shell would expand ~ to a directory on this computer, not on the board.
     if ros_setup is not None and not (ros_setup.startswith("/") and ros_setup.isprintable()):
         raise ValueError("Use an absolute setup.bash path on the board for --ros-setup")
+    if token is not None and not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._+-]{0,127}", token):
+        raise ValueError("Use 1-128 ASCII letters, digits or . _ + - as the direct token, "
+                         "starting with a letter or digit")
     ssh = ["ssh", "-T", host]
     print(f"Checking {host} over SSH…", flush=True)
     info = subprocess.check_output([*ssh, shlex.join(["python3", "-I", "-c", PROBE])], text=True)
@@ -173,14 +179,15 @@ def install(host: str, device: str | None = None, revision: str | None = None,
         folder = Path(tmp) / (".omo-upload-" + secrets.token_hex(12))
         folder.mkdir(mode=0o700)
         prepare(folder, tags, revision)
-        command = apply_command(folder, device, ros_setup)
+        command = apply_command(folder, device, ros_setup, token)
         print("Transferring the offline installation bundle…", flush=True)
         subprocess.run(["scp", "-r", folder.name, f"{host}:."], cwd=tmp, check=True)
         subprocess.run([*ssh, command], check=True)
-    print("OMO installed. For SSH, run step 2 of the BotLab guide on this computer.")
-    print("On the board, use 'omo start' to start OMO and 'omo status' to check it.")
-    print("For direct access, run 'omo token' in a private board terminal.")
-    print('If omo is not on PATH, run this on the board first: export PATH="$HOME/.local/bin:$PATH"')
+    print("OMO installed. Start it on the board with 'omo start', for example over SSH:")
+    print(f"  ssh {host} '~/.local/bin/omo start'")
+    print("SSH tunnel: run step 2 of the BotLab guide on this computer. Use 'omo status' to check the service.")
+    print("Direct access: the token is 'botworld' unless --token set another. 'omo token' on the board shows it.")
+    print('If omo is not on PATH on the board, run this there first: export PATH="$HOME/.local/bin:$PATH"')
 
 
 def main() -> int:
@@ -192,6 +199,10 @@ def main() -> int:
                                             "path of the setup.bash the robot's software loads. Pass it "
                                             "whenever the board has ROS; web HIL works without it. Omit to "
                                             "keep the one an earlier installation recorded")
+    parser.add_argument("--token", help="direct token for LAN and USB connections from BotLab: botworld "
+                                        "on a first installation unless given here. 1-128 ASCII letters, "
+                                        "digits or . _ + -, starting with a letter or digit. Omit to keep an "
+                                        "installed token; a different value replaces it")
     args = parser.parse_args()
     if sys.version_info < (3, 8):  # noqa: UP036 - bootstrap before the package is installed
         for name in ("python3.12", "python3.13", "python3.11", "python3.10", "python3.14", "python3.9", "python3.8"):
@@ -200,7 +211,7 @@ def main() -> int:
                 os.execv(executable, [executable, *sys.argv])
         parser.error("Install Python 3.8+ with pip on this computer.")
     try:
-        install(args.host, args.device, args.revision, args.ros_setup)
+        install(args.host, args.device, args.revision, args.ros_setup, args.token)
     except (ValueError, OSError, KeyError, zipfile.BadZipFile, subprocess.CalledProcessError) as exc:
         if isinstance(exc, subprocess.CalledProcessError):
             parser.exit(1, f"Installation stopped: {exc.cmd[0]} exited with code {exc.returncode}.\n")

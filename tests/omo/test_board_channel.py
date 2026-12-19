@@ -70,9 +70,10 @@ class Client:
 
 
 @pytest.fixture
-def token_file(tmp_path):
+def token_file(tmp_path, request):
+    """The board's direct token: the older random one unless a test names its own."""
     path = tmp_path / "direct.token"
-    path.write_text(BOARD_TOKEN + "\n")
+    path.write_text(getattr(request, "param", BOARD_TOKEN) + "\n")
     path.chmod(0o600)
     return path
 
@@ -213,9 +214,32 @@ def test_missing_or_untrusted_credential_fails_closed(tmp_path, token_file, monk
     monkeypatch.setenv("BOTLAB_HIL_GATEWAY_TOKEN", BOARD_TOKEN[5:])
     with pytest.raises(OmoError, match="differ"):
         serve._gateway(DEVICE, 0, tmp_path, None, direct_token_file=token_file)
-    token_file.write_text("invalid")
-    with pytest.raises(OmoError, match="owner-only"):
-        board_channel.read_token(token_file)
+    # Any text of the installer's choosing is a token. Only its character set and length are fixed.
+    for invalid in ("with space", "a" * 129, "令牌", ""):
+        token_file.write_text(invalid)
+        with pytest.raises(OmoError, match="owner-only"):
+            board_channel.read_token(token_file)
+
+
+@pytest.mark.parametrize("token_file", ["botworld", "lab-robot.2026+X"], indirect=True)
+def test_the_default_and_a_named_token_pair_like_the_older_random_one(board, token_file):
+    with browser_socket(board.direct) as raw:
+        page = Client(raw, token=token_file.read_text().strip())
+        open_pipe(page)
+        assert ask(page, "status")["ok"]
+        assert ask(page, "status")["capabilities"]["robot_debug"]
+        old = board.bus.connection
+    released(board.bus)
+    assert not board.bus.paired_browser(old)
+    with browser_socket(board.direct) as raw:
+        # A wrong guess is refused like any other, and the plaintext route stays closed.
+        peer = Client(raw, token="botworld1")
+        protocol.send(WebSocketStream(peer), {"op": "hello"})
+        assert expect_close(raw)[0] == 1008
+    with browser_socket(board.direct) as raw:
+        raw.send(json.dumps({"type": "gateway-auth", "token": token_file.read_text().strip()}))
+        assert expect_close(raw)[0] == 1008
+    assert not board.bus.connected
 
 
 def test_credential_survives_ros_environment_selection(monkeypatch, tmp_path, token_file):

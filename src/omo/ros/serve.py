@@ -75,7 +75,9 @@ def _gateway(device, port, root, wire, *, direct_host=None, direct_token_file=No
         from ..network import MultiServer
 
         board_token = read_token(direct_token_file)
-        if secrets.compare_digest(board_token, token) or secrets.compare_digest(board_token[5:], token):
+        # An earlier installer put the random value behind the omo1. prefix.
+        if (secrets.compare_digest(board_token, token)
+                or (board_token.startswith("omo1.") and secrets.compare_digest(board_token[5:], token))):
             raise OmoError("Board pairing and SSH credentials must differ")
 
     host = direct_host if direct else "127.0.0.1"

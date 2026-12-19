@@ -154,10 +154,10 @@ def test_preflight_then_repeat_install_does_not_restart_or_rotate(rig, capsys):
     assert rig.entry.read_bytes() == Path(board.__file__).read_bytes()
     assert stat.S_IMODE(rig.env.stat().st_mode) == 0o600
     _, token = board.credentials(rig.env)
+    # A new board gets the public default. The installer never prints the SSH credential.
     direct = board.direct_token(rig.direct, token)
-    assert direct.startswith("omo1.") and len(direct) == 48 and token not in direct
+    assert direct == board.DEFAULT_DIRECT_TOKEN and token not in direct
     assert token not in output.out + output.err + str(rig.commands)
-    assert direct not in output.out + output.err + str(rig.commands)
     assert rig.commands == [("daemon-reload",)]
     assert all(unit["ActiveState"] == "inactive" for unit in rig.services.values())
     units = {file.name: file.read_text() for file in rig.folder.iterdir()}
@@ -584,10 +584,8 @@ def test_unsafe_direct_credential_never_overwritten_or_disclosed(rig, issue, cap
         rig.direct.unlink()
         rig.direct.symlink_to(rig.env if issue == "symlink" else rig.root / "missing")
     else:
-        rig.direct.write_text(f"omo1.{internal}" if issue == "reused" else token + "!invalid")
+        rig.direct.write_text(f"omo1.{internal}" if issue == "reused" else "two words")
     inode = rig.direct.lstat().st_ino
-    monkeypatch.setattr(sys.stdin, "isatty", lambda: True)
-    monkeypatch.setattr(sys.stdout, "isatty", lambda: True)
     for command in (PREFLIGHT, INSTALL, ["start"], CONNECT, ["token"]):
         with pytest.raises(SystemExit):
             board.main(command)
@@ -642,7 +640,8 @@ def test_start_reuses_one_service_before_and_after_ssh_without_disclosing_secret
 
 @pytest.mark.parametrize(("stdin", "stdout"), [(False, False), (False, True), (True, False), (True, True)])
 @pytest.mark.parametrize("argv", [["start", "--show-token"], ["token"]])
-def test_show_direct_token_requires_interactive_terminal(rig, monkeypatch, capsys, stdin, stdout, argv):
+def test_show_direct_token_needs_no_interactive_terminal(rig, monkeypatch, capsys, stdin, stdout, argv):
+    # An AI assistant reads the token over plain SSH, with no terminal on either end.
     from omo import network
 
     monkeypatch.setattr(network, "private_addresses", lambda: ("192.168.7.2",))
@@ -652,18 +651,81 @@ def test_show_direct_token_requires_interactive_terminal(rig, monkeypatch, capsy
     rig.commands.clear()
     monkeypatch.setattr(sys.stdin, "isatty", lambda: stdin)
     monkeypatch.setattr(sys.stdout, "isatty", lambda: stdout)
-    if stdin and stdout:
-        assert board.main(argv) == 0
-    else:
-        monkeypatch.setattr(board, "read_private", lambda *_: pytest.fail("read before terminal check"))
-        with pytest.raises(SystemExit):
-            board.main(argv)
-    if not (stdin and stdout) or argv == ["token"]:
-        assert not rig.commands
+    assert board.main(argv) == 0
+    assert rig.commands == ([("start", board.TARGET, board.CONTROLLER)] if argv[0] == "start" else [])
     output = capsys.readouterr()
     assert internal not in output.out + output.err
     assert direct not in output.err
-    assert output.out.count(direct) == int(stdin and stdout)
+    assert output.out.count(direct) == 1
+
+
+OWN_TOKEN = ["install", "--device", "omo-lab", "--token", "lab-robot.2026+X"]
+
+
+def test_a_named_direct_token_replaces_the_default_and_is_never_echoed(rig, capsys):
+    assert board.main([*PREFLIGHT, "--token", "lab-robot.2026+X"]) == 0
+    assert not rig.direct.exists()
+    assert board.main(OWN_TOKEN) == 0
+    output = capsys.readouterr()
+    token = board.direct_token(rig.direct, board.credentials(rig.env)[1])
+    assert rig.direct.read_text() == "lab-robot.2026+X\n"
+    assert stat.S_IMODE(rig.direct.stat().st_mode) == 0o600
+    assert "--token" in output.err and "replaced" not in output.err
+    assert token not in output.out + output.err + str(rig.commands)
+    assert token not in "".join(path.read_text() for path in rig.folder.iterdir())
+    rig.commands.clear()
+    for argv in (PREFLIGHT, INSTALL):
+        # Omitted, the option keeps the installed token: neither the default nor a new value.
+        assert board.main(argv) == 0
+        assert not json.loads(capsys.readouterr().out)["changed"]
+    assert board.main([*OWN_TOKEN]) == 0 and not rig.commands  # The same value changes nothing.
+    assert rig.direct.read_text() == "lab-robot.2026+X\n"
+
+
+@pytest.mark.parametrize("value", ["", "two words", ".lead", "a" * 129, "lab;rm", "令牌", "lab\nnext"])
+def test_an_unusable_direct_token_is_refused_before_anything_changes(rig, capsys, value):
+    for argv in (PREFLIGHT, INSTALL):
+        with pytest.raises(SystemExit):
+            board.main([*argv, "--token", value])
+        assert "direct token" in capsys.readouterr().err
+    # A leading hyphen is an option to the argument parser, never a token.
+    with pytest.raises(SystemExit):
+        board.main([*PREFLIGHT, "--token", "-lead"])
+    assert capsys.readouterr().err
+    assert not rig.direct.exists() and not rig.env.exists() and not rig.commands
+
+
+def test_a_different_direct_token_replaces_the_installed_one_only_while_stopped(rig, capsys):
+    board.main(OWN_TOKEN)
+    board.ensure_services(rig.root, "omo-lab")
+    before = rig.direct.read_bytes()
+    for argv in (PREFLIGHT, INSTALL):
+        with pytest.raises(SystemExit):
+            board.main([*argv, "--token", "lab-robot.new"])
+        assert "systemctl --user stop omo-hil.target" in capsys.readouterr().err
+        assert rig.direct.read_bytes() == before
+    for unit in rig.services.values():
+        unit["ActiveState"] = "inactive"
+    rig.commands.clear()
+    # The same token is also accepted behind the prefix an earlier installer added.
+    rig.direct.write_text("omo1." + "A" * 43 + "\n")
+    assert board.direct_token(rig.direct, None) == "omo1." + "A" * 43
+    assert board.main(["install", "--token", "lab-robot.new"]) == 0
+    output = capsys.readouterr()
+    assert rig.direct.read_text() == "lab-robot.new\n"
+    assert "--token" in output.err and "lab-robot.new" not in output.out + output.err
+    # The unit files do not name the token, so replacing it rewrites none of them.
+    assert not rig.commands and board.direct_token(rig.direct, None) == "lab-robot.new"
+
+
+def test_the_direct_token_is_never_the_ssh_credential(rig, capsys):
+    board.main(INSTALL)
+    internal = board.credentials(rig.env)[1]
+    for value in (internal, "omo1." + internal):
+        with pytest.raises(SystemExit):
+            board.main(["install", "--token", value])
+        assert "SSH credential" in capsys.readouterr().err
+    assert board.direct_token(rig.direct, internal) == board.DEFAULT_DIRECT_TOKEN
 
 
 @pytest.mark.parametrize(("active_state", "label"), [

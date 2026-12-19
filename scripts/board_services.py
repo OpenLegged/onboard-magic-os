@@ -7,6 +7,9 @@ systemctl --user stop omo-hil.target and repeat the installation. Installation
 preserves the target's login startup setting. Use start on the board or connect
 in an SSH terminal. Only connect grants temporary SSH browser access.
 Status and token never start the controller or change its configuration.
+LAN and USB connections use the direct token: botworld on a new board unless
+--token names another. An installed token is kept across upgrades and replaced
+only when --token names a different one. omo token shows it.
 On a board with ROS the service loads the trusted setup.bash that --ros-setup
 names: the ROS environment script the robot's own software loads, given by
 absolute path. It is never looked for. Without the option an earlier record
@@ -39,6 +42,11 @@ PORT = 50060
 ADDRESS = f"127.0.0.1:{PORT}"
 ENDPOINT = f"ws://{ADDRESS}"
 DEVICE = r"[A-Za-z0-9_][A-Za-z0-9_-]{0,63}"
+# The installer's default, the operator's own or the random value an earlier
+# installer generated. All of them must pass unquoted on a shell command line,
+# which rules out shell syntax. Keep in step with omo.board_channel.read_token.
+DIRECT_TOKEN = r"[A-Za-z0-9][A-Za-z0-9._+-]{0,127}"
+DEFAULT_DIRECT_TOKEN = "botworld"
 HEADER = "# OMO HIL board service manager\n"
 PROC = Path("/proc")
 ROS_RECORD = "ros.env"
@@ -89,9 +97,22 @@ def credentials(path: Path) -> tuple[str, str]:
     return match.groups()
 
 
+def reused(token: str | None, internal: str | None) -> bool:
+    """The direct token is never the SSH credential, whole or behind the old prefix."""
+    return internal is not None and token in (internal, "omo1." + internal)
+
+
+def direct_token_option(value: str) -> str:
+    """Validate --token before anything on the board is read or changed."""
+    if not re.fullmatch(DIRECT_TOKEN, value):
+        raise ValueError("Use 1-128 ASCII letters, digits or . _ + - as the direct token, "
+                         "starting with a letter or digit")
+    return value
+
+
 def direct_token(path: Path, internal: str | None) -> str:
-    match = re.fullmatch(r"(omo1\.([A-Za-z0-9_-]{43}))\n?", read_private(path))
-    if not match or match[2] == internal:
+    match = re.fullmatch(rf"({DIRECT_TOKEN})\n?", read_private(path))
+    if not match or reused(match[1], internal):
         raise ValueError(f"Invalid or reused OMO direct token at {path}, refusing to replace it")
     return match[1]
 
@@ -368,8 +389,14 @@ def manage(root: Path, args: argparse.Namespace) -> dict:
     elif device is None and args.op == "install":
         device = "omo-" + secrets.token_hex(8)
     new_direct = not direct.exists() and not direct.is_symlink()
-    if not new_direct:
-        direct_token(direct, internal)
+    stored = None if new_direct else direct_token(direct, internal)
+    # --token names the direct token: a new board's, or a different one in place
+    # of what an earlier installation left. Omitted, a new board gets the default
+    # and an installed token is kept.
+    chosen = None if args.token is None else direct_token_option(args.token)
+    if reused(chosen, internal):
+        raise ValueError("The direct token must differ from the SSH credential")
+    replace = not new_direct and chosen is not None and chosen != stored
     if args.op == "preflight":
         if not all(re.fullmatch("[0-9a-f]{64}", h) for h in (args.sha256, args.wheelhouse_sha256)):
             raise ValueError("Expected lower-case SHA-256 digests")
@@ -389,7 +416,8 @@ def manage(root: Path, args: argparse.Namespace) -> dict:
         if state not in ("inactive", "active", "failed"):
             raise ValueError(f"{name} is transitioning. Retry when stable.")
     if "active" in states.values():
-        if changed or set(states.values()) != {"active"}:
+        # A replaced token is read when the controller next starts: stop it first.
+        if changed or replace or set(states.values()) != {"active"}:
             raise ValueError(f"OMO is active. Finish the session, run systemctl --user stop {TARGET} "
                              "and retry the installation.")
     else:
@@ -404,7 +432,9 @@ def manage(root: Path, args: argparse.Namespace) -> dict:
         atomic_write(env, f"# device={device}\nBOTLAB_HIL_GATEWAY_TOKEN={token}\n"
                      f"BOTLAB_HIL_TOKEN={token}\n", create=True)
     if new_direct:
-        atomic_write(direct, f"omo1.{secrets.token_urlsafe(32)}\n", create=True)
+        atomic_write(direct, f"{chosen or DEFAULT_DIRECT_TOKEN}\n", create=True)
+    elif replace:  # The service is stopped here: it reads the token when it next starts.
+        atomic_write(direct, f"{chosen}\n")
     if ros.setup != ros.previous:
         record = root / ROS_RECORD
         if ros.setup is None:
@@ -429,7 +459,14 @@ def manage(root: Path, args: argparse.Namespace) -> dict:
     if need_link:
         launcher.parent.mkdir(parents=True, exist_ok=True)
         launcher.symlink_to(root / "current/bin/omo")
-    for note in ros.notes:
+    notes = list(ros.notes)
+    # Never echo the token itself. The default needs no note: install_board.py names it.
+    if replace:
+        notes.append("OMO: direct token replaced with the one given with --token. "
+                     "BotLab needs the new token for direct connections.")
+    elif new_direct and chosen is not None:
+        notes.append("OMO: direct connections use the token given with --token.")
+    for note in notes:
         print(note, file=sys.stderr)
     return {**report, "token_file": str(env), "direct_token_file": str(direct)}
 
@@ -490,15 +527,8 @@ def connection_details(device: str) -> None:
         print("No private LAN or USB address detected. Connect the network and run omo status.")
 
 
-def require_terminal() -> None:
-    if not (sys.stdin.isatty() and sys.stdout.isatty()):
-        raise ValueError("Use omo token only in a private interactive terminal on the board")
-
-
 def start_board(root: Path, show_token: bool) -> None:
     """Start or reuse the service without granting a browser an SSH session."""
-    if show_token:
-        require_terminal()
     device, _, direct = start_service(root)
     print("OMO: running")
     connection_details(device)
@@ -506,7 +536,7 @@ def start_board(root: Path, show_token: bool) -> None:
     if show_token:  # Older setup guides use start --show-token.
         print(f"Direct token: {direct}")
     else:
-        print("To view the direct token, run omo token in a private terminal.")
+        print("To view the direct token, run omo token.")
 
 
 def board_status(root: Path) -> None:
@@ -537,11 +567,10 @@ def board_status(root: Path) -> None:
         print(f"ROS environment: {ros}")
     if state in ("stopped", "failed"):
         print("Run omo start to bring the service online.")
-    print("To view the direct token, run omo token in a private terminal.")
+    print("To view the direct token, run omo token.")
 
 
 def show_board_token(root: Path) -> None:
-    require_terminal()
     device, internal = credentials(root / "board.env")
     token = direct_token(root / "direct.token", internal)
     print(f"Device ID: {device}\nDirect token: {token}")
@@ -589,15 +618,19 @@ def main(argv=None) -> int:
                                              "setup.bash the robot's software loads. Pass it whenever the board "
                                              "has ROS; web HIL works without it. Omit to keep the one an earlier "
                                              "installation recorded")
+        cmd.add_argument("--token", help="Direct token for LAN and USB connections: botworld on a first "
+                                         "installation unless given here. 1-128 ASCII letters, digits or "
+                                         ". _ + -, starting with a letter or digit. Omit to keep an installed "
+                                         "token; a different value replaces it")
         if name == "preflight":
             cmd.add_argument("--sha256", required=True)
             cmd.add_argument("--wheelhouse-sha256", required=True)
     start = commands.add_parser("start", help="Start OMO as needed and list the board's connection details")
     start.add_argument("--root", type=Path, default=Path("~/.omo/runtime"))
-    start.add_argument("--show-token", action="store_true", help="Display the direct token in a private terminal")
+    start.add_argument("--show-token", action="store_true", help="Display the direct token")
     for name, help_text in (
         ("status", "Show service state and connection details without starting OMO"),
-        ("token", "Show the existing direct token in a private terminal"),
+        ("token", "Show the existing direct token"),
     ):
         cmd = commands.add_parser(name, help=help_text)
         cmd.add_argument("--root", type=Path, default=Path("~/.omo/runtime"))
