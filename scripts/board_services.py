@@ -7,11 +7,10 @@ systemctl --user stop omo-hil.target and repeat the installation. Installation
 preserves the target's login startup setting. Use start on the board or connect
 in an SSH terminal. Only connect grants temporary SSH browser access.
 Status and token never start the controller or change its configuration.
-Real-robot debugging needs the vendor messages, so the service loads the trusted
-setup.bash that --ros-setup names: the ROS environment script the robot's own
-software loads, given by absolute path. It is never looked for. Without the
-option an earlier record is kept; with none the service starts without one,
-for web HIL.
+On a board with ROS the service loads the trusted setup.bash that --ros-setup
+names: the ROS environment script the robot's own software loads, given by
+absolute path. It is never looked for. Without the option an earlier record
+is kept; with none the service starts without one, for web HIL.
 """
 from __future__ import annotations
 
@@ -178,9 +177,9 @@ def ros_environment(root: Path, release: Path | None, option: str | None) -> Ros
         if ros.previous is not None:
             ros.notes.append(f"OMO: the ROS environment recorded earlier, {ros.previous}, "
                              "no longer exists.")
-        ros.notes.append("OMO: no ROS environment is set. Web HIL works without one. Real-robot "
-                         "debugging needs the setup.bash the robot's software loads: install again "
-                         "with --ros-setup followed by its absolute path.")
+        ros.notes.append("OMO: no ROS environment is set. Web HIL works without one. When the board "
+                         "has ROS, install again with --ros-setup followed by the absolute path of the "
+                         "setup.bash the robot's software loads.")
     if release is not None and ros.source == "option" and (reason := ros_usable(release, ros.setup)):
         raise ValueError(f"ROS setup {ros.setup} gives this OMO no ROS runtime: {reason}")
     if ros.source == "option":
@@ -587,8 +586,8 @@ def main(argv=None) -> int:
         cmd.add_argument("--root", type=Path, default=Path("~/.omo/runtime"))
         cmd.add_argument("--device", help="Use this ID or keep the stored ID (random on first install)")
         cmd.add_argument("--ros-setup", help="ROS environment for the service: the absolute path of the "
-                                             "setup.bash the robot's software loads. Real-robot debugging "
-                                             "needs it, web HIL does not. Omit to keep the one an earlier "
+                                             "setup.bash the robot's software loads. Pass it whenever the board "
+                                             "has ROS; web HIL works without it. Omit to keep the one an earlier "
                                              "installation recorded")
         if name == "preflight":
             cmd.add_argument("--sha256", required=True)

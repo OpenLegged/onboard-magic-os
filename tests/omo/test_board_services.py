@@ -760,9 +760,9 @@ def test_token_works_while_stopped_and_never_starts_or_writes(rig, capsys, monke
 # -- the ROS environment of the service -----------------------------------------------------
 
 # The robot's ROS environment is never looked for: whoever installs names its script.
-NO_ROS = ("OMO: no ROS environment is set. Web HIL works without one. Real-robot debugging needs "
-          "the setup.bash the robot's software loads: install again with --ros-setup followed by "
-          "its absolute path.\n")
+NO_ROS = ("OMO: no ROS environment is set. Web HIL works without one. When the board has ROS, "
+          "install again with --ros-setup followed by the absolute path of the setup.bash the "
+          "robot's software loads.\n")
 
 
 def script(rig, name: str = "vendor_ws/install/setup.bash") -> str:

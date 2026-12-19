@@ -189,9 +189,9 @@ def main() -> int:
     parser.add_argument("--device", help="Device ID. Keep the stored ID or generate one if omitted.")
     parser.add_argument("--revision", help="install the OMO tag or commit tested with the browser")
     parser.add_argument("--ros-setup", help="ROS environment for the board's OMO service: the absolute "
-                                            "path of the setup.bash the robot's software loads. Real-robot "
-                                            "debugging needs it, web HIL does not. Omit to keep the one an "
-                                            "earlier installation recorded")
+                                            "path of the setup.bash the robot's software loads. Pass it "
+                                            "whenever the board has ROS; web HIL works without it. Omit to "
+                                            "keep the one an earlier installation recorded")
     args = parser.parse_args()
     if sys.version_info < (3, 8):  # noqa: UP036 - bootstrap before the package is installed
         for name in ("python3.12", "python3.13", "python3.11", "python3.10", "python3.14", "python3.9", "python3.8"):

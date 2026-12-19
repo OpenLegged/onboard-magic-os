@@ -4,7 +4,7 @@
 
 请先按[板卡安装与配对指南](hil-assistant.md)操作。首次安装和升级用同一条 SSH 安装命令，板卡无需访问外网。安装后在 BotLab 选择连接方式。
 
-**第 1 步安装或升级。** 电脑从 [OMO 官方仓库](https://github.com/OpenLegged/onboard-magic-os) 按引导指定的版本（默认 `main`）下载并运行 [install_board.py](https://github.com/OpenLegged/onboard-magic-os/blob/main/scripts/install_board.py)。安装器通过 SSH 预检板卡，在电脑上构建 OMO wheel 与固定提交的 botlab-python wheel、下载板端依赖，再传到板卡离线安装，并配置设备和 `omo-hil.target` 下的 systemd 用户单元。真机调试还需要机器人实际使用的 ROS 环境脚本：在安装命令后加 `--ros-setup` 给出它的绝对路径，安装器不自动查找，见[安装指南](hil-assistant.md#1-把-omo-安装到板卡)。首次安装不启动服务，也不启用登录自启。安装器保留原自启设置，需替换运行中服务时会中止。已有设备请先看[升级与回退](#由板卡安装器管理的服务)。
+**第 1 步安装或升级。** 电脑从 [OMO 官方仓库](https://github.com/OpenLegged/onboard-magic-os) 按引导指定的版本（默认 `main`）下载并运行 [install_board.py](https://github.com/OpenLegged/onboard-magic-os/blob/main/scripts/install_board.py)。安装器通过 SSH 预检板卡，在电脑上构建 OMO wheel 与固定提交的 botlab-python wheel、下载板端依赖，再传到板卡离线安装，并配置设备和 `omo-hil.target` 下的 systemd 用户单元。板卡上装有 ROS 时，安装命令还要用 `--ros-setup` 给出机器人实际使用的 ROS 环境脚本的绝对路径，安装器不自动查找，见[安装指南](hil-assistant.md#1-把-omo-安装到板卡)。首次安装不启动服务，也不启用登录自启。安装器保留原自启设置，需替换运行中服务时会中止。已有设备请先看[升级与回退](#由板卡安装器管理的服务)。
 
 首次安装默认生成设备 ID（`omo-` 后接 16 个随机十六进制字符）。可在手动安装区填写自定义 ID，或在 Python 调用的 SSH 地址后加 `--device ID`；ROS 环境脚本的绝对路径也在手动安装区填写，或加 `--ros-setup /绝对路径/setup.bash`。设备 ID 限 1–64 个 ASCII 字母、数字、下划线或连字符，不能以 `-` 开头。内部凭据由板卡自动生成和保留，不写入 BotLab 项目。
 
@@ -179,13 +179,13 @@ python -I -c 'from omo._pin import verify; print(verify()["source_sha256"])'
 
 使用自动安装时，直接执行[连接指南](hil-assistant.md)中的第 2 步。以下命令仅用于手动安装上述离线包、支持 systemd 用户服务的 Linux 板卡。
 
-检查板卡回环和私网地址上端口 50060 的占用情况。若已有网关或 Agent，先核对服务归属和版本，避免重复实例。在板卡的 `bundle/` 目录执行以下命令。首次配置需要自定义设备 ID 时，可在命令末尾加 `--device ID`；真机调试再加 `--ros-setup /绝对路径/setup.bash`，指向机器人实际使用的 ROS 环境脚本。
+检查板卡回环和私网地址上端口 50060 的占用情况。若已有网关或 Agent，先核对服务归属和版本，避免重复实例。在板卡的 `bundle/` 目录执行以下命令。首次配置需要自定义设备 ID 时，可在命令末尾加 `--device ID`；板卡上装有 ROS 时再加 `--ros-setup /绝对路径/setup.bash`，指向机器人实际使用的 ROS 环境脚本。
 
 ```bash
 python3 -I board_services.py install
 ```
 
-服务脚本把 `omo-hil-controller.service` 绑定到已验证的发行版本，自动设置 `--device`、`--listen 127.0.0.1:50060`、`--root ~/botlab` 和 `--direct-token-file ~/.omo/runtime/direct.token`（实际使用绝对路径）。脚本沿用 `~/.omo/runtime/ros.env` 记录的 ROS 环境。真机调试需要它：安装时用 `--ros-setup /绝对路径/setup.bash` 指定机器人实际使用的 ROS 环境脚本，安装器不自动查找。网关、部署管理和通用仿真服务在同一进程内。升级时，安装器只会移除由它管理且已停止的旧网关和 Agent 单元，保留设备 ID、内部凭据和 `~/botlab` 项目目录。按[连接指南](hil-assistant.md)第 2 步从电脑建立 SSH 隧道或在板卡上查看直连信息。SSH 只转发端口不会授权网页访问设备。网页仿真断连不会自动切到真机。
+服务脚本把 `omo-hil-controller.service` 绑定到已验证的发行版本，自动设置 `--device`、`--listen 127.0.0.1:50060`、`--root ~/botlab` 和 `--direct-token-file ~/.omo/runtime/direct.token`（实际使用绝对路径）。脚本沿用 `~/.omo/runtime/ros.env` 记录的 ROS 环境。板卡上装有 ROS 时，安装时用 `--ros-setup /绝对路径/setup.bash` 指定机器人实际使用的 ROS 环境脚本，安装器不自动查找。网关、部署管理和通用仿真服务在同一进程内。升级时，安装器只会移除由它管理且已停止的旧网关和 Agent 单元，保留设备 ID、内部凭据和 `~/botlab` 项目目录。按[连接指南](hil-assistant.md)第 2 步从电脑建立 SSH 隧道或在板卡上查看直连信息。SSH 只转发端口不会授权网页访问设备。网页仿真断连不会自动切到真机。
 
 ## 部署与切换版本
 
