@@ -78,6 +78,17 @@ def test_ros1_generated_type_lookup():
             resolve(kind)
 
 
+def test_ros1_type_missing_from_the_workspace_names_how_to_supply_it():
+    # roslib answers None when the package is neither importable nor on ROS_PACKAGE_PATH.
+    with pytest.raises(AdapterError, match=r"cannot load ROS 1 msg demo/msg/Absent in this workspace\. "
+                                            r"Set OMO_ROS_SETUP to the setup\.bash of a workspace that "
+                                            r"defines it, or install again with install_board\.py "
+                                            r"--ros-setup <setup\.bash>"):
+        get_message("demo/msg/Absent")
+    with pytest.raises(AdapterError, match="cannot load ROS 1 srv demo/srv/Absent in this workspace"):
+        get_service("demo/srv/Absent")
+
+
 def test_ros1_preserves_vendor_order_stamps_and_fresh_objects():
     values = {
         "header": {"frame_id": "test", "seq": 8, "stamp": {"sec": 4, "nanosec": 30}},
