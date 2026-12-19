@@ -4,6 +4,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import shutil
 import stat
 import subprocess
 import sys
@@ -775,6 +776,19 @@ def unit(rig) -> str:
     return (rig.folder / board.CONTROLLER).read_text()
 
 
+def process(rig, pid, comm, **environment):
+    """A process on the fake board: its name and what it was started with."""
+    task = board.PROC / str(pid)
+    task.mkdir(parents=True)
+    (task / "comm").write_text(comm + "\n")
+    (task / "environ").write_bytes(
+        b"".join(f"{name}={value}".encode() + b"\0" for name, value in environment.items()))
+
+
+def space(setup: str) -> str:
+    return str(Path(setup).parent)
+
+
 def test_the_only_message_workspace_is_taken_once_and_kept_over_upgrades(rig, capsys):
     found = workspace(rig.home, "vendor_ws")
     workspace(rig.home, "vendor_ws", "devel",
@@ -808,10 +822,12 @@ def test_the_only_message_workspace_is_taken_once_and_kept_over_upgrades(rig, ca
     assert f"ROS environment: {found}\n" in capsys.readouterr().out
 
 
-def test_several_workspaces_take_the_first_and_the_operator_can_switch(rig, capsys):
+def test_several_workspaces_take_the_first_when_no_process_loaded_one(rig, capsys):
     factory = workspace(rig.home, "factory", files=("vendor_msgs/share/vendor_msgs/msg/State.msg",))
     device = workspace(rig.home, "robot/cpp_ws", "devel",
                        files=("local/lib/python3.10/dist-packages/vendor_msgs/msg/_State.py",))
+    # A terminal that sourced one is not the running system.
+    process(rig, 7, "bash", CMAKE_PREFIX_PATH=f"{space(device)}:/opt/ros/noetic")
     assert board.main(PREFLIGHT) == 0
     report = json.loads(capsys.readouterr().out)
     assert report["ros_setup"] == factory and report["ros_setup_source"] == "detected"
@@ -821,7 +837,8 @@ def test_several_workspaces_take_the_first_and_the_operator_can_switch(rig, caps
     output = capsys.readouterr()
     report = json.loads(output.out)
     assert report["ros_setup"] == factory and report["ros_candidates"] == [factory, device]
-    notice = (f"OMO: ROS environment set to {factory}, the first of several in alphabetical order:\n"
+    notice = (f"OMO: ROS environment set to {factory}, the first in alphabetical order, "
+              "among several found:\n"
               f"  {factory}\n  {device}\n"
               "To use another one, install again with --ros-setup followed by its path.")
     assert notice in output.err
@@ -846,6 +863,88 @@ def test_several_workspaces_take_the_first_and_the_operator_can_switch(rig, caps
         with pytest.raises(SystemExit):
             board.main([*argv, "--ros-setup", "/nowhere/setup.bash"])
     assert board.recorded_ros(rig.root) == device and not rig.commands
+
+
+def test_several_workspaces_take_the_one_that_processes_loaded(rig, capsys):
+    old = workspace(rig.home, "0-backup_ws")  # First in alphabetical order.
+    factory = workspace(rig.home, "factory")
+    device = workspace(rig.home, "lab_ws")
+    for pid, name in ((11, "rosmaster"), (12, "vendor_node")):
+        process(rig, pid, name, CMAKE_PREFIX_PATH=f"{space(factory)}:/opt/ros/noetic",
+                ROS_PACKAGE_PATH=f"{space(factory)}/share:/opt/ros/noetic/share")
+    process(rig, 13, "bash", CMAKE_PREFIX_PATH=f"{space(device)}:{space(factory)}:/opt/ros/noetic")
+    assert board.main(PREFLIGHT) == 0
+    report = json.loads(capsys.readouterr().out)
+    assert report["ros_setup"] == factory and report["ros_setup_source"] == "detected"
+    assert report["ros_candidates"] == [old, factory, device]
+    assert board.main(INSTALL) == 0
+    output = capsys.readouterr()
+    assert json.loads(output.out)["ros_setup"] == factory
+    notice = (f"OMO: ROS environment set to {factory}, the one in use on the board, among several found:\n"
+              f"  {old}\n  {factory}\n  {device}\n"
+              "To use another one, install again with --ros-setup followed by its path.")
+    assert notice in output.err
+    assert rig.ros.read_text() == f"OMO_ROS_SETUP={factory}\n"
+    assert f'Environment=OMO_ROS_SETUP="{factory}"\n' in unit(rig)
+
+
+def test_active_workspace_follows_running_processes_not_terminals(rig):
+    first = workspace(rig.home, "aaa_ws")
+    second = workspace(rig.home, "bbb_ws")
+    nested = workspace(rig.home, "nested/ccc_ws")
+    candidates = [first, second, nested]
+    assert board.active_workspace(candidates) is None
+    process(rig, 10, "bash", CMAKE_PREFIX_PATH=f"{space(second)}:/opt/ros/noetic")
+    process(rig, 11, "zsh", AMENT_PREFIX_PATH=space(second))
+    (board.PROC / "99").mkdir()
+    (board.PROC / "99/environ").symlink_to(rig.root / "gone")  # Another user's, or just exited.
+    process(rig, 98, "editor", CMAKE_PREFIX_PATH="/somewhere/else:/opt/ros/noetic")
+    assert board.active_workspace(candidates) is None
+    # The overlay sourced last comes first in the path, whatever else is behind it.
+    chained = f"{space(nested)}:{space(first)}:/opt/ros/noetic"
+    process(rig, 12, "roslaunch", CMAKE_PREFIX_PATH=chained)
+    assert board.active_workspace(candidates) == nested
+    # One process each is a tie: the alphabetical order decides. Most processes win.
+    process(rig, 13, "vendor_node", CMAKE_PREFIX_PATH=f"{space(second)}:{space(first)}:/opt/ros/noetic")
+    assert board.active_workspace(candidates) == second
+    process(rig, 14, "driver", CMAKE_PREFIX_PATH=chained)
+    process(rig, 15, "imu_node", CMAKE_PREFIX_PATH=chained)
+    assert board.active_workspace(candidates) == nested
+    # An isolated install lists one prefix per package, all below the workspace.
+    for pid in (12, 14, 15):
+        (board.PROC / str(pid) / "environ").write_bytes(
+            f"AMENT_PREFIX_PATH={space(second)}/one_pkg:{space(second)}/another_pkg\0".encode())
+        (board.PROC / str(pid) / "comm").write_text("node\n")
+    assert board.active_workspace(candidates) == second
+    for pid in (12, 13, 14, 15):
+        shutil.rmtree(board.PROC / str(pid))
+    assert board.active_workspace(candidates) is None
+    process(rig, os.getpid(), "python3", CMAKE_PREFIX_PATH=f"{space(first)}:/opt/ros/noetic")
+    assert board.active_workspace(candidates) == first  # The installer run by hand, from that shell.
+
+
+@pytest.mark.skipif(not Path("/proc/self/comm").is_file(), reason="needs the Linux process table")
+def test_active_workspace_reads_the_real_process_table(rig, monkeypatch):
+    monkeypatch.setattr(board, "PROC", Path("/proc"))
+    other = workspace(rig.home, "aaa_ws")
+    running = workspace(rig.home, "zzz_ws")  # Last in alphabetical order.
+    base = {"PATH": os.environ["PATH"], "HOME": str(Path.home())}
+
+    def start(args, setup, **options):
+        return subprocess.Popen(args, env={**base, "CMAKE_PREFIX_PATH": f"{space(setup)}:/opt/ros/noetic"},
+                                **options)
+
+    node = start(["sleep", "30"], running)
+    terminal = start(["bash"], other, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
+                     stderr=subprocess.DEVNULL)
+    try:
+        # The node counts. The terminal that sourced the other one does not.
+        assert board.active_workspace([other, running]) == running
+    finally:
+        for child in (terminal, node):
+            child.kill()
+            child.wait()
+    assert board.active_workspace([other, running]) is None
 
 
 def test_only_result_spaces_with_messages_are_candidates(rig, monkeypatch):
@@ -905,7 +1004,7 @@ def test_a_vanished_record_is_replaced_by_a_new_detection(rig, capsys):
     report = json.loads(output.out)
     assert report["ros_setup"] == third and report["ros_candidates"] == [third, fourth]
     assert f"recorded earlier, {second}, no longer exists" in output.err
-    assert f"set to {third}, the first of several in alphabetical order" in output.err
+    assert f"set to {third}, the first in alphabetical order, among several found" in output.err
     assert rig.ros.read_text() == f"OMO_ROS_SETUP={third}\n"
     assert rig.commands == [("daemon-reload",)]
     Path(third).unlink()  # One left: that one.
@@ -952,8 +1051,8 @@ def test_an_environment_without_a_ros_runtime_is_not_recorded(rig, monkeypatch, 
     assert json.loads(output.out)["ros_setup"] == named
     assert json.loads(output.out)["ros_candidates"] == [skipped, named, found]
     assert output.err == (f"OMO: ROS workspace {skipped} was skipped: No module named 'rclpy'\n"
-                          f"OMO: ROS environment set to {named}, the first of several in alphabetical "
-                          f"order:\n  {skipped}\n  {named}\n  {found}\n"
+                          f"OMO: ROS environment set to {named}, the first in alphabetical order, "
+                          f"among several found:\n  {skipped}\n  {named}\n  {found}\n"
                           "To use another one, install again with --ros-setup followed by its path.\n")
     assert rig.ros.read_text() == f"OMO_ROS_SETUP={named}\n"
     monkeypatch.setattr(board, "ros_usable", lambda *_: "exit code 3")  # None of them works.

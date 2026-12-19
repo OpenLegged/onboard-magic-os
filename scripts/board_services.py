@@ -8,9 +8,9 @@ preserves the target's login startup setting. Use start on the board or connect
 in an SSH terminal. Only connect grants temporary SSH browser access.
 Status and token never start the controller or change its configuration.
 Real-robot debugging needs the vendor messages, so the service loads one trusted
-setup.bash first. --ros-setup names it; without it an earlier record is kept, or
-the first message workspace on the board in alphabetical order is taken and the
-others are listed.
+setup.bash first. --ros-setup names it; without it an earlier record is kept,
+else a message workspace is taken: the one that processes on the board have
+loaded, else the first in alphabetical order. The others are listed.
 """
 from __future__ import annotations
 
@@ -159,6 +159,64 @@ def ros_workspaces(home: Path | None = None) -> list[str]:
     return sorted(setups)
 
 
+_SHELLS = frozenset(("ash", "bash", "csh", "dash", "fish", "ksh", "sh", "tcsh", "zsh"))
+_PREFIXES = ("CMAKE_PREFIX_PATH", "AMENT_PREFIX_PATH", "COLCON_PREFIX_PATH", "ROS_PACKAGE_PATH")
+
+
+def _read(path: Path, limit: int) -> bytes:
+    try:
+        with path.open("rb") as file:
+            return file.read(limit)
+    except OSError:
+        return b""  # another user's process, or one that just exited
+
+
+def active_workspace(candidates: list[str]) -> str | None:
+    """The candidate that processes on the board loaded last, or None when none is.
+
+    Every readable process that is not a shell names the first candidate among
+    its ROS prefix paths: the overlay sourced last comes first. A terminal's
+    environment is left out. The candidate with the most processes wins; a tie
+    keeps the alphabetical order."""
+    roots = {}
+    for setup in candidates:
+        roots.setdefault(Path(setup).parent.parent.resolve(), setup)
+    resolved: dict[str, Path | None] = {}
+
+    def where(component: str) -> Path | None:
+        if component not in resolved:
+            try:
+                resolved[component] = Path(component).resolve()
+            except OSError:
+                resolved[component] = None
+        return resolved[component]
+
+    votes: dict[str, int] = {}
+    for pid in PROC.glob("[0-9]*"):
+        if _read(pid / "comm", 64).strip().decode("ascii", errors="replace") in _SHELLS:
+            continue
+        names = dict(item.split("=", 1) for item in
+                     _read(pid / "environ", 1 << 20).decode("utf-8", errors="replace").split("\0")
+                     if "=" in item)
+        for name in _PREFIXES:
+            for component in names.get(name, "").split(":"):
+                path = where(component)
+                used = [setup for root, setup in roots.items()
+                        if path is not None and (path == root or root in path.parents)]
+                if used:
+                    # The deepest workspace: an overlay built inside another one.
+                    setup = max(used, key=lambda item: len(Path(item).parts))
+                    votes[setup] = votes.get(setup, 0) + 1
+                    break
+            else:
+                continue
+            break
+    if not votes:
+        return None
+    return min((setup for setup, count in votes.items() if count == max(votes.values())),
+               key=candidates.index)
+
+
 ROS_SCRIPT = 'source "$1" >&2 || exit 3; shift; exec "$@"'
 ROS_PROBE = "from omo.ros.runtime import require_ros; require_ros()"
 
@@ -187,6 +245,7 @@ class RosEnvironment:
     previous: str | None  # recorded by an earlier installation
     setup: str | None = None
     source: str | None = None  # option, detected, recorded or environment
+    in_use: bool = False  # a detected workspace that processes on the board have loaded
     candidates: list[str] = field(default_factory=list)
     notes: list[str] = field(default_factory=list)
 
@@ -194,11 +253,12 @@ class RosEnvironment:
 def ros_environment(root: Path, release: Path | None, option: str | None) -> RosEnvironment:
     """The operator's script, the earlier record, or a message workspace.
 
-    With several workspaces the first in alphabetical order is taken and the
-    notes list the others. A variable the administrator already exports to user
-    services is never overridden. A new choice is tried with the installed
-    interpreter, when the release is there: one the operator named must work,
-    a detected one that does not give OMO a ROS runtime is skipped for the next."""
+    With several workspaces the one that processes on the board have loaded is
+    taken, else the first in alphabetical order, and the notes list the others.
+    A variable the administrator already exports to user services is never
+    overridden. A new choice is tried with the installed interpreter, when the
+    release is there: one the operator named must work, a detected one that
+    does not give OMO a ROS runtime is skipped for the next."""
     ros = RosEnvironment(previous=recorded_ros(root))
     if option is not None:
         ros.setup, ros.source = ros_setup(option), "option"
@@ -216,11 +276,15 @@ def ros_environment(root: Path, release: Path | None, option: str | None) -> Ros
                              "no longer exists.")
         ros.candidates = ros_workspaces()
         ros.setup, ros.source = (ros.candidates[0], "detected") if ros.candidates else (None, None)
+        if len(ros.candidates) > 1 and (active := active_workspace(ros.candidates)):
+            ros.setup, ros.in_use = active, True
     if release is not None and ros.source == "option":
         if reason := ros_usable(release, ros.setup):
             raise ValueError(f"ROS setup {ros.setup} gives this OMO no ROS runtime: {reason}")
     elif release is not None and ros.source == "detected":
-        for candidate in ros.candidates:  # Alphabetical order decides between several.
+        # The one in use first, then the alphabetical order.
+        chosen = ros.setup
+        for candidate in dict.fromkeys([chosen, *ros.candidates]):
             ros.setup = candidate
             if not (reason := ros_usable(release, candidate)):
                 break
@@ -229,11 +293,13 @@ def ros_environment(root: Path, release: Path | None, option: str | None) -> Ros
             ros.notes.append("OMO: no ROS message workspace on the board gives this OMO a ROS "
                              "runtime, none was selected.")
             ros.setup = ros.source = None
+        ros.in_use = ros.in_use and ros.setup == chosen
     if ros.source == "detected":
         ros.notes.append(f"OMO: ROS environment set to {ros.setup}, " + (
             "the only ROS message workspace found on the board."
             if len(ros.candidates) == 1 else
-            "the first of several in alphabetical order:\n  " + "\n  ".join(ros.candidates)
+            ("the one in use on the board" if ros.in_use else "the first in alphabetical order")
+            + ", among several found:\n  " + "\n  ".join(ros.candidates)
             + "\nTo use another one, install again with --ros-setup followed by its path."))
     elif ros.source == "option":
         ros.notes.append(f"OMO: ROS environment set to {ros.setup}.")
@@ -639,8 +705,9 @@ def main(argv=None) -> int:
         cmd.add_argument("--root", type=Path, default=Path("~/.omo/runtime"))
         cmd.add_argument("--device", help="Use this ID or keep the stored ID (random on first install)")
         cmd.add_argument("--ros-setup", help="ROS environment for the service: an absolute setup.bash "
-                                             "path on the board. Keep the recorded one or take the first "
-                                             "message workspace in alphabetical order if omitted")
+                                             "path on the board. Keep the recorded one if omitted, or take "
+                                             "the message workspace in use on the board, else the first in "
+                                             "alphabetical order")
         if name == "preflight":
             cmd.add_argument("--sha256", required=True)
             cmd.add_argument("--wheelhouse-sha256", required=True)
