@@ -39,7 +39,7 @@
 
 安装器通过 SSH 预检板卡，在电脑上下载 [OMO 官方仓库](https://github.com/OpenLegged/onboard-magic-os) 的指定版本（默认 `main`）和运行依赖（含 `cryptography`），传到板卡离线安装。板卡编译并验证必装的 [C++ 计算内核](install-release.md#执行内核)，通过后安装器再配置设备和 systemd 用户单元。ROS 1 和 ROS 2 收发扩展可选。首次安装不启动服务，也不启用登录自启。升级保留原自启设置，遇到正在使用的旧版会提示先停止服务。看到 `OMO installed` 后继续。
 
-**ROS 环境**　网页 HIL 不需要 ROS。真机调试要加载原厂消息包，服务须先加载原厂工作区的 `setup.bash`。安装器在板卡的家目录和 `/opt` 下查找带消息定义的工作区（`install`、`install_isolated` 或 `devel`）：只有一套时自动选用，并随安装记录到 `~/.omo/runtime/ros.env`，升级沿用，重启不丢。有多套时先装板上正在运行的那一套，按运行中的进程加载了哪套环境判断；没有在用的才按字母序取第一套。装好后结束处列出全部候选。想换另一套时，在安装命令后加 `--ros-setup 候选的完整路径` 重装一次；要指定别处的环境脚本也用这个参数。用户会话已为服务设置 `OMO_ROS_SETUP`（例如通过 `~/.config/environment.d`）时，安装器不改动它。在板卡运行 `omo status` 可查看已记录的环境。
+**ROS 环境**　网页 HIL 不需要 ROS。真机调试要加载原厂消息包，服务须先加载原厂工作区的 `setup.bash`。安装器查找带消息定义的工作区：板卡家目录和 `/opt` 下的 `install`、`install_isolated` 或 `devel`，以及运行中的进程已经加载的工作区（装在哪个目录都算）。只有一套时自动选用，并随安装记录到 `~/.omo/runtime/ros.env`，升级沿用，重启不丢。有多套时先装板上正在运行的那一套，按运行中的进程加载了哪套环境判断；没有在用的才按字母序取第一套。装好后结束处列出全部候选。想换另一套时，在安装命令后加 `--ros-setup 候选的完整路径` 重装一次；要指定别处的环境脚本也用这个参数。用户会话已为服务设置 `OMO_ROS_SETUP`（例如通过 `~/.config/environment.d`）时，安装器不改动它。在板卡运行 `omo status` 可查看已记录的环境。
 
 安装器在板卡上创建 `~/.local/bin/omo`，链接到 `~/.omo/runtime/current/bin/omo`，不修改 shell 配置。重新登录后可使用 `omo`。若终端找不到命令，可直接运行 `~/.local/bin/omo status` 等命令，或在当前终端执行 `export PATH="$HOME/.local/bin:$PATH"`。
 

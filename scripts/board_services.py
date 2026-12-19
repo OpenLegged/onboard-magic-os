@@ -42,7 +42,8 @@ DEVICE = r"[A-Za-z0-9_][A-Za-z0-9_-]{0,63}"
 HEADER = "# OMO HIL board service manager\n"
 PROC = Path("/proc")
 ROS_RECORD = "ros.env"
-# Vendor workspaces are looked for below the home directory and here.
+# Vendor workspaces are looked for below the home directory and here, and among the
+# ones that processes on the board have loaded (loaded_workspaces).
 ROS_ROOTS = (Path("/opt"),)
 
 
@@ -161,6 +162,7 @@ def ros_workspaces(home: Path | None = None) -> list[str]:
 
 _SHELLS = frozenset(("ash", "bash", "csh", "dash", "fish", "ksh", "sh", "tcsh", "zsh"))
 _PREFIXES = ("CMAKE_PREFIX_PATH", "AMENT_PREFIX_PATH", "COLCON_PREFIX_PATH", "ROS_PACKAGE_PATH")
+ROS_BASE = Path("/opt/ros")  # the ROS installation itself: standard messages only
 
 
 def _read(path: Path, limit: int) -> bytes:
@@ -217,8 +219,45 @@ def active_workspace(candidates: list[str]) -> str | None:
                key=candidates.index)
 
 
+def _process_environments():
+    """What every readable process that is not a shell was started with."""
+    for pid in PROC.glob("[0-9]*"):
+        if _read(pid / "comm", 64).strip().decode("ascii", errors="replace") in _SHELLS:
+            continue
+        yield dict(item.split("=", 1) for item in
+                   _read(pid / "environ", 1 << 20).decode("utf-8", errors="replace").split("\0")
+                   if "=" in item)
+
+
+def loaded_workspaces() -> list[str]:
+    """One setup.bash per result space with messages that processes on the board loaded,
+    wherever the software needing it is installed.
+
+    Each prefix in a process's ROS prefix paths was loaded from the result space that
+    is the prefix itself or its nearest ancestor with a setup.bash. The ROS installation
+    is left out: it carries only the standard messages, which the others include."""
+    setups = set()
+    for names in _process_environments():
+        for name in _PREFIXES:
+            for component in names.get(name, "").split(":"):
+                if not component.startswith("/"):
+                    continue
+                prefix = Path(component)
+                for space in [prefix, *list(prefix.parents)[:3]]:
+                    if (space / "setup.bash").is_file():
+                        if _defines_messages(space) and space.parent != ROS_BASE:
+                            setups.add(str(space / "setup.bash"))
+                        break
+    return sorted(setups)
+
+
 ROS_SCRIPT = 'source "$1" >&2 || exit 3; shift; exec "$@"'
-ROS_PROBE = "from omo.ros.runtime import require_ros; require_ros()"
+# A workspace is taken for its messages: the ROS runtime and a message of the ROS
+# installation must both load from that environment.
+ROS_PROBE = ("from omo.ros.runtime import require_ros, ros_version; require_ros(); ros = ros_version(); "
+             "import importlib; "
+             "assert (importlib.import_module('rosidl_runtime_py.utilities').get_message('std_msgs/msg/String') "
+             "if ros == 2 else importlib.import_module('roslib.message').get_message_class('std_msgs/String'))")
 
 
 def ros_usable(release: Path, setup: str) -> str | None:
@@ -255,6 +294,8 @@ def ros_environment(root: Path, release: Path | None, option: str | None) -> Ros
 
     With several workspaces the one that processes on the board have loaded is
     taken, else the first in alphabetical order, and the notes list the others.
+    Workspaces are those below the home directory and ROS_ROOTS, and those that
+    processes on the board have loaded wherever they are installed.
     A variable the administrator already exports to user services is never
     overridden. A new choice is tried with the installed interpreter, when the
     release is there: one the operator named must work, a detected one that
@@ -274,7 +315,7 @@ def ros_environment(root: Path, release: Path | None, option: str | None) -> Ros
         if ros.previous is not None:
             ros.notes.append(f"OMO: the ROS environment recorded earlier, {ros.previous}, "
                              "no longer exists.")
-        ros.candidates = ros_workspaces()
+        ros.candidates = sorted({*ros_workspaces(), *loaded_workspaces()})
         ros.setup, ros.source = (ros.candidates[0], "detected") if ros.candidates else (None, None)
         if len(ros.candidates) > 1 and (active := active_workspace(ros.candidates)):
             ros.setup, ros.in_use = active, True

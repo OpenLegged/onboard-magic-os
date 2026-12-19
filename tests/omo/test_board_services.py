@@ -947,6 +947,76 @@ def test_active_workspace_reads_the_real_process_table(rig, monkeypatch):
     assert board.active_workspace([other, running]) is None
 
 
+def test_a_workspace_is_also_found_from_what_processes_loaded(rig, capsys):
+    # The software needing the workspace need not keep it below the home directory or
+    # /opt, nor name its result space install, install_isolated or devel.
+    loaded = workspace(rig.home, "vendor/sdk/proxy", space="bin",
+                       files=("vendor_msgs/share/vendor_msgs/msg/State.msg",))
+    assert board.ros_workspaces() == [] and board.loaded_workspaces() == []
+    process(rig, 21, "hal", AMENT_PREFIX_PATH="/opt/ros/humble")  # The ROS installation alone.
+    (board.PROC / "20").mkdir()  # Another user's process: nothing to read.
+    process(rig, 22, "bash", COLCON_PREFIX_PATH=space(loaded))  # A terminal that sourced it.
+    assert board.loaded_workspaces() == []
+    # An isolated install lists one prefix per package, below the result space.
+    process(rig, 23, "proxy", COLCON_PREFIX_PATH=space(loaded),
+            AMENT_PREFIX_PATH=f"{space(loaded)}/vendor_msgs:/opt/ros/humble")
+    assert board.loaded_workspaces() == [loaded]
+    assert board.main(PREFLIGHT) == 0
+    report = json.loads(capsys.readouterr().out)
+    assert report["ros_setup"] == loaded and report["ros_setup_source"] == "detected"
+    assert report["ros_candidates"] == [loaded]
+    assert board.main(INSTALL) == 0
+    output = capsys.readouterr()
+    assert (f"OMO: ROS environment set to {loaded}, the only ROS message workspace found on the board."
+            in output.err)
+    assert rig.ros.read_text() == f"OMO_ROS_SETUP={loaded}\n"
+    assert f'Environment=OMO_ROS_SETUP="{loaded}"\n' in unit(rig)
+
+
+def test_of_the_workspaces_processes_loaded_the_one_most_of_them_run_is_taken(rig, capsys):
+    proxy = workspace(rig.home, "vendor/sdk/proxy", space="bin")
+    keeper = workspace(rig.home, "vendor/sdk/keeper", space="bin")
+    stream = workspace(rig.home, "vendor/sdk/stream")
+    for pid in (31, 32, 33):
+        process(rig, pid, "node", AMENT_PREFIX_PATH=f"{space(proxy)}/vendor_msgs:/opt/ros/humble")
+    for pid in (41, 42):
+        process(rig, pid, "node", COLCON_PREFIX_PATH=space(keeper))
+    process(rig, 51, "node", COLCON_PREFIX_PATH=space(stream))
+    process(rig, 52, "bash", COLCON_PREFIX_PATH=space(stream))  # A terminal does not count.
+    assert board.ros_workspaces() == []
+    assert board.loaded_workspaces() == sorted((proxy, keeper, stream))
+    assert board.main(INSTALL) == 0
+    output = capsys.readouterr()
+    report = json.loads(output.out)
+    assert report["ros_setup"] == proxy and report["ros_setup_source"] == "detected"
+    assert report["ros_candidates"] == sorted((proxy, keeper, stream))
+    assert (f"OMO: ROS environment set to {proxy}, the one in use on the board, among several found:\n  "
+            + "\n  ".join(sorted((proxy, keeper, stream)))
+            + "\nTo use another one, install again with --ros-setup followed by its path.") in output.err
+    assert rig.ros.read_text() == f"OMO_ROS_SETUP={proxy}\n"
+
+
+@pytest.mark.skipif(not Path("/proc/self/comm").is_file(), reason="needs the Linux process table")
+def test_loaded_workspaces_reads_the_real_process_table(rig, monkeypatch):
+    monkeypatch.setattr(board, "PROC", Path("/proc"))
+    loaded = workspace(rig.home, "vendor/sdk/proxy", space="bin")
+    node = subprocess.Popen(["sleep", "30"], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                            stderr=subprocess.DEVNULL,
+                            env={"PATH": os.environ["PATH"], "HOME": str(Path.home()),
+                                 "COLCON_PREFIX_PATH": space(loaded)})
+    try:
+        assert board.loaded_workspaces() == [loaded]
+    finally:
+        node.kill()
+        node.wait()
+    assert loaded not in board.loaded_workspaces()
+
+
+def test_the_ros_probe_loads_a_message_as_well_as_ros():
+    assert "require_ros()" in board.ROS_PROBE and board.ROS_PROBE.count("std_msgs") == 2
+    compile(board.ROS_PROBE, "ROS_PROBE", "exec")  # It is what the release interpreter runs.
+
+
 def test_only_result_spaces_with_messages_are_candidates(rig, monkeypatch):
     opt = rig.home / "opt"
     monkeypatch.setattr(board, "ROS_ROOTS", (opt,))
