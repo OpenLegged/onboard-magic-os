@@ -201,7 +201,7 @@ def _cmd_ros_serve(args: argparse.Namespace) -> int:
         return run(
             _address(args.listen if args.listen is not None else default), args.root,
             namespace=args.namespace, timeout=args.timeout, device=args.device,
-            local=not use_ros_for_service(args), inspection=args.inspection, direct=args.direct,
+            local=not use_ros_for_service(args), inspection=args.inspection,
             direct_token_file=args.direct_token_file,
         )
     except _OPEN_FAILURES as error:
@@ -430,10 +430,6 @@ def build_parser() -> argparse.ArgumentParser:
         service.add_argument("--listen", metavar="HOST:PORT", help="gateway: 127.0.0.1:50060, local pipe: 127.0.0.1:8766")
         service.add_argument("--direct-token-file", type=Path,
                              help="managed board credential for encrypted LAN/USB access alongside SSH")
-        service.add_argument("--direct", action="store_true",
-                             help="legacy simulation only on a trusted, isolated LAN/USB network (unencrypted). "
-                                  "Specify --device and --listen PRIVATE_IPV4:PORT. "
-                                  "Set BOTLAB_HIL_GATEWAY_TOKEN or run interactively for a temporary token")
         service.add_argument("--root", type=Path, help="HIL project and run records (default: ~/botlab)")
         service.add_argument("--namespace", default="/omo", help="internal ROS topic namespace")
         service.add_argument("--timeout", type=float, default=5.0, help="simulation timeout in seconds")
