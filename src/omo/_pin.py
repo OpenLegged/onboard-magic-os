@@ -1,12 +1,14 @@
-"""The one botlab-python commit OMO is built against.
+"""The one botlab-python build OMO is built against.
 
 ``botlab`` is not OMO's code: the SDK, the native runtime and the HIL agent
-and gateway all come from ``botlab-python``. OMO depends on a single commit
+and gateway all come from ``botlab-python``. OMO depends on a single tag of it
 (``pyproject.toml`` names it; ``REQUIREMENT`` below repeats it and a test keeps
-the two equal). A bp version number alone does not identify a build: bp keeps
-``0.4.1`` while its branch moves, and a wheel built from a git commit carries
-no commit id at all. So the pin is also a digest of the packaged sources, and
-:func:`verify` checks an installed ``botlab`` against it.
+the two equal). The tag is the name people read; ``BOTLAB_COMMIT`` is the
+commit it named when OMO pinned it, the same commit ``uv.lock`` holds. A bp
+version number alone does not identify a build: bp kept ``0.4.1`` while its
+branch moved, and a wheel built from a git commit carries no commit id at all.
+So the pin is also a digest of the packaged sources, and :func:`verify` checks
+an installed ``botlab`` against it.
 """
 from __future__ import annotations
 
@@ -17,18 +19,20 @@ from pathlib import Path
 
 from ._errors import OmoError
 
-#: The repository the dependency is fetched from and the exact commit pinned.
+#: The repository the dependency is fetched from, the exact tag pinned and the
+#: commit that tag named when it was pinned.
 BOTLAB_URL = "https://github.com/OpenLegged/botlab-python"
-BOTLAB_COMMIT = "e98302728eac772b9a85a2ac5a60edf21b7156d1"
+BOTLAB_TAG = "dev-20261219"
+BOTLAB_COMMIT = "84c7558997dfe441afc06b5ac888980639b0afc2"
 #: ``botlab.__version__`` of that commit. It is also the version the BotLab
 #: browser runtime release must match; see docs/install-release.md.
-BOTLAB_VERSION = "0.4.1"
+BOTLAB_VERSION = "0.5.0"
 #: SHA-256 over the packaged ``botlab`` sources of that commit (every ``.py``
 #: and ``py.typed`` under ``src/botlab``): sorted path, NUL, content digest.
-BOTLAB_SOURCE_SHA256 = "91ffe6be04329c4e995fd1bd735530a69fa18927f76404ca349b2782b60a5b2b"
+BOTLAB_SOURCE_SHA256 = "f2a893828e478c59af8d27eed1bb059cacd54fdd62067901cbf6464cf690327d"
 
 #: The dependency as OMO's metadata declares it.
-REQUIREMENT = f"botlab-python @ git+{BOTLAB_URL}@{BOTLAB_COMMIT}"
+REQUIREMENT = f"botlab-python @ git+{BOTLAB_URL}@{BOTLAB_TAG}"
 
 
 class BotlabMismatch(OmoError):

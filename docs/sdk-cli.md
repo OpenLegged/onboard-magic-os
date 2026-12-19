@@ -21,7 +21,7 @@ already includes the kernel. The ROS 1 and ROS 2 transport extensions are option
 # In a clean Python 3.8+ virtual environment on the computer
 python -m pip install \
   "onboard-magic-os @ https://github.com/OpenLegged/onboard-magic-os/archive/refs/heads/main.zip" \
-  "botlab-python @ git+https://github.com/OpenLegged/botlab-python@e98302728eac772b9a85a2ac5a60edf21b7156d1"
+  "botlab-python @ git+https://github.com/OpenLegged/botlab-python@dev-20261219"
 # Prepare the matching browser runtime as described under Browser runtime.
 cd my-robot-project
 botlab run
@@ -302,7 +302,7 @@ smoke tests, no runtime archive needed).
 # In a clean Python 3.8+ virtual environment on the computer
 python -m pip install \
   "onboard-magic-os[runtime] @ https://github.com/OpenLegged/onboard-magic-os/archive/refs/heads/main.zip" \
-  "botlab-python[runtime] @ git+https://github.com/OpenLegged/botlab-python@e98302728eac772b9a85a2ac5a60edf21b7156d1"
+  "botlab-python[runtime] @ git+https://github.com/OpenLegged/botlab-python@dev-20261219"
 BOTLAB_STEPS=500 botlab run my-robot-project --headless
 ```
 
@@ -553,9 +553,9 @@ The `botlab` package (SDK, native runtime, HIL Agent/Gateway and the
 [botlab-python](https://github.com/OpenLegged/botlab-python). OMO no longer
 mirrors the SDK or runs a sync script; `src/omo` is the only package source in
 this repository and imports botlab-python's public interfaces. Send SDK and
-runtime changes to botlab-python first, then update OMO's pinned commit:
-`pyproject.toml`, `BOTLAB_COMMIT`/`BOTLAB_VERSION`/`BOTLAB_SOURCE_SHA256` in
-`src/omo/_pin.py`, and `uv.lock`. The full bump procedure is in
+runtime changes to botlab-python first, then update OMO's pinned tag:
+`pyproject.toml`, `BOTLAB_TAG`/`BOTLAB_COMMIT`/`BOTLAB_VERSION`/`BOTLAB_SOURCE_SHA256`
+in `src/omo/_pin.py`, and `uv.lock`. The full bump procedure is in
 [installation and release](install-release.md#升级-botlab-python-版本).
 
 ## Candidate wheel acceptance

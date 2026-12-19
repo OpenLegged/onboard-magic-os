@@ -12,7 +12,7 @@ from pathlib import Path
 
 import pytest
 
-from omo._pin import BOTLAB_COMMIT, REQUIREMENT
+from omo._pin import BOTLAB_TAG, REQUIREMENT
 from scripts import install_board as board
 from scripts import install_release
 
@@ -57,12 +57,19 @@ def _omo_wheel(path: Path, requirement: str | None = None) -> None:
         )
 
 
-def test_botlab_source_reads_the_pinned_commit(tmp_path):
+def test_botlab_source_reads_the_pinned_tag(tmp_path):
     wheel = tmp_path / "onboard_magic_os-0.1-py3-none-any.whl"
     _omo_wheel(wheel)
     assert board.botlab_source(wheel) == (
         "https://github.com/OpenLegged/botlab-python/archive/"
-        f"{BOTLAB_COMMIT}.zip"
+        f"{BOTLAB_TAG}.zip"
+    )
+    # Wheels built before the pin became a tag name a commit instead.
+    commit = "b" * 40
+    _omo_wheel(wheel, f"botlab-python @ git+https://github.com/OpenLegged/botlab-python.git@{commit}")
+    assert board.botlab_source(wheel) == (
+        "https://github.com/OpenLegged/botlab-python/archive/"
+        f"{commit}.zip"
     )
     _omo_wheel(wheel, "botlab-python>=0.4.1")
     with pytest.raises(ValueError, match="pin exactly one botlab-python"):
@@ -70,7 +77,7 @@ def test_botlab_source_reads_the_pinned_commit(tmp_path):
 
 
 @pytest.mark.parametrize("device", [None, "lab-3"])
-@pytest.mark.parametrize("revision", [None, "a" * 40])
+@pytest.mark.parametrize("revision", [None, "a" * 40, "dev-20261219"])
 def test_download_and_stage_same_revision(monkeypatch, tmp_path, device, revision, capsys):
     source = tmp_path / "source.zip"
     with zipfile.ZipFile(source, "w") as archive:
@@ -85,7 +92,7 @@ def test_download_and_stage_same_revision(monkeypatch, tmp_path, device, revisio
             return source.open("rb")
         assert url == (
             "https://github.com/OpenLegged/botlab-python/archive/"
-            f"{BOTLAB_COMMIT}.zip"
+            f"{BOTLAB_TAG}.zip"
         )
         return botlab.open("rb")
 
@@ -169,6 +176,13 @@ def test_refuse_invalid_probe_before_download(monkeypatch):
     monkeypatch.setattr(board, "prepare", lambda *a: pytest.fail("unexpected download"))
     with pytest.raises(ValueError, match="Linux"):
         board.install("user@host")
+
+
+@pytest.mark.parametrize("revision", ["", "dev/2026", "@main", "a b", "x;y", ".hidden"])
+def test_invalid_revision_before_network(monkeypatch, revision):
+    monkeypatch.setattr(subprocess, "check_output", lambda *a, **k: pytest.fail("unexpected SSH"))
+    with pytest.raises(ValueError, match="complete commit SHA or a tag name"):
+        board.install("user@host", revision=revision)
 
 
 @pytest.mark.parametrize("device", ["", "-bad", "bad id", "A" * 65, "robot;id", "设备"])

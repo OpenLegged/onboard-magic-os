@@ -19,6 +19,7 @@ from omo._cli import main
 from omo._errors import OmoError
 from omo.adapter import validate_manifest
 from omo.bus import INFO, STATE
+from omo.hil import gateway as omo_gateway
 from omo.ownership_approval import fingerprint
 from omo.ros import runtime, serve
 from tests.omo.conftest import complete_document
@@ -155,8 +156,10 @@ def test_network_binding_requires_explicit_mode_device_and_token(tmp_path, monke
         serve.run((HOST, 0), tmp_path, local=True, direct=True)
     with pytest.raises(OmoError, match="loopback"):
         serve.run((HOST, 0), tmp_path, local=True, device=DEVICE)
+    # botlab-python also lets a token-authenticated relay bind a private LAN address;
+    # a device OMO exposes gets a network listener only through --direct.
     with pytest.raises(HilError, match="loopback"):
-        gateway.make_server(gateway.Gateway(TOKEN, local=(DEVICE, lambda stream: None)), HOST, 0)
+        omo_gateway.make_server(gateway.Gateway(TOKEN, local=(DEVICE, lambda stream: None)), HOST, 0)
     with pytest.raises(HilError, match="built-in"):
         gateway.Gateway(TOKEN, direct=True)
     for token in ("", " ", "short", " " + TOKEN, "X" * 513):
