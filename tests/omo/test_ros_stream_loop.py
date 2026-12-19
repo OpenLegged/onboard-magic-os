@@ -100,6 +100,23 @@ def _exercise():
         assert ack and api.stream_ack(host, False) is None
         return ack
 
+    # Monitor the same single-array input before any inspection or command
+    # session. There is no bound writer, order or command schema.
+    api.feedback_start(host, dict(joint_index=state_rx, imu_index=None,
+                                  io=dict(clocks=None, freshness=None, joint_state=state)))
+    try:
+        assert api.stream_sample(host) is None
+        feedback(reverse=True)
+        observed, imu = api.stream_sample(host)
+        assert observed[2]["name"] == names[::-1] and imu is None
+        try:
+            api.stream_heartbeat(host, time.monotonic() + 1.)
+        except RuntimeError as error:
+            assert "no live periodic writer" in str(error)
+        else:
+            raise AssertionError("monitor obtained a writer")
+    finally:
+        api.feedback_stop(host)
     feedback()
     inspected = api.latest(host, state_rx)
     duplicate = joint_message(9.)

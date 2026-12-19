@@ -63,10 +63,10 @@ class Sine:
         self._names = tuple(doc["joints"]["canonical_order"] or ())
         _require(self._joint in self._names, "unknown canonical joint")
         self._amplitude = settings["amplitude"]
-        self._duration = settings["duration"]
+        self.duration_s = settings["duration"]
         self._omega = math.tau * settings["frequency"]
         hz = (doc["io"]["rates"] or {}).get("command_hz")
-        _require(_number(hz) and 2 * settings["frequency"] < hz and _number(self._omega * self._duration),
+        _require(_number(hz) and 2 * settings["frequency"] < hz and _number(self._omega * self.duration_s),
                  "frequency must be below half the command rate and phase must be finite")
         hold = calibration_gains(manifest)
         self._settings = {}
@@ -124,7 +124,7 @@ class Sine:
             self._guard = guard
         self.requested_at = now
         self.elapsed = 0. if guard.first_control_at is None else now - guard.first_control_at
-        if self.elapsed >= self._duration:
+        if self.elapsed >= self.duration_s:
             return None
         offset = self._amplitude * math.sin(self._omega * self.elapsed)
         targets = []

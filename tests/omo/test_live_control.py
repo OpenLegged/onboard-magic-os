@@ -293,7 +293,7 @@ def test_native_stream_prepares_once_per_decision_and_accounts_for_every_write(m
 
     receipts, views = [], []
 
-    def acknowledge(handle, wait):
+    def acknowledge(handle, wait, interruptible=False):
         if delayed and not wait:
             return None
         return receipts.pop(0)

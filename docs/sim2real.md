@@ -173,7 +173,7 @@ io:
       field: wrench.force.z
 ```
 
-**反馈与发送**　单话题和多话题都可使用原生周期发送。启动时，C++ 绑定字段和关节顺序，后台接收线程更新反馈缓存。输入短暂错位时沿用上一组仍有效的完整样本，保留其原始时间。策略更新目标时一次准备整组指令。发送线程每周期更新消息头，检查有效期并依次重发缓存中的消息。不同话题可能在不同时刻到达，已发出的消息无法撤回。目标板上的耗时和抖动还取决于话题数量、驱动与调度。
+**反馈与发送**　单话题和多话题都可使用原生周期发送。启动时，C++ 绑定字段和关节顺序，后台接收线程按物理话题分别更新缓存与接收时刻。同一话题的多个字段共享一个计时器。输入短暂错位时沿用上一组仍有效的完整样本，保留其原始时间。关节标定或策略更新目标时一次准备整组指令。发送线程每周期更新消息头，检查有效期并依次重发缓存中的消息。不同话题可能在不同时刻到达，已发出的消息无法撤回。目标板上的耗时和抖动还取决于话题数量、驱动与调度。
 
 #### 板端控制权交接
 
@@ -362,7 +362,7 @@ limit_pd_target_to_joint_range: false
 | 直接调用 `DevicePolicy(project, live=False)` | 调用方负责授权、检查与接管，进入 `armed` 后绑定策略。每步要求所需输入的时间戳都推进。提前调用返回 `None`，错过整周期返回停止帧。发送截止按请求时刻加 `min(ttl_s, 2T)` 计算，还受原始观测时效限制 |
 | BotLab 真机策略 | [PolicyLink](https://github.com/OpenLegged/onboard-magic-os/blob/main/src/omo/real/worker.py) 每次只发出一个在途请求，迟到时跳过错过的时刻，可复用仍有效的配对观测。计算完成时才开始首发计时，原观测不续期。目标换帧时限从首次确认发布算起 |
 
-[Sender](https://github.com/OpenLegged/onboard-magic-os/blob/main/src/omo/real/sender.py) 的目标发送频率由 `io.rates.command_hz` 指定。启用 ROS 1 或 ROS 2 的[原生扩展](install-release.md#执行内核)时，网页真机策略可把能原样重发的目标交给共用的 [C++ 周期发送器](https://github.com/OpenLegged/onboard-magic-os/blob/main/src/omo/real/stream.py)。需要按新测量重算设备约束的目标和关节标定仍由 Python 调度。若填写 `limits.slew`，须给每个关节正数上限。原样重发不重置变化率的计时起点。ROS 1 在后台核对注册信息，查询耗时不受 `protection.sender_watchdog.health_s` 限制，详见[真机输出的时钟与超时](real-ros-port.md#真机输出的时钟与超时)。
+[Sender](https://github.com/OpenLegged/onboard-magic-os/blob/main/src/omo/real/sender.py) 的目标发送频率由 `io.rates.command_hz` 指定。启用 ROS 1 或 ROS 2 的[原生扩展](install-release.md#执行内核)时，网页关节标定和真机策略使用共用的 [C++ 周期发送器](https://github.com/OpenLegged/onboard-magic-os/blob/main/src/omo/real/stream.py)。需要按新测量重算限矩时，标定逐次提交新目标，禁用原样重发。需要逐次重算限矩的异步策略仍由 Python 调度。若填写 `limits.slew`，须给每个关节正数上限。原样重发不重置变化率的计时起点。ROS 1 在后台核对注册信息，查询耗时不受 `protection.sender_watchdog.health_s` 限制，详见[真机输出的时钟与超时](real-ros-port.md#真机输出的时钟与超时)。
 
 ## 3. 统一状态与指令
 

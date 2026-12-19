@@ -21,7 +21,8 @@ from tests.omo.test_ros1_loopback import (
 )
 
 _RUN = [sys.executable, "-m", "tests.omo.test_ros1_mapped_loopback"]
-_JOINT_STATE_STREAMS = ("roscpp_position_stream", "roscpp_fields_stream")
+_CALIBRATION = "roscpp_calibration_stream"
+_JOINT_STATE_STREAMS = ("roscpp_position_stream", "roscpp_fields_stream", _CALIBRATION)
 
 
 @pytest.mark.parametrize("backend", ["rospy", "roscpp", "roscpp_stream", *_JOINT_STATE_STREAMS])
@@ -58,7 +59,11 @@ def _profile(backend):
         doc["protection"]["sender_watchdog"]["target_timeout_s"] = 1.
     if backend in _JOINT_STATE_STREAMS:
         del doc["limits"]["gains"]
-    if backend == "roscpp_fields_stream":
+    if backend == _CALIBRATION:
+        doc["behaviors"]["hold"] = {
+            "mode": "position_pd", "kp": {"joint0": 10, "joint1": 20}, "kd": {"joint0": .5, "joint1": .8},
+        }
+    if backend in ("roscpp_fields_stream", _CALIBRATION):
         io["outputs"] = {"arm": dict(
             node="/bench/aux", topic="/bench/positions", type="sensor_msgs/msg/JointState",
             joints=["joint1", "joint0"], fields={"position": "position"},
@@ -121,6 +126,17 @@ def _check_position_only(commands):
     assert updated >= 2 and len(commands) - updated >= 2
 
 
+def _check_calibration(commands):
+    # Only the reversed knee varies. The hip keeps its measured position, including its offset.
+    assert len(commands) >= 3
+    assert commands[0].position == pytest.approx([-.42, .2])
+    for command in commands:
+        assert not command.name and not command.velocity and not command.effort
+        knee, hip = command.position
+        assert -.451 <= knee <= -.419 and hip == pytest.approx(.2)
+    assert any(command.position[0] < -.43 for command in commands)
+
+
 def _receipt(joint):
     # ROS_HOME is a unique pytest directory shared by the three fixture processes.
     return Path(os.environ["ROS_HOME"]) / (joint + ".received")
@@ -161,7 +177,9 @@ def _auxiliary(backend):
         print("ready", flush=True)
         assert sys.stdin.buffer.read(1) == b"q"
         if backend in _JOINT_STATE_STREAMS:
-            if backend == "roscpp_fields_stream":
+            if backend == _CALIBRATION:
+                _check_calibration(received)
+            elif backend == "roscpp_fields_stream":
                 _check_position_only(received)
             else:
                 _check_positions(received)
@@ -220,11 +238,17 @@ def _client(backend):
     from omo.real.sender import latest_sample
     from omo.ros.ros1 import shutdown_ros1
     from tests.omo.conftest import control
+    from tests.omo.test_live_calibration_stream import exercise_calibration
     from tests.omo.test_ros_port import _arm
 
     periodic = backend.endswith("_stream")
     profile = _profile(backend)
     try:
+        if backend == _CALIBRATION:
+            with RosPort(profile.for_live("demo", calibration=True), "demo", output=True) as port:
+                assert port._transport.native
+                exercise_calibration(port, [.1, .42])
+            return
         report = describe(profile)
         read_ros(report, timeout=2, samples=3)
         assert not report["differences"], report
@@ -234,10 +258,13 @@ def _client(backend):
             assert sample.measurements == {"pressure": (.125,)}
             assert [joint.position for joint in sample.joints] == pytest.approx([.1, .42])
         with RosPort(profile, "demo") as port:
+            assert (port._stream is not None) == (backend != "rospy")
+            assert port._publisher is None
             state = port.read().state
             assert state.imu is None and state.measurements == {"pressure": (.125,)}, state
             assert [item.name for item in state.inputs] == ["joint_state"]
             assert [joint.position for joint in state.joints] == pytest.approx([.1, .42])
+        assert port._stream is None and not port.publish_attempted
         with RosPort(profile, "demo", output=True) as port:
             assert port._transport.native == (backend != "rospy")
             sender = _arm(port)

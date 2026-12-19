@@ -28,7 +28,7 @@ from .ros_fields import make_command_builder, make_state_reader
 from .samples import LiveMapping, LiveSample, _field, _imu, _joints, _timestamp, sample_times
 from .sender import measurement_deadline
 from .supervisor import Health, Supervisor
-from .timing import deadline_error
+from .timing import deadline_error, topic_timeout
 
 _HEALTH = ("device_ok", "manual_takeover")
 _STATUS = (*_HEALTH, "stopped")
@@ -224,6 +224,7 @@ class RosPort:
         self._condition = threading.Condition()
         self._latest = {}
         self._accepted = {}
+        self._topic_receipts = ()
         self._paired = self._stream = None
         self.last_stream_sequence = 0
         self._mapping = None
@@ -273,11 +274,15 @@ class RosPort:
                     if self.manifest.live_mode == "calibration" or len(modes) == 1:
                         mode = POSITION_PD if self.manifest.live_mode == "calibration" else modes[0]
                         self._encode_command.prepare(self.device_id, mode)
-            # With one latest-only input, take the next state directly in
-            # the send loop. Multiple inputs need a spinner.
-            if not (self.output and not (self._transport.native and self.manifest.live_mode == "policy")
-                    and self._inputs.keys() == {"joint_state"}
-                    and self._inputs["joint_state"]["qos"]["depth"] == 1):
+            elif self._transport.native:
+                from .stream import FeedbackStream
+                self._stream = FeedbackStream(self)
+            # Native feedback is pumped by the spinner even for a single
+            # depth-one input. Direct polling is only for synchronous I/O.
+            direct = (self.output and (self.damping_only or not self._transport.native)
+                      and self._inputs.keys() == {"joint_state"}
+                      and self._inputs["joint_state"]["qos"]["depth"] == 1)
+            if not direct:
                 self._thread = threading.Thread(target=self._spin, daemon=True, name="omo-ros")
                 self._thread.start()
             return self
@@ -346,7 +351,13 @@ class RosPort:
         if not self._transport.native:
             return self._latest
         if self._stream is not None:
-            joint, imu = self._node.api.stream_sample(self._node.handle)
+            try:
+                sample = self._node.api.stream_sample(self._node.handle)
+            except RuntimeError as exc:
+                raise AdapterError(str(exc)) from exc
+            if sample is None:
+                return {}  # read-only startup, before the first complete sample
+            joint, imu = sample
             return {"joint_state": joint} if imu is None or joints_only else {"joint_state": joint, "imu": imu}
         return {role: entry for role, index in self._subscriptions.items()
                 if (not joints_only or role != "imu") and (entry := self._node.latest(index)) is not None}
@@ -386,27 +397,34 @@ class RosPort:
             return time.time_ns()
         return self._node.get_clock().now().nanoseconds
 
+    def _stream_snapshot(self, latest):
+        received = {k: v[0] if self.manifest.receipt_clock else v[1] * 1e-9 for k, v in latest.items()}
+        raw = {"received_s": max(received.values()), "received_by_role_s": received,
+               **{k: v[2] for k, v in latest.items()}}
+        if self._mapped and "measurements" in raw["joint_state"]:
+            raw["measurements"] = raw["joint_state"]["measurements"]
+        return latest, raw
+
     def _snapshot(self, after=None, *, joints_only=False):
         # Never wait on sensor arrival or inference in an armed sender tick.
-        if self._stream is not None:
+        if self._stream is not None and self.output:
             # The C++ receiver owns the physical channels and their age.
-            # Fetch only its last coherent snapshot, once per policy request.
+            # Fetch only its last coherent snapshot, once per request.
             if self._failure:
                 raise AdapterError(f"ROS receiver failed: {self._failure}")
             if self._watch is not None:
                 self._watch.check()
-            latest = self._entries(joints_only)
-            received = {k: v[0] if self.manifest.receipt_clock else v[1] * 1e-9 for k, v in latest.items()}
-            raw = {"received_s": max(received.values()), "received_by_role_s": received,
-                   **{k: v[2] for k, v in latest.items()}}
-            if self._mapped and "measurements" in raw["joint_state"]:
-                raw["measurements"] = raw["joint_state"]["measurements"]
-            return latest, raw
+            return self._stream_snapshot(self._entries(joints_only))
         mapping = self._joint_map if joints_only else self._mapped
+        if self._stream is not None:
+            mapping = None  # the receiver already combined the physical inputs
         required = self._inputs if self.output and not joints_only else (
             mapping.sources if mapping else ("joint_state",))
 
+        entries = None
+
         def ready():
+            nonlocal entries
             entries = self._entries(joints_only)
             return all(k in entries and entries[k][0] > after for k in required)
 
@@ -430,9 +448,17 @@ class RosPort:
                 self._condition.wait_for(lambda: self._failure or ready(), timeout=self.timeout)
             if self._failure:
                 raise AdapterError(f"ROS receiver failed: {self._failure}")
-            latest = self._entries(joints_only).copy()
+            latest = (entries if entries is not None else self._entries(joints_only)).copy()
         for key in required:
             if key not in latest or (after is not None and latest[key][0] <= after):
+                if self._stream is not None and self._mapped:
+                    # Only diagnose missing subscriptions on startup failure.
+                    # Normal sampling reads one native snapshot for all topics.
+                    missing = [self._inputs[role]["name"] for role in self._mapped.sources
+                               if self._node.latest(self._subscriptions[role]) is None]
+                    if not missing:
+                        raise AdapterError("ROS measurement timeout: no aligned sample")
+                    raise AdapterError("ROS measurement timeout: " + ", ".join(missing))
                 detail = f": {key} ({self._inputs[key]['name']})" if mapping else ""
                 raise AdapterError("ROS measurement timeout" + detail)
         if self._watch is not None:
@@ -455,6 +481,8 @@ class RosPort:
                 if self.output or role != "imu":
                     raise
                 latest.pop(role, None)
+        if self._stream is not None:
+            return self._stream_snapshot(latest)
         received = {k: v[0] if self.manifest.receipt_clock else v[1] // 10**9 + (v[1] % 10**9) * 1e-9
                     for k, v in latest.items()}
         if mapping:
@@ -471,9 +499,12 @@ class RosPort:
         messages = {k: v[2] if self._transport.native else self._readers[k](v[2])
                     for k, v in latest.items()}
         for role in mapping.sources:
-            if receipt:
-                latest[role], messages[role] = self._mapped_receipt(role, latest[role], messages[role])
-                received[role] = latest[role][0] if self.manifest.receipt_clock else latest[role][1] * 1e-9
+            latest[role], messages[role] = self._mapped_receipt(role, latest[role], messages[role])
+            if self.manifest.receipt_clock:
+                received[role] = latest[role][0]
+            else:
+                sec, ns = divmod(latest[role][1], 10**9)
+                received[role] = sec + ns * 1e-9
         max_skew = (self.io["freshness"] or {}).get("max_skew_s")
         aligned = None
         if self.output and not joints_only:
@@ -486,6 +517,9 @@ class RosPort:
             messages, received, receipt=receipt, max_skew=max_skew, previous=self._progress, aligned=aligned,
         )
         self._progress.update(markers)
+        # A topic can serve multiple logical inputs. Keep one live timer per
+        # subscription, outside _paired, even when its newest sample is skewed.
+        self._topic_receipts = tuple((self._inputs[k]["name"], latest[k][0]) for k in mapping.sources)
         if self._transport.native and not self._inspected and self.output:
             self._physical = latest.copy()
         if measurements:
@@ -522,7 +556,8 @@ class RosPort:
         markers = []
         for spec in self._inputs[role]["bindings"].values():
             fields = spec["fields"]
-            path = fields.get("publish_stamp", fields.get("stamp"))
+            path = fields.get("publish_stamp") if self.io["clocks"] is None else None
+            path = path or fields.get("stamp")
             if path:
                 markers.append(_timestamp(message, {"stamp": path}))
         return markers
@@ -545,7 +580,10 @@ class RosPort:
         now = time.monotonic()
         configured = (self.io["freshness"] or {}).get("max_age_s", self.timeout)
         age = _nonnegative(configured, "io.freshness.max_age_s") or math.inf
-        if not 0 <= now - latest["joint_state"][0] <= age:
+        if self._topic_receipts:
+            if issue := topic_timeout(self._topic_receipts, now, age, "stale input"):
+                raise AdapterError(issue)
+        elif not 0 <= now - latest["joint_state"][0] <= age:
             raise AdapterError("stale or future joint_state")
         doc, corrections = self.manifest.document, self._corrections
         profile = corrections.joint_profile
@@ -657,14 +695,14 @@ class RosPort:
         self._guard = guard
         self._mapping = LiveMapping(guard.manifest, guard.target)
 
-    def start_stream(self, lease, log, *, mode=None):
+    def start_stream(self, lease, log, *, mode=None, duration_s=None, repeat=True):
         if not self._transport.native:
             return None
         from .stream import CommandStream
-        if self._stream is not None or self._guard is None or self.manifest.live_mode != "policy":
-            raise AuthorityError("periodic writer requires an armed policy")
+        if self._stream is not None or self._guard is None or not self.manifest.live_mode:
+            raise AuthorityError("periodic writer requires an armed live session")
         self._check_writer()
-        self._stream = CommandStream(self, self._guard, lease, log, mode=mode)
+        self._stream = CommandStream(self, self._guard, lease, log, mode=mode, duration_s=duration_s, repeat=repeat)
         return self._stream
 
     def _stop_stream(self):
@@ -750,6 +788,9 @@ class RosPort:
             raw["received_s"] = max(raw["received_by_role_s"].values())
             if self._mapped:
                 raw["received_s"] = max(raw["received_s"], max(raw["source_received_s"].values()))
+        receipts = self._topic_receipts
+        if self._mapped and "imu" in latest:
+            receipts += ((self._inputs["imu"]["name"], latest["imu"][0]),)
         stamps = sample_times(self.manifest, raw)
         freshness = self.io["freshness"]
         oldest, newest = min(stamps), max(stamps)
@@ -757,9 +798,11 @@ class RosPort:
             newest = max(newest, raw["joint_state"]["latest_stamp"])
         age, skew = freshness["max_age_s"], freshness["max_skew_s"]
         unaligned = newest > oldest + skew or (self._mapped and raw["joint_state"].get("meas_stamp", 0) is None)
-        if self._paired and (not self._mapped or self._inspected) and 0 < oldest <= newest <= now and unaligned:
+        reused = self._paired is not None and (not self._mapped or self._inspected) and (
+            0 < oldest <= newest <= now and unaligned)
+        if reused:
             # An asynchronous update can temporarily leave one topic ahead.
-            # The previous pair keeps its original age and health deadline.
+            # Keep the observation's original age, never rewind live receipts.
             latest, raw = self._paired
             stamps = sample_times(self.manifest, raw)
             oldest, newest = min(stamps), max(stamps)
@@ -769,7 +812,8 @@ class RosPort:
         if not 0 < oldest <= newest <= now:
             issue = "unset or future measurement"
         elif age and now > oldest + age:
-            issue = deadline_error("stale input", oldest, now, oldest + age)
+            reason = "stale aligned ROS measurement" if reused and self._mapped else "stale input"
+            issue = deadline_error(reason, oldest, now, oldest + age)
         elif newest > oldest + skew:
             issue = deadline_error("sensor skew", oldest, newest, oldest + skew)
         elif not self.manifest.receipt_clock:
@@ -780,9 +824,17 @@ class RosPort:
                 issue = "future receipt time"
             elif age and local > received + age:
                 issue = deadline_error("stale input at receiver", received, local, received + age)
-        # Sender health always tracks the actual joint arrival, even without an age limit.
+        if reused and not age and receipts:
+            # A disabled measurement-age check still bounds the time for
+            # which a controller can keep using a previously aligned set.
+            held = min(entry[0] for entry in latest.values())
+            hold_limit = self.manifest.required_protection["sender_watchdog"]["health_s"]
+            local = time.monotonic()
+            if local >= held + hold_limit:
+                issue = deadline_error("stale aligned ROS feedback", held, local, held + hold_limit)
         health = Health(stamp=latest["joint_state"][0], other_writers=0, takeover=takeover,
-                        device_ok=ok, inputs_fresh=issue is None, control_connected=True, input_issue=issue)
+                        device_ok=ok, inputs_fresh=issue is None, control_connected=True, input_issue=issue,
+                        topic_receipts=receipts)
         self._oldest = oldest
         return health, latest, raw
 
@@ -887,7 +939,7 @@ class RosPort:
             entry, _ = self._receipt("joint_state", entry, joint)
         self._check_writer()
         return Health(stamp=entry[0], other_writers=0, device_ok=ok, takeover=takeover,
-                      inputs_fresh=True, control_connected=True)
+                      inputs_fresh=True, control_connected=True, topic_receipts=self._topic_receipts)
 
     def damp(self, step):
         from .damping import publish_damping

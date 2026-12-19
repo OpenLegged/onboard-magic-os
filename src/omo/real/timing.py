@@ -8,3 +8,13 @@ def deadline_error(reason: str, started: float | None, now: float, deadline: flo
         return f"{reason} ({overdue})"
     return (f"{reason} (elapsed {(now - started) * 1000:.3f} ms, "
             f"limit {(deadline - started) * 1000:.3f} ms, {overdue})")
+
+
+def topic_timeout(receipts, now, limit, reason="sender health stale"):
+    """Physical subscriptions advance independently of the chosen observation."""
+    for topic, received in receipts:
+        if not 0 < received <= now:
+            return f"{topic}: missing or future ROS feedback"
+        if now >= received + limit:
+            return deadline_error(f"{reason} on {topic}", received, now, received + limit)
+    return None

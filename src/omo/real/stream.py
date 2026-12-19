@@ -1,4 +1,4 @@
-"""One periodic sender and one feedback cache per live policy session."""
+"""One native feedback cache per live session, with an optional periodic writer."""
 
 from __future__ import annotations
 
@@ -7,17 +7,52 @@ from .commands import _names
 from .samples import _field
 
 
+def _feedback_config(port):
+    config = dict(io=port.io, imu_index=port._subscriptions.get("imu"),
+                  receipt_clock=port.manifest.receipt_clock, background_receive=True)
+    if port._mapped:
+        config["sources"] = [
+            (port._subscriptions[key], dict(port._inputs[key], topic=port._inputs[key]["name"]))
+            for key in port._mapped.sources
+        ]
+        config["vendor_map"] = port.manifest.document["joints"]["vendor_map"]
+        config["order"] = port._mapped.names
+    else:
+        config["joint_index"] = port._subscriptions["joint_state"]
+    return config
+
+
+class FeedbackStream:
+    """Bind the live receiver alone. Observation never creates or borrows a writer."""
+
+    def __init__(self, port):
+        self.port = port
+        self.api, self.handle = port._node.api, port._node.handle
+        config = _feedback_config(port)
+        if port.io["freshness"] is None:
+            # Use the monitor's existing discovery timeout for an incomplete
+            # profile. Preserve an explicitly configured zero age limit.
+            config["io"] = dict(port.io, freshness={"max_age_s": port.timeout})
+        self.api.feedback_start(self.handle, config)
+
+    def close(self):
+        self.api.feedback_stop(self.handle)
+        self.port._stream = None
+
+
 class CommandStream:
     """Stage a set of ROS messages per decision. Only C++ publishes it."""
 
-    def __init__(self, port, guard, lease, log, *, mode=None):
+    def __init__(self, port, guard, lease, log, *, mode=None, duration_s=None, repeat=True):
         self.port, self.lease, self.log = port, lease, log
         self.api, self.handle = port._node.api, port._node.handle
         self.source = port.io["joint_state"]["fields"]
         self.fields = port.io["joint_command"]["fields"]
         self.mode = mode
-        config = dict(io=port.io, health_s=guard.health_s, background_receive=True,
-                      imu_index=port._subscriptions.get("imu"))
+        config = _feedback_config(port)
+        config.update(health_s=guard.health_s, repeat=repeat)
+        if duration_s is not None:
+            config["duration_s"] = duration_s
         if "outputs" in port.io:
             from .mapped_outputs import output_endpoints
 
@@ -46,17 +81,9 @@ class CommandStream:
         self.on_written = None
         self.closed = False
         config.update(order=self.order, frame_id=self.frame_id)
-        if port._mapped:
-            config["sources"] = [
-                (port._subscriptions[key], dict(port._inputs[key], topic=port._inputs[key]["name"]))
-                for key in port._mapped.sources
-            ]
-            config["vendor_map"] = port.manifest.document["joints"]["vendor_map"]
-            if port._physical:
-                config["inspection"] = port._physical
-        else:
-            config["joint_index"] = port._subscriptions["joint_state"]
-        if not port._mapped and port._paired:
+        if port._mapped and port._physical:
+            config["inspection"] = port._physical
+        elif not port._mapped and port._paired:
             config["inspection"] = port._paired[0]
         elif not port._mapped and port._accepted:
             config["inspection"] = {role: values[0] for role, values in port._accepted.items()}
@@ -102,7 +129,9 @@ class CommandStream:
     def submit(self, token, frame):
         # The native receiver owns order, frame ID and live header updates.
         queued = self.guard.clock()
-        self.api.stream_submit(self.handle, self.index, token, self.fields, frame.expires_at)
+        earliest = self.guard.pending_after
+        self.api.stream_submit(self.handle, self.index, token, self.fields, frame.expires_at,
+                               *((earliest,) if earliest else ()))
         row = self.log.ready if self.log is not None else None
         if row is not None:
             row.state = "submitted"
@@ -110,8 +139,18 @@ class CommandStream:
         self.pending = frame, row, queued
 
     def collect(self, *, wait=False):
-        if self.pending is not None:
-            self._confirm(self.api.stream_ack(self.handle, wait))
+        if self.pending is None:
+            return
+        if wait and callable(self.lease):
+            # A low command rate or a deferred slew slot must not mask a stop
+            # request. The native worker owns the slot and both deadlines.
+            while (receipt := self.api.stream_ack(self.handle, True, True)) is False:
+                if not self.lease():
+                    return
+                self.heartbeat()
+        else:
+            receipt = self.api.stream_ack(self.handle, wait)
+        self._confirm(receipt)
 
     def _confirm(self, receipt):
         if receipt is None:

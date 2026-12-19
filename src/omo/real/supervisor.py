@@ -22,7 +22,7 @@ from ..contract import CONTROL, EFFORT, STOP, CommandFrame, Receipt, _number, ch
 from .graph import describe
 from .proposals import output_gate
 from .samples import map_recording
-from .timing import deadline_error
+from .timing import deadline_error, topic_timeout
 
 
 @dataclass(frozen=True)
@@ -44,6 +44,9 @@ class Health:
     inputs_fresh: bool | None = None
     control_connected: bool | None = None
     input_issue: str | None = None
+    # stamp identifies the selected measurement. A multi-topic receiver can
+    # progress on individual channels before another coherent sample exists.
+    topic_receipts: tuple[tuple[str, float], ...] = ()
 
 
 class Supervisor:
@@ -63,6 +66,7 @@ class Supervisor:
         self.phase, self.reason = "disabled", None
         self.pending: CommandFrame | None = None
         self.pending_requested_at = self._requested_at = None
+        self.pending_after = 0.
         self.sent_sequence: int | None = None
         self.first_control_at: float | None = None
         self.stop_sent = self.stop_confirmed = self.released = False
@@ -214,8 +218,12 @@ class Supervisor:
             return "invalid sender clock"
         if (not isinstance(health, Health) or not _number(health.stamp) or now < health.stamp):
             return "sender health unknown or stale"
-        if not self._periodic and now >= health.stamp + self.health_s:
-            return deadline_error("sender health stale", health.stamp, now, health.stamp + self.health_s)
+        if not self._periodic:
+            if health.topic_receipts:
+                if issue := topic_timeout(health.topic_receipts, now, self.health_s):
+                    return issue
+            elif now >= health.stamp + self.health_s:
+                return deadline_error("sender health stale", health.stamp, now, health.stamp + self.health_s)
         if type(health.other_writers) is not int or health.other_writers != 0:
             return "single writer not confirmed"
         # Unsupported feedback stays unknown. A declared signal must still
@@ -297,6 +305,7 @@ class Supervisor:
                                or (not self.manifest.live_mode and frame.expires_at != self._deadline)):
             raise AuthorityError("retransmission requires the original command deadline")
         advance_slew = not retransmission or frame.targets != self._previous.targets
+        earliest = 0.
         if advance_slew and self._previous is not None and self._slew is not None:
             previous = dict(self._previous.targets)
             field = "tau" if frame.mode == EFFORT else "q_des"
@@ -306,7 +315,16 @@ class Supervisor:
             for name, value in frame.targets:
                 change = abs(getattr(value, field) - getattr(previous[name], field))
                 if change > self._slew[name] * elapsed:
-                    raise AuthorityError(f"joint {name}: exceeds slew limit")
+                    # Pipelined targets can be ready just after the previous
+                    # receipt. Validate their rate at the source AND require
+                    # the same spacing at the actual native publication.
+                    due = self._applied_at + change / self._slew[name]
+                    if (not self._periodic or retransmission or requested_at is None
+                            or self.pending_requested_at is None or due >= frame.expires_at
+                            or change > self._slew[name] * (requested_at - self.pending_requested_at)):
+                        raise AuthorityError(f"joint {name}: exceeds slew limit")
+                    earliest = max(earliest, due)
+        self.pending_after = earliest
         self._advance_slew = advance_slew
         self._retransmission = retransmission
         self.pending_requested_at = (self._requested_at if retransmission and frame.expires_at == self._deadline
@@ -324,7 +342,9 @@ class Supervisor:
             self.tick()
             if self.phase not in ("armed", "active"):
                 break
-            deadline = min(self._deadline, self._health.stamp + self.health_s)
+            receipts = self._health.topic_receipts
+            next_check = min(t for _, t in receipts) if receipts else self._health.stamp
+            deadline = min(self._deadline, next_check + self.health_s)
             try:
                 item = mailbox.get(timeout=max(0, deadline - self.clock()))
             except Empty:
@@ -355,7 +375,7 @@ class Supervisor:
             # The native writer has already checked deadlines and completed
             # rcl_publish. Reacquiring the GIL does not change its receipt.
             if (frame is not self.pending or frame.kind != CONTROL or not _number(published_at)
-                    or not self._submitted_at <= published_at <= self.clock()):
+                    or not max(self._submitted_at, self.pending_after) <= published_at <= self.clock()):
                 raise AuthorityError("invalid periodic write receipt")
             self._last = max(self._last, published_at)
         if self.pending is None or frame != self.pending:
