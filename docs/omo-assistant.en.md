@@ -2,15 +2,16 @@
 
 [中文](omo-assistant.md)
 
-> This is the document that the AI prompt in BotLab's setup guide points to: the prompt is one sentence, and everything else is written here. The reader is an AI assistant the user has delegated the task to. Following this guide installs OMO on a board and starts it, then hands the user what they need to connect from BotLab; it then covers deploying projects, web HIL and robot debugging. Each topic in depth is linked under Further reading.
+> The AI prompt in BotLab’s setup guide links here. Install OMO, start it and give the user the details they need to connect from BotLab. Once connected, they can deploy projects, run web HIL and debug the robot. See Further reading for details.
 
 OMO deploys BotLab projects to a Linux board and runs their controller, control plan and models there. Once the board is installed you can deploy projects only, run web HIL, or debug the real robot through the project's `config/sim2real.yaml`.
 
 ## What an AI assistant must do
 
-Use only the SSH target supplied by the user. Never guess an ID or origin or read credential files such as `board.env` and `direct.token`. Have the user check a custom or older token with `omo token` in their own terminal and enter it directly in BotLab. Only run `omo token` on the board yourself if the user explicitly asks you to retrieve or provide their token. Share it privately with that user only. Keep tokens out of projects and logs. Installation, start-up and pairing require no project execution or lifecycle approval.
+Use only the SSH target supplied by the user. Never guess an installed device’s ID or the web origin or read credential files such as `board.env` and `direct.token`. Have the user check a custom or older token with `omo token` in their own terminal and enter it directly in BotLab. Only run `omo token` on the board yourself if the user explicitly asks you to retrieve or provide their token. Share it privately with that user only. Keep tokens out of projects and logs. Installation, start-up and pairing require no project execution or lifecycle approval.
 
-- **Before installing**: ask in one message for any missing username or address and whether the user wants a custom device ID or a custom direct token. Skip choices the user has already made.
+- **Before installing** ask in one message for any missing SSH username or address and whether the user wants a custom direct token. Skip choices the user has already made.
+- **Device ID** defaults to `omo` on a new board. BotLab selects the first unused ID in the current hardware list, starting with `omo`, then `omo-1`, `omo-2` and so on. Prefer the suggested ID if the prompt includes one. You may also choose a recognizable name based on the actual robot model, board name or role, such as `go2-lab` or `rdk-x5`. Honor any ID the user specifies. You do not need to ask just for a name. Keep the existing ID when upgrading or reinstalling.
 - **ROS environment**: when the board has ROS, add `--ros-setup <absolute path>` to the install command with the ROS environment script the robot's software actually uses (the vendor workspace's `setup.bash`); the installer never looks for it. You can find the path in the environment of the vendor's ROS node processes on the board (`CMAKE_PREFIX_PATH`, `AMENT_PREFIX_PATH`, `COLCON_PREFIX_PATH`); whether to confirm it with the user is your call. Without it the installed OMO serves web HIL only, and installing again with `--ros-setup` adds ROS. On an upgrade, omitting `--ros-setup` keeps the recorded path. Never change an `OMO_ROS_SETUP` the user session already provides. See ROS environment in step 1.
 - **Default to direct access after installation.** Run `omo start` on the board over SSH. Follow step 2 to give the user the device ID and a reachable LAN or USB network WS address. The user connects in BotLab. For new devices, **Connection token** is prefilled with `botworld`. Users with custom or older tokens need to replace it. Skip the choice of connection method and the tunnel command.
 - **Use the SSH tunnel only if the direct address or port is unreachable or the user explicitly requests it.** Confirm that SSH allows port forwarding and follow the fallback instructions in step 2. The user runs the command in their own terminal and keeps it open. If the browser denies access, check the site settings for BotLab first and retry.
@@ -31,7 +32,11 @@ Use matching versions of OMO and BotLab. Skip ahead to step 2 if the matching ve
 
 When BotLab links to this guide at a revision (a tag or a 40-character commit SHA), use that revision for both downloads. Substitute it for `main` in the API and raw URLs below and append `--revision <revision>` to the installer command, using the same revision.
 
-Open a terminal in an **empty directory on your computer** and copy the entire block for your operating system. The first install generates a device ID starting with `omo-` followed by 16 random hexadecimal characters. For a custom ID, add `--device ID` after `user@board.local` on the line that runs Python. Use 1–64 ASCII letters, digits, underscores or hyphens. The ID cannot start with `-`. Upgrades keep the original ID and reject a conflicting ID. When the board has ROS, also add `--ros-setup /absolute/path/setup.bash` on that line: the ROS environment script the robot's software actually uses, see ROS environment below. For a direct token of the user's own, add `--token TOKEN`, see Direct token below.
+Open a terminal in an **empty directory on your computer** and copy the entire block for your operating system. Adjust the line that runs Python before running it.
+
+- For a new board, the examples use `--device omo` to set the default device ID. Replace `omo` if you chose a different ID. Use 1–64 ASCII letters, digits, underscores or hyphens. The ID cannot start with `-`. Omitting `--device` on a first install triggers the installer’s random naming.
+- For an upgrade or reinstall, remove `--device omo` to keep the ID recorded on the board. Check it with `omo status` if needed. The installer rejects a conflicting ID.
+- When the board has ROS, add `--ros-setup /absolute/path/setup.bash` for the environment script the robot actually uses. See ROS environment below. For a custom direct token, add `--token TOKEN` as described under Direct token.
 
 The command tries the GitHub Contents API first. If that download fails or times out, it tries the raw URL. A successful download runs the installer once.
 
@@ -39,7 +44,7 @@ The command tries the GitHub Contents API first. If that download fails or times
 
 ```bash
 (curl -fL --connect-timeout 8 --max-time 30 -o install_board.py -H 'Accept: application/vnd.github.raw+json' 'https://api.github.com/repos/OpenLegged/onboard-magic-os/contents/scripts/install_board.py?ref=main' ||
- curl -fL --connect-timeout 8 --max-time 30 -o install_board.py 'https://raw.githubusercontent.com/OpenLegged/onboard-magic-os/main/scripts/install_board.py') && python3 install_board.py user@board.local
+ curl -fL --connect-timeout 8 --max-time 30 -o install_board.py 'https://raw.githubusercontent.com/OpenLegged/onboard-magic-os/main/scripts/install_board.py') && python3 install_board.py user@board.local --device omo
 ```
 
 **Windows PowerShell**
@@ -49,7 +54,7 @@ The command tries the GitHub Contents API first. If that download fails or times
   $params = @{ UseBasicParsing=$true; TimeoutSec=30; OutFile='install_board.py'; ErrorAction='Stop' }
   try { Invoke-WebRequest @params -Headers @{ Accept='application/vnd.github.raw+json' } -Uri 'https://api.github.com/repos/OpenLegged/onboard-magic-os/contents/scripts/install_board.py?ref=main' }
   catch { Invoke-WebRequest @params -Uri 'https://raw.githubusercontent.com/OpenLegged/onboard-magic-os/main/scripts/install_board.py' }
-  py -3 install_board.py user@board.local
+  py -3 install_board.py user@board.local --device omo
 }
 ```
 
@@ -78,7 +83,7 @@ ssh user@board.local '~/.local/bin/omo start'
 ### Connect directly over LAN or USB networking by default
 
 1. Read the `Device ID`. From `Direct gateway candidates`, choose a WS address the computer running BotLab can reach, such as `ws://192.168.1.20:50060`. Prefer the IP address used for SSH if listed. USB must provide a network interface. If you can run commands on the computer, test the port using the actual candidate address, for example with `nc -z -w 2 192.168.1.20 50060`. Otherwise list the candidates for the user to try. Skip the `SSH gateway` loopback address for direct access.
-2. Give the user the device ID and WS address. Ask them to enter both under **Hardware → Add device** in BotLab.
+2. Give the user the actual device ID from `omo start` and the selected WS address. Under **Hardware → Add device**, have them check the prefilled ID and enter the WS address. If the ID differs, replace it with the actual board ID.
 3. For new devices, **Connection token** is prefilled with `botworld`. Keep that value for a first install without `--token`. Upgrades without `--token` preserve the board's existing token. If the user set a custom token or an older installer generated a random token, have the user replace the prefilled value with that token. If unsure, they can run `omo token` in a terminal on the board and enter the `Direct token` value directly in BotLab.
 4. Save the new device. BotLab starts a direct connection automatically when idle. If it does not, click **Connect**. Allow local network access when the browser prompts. The page and board derive keys from the token to encrypt and authenticate messages over `ws://`. The direct handshake never sends the token.
 

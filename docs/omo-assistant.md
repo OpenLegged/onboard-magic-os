@@ -2,15 +2,16 @@
 
 [English](omo-assistant.en.md)
 
-> 本文是 BotLab 网页「安装引导」里 AI 提示词指向的文档：提示词只有一句话，做法都写在本文。读者是用户委托的 AI 助手。按本文可以把 OMO 安装到板卡并启动，把连接所需的信息交给用户，由用户在 BotLab 中连接；之后可以部署项目、运行网页 HIL 和调试真机。各主题的细节见文末「更多资料」。
+> BotLab「安装引导」中的 AI 提示词指向本文。请按下文安装并启动 OMO，把连接信息交给用户，由用户在 BotLab 中连接。连接后可以部署项目、运行网页 HIL 和调试真机。各主题的细节见文末「更多资料」。
 
 OMO 把 BotLab 项目部署到 Linux 板卡上，运行项目的控制器、控制图和模型。板卡安装一次后，可以只部署项目、运行网页 HIL，也可以按项目的 `config/sim2real.yaml` 连接原厂 ROS 接口调试真机。
 
 ## 给 AI 助手的要求
 
-只使用用户提供的 SSH 目标。不要猜测设备 ID 或网页来源。不要读取 `board.env`、`direct.token` 等凭据文件。自定义或旧版令牌默认由用户在自己的终端运行 `omo token` 核对并直接填入 BotLab。用户明确要求代查或交付令牌时，才在板卡运行 `omo token`，仅私下交给该用户。不要把令牌写入项目或日志。安装、启动和连接都不需要运行项目或授权启停步骤。
+只使用用户提供的 SSH 目标。不要猜测已安装设备的 ID 或网页来源。不要读取 `board.env`、`direct.token` 等凭据文件。自定义或旧版令牌默认由用户在自己的终端运行 `omo token` 核对并直接填入 BotLab。用户明确要求代查或交付令牌时，才在板卡运行 `omo token`，仅私下交给该用户。不要把令牌写入项目或日志。安装、启动和连接都不需要运行项目或授权启停步骤。
 
-- **安装前**：一次问清缺少的用户名和地址、是否自定义设备 ID、是否自定义直连令牌；已明确的选择无需重问。
+- **安装前**　一次问清缺少的 SSH 用户名、地址和是否自定义直连令牌。已明确的选择无需重问。
+- **设备 ID**　首次安装默认使用 `omo`。BotLab 会按当前硬件列表从 `omo`、`omo-1`、`omo-2` 依次选取第一个未用的 ID。提示词带有建议 ID 时，优先用该值。你也可以根据已确认的真机型号、板卡名称或用途取一个容易辨认的 ID，例如 `go2-lab` 或 `rdk-x5`。用户指定了 ID 就按用户的要求，不必专门追问名称。升级或重装已有设备时保留板卡原 ID。
 - **ROS 环境**：板卡上装有 ROS 时，安装命令加 `--ros-setup <绝对路径>`，给出机器人实际使用的 ROS 环境脚本（原厂工作区 `setup.bash`）；安装器不会自动查找。路径可以查看板卡上原厂 ROS 节点进程的环境变量（`CMAKE_PREFIX_PATH`、`AMENT_PREFIX_PATH`、`COLCON_PREFIX_PATH`）来确定，是否需要向用户确认由你判断。没传时装出的 OMO 只能做网页仿真，之后带 `--ros-setup` 重装即可。升级时省略 `--ros-setup` 沿用已记录的路径。不要改动用户会话里已有的 `OMO_ROS_SETUP`。详见第 1 步「ROS 环境」。
 - **安装后默认直连**　在板卡上通过 SSH 运行 `omo start`，按第 2 步给出设备 ID 和电脑可达的局域网或 USB 网络 WS 地址。请用户在 BotLab 中连接。新设备的「连接令牌」已预填 `botworld`。使用自定义或旧版令牌时，请用户替换预填值。无需让用户选择连接方式或运行隧道命令。
 - **仅在直连地址或端口不可达，或用户明确要求时使用 SSH 隧道**　确认 SSH 允许端口转发后，按第 2 步的备用流程提供命令，用户在自己的终端运行并保持窗口打开。若浏览器拒绝访问，请先检查 BotLab 的网站设置并重试。
@@ -31,7 +32,11 @@ OMO 把 BotLab 项目部署到 Linux 板卡上，运行项目的控制器、控�
 
 如果 BotLab 给出的指南链接带版本标识（tag 或 40 位提交号），使用那一版。把下方下载地址中的 `?ref=main` 和 `/main/` 分别替换成 `?ref=版本标识` 和 `/版本标识/`，调用安装脚本时追加 `--revision 版本标识`。下载脚本和安装包必须使用同一版本。
 
-在电脑的**空目录**中打开终端，按系统复制整段命令。首次安装默认生成设备 ID（`omo-` 后接 16 个随机十六进制字符）。如需自定义，在调用 Python 的那一行，将 SSH 参数写成 `user@board.local --device ID`。ID 限 1–64 个 ASCII 字母、数字、下划线或连字符，不能以 `-` 开头。升级时沿用原 ID，安装器会拒绝覆盖不同的 ID。板卡上装有 ROS 时，在调用 Python 的那一行再加 `--ros-setup /绝对路径/setup.bash`，给出机器人实际使用的 ROS 环境脚本，见下方「ROS 环境」。要自定义直连令牌时加 `--token 令牌`，见下方「直连令牌」。
+在电脑的**空目录**中打开终端，按系统复制整段命令。运行前按以下规则调整调用 Python 的那一行。
+
+- 首次安装时，示例中的 `--device omo` 指定默认设备 ID。若选择了其他 ID，请替换 `omo`。ID 限 1–64 个 ASCII 字母、数字、下划线或连字符，不能以 `-` 开头。首次安装省略 `--device` 会触发安装器的随机命名。
+- 升级或重装时去掉 `--device omo`，让安装器沿用板卡记录的 ID。可用 `omo status` 核对。安装器会拒绝与原 ID 不同的值。
+- 板卡装有 ROS 时追加 `--ros-setup /绝对路径/setup.bash`，给出机器人实际使用的 ROS 环境脚本，见下方「ROS 环境」。要自定义直连令牌时追加 `--token 令牌`，见下方「直连令牌」。
 
 命令先从 GitHub Contents API 下载安装脚本，失败或超时后改从 raw 地址下载。下载成功后只运行一次安装器。
 
@@ -39,7 +44,7 @@ OMO 把 BotLab 项目部署到 Linux 板卡上，运行项目的控制器、控�
 
 ```bash
 (curl -fL --connect-timeout 8 --max-time 30 -o install_board.py -H 'Accept: application/vnd.github.raw+json' 'https://api.github.com/repos/OpenLegged/onboard-magic-os/contents/scripts/install_board.py?ref=main' ||
- curl -fL --connect-timeout 8 --max-time 30 -o install_board.py 'https://raw.githubusercontent.com/OpenLegged/onboard-magic-os/main/scripts/install_board.py') && python3 install_board.py user@board.local
+ curl -fL --connect-timeout 8 --max-time 30 -o install_board.py 'https://raw.githubusercontent.com/OpenLegged/onboard-magic-os/main/scripts/install_board.py') && python3 install_board.py user@board.local --device omo
 ```
 
 **Windows PowerShell**
@@ -49,7 +54,7 @@ OMO 把 BotLab 项目部署到 Linux 板卡上，运行项目的控制器、控�
   $params = @{ UseBasicParsing=$true; TimeoutSec=30; OutFile='install_board.py'; ErrorAction='Stop' }
   try { Invoke-WebRequest @params -Headers @{ Accept='application/vnd.github.raw+json' } -Uri 'https://api.github.com/repos/OpenLegged/onboard-magic-os/contents/scripts/install_board.py?ref=main' }
   catch { Invoke-WebRequest @params -Uri 'https://raw.githubusercontent.com/OpenLegged/onboard-magic-os/main/scripts/install_board.py' }
-  py -3 install_board.py user@board.local
+  py -3 install_board.py user@board.local --device omo
 }
 ```
 
@@ -78,7 +83,7 @@ ssh user@board.local '~/.local/bin/omo start'
 ### 默认通过局域网或 USB 网络直连
 
 1. 读取 `Device ID`。在 `Direct gateway candidates` 中选一个运行 BotLab 的电脑能访问的 WS 地址，如 `ws://192.168.1.20:50060`。优先选与 SSH 目标 IP 一致的地址。USB 需要提供网络接口。能在电脑上执行命令时，可用 `nc -z -w 2 192.168.1.20 50060` 等命令检查实际候选地址的端口。无法核实时列出候选地址供用户尝试。直连时不用 `SSH gateway` 的回环地址。
-2. 给用户设备 ID 和 WS 地址，请用户打开 BotLab「硬件 → 添加设备」，填写这两项。
+2. 把 `omo start` 返回的实际设备 ID 和选好的 WS 地址交给用户。请用户打开 BotLab「硬件 → 添加设备」，核对预填的 ID 并填写 WS 地址。若板卡 ID 与预填值不同，请用板卡的实际 ID 替换。
 3. 新设备的「连接令牌」已预填 `botworld`。首次安装未指定 `--token` 时保留预填值。升级未指定 `--token` 时沿用板卡原有令牌。若使用自定义令牌或旧版安装器生成的随机令牌，请用户用实际令牌替换预填值。拿不准时，请用户在板卡终端运行 `omo token`，将 `Direct token` 的值直接填入网页。
 4. 保存新设备。空闲时 BotLab 会自动发起直连，若未自动连接，请点「连接」。按浏览器提示允许访问本地网络。网页和板卡用令牌派生密钥，在 `ws://` 上加密并认证消息，直连握手不会传输令牌。
 
