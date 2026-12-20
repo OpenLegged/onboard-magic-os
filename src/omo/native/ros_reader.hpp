@@ -1,7 +1,22 @@
 #pragma once
 
-// Shared receive buffer. Each transport takes into staging under the mutex,
-// then commits the data with its original local and ROS receipt timestamps.
+// Both transports visit each ready subscription at most once per wait.
+// A foreground spin delivers one callback and rotates to the following
+// subscription. A background spin consumes the whole ready set.
+template<class Take>
+size_t take_ready_inputs(size_t count, size_t& next, bool drain, Take take) {
+    for (size_t k = 0; k < count; ++k) {
+        const auto i = (next + k) % count;
+        if (take(i) && !drain) {
+            next = (i + 1) % count;
+            return i;
+        }
+    }
+    return count;
+}
+
+// The transport takes into staging under the mutex. Stamp a successful
+// take here, before validation, never when a cached value is read.
 struct RosStream;
 struct ReaderBuffer;
 bool stream_event(RosStream&, ReaderBuffer*);
@@ -19,7 +34,9 @@ struct ReaderBuffer {
     explicit ReaderBuffer(MessageType type) : type_name(std::move(type)), message(type_name) {}
     ~ReaderBuffer() { Py_XDECREF(snapshot); }
 
-    bool accept(RosStream* stream, double arrival, int64_t wall) {
+    bool accept(RosStream* stream) {
+        const auto arrival = omo::monotonic();
+        const auto wall = ros_clock_ns();
         if (staging) std::swap(staging->data, message.data);
         const double old_rx = std::exchange(received, arrival);
         const auto old_wall = std::exchange(stamp, wall);
