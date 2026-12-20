@@ -34,8 +34,8 @@ def test_board_command_requires_managed_install(tmp_path, monkeypatch, capsys, a
 
 
 @pytest.mark.skipif(os.name != "posix", reason="managed board installations use symlinks")
-@pytest.mark.parametrize("action", ["start", "status", "token"])
-def test_board_command_uses_installed_interpreter_and_keeps_exit_status(tmp_path, monkeypatch, capfd, action):
+@pytest.mark.parametrize("argv", [["start"], ["start", "--autostart"], ["status"], ["token"]])
+def test_board_command_uses_installed_interpreter_and_keeps_exit_status(tmp_path, monkeypatch, capfd, argv):
     home = tmp_path / "board home"
     root = home / ".omo/runtime"
     python = root / "current/bin/python"
@@ -44,17 +44,19 @@ def test_board_command_uses_installed_interpreter_and_keeps_exit_status(tmp_path
     monkeypatch.setenv("HOME", str(home))
     monkeypatch.setenv("PYTHONPATH", str(tmp_path))
     (root / "board_services.py").write_text(
-        "import sys\n"
-        "assert sys.flags.isolated and len(sys.argv) == 2\n"
-        "print(sys.argv[1])\n"
+        "import json, sys\n"
+        "assert sys.flags.isolated\n"
+        "print(json.dumps(sys.argv[1:]))\n"
         "sys.exit(7)\n"
     )
     with pytest.raises(SystemExit) as help_exit:
-        main([action, "--help"])
+        main([argv[0], "--help"])
     assert help_exit.value.code == 0
-    assert f"omo {action}" in capfd.readouterr().out
-    assert main([action]) == 7
-    assert capfd.readouterr().out.strip() == action
+    help_text = capfd.readouterr().out
+    assert f"omo {argv[0]}" in help_text
+    assert ("--autostart" in help_text) == (argv[0] == "start")
+    assert main(argv) == 7
+    assert json.loads(capfd.readouterr().out) == argv
 
 
 def write_manifest(directory, document) -> str:

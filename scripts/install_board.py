@@ -183,10 +183,13 @@ def install(host: str, device: str | None = None, revision: str | None = None,
         print("Transferring the offline installation bundle…", flush=True)
         subprocess.run(["scp", "-r", folder.name, f"{host}:."], cwd=tmp, check=True)
         subprocess.run([*ssh, command], check=True)
-    print("OMO installed. Start it on the board with 'omo start', for example over SSH:")
-    print(f"  ssh {host} '~/.local/bin/omo start'")
+    print("OMO installed. For direct access after logout and reboot, run:")
+    print(f"  ssh {host} '~/.local/bin/omo start --autostart'")
+    print("This enables lingering for the board account and starts OMO at boot. "
+          "Plain 'omo start' leaves those settings unchanged.")
     print("SSH tunnel: run step 2 of the BotLab guide on this computer. Use 'omo status' to check the service.")
-    print("Direct access: the token is 'botworld' unless --token set another. 'omo token' on the board shows it.")
+    print("The default token 'botworld' is public. Use --token on shared networks. "
+          "'omo token' on the board shows the installed token.")
     print('If omo is not on PATH on the board, run this there first: export PATH="$HOME/.local/bin:$PATH"')
 
 

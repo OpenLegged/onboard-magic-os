@@ -10,16 +10,27 @@
 
 默认安装器在板卡创建符号链接 `~/.local/bin/omo`，指向 `~/.omo/runtime/current/bin/omo`。若已有同名文件或链接与目标冲突，预检会提示并保留原文件。安装器不修改 shell 配置。重新登录后可使用 `omo`。若找不到命令，在当前终端运行 `export PATH="$HOME/.local/bin:$PATH"`，或直接使用 `~/.local/bin/omo`。
 
-**第 2 步按需启动服务并连接。** 在「硬件 → 添加设备 → 安装引导」中选择以下任一方式。两者启动或复用同一个 `omo-hil-controller.service`，不改变登录自启设置。
+**第 2 步启动服务并连接。** 在「硬件 → 添加设备 → 安装引导」中选择以下任一方式。两者启动或复用同一个 `omo-hil-controller.service`。
 
-- **SSH 隧道**　在电脑上运行网页给出的 SSH 命令并保持终端打开。命令建立端口转发，以 `board_services.py connect --origin` 临时授权当前网站。核对终端中的网页来源，在「添加设备」填入设备 ID 和 `ws://127.0.0.1:50060`。更换来源后需关闭旧隧道并使用新网页提供的命令。
-- **[局域网 / USB 直连](hil.md#局域网和-usb-直连)**　在板卡终端运行 `omo start`，按需启动服务并查看设备 ID 和候选地址。已有连接信息且服务正在运行时可直接连接。服务自动适应 USB 网卡接入和地址变化。
+- **[局域网 / USB 直连](hil.md#局域网和-usb-直连)**　AI 助手默认用安装账号运行 `omo start --autostart`。确认 `OMO: running` 和 `Boot autostart: yes` 后即可退出 SSH，板卡重启后也会自动启动 OMO。只想启动服务并保留原有设置时，使用 `omo start`。服务自动适应 USB 网卡接入和地址变化。
+- **SSH 隧道**　在电脑上运行网页给出的 SSH 命令并保持终端打开。命令建立端口转发，以 `board_services.py connect --origin` 临时授权当前网站，保留已有自启设置。核对终端中的网页来源，在「添加设备」填入设备 ID 和 `ws://127.0.0.1:50060`。更换来源后需关闭旧隧道并使用新网页提供的命令。
 
-在板卡上，`omo status` 可查看服务状态、设备 ID 和地址。`omo start` 和 `omo status` 都不显示令牌。使用直连时，用 `omo token` 查看当前的直连令牌：首次安装不带 `--token` 时是默认值 `botworld`，在新版 BotLab「添加设备」中可以留空不填；自定义过或由更早的安装器生成的令牌需要填入。查询状态和查看令牌都不会启动服务。只在新版 BotLab 中填入同一设备 ID、电脑可达的板卡私网 WS 地址和直连令牌。
+在板卡上，`omo status` 可查看服务状态、开机自启设置、设备 ID 和地址。`omo start` 和 `omo status` 都不显示令牌。使用直连时，用 `omo token` 查看当前的直连令牌。首次安装不带 `--token` 时使用公开默认值 `botworld`，共享网络请设置自定义令牌。查询状态和查看令牌都不会启动服务。只在新版 BotLab 中填入同一设备 ID、电脑可达的板卡私网 WS 地址和直连令牌。
 
 保存后点「连接」。SSH 和直连共享 `~/botlab`、设备锁和控制权限。切换前先停止任务，等待设备确认后断开连接。使用 SSH 时，Ctrl+C 结束隧道并撤销本次网页授权。断开连接不会主动停止服务。
 
 首次连接成功后，直接前往[部署与切换版本](#部署与切换版本)。以下手动安装流程供电脑调试、定制 ROS 环境或维护已有设备时使用。已由两步安装配置的板卡无需再手动启动服务。CLI 控制网页属于独立流程，见[控制指南](control-assistant.md)。
+
+### 免登录开机自启
+
+`omo start --autostart` 在服务就绪后启用 `omo-hil.target`，再为安装账号启用 [linger](https://www.freedesktop.org/software/systemd/man/latest/loginctl.html)。可用 `omo status` 核对两项设置。
+
+- `Linger: yes` 表示 systemd 在开机时启动该账号的用户管理器，最后一个会话退出后也保持运行。这会影响该账号的其他用户服务。
+- `omo-hil.target: enabled` 表示用户管理器启动时会启动 OMO。仅有 `enabled-runtime` 时，设置会在重启后失效。开机自启只启动 OMO 服务，不会启动项目或恢复 SSH 隧道。
+
+若账号无权启用 linger，命令仅为此操作尝试 `sudo -n`，无需输入密码。无法核实设置时命令返回非零退出码，已启动的服务继续运行，但退出登录后可能停止。权限不足及旧版处理见[常见问题](omo-assistant.md#4-常见问题)。
+
+要取消 OMO 自启，用安装账号运行 `systemctl --user disable omo-hil.target`。这不会停止当前服务或关闭账号的 linger。确认其他服务也无需在退出登录后运行时，才考虑用 `loginctl disable-linger "$(id -u)"` 关闭 linger。
 
 ## 进阶使用环境
 
