@@ -252,7 +252,7 @@ def verify(release: Path, *, rollback: bool = False) -> dict:
         raise ValueError("OMO CLI version mismatch")
     if "controller_gateway" in result:
         help_text = output([binaries / "omo", "serve", "--help"])
-        if not all(flag in help_text for flag in ("--device", "--direct")):
+        if not all(flag in help_text for flag in ("--device", "--direct-token-file")):
             raise ValueError("The installed OMO service lacks controller gateway options")
     output([binaries / "botlab", "--help"])
     return result

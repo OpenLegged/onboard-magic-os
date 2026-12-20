@@ -135,7 +135,7 @@ SSH 临时授权或直连令牌让网页连接设备。带启停动作的项目�
 
 托管服务的私网端口只开放 `/device/<device>`。新版网页与板卡交换随机数，使用令牌、设备 ID 和网页来源派生会话密钥。HIL v2 `hello`、`pipe.open` 和后续消息均受应用层加密和认证保护。仅在验证首帧后才尝试获取与 SSH 共用的设备锁。详见[直连协议](board-channel.md)。
 
-私网端口拒绝 SSH 的 `/session`、旧版 `gateway-auth` 文本帧和 `Authorization: Bearer` 请求。两种入口认证完成后，网关仅声明 `execution_kind=controller`、`backend=omo` 和 `pipes=["omo"]` 这条运行路径，拒绝独立的模型上传、会话启动和推理请求。
+私网端口拒绝 SSH 的 `/session`、明文 `gateway-auth` 文本帧和 `Authorization: Bearer` 请求。两种入口认证完成后，网关仅声明 `execution_kind=controller`、`backend=omo` 和 `pipes=["omo"]` 这条运行路径，拒绝独立的模型上传、会话启动和推理请求。
 
 ### 项目身份与部署协议
 

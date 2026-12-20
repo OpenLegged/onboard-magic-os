@@ -69,8 +69,7 @@ def test_setup_reenters_explicit_ros_service_once_with_the_parsed_options(
     assert cmd[start:start+5] == [sys.executable, "-m", "omo", "ros", "serve"]
     assert main(cmd[start+3:]) == 0
     service.assert_called_once_with(("localhost", 4580), root, namespace="/sim", timeout=1.25,
-                                    device="test", local=False, inspection=inspection, direct=False,
-                                    direct_token_file=None)
+                                    device="test", local=False, inspection=inspection, direct_token_file=None)
     runtime.os.execv.assert_called_once()
 
 

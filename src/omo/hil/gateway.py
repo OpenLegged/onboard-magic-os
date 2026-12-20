@@ -43,14 +43,16 @@ GATEWAY_UNIT = "botlab-hil-gateway.service"
 
 
 def make_server(gateway, host, port):
-    """botlab-python's server behind one rule of OMO's own: outside direct mode
-    a gateway binds loopback only.
+    """botlab-python's server behind one rule of OMO's own: this gateway binds
+    loopback only.
 
-    botlab-python also lets any token-authenticated relay bind a private
-    LAN/USB address. A device OMO exposes gets a network listener only through
-    the explicit ``--direct`` choice, with its own token and warning.
+    botlab-python also lets a token-authenticated relay bind a private LAN/USB
+    address and take a browser's token from a text frame. OMO never does: a
+    device reaches LAN and USB through the encrypted listener that
+    ``--direct-token-file`` adds (``omo.board_channel``), and elsewhere through
+    an SSH tunnel.
     """
-    if not gateway.direct and host not in GATEWAY_LOOPBACK_HOSTS:
+    if host not in GATEWAY_LOOPBACK_HOSTS:
         raise HilError("Gateway requires a loopback address; use SSH forwarding for remote clients")
     return botlab_gateway.make_server(gateway, host, port)
 

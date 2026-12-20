@@ -256,7 +256,6 @@ def test_credential_survives_ros_environment_selection(monkeypatch, tmp_path, to
     assert BOARD_TOKEN not in " ".join(cmd)
     assert main(cmd[cmd.index(sys.executable) + 3:]) == 0
     assert serve.run.call_args.kwargs["direct_token_file"] == token_file
-    assert not serve.run.call_args.kwargs["direct"]
 
 def test_botlab_record_vectors(monkeypatch):
     # Keep these in sync with BotLab src/platform/boardChannel.test.ts.

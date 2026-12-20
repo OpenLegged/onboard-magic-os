@@ -196,8 +196,6 @@ def use_ros_for_service(args: Namespace) -> bool:
     # argv to main(), and shell metacharacters in paths must remain literal.
     argv = [sys.executable, "-m", "omo", "ros", "serve", "--device", args.device,
             "--namespace", args.namespace, "--timeout", repr(args.timeout)]
-    if args.direct:
-        argv.append("--direct")
     if args.direct_token_file is not None:
         argv.extend(("--direct-token-file", str(args.direct_token_file)))
     for option in ("listen", "root", "inspection"):

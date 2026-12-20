@@ -30,7 +30,7 @@ def test_verify_controller_release_and_pre_upgrade_rollback(tmp_path, monkeypatc
         commands.append(command)
         return {
             "python": json.dumps(metadata),
-            "omo": "omo 0.1.0a1" if command[1] == "--version" else "serve --device ID --direct",
+            "omo": "omo 0.1.0a1" if command[1] == "--version" else "serve --device ID --direct-token-file",
             "botlab": "usage: botlab",
         }[command[0]]
 

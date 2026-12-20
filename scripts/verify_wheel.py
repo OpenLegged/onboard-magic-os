@@ -366,7 +366,7 @@ def main(argv: list[str] | None = None) -> int:
         run("omo-verify", [str(omo), "accelerate", "verify", "--help"])
         for label, command in (("omo-service", ["serve"]), ("omo-ros-service", ["ros", "serve"])):
             help_text = run(label, [str(omo), *command, "--help"])
-            if not all(flag in help_text for flag in ("--device", "--direct", "--direct-token-file", "--accelerator", "--no-accelerators")):
+            if not all(flag in help_text for flag in ("--device", "--direct-token-file", "--accelerator", "--no-accelerators")):
                 raise RuntimeError(f"{label} lacks controller gateway options")
         run("agent", [str(bin_dir / f"botlab-agent{suffix}"), "--help"])
         run("gateway", [str(bin_dir / f"botlab-hil-gateway{suffix}"), "--help"])

@@ -526,7 +526,6 @@ class Keeper:
         simulation=None,
         channel=None,
         device: str | None = None,
-        simulation_only: bool = False,
         inspection: Callable[[], dict] | None = None,
         ros: str | None = None,
         ros_version: int | None = None,
@@ -542,8 +541,7 @@ class Keeper:
         )
         self._simulation = simulation
         self._channel = channel
-        self._simulation_only = simulation_only
-        self._device = device if channel is not None and not simulation_only else None
+        self._device = device if channel is not None else None
         self._monitor = None
         self._runtime = _runtime_record()
         self._inspection = inspection
@@ -893,9 +891,7 @@ class Keeper:
                                     target="real" if physical else "hil")
             lifecycle = project_lifecycle(Path(workspace.name) / MANIFEST_PATH)
             if lifecycle is not None:
-                # Persisted approval never elevates a legacy or unpaired client.
-                if self._simulation_only:
-                    raise Refused("Controller handoff requires a paired board connection")
+                # Persisted approval never elevates an unpaired client.
                 if self._device:
                     self._paired()
                 require_approved(self._store.root, project, lifecycle)
