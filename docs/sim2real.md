@@ -351,6 +351,8 @@ torqueSpeed:
 
 **PD 目标角范围**　OMO 仿真与绑定预设的实测回放共用这一开关。预设的 `limitPdTargetToJointRange` 默认为 `true`，要求目标角落在模型关节范围内。允许参考角超出机械行程时，可设为 `false`。项目也可在 `config/runtime.yaml` 顶层覆盖预设值。
 
+本地控制图用 `float32` 保存 PD 目标角。生成指令帧时，只有当目标角恰好等于生效限位向外舍入后的 `float32` 值时，OMO 才会将它还原为该限位。例如下限为 `-0.97` 时，`-0.9700000286102295` 会还原为 `-0.97`。此规则适用于首帧和后续帧。实测角、外部指令和设备侧限位检查保持原样。
+
 ```yaml
 limit_pd_target_to_joint_range: false
 ```

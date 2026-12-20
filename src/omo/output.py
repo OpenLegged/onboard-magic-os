@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+from ctypes import c_float
 from dataclasses import replace
 
 from botlab.compat import zip
@@ -60,7 +61,7 @@ class BrowserOutput:
 class OutputLayout:
     """Actuator indices belong to the project, never to a remote authority."""
 
-    def __init__(self, model, payload, info=None):
+    def __init__(self, model, payload, info=None, *, limit_pd_target_to_joint_range=True):
         import mujoco
 
         from .sim.mujoco_adapter import read_joints
@@ -83,6 +84,8 @@ class OutputLayout:
         if info and self.mode not in info.modes:
             raise AdapterError(f"backend does not support {self.mode}")
         self._pd_indices = None
+        model_limits = self.limits if limit_pd_target_to_joint_range else None
+        self.bind_pd_limits(info.limits if info else model_limits)
         targets = self.targets(control, pd)  # check addressing before computing any commands
         if self.mode == POSITION_PD:
             # The target buffer is not initialized until the graph has run.
@@ -96,6 +99,26 @@ class OutputLayout:
                 problem = check_frame(probe, Gate("check", 0, MODES, limits), now=0.0)
                 if problem:
                     raise AdapterError(problem)
+
+    def bind_pd_limits(self, limits):
+        if self.mode != POSITION_PD:
+            return
+        # The graph stores targets as float32 before widening them to float64.
+        # Restore only exact outward roundings of the active position endpoints.
+        self._pd_endpoints = {}
+        for name, limit in (limits or {}).items():
+            span = limit.position
+            if span is None or span.low > span.high:
+                continue
+            low, high = c_float(span.low).value, c_float(span.high).value
+            if math.isfinite(low) and low < span.low:
+                self._pd_endpoints[name, low] = float(span.low)
+            if math.isfinite(high) and high > span.high:
+                self._pd_endpoints[name, high] = float(span.high)
+
+    def _pd_position(self, name, value):
+        q = float(value)
+        return self._pd_endpoints.get((name, q), q)
 
     def targets(self, control, pd):
         if self.mode in (EFFORT, MUJOCO_CTRL):
@@ -113,7 +136,7 @@ class OutputLayout:
             self._pd_names = self._resolve_pd(pd)
             self._pd_indices = indices
         return tuple(
-            (name, PositionPd(float(q), 0.0, float(kp), float(kd), 0.0, float(low), float(high)))
+            (name, PositionPd(self._pd_position(name, q), 0.0, float(kp), float(kd), 0.0, float(low), float(high)))
             for name, q, kp, kd, low, high in zip(
                 self._pd_names, pd["target"], pd["kps"], pd["kds"], pd["effort_min"], pd["effort_max"], strict=True,
             )
