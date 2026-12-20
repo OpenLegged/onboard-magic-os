@@ -8,21 +8,16 @@ OMO deploys BotLab projects to a Linux board and runs their controller, control 
 
 ## What an AI assistant must do
 
-Use only the SSH target supplied by the user. Never guess an ID or origin, and never read the board's credentials such as `board.env`; use `omo token` for the direct token. Installation, start-up and pairing require no project execution or lifecycle approval.
+Use only the SSH target supplied by the user. Never guess an ID or origin or read credential files such as `board.env` and `direct.token`. Have the user check a custom or older token with `omo token` in their own terminal and enter it directly in BotLab. Only run `omo token` on the board yourself if the user explicitly asks you to retrieve or provide their token. Share it privately with that user only. Keep tokens out of projects and logs. Installation, start-up and pairing require no project execution or lifecycle approval.
 
 - **Before installing**: ask in one message for any missing username or address and whether the user wants a custom device ID or a custom direct token. Skip choices the user has already made.
 - **ROS environment**: when the board has ROS, add `--ros-setup <absolute path>` to the install command with the ROS environment script the robot's software actually uses (the vendor workspace's `setup.bash`); the installer never looks for it. You can find the path in the environment of the vendor's ROS node processes on the board (`CMAKE_PREFIX_PATH`, `AMENT_PREFIX_PATH`, `COLCON_PREFIX_PATH`); whether to confirm it with the user is your call. Without it the installed OMO serves web HIL only, and installing again with `--ros-setup` adds ROS. On an upgrade, omitting `--ros-setup` keeps the recorded path. Never change an `OMO_ROS_SETUP` the user session already provides. See ROS environment in step 1.
-- **After installing**: start OMO with `omo start` on the board over SSH, choose the connection method by the rule below, and give the user what they need to connect from BotLab. The user makes the connection in the BotLab page and runs the SSH tunnel command in a terminal of their own.
-- **Choosing the connection**: decide yourself; ask the user when you cannot tell.
-  - Use **direct access** when the computer running BotLab can reach the board's private IPv4 address, usually because both are on the same LAN or USB network. The user only fills in a few fields in the page.
-  - Use the **SSH tunnel** when the computer reaches the board over SSH only, for example across subnets, through a jump host or VPN, or when the board has no private IPv4 address. Fall back to it when the browser's local network permission blocks direct access. The user runs one command in a terminal and keeps that window open.
-  - When both work and the user has no preference, use direct access.
-- **SSH tunnel**: return the WebSocket URL and the complete SSH command. Use the actual web origin from the BotLab prompt. Accept only HTTPS or loopback HTTP origins, including just the scheme, host and nondefault port. If the origin is missing or invalid, direct the user to copy the second command from the web page.
-- **Direct access**: return the device ID, a WebSocket URL the computer can reach and the direct token. The token is `botworld` by default, the one given with `--token` at installation, or whatever `omo token` shows on the board when you are not sure.
+- **Default to direct access after installation.** Run `omo start` on the board over SSH. Follow step 2 to give the user the device ID and a reachable LAN or USB network WS address. The user connects in BotLab. For new devices, **Connection token** is prefilled with `botworld`. Users with custom or older tokens need to replace it. Skip the choice of connection method and the tunnel command.
+- **Use the SSH tunnel only if direct access is unavailable or the user explicitly requests it.** The board might lack a private IPv4 address, the computer might only reach it over SSH, or the browser might block local network access. Follow the fallback instructions in step 2. The user runs the command in their own terminal and keeps it open.
 
 ## Before you start
 
-**Install once, then connect over SSH or directly over LAN or USB networking.** The computer running BotLab downloads the packages and transfers them over SSH. The board needs no internet access. You can start without OMO or a source checkout on the computer. Replace `user@board.local` in every command with the board's SSH username and hostname or IPv4 address. Omit passwords and port numbers.
+**Install once over SSH, then connect directly over LAN or USB networking by default.** The computer running BotLab downloads the packages and transfers them over SSH. The board needs no internet access. You can start without OMO or a source checkout on the computer. Replace `user@board.local` in every command with the board's SSH username and hostname or IPv4 address. Omit passwords and port numbers.
 
 - The computer needs Python 3.8+, pip, ssh and scp. The commands use curl on macOS and Linux, or PowerShell and `py -3` on Windows.
 - The board needs SSH access, x86_64 or aarch64 Linux, glibc 2.17+, standard CPython 3.8+ with the GIL enabled, venv and systemd user services.
@@ -30,7 +25,7 @@ Use only the SSH target supplied by the user. Never guess an ID or origin, and n
 - The installer checks for glibc 2.17 or later. Individual wheels may require a newer version. The Python 3.8 offline download was verified with ARM64 platform tags for glibc 2.31.
 - Installation and start-up both run over SSH. When SSH needs a password or asks to confirm the host key, the command prompts in the terminal. Then have the user run the commands in this guide in a terminal of their own.
 
-Use matching versions of OMO and BotLab. The updated setup guide offers both connection methods in step 2. Skip ahead to step 2 if the matching version is already installed.
+Use matching versions of OMO and BotLab. Skip ahead to step 2 if the matching version is already installed.
 
 ## 1. Install OMO on the board
 
@@ -64,56 +59,45 @@ The installer checks the board over SSH, downloads the selected revision (defaul
 
 The installer first tries that script: when ROS does not load from it, the installation stops and the board is left as it was. Otherwise the path is recorded in `~/.omo/runtime/ros.env` and upgrades keep it, so it need not be passed again. Without the option and without a record, the installed OMO serves web HIL only; robot debugging then reports that it cannot load a message type, and installing again with `--ros-setup` fixes that. When the user session already sets `OMO_ROS_SETUP` for services (for example through `~/.config/environment.d`), the installer leaves it alone. Run `omo status` on the board to see the recorded environment.
 
-**Direct token** The direct token is the credential BotLab uses to connect to the board over LAN or USB. Without `--token`, a first installation uses `botworld` and an upgrade keeps the token already on the board. When other people share the board's network, set one of the user's own at installation with `--token`: 1–128 letters, digits or `.`, `_`, `+` and `-`, starting with a letter or digit. A later upgrade with a different `--token` replaces it, and OMO must be stopped first. `botworld` is a public default: anyone who knows it can connect to the board on the same network, deploy and run code. Run `omo token` on the board to see the current token. It starts no service and changes nothing.
+**Direct token** A fresh install without `--token` uses the public default `botworld`. Anyone who can reach the board and knows its token can connect, deploy and run code. On shared networks, have the user set a custom token in their own terminal with the installer's `--token` option. The token must contain 1–128 ASCII characters, starting with a letter or digit. The remaining characters can be letters, digits or `.`, `_`, `+` and `-`.
+
+Upgrades keep the existing token by default. To change it, stop OMO first and pass the new value with `--token`. The user can run `omo token` on the board to see the current token. This command leaves the service state and token unchanged.
 
 The installer links `~/.local/bin/omo` to `~/.omo/runtime/current/bin/omo` on the board and leaves your shell configuration unchanged. Use `omo` in a new login session. If your shell cannot find it, use the full path, for example `~/.local/bin/omo status`, or run `export PATH="$HOME/.local/bin:$PATH"` in the current terminal.
 
 ## 2. Start OMO and hand over the connection details
 
-After installation OMO is stopped. Run this command over SSH from the computer. It starts OMO and reads the device ID, the candidate addresses and the direct token in one go:
+A fresh install leaves OMO stopped. Run this command on the computer, replacing `user@board.local` with the board's SSH target.
 
 ```bash
-ssh user@board.local '~/.local/bin/omo start && ~/.local/bin/omo token'
+ssh user@board.local '~/.local/bin/omo start'
 ```
 
-Replace `user@board.local` with the board's SSH target. `omo start` starts the service if needed. It starts no project and changes no autostart setting; when OMO is already running, it reuses the service. The SSH tunnel needs no token, so `~/.local/bin/omo start` alone is enough there. To check the state without starting anything, use `status` instead of `start`.
+`omo start` starts or reuses the service and shows the device ID and candidate addresses. It does not run a project, change the autostart setting or display a token. To check the state without starting anything, use `status` instead of `start`.
 
-| Output | Meaning |
-| --- | --- |
-| `Device ID` | The device ID |
-| `SSH gateway` | The WebSocket URL for the SSH tunnel, always `ws://127.0.0.1:50060` |
-| `Direct gateway candidates` | The WebSocket URLs for direct access, one per private IPv4 address of the board |
-| `Direct token` | The direct token |
+### Connect directly over LAN or USB networking by default
 
-Both methods use the same service, and the user can switch to the other at any time. Choose one by the rule under What an AI assistant must do.
+1. Read the `Device ID`. From `Direct gateway candidates`, choose a WS address the computer running BotLab can reach, such as `ws://192.168.1.20:50060`. Prefer the IP address used for SSH if listed. USB must provide a network interface. If you can run commands on the computer, test the port using the actual candidate address, for example with `nc -z -w 2 192.168.1.20 50060`. Otherwise list the candidates for the user to try. Skip the `SSH gateway` loopback address for direct access.
+2. Give the user the device ID and WS address. Ask them to enter both under **Hardware → Add device** in BotLab.
+3. For new devices, **Connection token** is prefilled with `botworld`. Keep that value for a first install without `--token`. Upgrades without `--token` preserve the board's existing token. If the user set a custom token or an older installer generated a random token, have the user replace the prefilled value with that token. If unsure, they can run `omo token` in a terminal on the board and enter the `Direct token` value directly in BotLab.
+4. Save the new device. BotLab starts a direct connection automatically when idle. If it does not, click **Connect**. Allow local network access when the browser prompts. The page and board derive keys from the token to encrypt and authenticate messages over `ws://`. The direct handshake never sends the token.
 
-### Direct access (LAN / USB)
+### Fallback (SSH tunnel)
 
-1. Pick a `Direct gateway candidates` address that the computer running BotLab can reach, such as `ws://192.168.1.20:50060`. When the SSH target is itself one of the candidates, pick that one. The candidates are only the addresses on the board's interfaces, and some may be unreachable from the computer. When you can run commands on the computer, confirm that port 50060 on the address is reachable, for example with `nc -z -w 2 192.168.1.20 50060`. Otherwise give the user every candidate. With no candidate, use the SSH tunnel. USB must provide a network interface.
-2. Give the user these three values:
+Give these steps only when no direct address is reachable, direct access still fails after troubleshooting, or the user explicitly requests a tunnel. No reinstall or direct token is needed.
 
-   ```text
-   Device ID:    <Device ID>
-   WS address:   ws://<private IPv4 address of the board>:50060
-   Direct token: <Direct token>
-   ```
-
-3. Ask the user to open **Hardware → Add device** in BotLab, enter the device ID and the WS address, save and click **Connect**, and to allow local network access when the browser prompts. The token field can stay empty: its default is `botworld`. For a board with a token of the user's own, or with the random token an earlier installer generated, the user enters what `Direct token` shows.
-
-The token never travels on the network: the page and the board derive keys from it and encrypt and authenticate messages over `ws://`.
-
-### SSH tunnel
-
-1. Give the user this complete command and ask them to run it in a terminal on their computer and keep the window open:
+1. If direct access fails, ask the user to select **Use SSH tunnel** and enter the board’s SSH address (such as `user@board.local`) to generate the command. They can also enter the address in the setup guide and expand **SSH tunnel options**.
+2. Give the user the complete tunnel command. Ask them to run it in a terminal on the computer and keep the window open.
 
    ```bash
    ssh -t -o ExitOnForwardFailure=yes -o ServerAliveInterval=15 -L 127.0.0.1:50060:127.0.0.1:50060 user@board.local '~/.omo/runtime/current/bin/python -I ~/.omo/runtime/board_services.py connect --origin https://botlab.enkeebot.com'
    ```
 
-   Replace `user@board.local` with the board's SSH target and `--origin` with the web origin from the BotLab prompt; the example shows `https://botlab.enkeebot.com`. If the origin is missing or invalid, direct the user to copy the second command from the web page. The user runs this command: the tunnel has to stay open in that terminal, so never put it in the background.
-2. Also give the user the device ID and the WebSocket URL `ws://127.0.0.1:50060`. Once the command runs, the terminal shows three lines: `Device ID`, `Gateway` and `BotLab`. Ask the user to check that `BotLab` matches the current page, then enter the `Device ID` and `Gateway` under **Hardware → Add device**, save and click **Connect**.
+   Replace `user@board.local` with the board's SSH target and the value of `--origin` with the actual web origin from the BotLab prompt. Accept only HTTPS or loopback HTTP origins, including just the scheme, host and nondefault port. If the origin is missing or invalid, ask the user to copy the command from **SSH tunnel options** on the current page. Never assume the example origin. Keep the tunnel in the foreground.
+3. Give the user the device ID and the WS address `ws://127.0.0.1:50060`. Ask them to verify `Device ID` and `Gateway` in the terminal and confirm that `BotLab` matches the current web origin.
+4. In the connection failure dialog, click **Save SSH address and connect**. BotLab updates that device’s WS address to `ws://127.0.0.1:50060` and starts connecting. The user can also enter that address manually when adding or editing a device, save and click **Connect** if needed.
 
-The tunnel forwards a local port to the board and authorizes that one web origin. No direct token is needed. While the terminal stays open, the user can reconnect after refreshing the same website.
+The tunnel forwards a local port to the board and authorizes that one web origin. While the terminal stays open, the user can reconnect after refreshing the same website.
 
 ## 3. After connecting
 
@@ -142,9 +126,9 @@ Use only a trusted computer, board and website. Scripts on the paired origin can
 | Download or installation fails | Check that the computer can reach GitHub and the Python package index. For missing wheels, check the board's Python version, architecture and glibc. For SSH or SCP failures, check the target and login permissions. If venv or systemd user services are missing, restore them on the board before retrying. |
 | Kernel build fails | Run `c++ --version` on the board. If `Python.h` is missing, install the development headers for the board's `python3`. For compiler errors about missing floating-point character conversions, upgrade the compiler and standard library. Repeat step 1. |
 | Conflict at `~/.local/bin/omo` | The installer reports conflicts during preflight and leaves the existing file or symlink intact. Check what uses it and resolve the conflict before retrying step 1. |
-| Port 50060 is busy on the computer | Check the existing tunnel. If the board and web origin match, click **Connect**. When switching boards or origins, close your old tunnel first and copy the second command from the new page. Leave unfamiliar processes running. |
+| Port 50060 is busy on the computer when starting the SSH tunnel | Check the existing tunnel. If the board and web origin match, click **Connect**. When switching boards or origins, close your old tunnel first and copy the command from **SSH tunnel options** on the new page. Leave unfamiliar processes running. |
 | Port or service conflict on the board | On the board, use `ss -ltnp` to check port 50060 on loopback and private addresses and `systemctl --user list-units --all 'botlab-*' 'omo-hil*'` to identify existing gateway and Agent services. Confirm their purpose and migration plan before making changes. Preserve existing configuration and credentials. |
-| Direct connection fails | Run the step 2 command again and check the device ID, the WS address and `Direct token`. A random token from an earlier installer has to be entered by hand; left empty, the page tries `botworld`. Confirm that the computer can reach port 50060 on the address, that the browser may access the local network, and that the BotLab page was opened over HTTPS or a loopback address. After a network change, check `omo status` and update the WS address. When it still fails, use the SSH tunnel. |
+| Direct connection fails | Repeat the start command from step 2 and check the device ID and WS address. Ask the user to check the connection token with `omo token` in their own terminal and replace the prefilled `botworld` if they have a custom or older token. Confirm that the computer can reach port 50060 on the address, that the browser may access the local network, and that the BotLab page was opened over HTTPS or a loopback address. After a network change, check `omo status` and update the WS address. If the connection still fails, select **Use SSH tunnel** and follow the fallback instructions in step 2. |
 | Changing the direct token | Stop OMO as described under Upgrade or “OMO is active” below, repeat step 1 with `--token NEWTOKEN`, then start and connect as in step 2. |
 | Robot debugging cannot load a message type | The OMO service did not load the workspace that defines the message. Run `omo status` on the board to see the recorded ROS environment. When it is missing or wrong, repeat step 1 with `--ros-setup <full path of that workspace's setup.bash>`. Stop a running service first as described in the next row. |
 | Upgrade or “OMO is active” | Older installations need this one-time update to the connection helper. Stop the project in BotLab, wait for confirmation, disconnect and press Ctrl+C in the tunnel terminal if using SSH. On the computer, run `ssh user@board.local 'systemctl --user stop omo-hil.target'`, then repeat step 1 from an empty directory and connect with step 2. |
