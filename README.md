@@ -11,7 +11,7 @@ OMO 把 BotLab 项目部署到 Linux 板卡上，运行项目的控制器、控�
 
 ## 两步连接 BotLab
 
-**板卡安装一次，连接时选择 SSH 隧道或局域网 / USB 直连。** 两种方式共用一个 OMO 服务、设备 ID、`~/botlab` 项目目录和设备锁。连接后都可部署、运行 HIL 和调试真机。切换前先停止任务，等板卡确认后断开当前连接。
+**板卡安装一次，默认通过局域网或 USB 直连。** 两种方式共用一个 OMO 服务、设备 ID、`~/botlab` 项目目录和设备锁。连接后都可部署、运行 HIL 和调试真机。切换前先停止任务，等板卡确认后断开当前连接。
 
 打开「硬件 → 添加设备 → 安装引导」，在手动安装区填写板卡的 SSH 地址。以下是 macOS 和 Linux 示例，请把 `user@board.local` 换成实际地址。Windows PowerShell、环境要求和排错见 [OMO 使用帮助（AI 助手专用）](docs/omo-assistant.md)。
 
@@ -24,17 +24,7 @@ OMO 把 BotLab 项目部署到 Linux 板卡上，运行项目的控制器、控�
 
 安装器在板卡上创建 `~/.local/bin/omo`。重新登录后可使用 `omo`。若终端找不到命令，可直接使用 `~/.local/bin/omo`，例如 `~/.local/bin/omo status`。
 
-**2. 按连接方式操作。** 两种方式都会按需启动同一服务。服务已运行时无需重启或设置模式。
-
-**SSH 隧道**　在电脑上执行网页生成的连接命令，保持终端打开。命令建立 SSH 转发，等待网关就绪后授权当前网页。`--origin` 应与正在使用的网页来源完全一致。以下以 `https://botlab.enkeebot.com` 为例。
-
-```bash
-ssh -t -o ExitOnForwardFailure=yes -o ServerAliveInterval=15 -L 127.0.0.1:50060:127.0.0.1:50060 user@board.local '~/.omo/runtime/current/bin/python -I ~/.omo/runtime/board_services.py connect --origin https://botlab.enkeebot.com'
-```
-
-回到「添加设备」，只填终端显示的**设备 ID** 和 **WS 地址**（默认 `ws://127.0.0.1:50060`），保存后点「连接」。Ctrl+C 会结束转发并撤销本次网页授权，板端服务可继续运行。
-
-**[局域网或 USB 直连](docs/hil.md#局域网和-usb-直连)**　在板卡终端按需启动服务，查看设备 ID 和候选地址。若服务已运行且有连接信息，可直接在网页连接。
+**2. [局域网或 USB 直连](docs/hil.md#局域网和-usb-直连)**　在板卡终端按需启动服务，查看设备 ID 和候选地址。若服务已运行且有连接信息，可直接在网页连接。
 
 ```bash
 omo start
@@ -42,7 +32,15 @@ omo start
 
 只想查看服务状态、设备 ID 和地址时，运行 `omo status`。这两条命令都不显示令牌。需要令牌时运行 `omo token`。它会显示设备 ID 和当前的直连令牌，不启动服务。
 
-在新版 BotLab「添加设备」中填写设备 ID 和电脑可达的板卡私网地址（如 `ws://192.168.1.20:50060`），无需输入 Linux 账号密码或保持 SSH 隧道。首次安装不带 `--token` 时直连令牌是默认值 `botworld`，连接令牌一栏留空即可；自定义过则填入自己的令牌。请按浏览器提示允许访问本地网络。默认令牌是公开的，板卡所在网络里有其他人时，安装时用 `--token` 设自己的令牌。
+在新版 BotLab「添加设备」中填写设备 ID 和电脑可达的板卡私网地址（如 `ws://192.168.1.20:50060`），无需输入 Linux 账号密码或保持 SSH 隧道。新设备已预填默认令牌 `botworld`。如果板卡使用其他令牌，请替换预填值。请按浏览器提示允许访问本地网络。默认令牌是公开的，板卡所在网络里有其他人时，安装时用 `--token` 设自己的令牌。
+
+**备用方式 · SSH 隧道**　若电脑无法直达板卡私网端口，但 SSH 允许端口转发，请展开「SSH 隧道选项」，在电脑上执行网页生成的连接命令并保持终端打开。命令建立 SSH 转发，等待网关就绪后授权当前网页。`--origin` 应与正在使用的网页来源完全一致。以下以 `https://botlab.enkeebot.com` 为例。
+
+```bash
+ssh -t -o ExitOnForwardFailure=yes -o ServerAliveInterval=15 -L 127.0.0.1:50060:127.0.0.1:50060 user@board.local '~/.omo/runtime/current/bin/python -I ~/.omo/runtime/board_services.py connect --origin https://botlab.enkeebot.com'
+```
+
+回到「添加设备」，只填终端显示的**设备 ID** 和 **WS 地址**（默认 `ws://127.0.0.1:50060`），保存后点「连接」。若浏览器提示，请允许 BotLab 访问本机回环地址。板端的 SSH 授权不会自动授予浏览器权限。Ctrl+C 会结束转发并撤销本次网页授权，板端服务可继续运行。
 
 ## 第一次运行
 

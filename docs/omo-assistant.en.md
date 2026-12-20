@@ -13,7 +13,7 @@ Use only the SSH target supplied by the user. Never guess an ID or origin or rea
 - **Before installing**: ask in one message for any missing username or address and whether the user wants a custom device ID or a custom direct token. Skip choices the user has already made.
 - **ROS environment**: when the board has ROS, add `--ros-setup <absolute path>` to the install command with the ROS environment script the robot's software actually uses (the vendor workspace's `setup.bash`); the installer never looks for it. You can find the path in the environment of the vendor's ROS node processes on the board (`CMAKE_PREFIX_PATH`, `AMENT_PREFIX_PATH`, `COLCON_PREFIX_PATH`); whether to confirm it with the user is your call. Without it the installed OMO serves web HIL only, and installing again with `--ros-setup` adds ROS. On an upgrade, omitting `--ros-setup` keeps the recorded path. Never change an `OMO_ROS_SETUP` the user session already provides. See ROS environment in step 1.
 - **Default to direct access after installation.** Run `omo start` on the board over SSH. Follow step 2 to give the user the device ID and a reachable LAN or USB network WS address. The user connects in BotLab. For new devices, **Connection token** is prefilled with `botworld`. Users with custom or older tokens need to replace it. Skip the choice of connection method and the tunnel command.
-- **Use the SSH tunnel only if direct access is unavailable or the user explicitly requests it.** The board might lack a private IPv4 address, the computer might only reach it over SSH, or the browser might block local network access. Follow the fallback instructions in step 2. The user runs the command in their own terminal and keeps it open.
+- **Use the SSH tunnel only if the direct address or port is unreachable or the user explicitly requests it.** Confirm that SSH allows port forwarding and follow the fallback instructions in step 2. The user runs the command in their own terminal and keeps it open. If the browser denies access, check the site settings for BotLab first and retry.
 
 ## Before you start
 
@@ -84,9 +84,9 @@ ssh user@board.local '~/.local/bin/omo start'
 
 ### Fallback (SSH tunnel)
 
-Give these steps only when no direct address is reachable, direct access still fails after troubleshooting, or the user explicitly requests a tunnel. No reinstall or direct token is needed.
+Offer these steps if the computer cannot reach the board’s private IPv4 address or port `50060` but SSH allows port forwarding, or if the user explicitly requests a tunnel. No reinstall or direct token is needed.
 
-1. If direct access fails, ask the user to select **Use SSH tunnel** and enter the board’s SSH address (such as `user@board.local`) to generate the command. They can also enter the address in the setup guide and expand **SSH tunnel options**.
+1. In the connection failure dialog, ask the user to select **Use SSH tunnel** and enter the board’s SSH address (such as `user@board.local`) to generate the command. They can also enter the address in the setup guide and expand **SSH tunnel options**.
 2. Give the user the complete tunnel command. Ask them to run it in a terminal on the computer and keep the window open.
 
    ```bash
@@ -96,8 +96,9 @@ Give these steps only when no direct address is reachable, direct access still f
    Replace `user@board.local` with the board's SSH target and the value of `--origin` with the actual web origin from the BotLab prompt. Accept only HTTPS or loopback HTTP origins, including just the scheme, host and nondefault port. If the origin is missing or invalid, ask the user to copy the command from **SSH tunnel options** on the current page. Never assume the example origin. Keep the tunnel in the foreground.
 3. Give the user the device ID and the WS address `ws://127.0.0.1:50060`. Ask them to verify `Device ID` and `Gateway` in the terminal and confirm that `BotLab` matches the current web origin.
 4. In the connection failure dialog, click **Save SSH address and connect**. BotLab updates that device’s WS address to `ws://127.0.0.1:50060` and starts connecting. The user can also enter that address manually when adding or editing a device, save and click **Connect** if needed.
+5. If the browser prompts, allow BotLab to access the computer’s loopback address (`127.0.0.1`).
 
-The tunnel forwards a local port to the board and authorizes that one web origin. While the terminal stays open, the user can reconnect after refreshing the same website.
+The tunnel forwards a local port to the board. The terminal command authorizes the current web origin on the board. Browser permission is separate. While the terminal stays open, the user can reconnect after refreshing the same website.
 
 ## 3. After connecting
 
@@ -128,7 +129,8 @@ Use only a trusted computer, board and website. Scripts on the paired origin can
 | Conflict at `~/.local/bin/omo` | The installer reports conflicts during preflight and leaves the existing file or symlink intact. Check what uses it and resolve the conflict before retrying step 1. |
 | Port 50060 is busy on the computer when starting the SSH tunnel | Check the existing tunnel. If the board and web origin match, click **Connect**. When switching boards or origins, close your old tunnel first and copy the command from **SSH tunnel options** on the new page. Leave unfamiliar processes running. |
 | Port or service conflict on the board | On the board, use `ss -ltnp` to check port 50060 on loopback and private addresses and `systemctl --user list-units --all 'botlab-*' 'omo-hil*'` to identify existing gateway and Agent services. Confirm their purpose and migration plan before making changes. Preserve existing configuration and credentials. |
-| Direct connection fails | Repeat the start command from step 2 and check the device ID and WS address. Ask the user to check the connection token with `omo token` in their own terminal and replace the prefilled `botworld` if they have a custom or older token. Confirm that the computer can reach port 50060 on the address, that the browser may access the local network, and that the BotLab page was opened over HTTPS or a loopback address. After a network change, check `omo status` and update the WS address. If the connection still fails, select **Use SSH tunnel** and follow the fallback instructions in step 2. |
+| Browser denies access | First check the site settings for BotLab in the browser, allow the relevant access and retry. Both connection methods may prompt for permission. Browsers may manage local network and loopback access separately. Switching to a tunnel does not automatically grant access. |
+| Direct connection fails | Repeat the start command from step 2 and check the device ID and WS address. Ask the user to check the connection token with `omo token` in their own terminal and replace the prefilled `botworld` if they have a custom or older token. Confirm that the BotLab page was opened over HTTPS or a loopback address. After a network change, check `omo status` and update the WS address. If the computer cannot reach port `50060` on the board’s private address but SSH allows port forwarding, the user can select **Use SSH tunnel**. |
 | Changing the direct token | Stop OMO as described under Upgrade or “OMO is active” below, repeat step 1 with `--token NEWTOKEN`, then start and connect as in step 2. |
 | Robot debugging cannot load a message type | The OMO service did not load the workspace that defines the message. Run `omo status` on the board to see the recorded ROS environment. When it is missing or wrong, repeat step 1 with `--ros-setup <full path of that workspace's setup.bash>`. Stop a running service first as described in the next row. |
 | Upgrade or “OMO is active” | Older installations need this one-time update to the connection helper. Stop the project in BotLab, wait for confirmation, disconnect and press Ctrl+C in the tunnel terminal if using SSH. On the computer, run `ssh user@board.local 'systemctl --user stop omo-hil.target'`, then repeat step 1 from an empty directory and connect with step 2. |
