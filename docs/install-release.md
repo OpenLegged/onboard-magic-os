@@ -6,14 +6,14 @@
 
 **第 1 步安装或升级。** 电脑从 [OMO 官方仓库](https://github.com/OpenLegged/onboard-magic-os) 按引导指定的版本（默认 `main`）下载并运行 [install_board.py](https://github.com/OpenLegged/onboard-magic-os/blob/main/scripts/install_board.py)。安装器通过 SSH 预检板卡，在电脑上构建 OMO wheel 与固定提交的 botlab-python wheel、下载板端依赖，再传到板卡离线安装，并配置设备和 `omo-hil.target` 下的 systemd 用户单元。板卡上装有 ROS 时，安装命令还要用 `--ros-setup` 给出机器人实际使用的 ROS 环境脚本的绝对路径，安装器不自动查找，见[安装指南](omo-assistant.md#1-把-omo-安装到板卡)。首次安装不启动服务，也不启用登录自启。安装器保留原自启设置，需替换运行中服务时会中止。已有设备请先看[升级与回退](#由板卡安装器管理的服务)。
 
-首次安装默认生成设备 ID（`omo-` 后接 16 个随机十六进制字符）。可在手动安装区填写自定义 ID，或在 Python 调用的 SSH 地址后加 `--device ID`；ROS 环境脚本的绝对路径也在手动安装区填写，或加 `--ros-setup /绝对路径/setup.bash`。要自定义直连令牌时加 `--token 令牌`，不加则首次安装用默认值 `botworld`。设备 ID 限 1–64 个 ASCII 字母、数字、下划线或连字符，不能以 `-` 开头。内部凭据由板卡自动生成和保留，不写入 BotLab 项目。
+首次安装默认生成设备 ID（`omo-` 后接 16 个随机十六进制字符）。可在「手动安装」区填写自定义 ID（默认收起，点标题展开），或在 Python 调用的 SSH 地址后加 `--device ID`；ROS 环境脚本的绝对路径也在手动安装区填写，或加 `--ros-setup /绝对路径/setup.bash`。要自定义直连令牌时加 `--token 令牌`，不加则首次安装用默认值 `botworld`。设备 ID 限 1–64 个 ASCII 字母、数字、下划线或连字符，不能以 `-` 开头。内部凭据由板卡自动生成和保留，不写入 BotLab 项目。
 
 默认安装器在板卡创建符号链接 `~/.local/bin/omo`，指向 `~/.omo/runtime/current/bin/omo`。若已有同名文件或链接与目标冲突，预检会提示并保留原文件。安装器不修改 shell 配置。重新登录后可使用 `omo`。若找不到命令，在当前终端运行 `export PATH="$HOME/.local/bin:$PATH"`，或直接使用 `~/.local/bin/omo`。
 
-**第 2 步启动服务并连接。** 在「硬件 → 添加设备 → 安装引导」中选择以下任一方式。两者启动或复用同一个 `omo-hil-controller.service`。
+**第 2 步启动服务并连接。** 在「硬件 → 添加设备 → 安装引导」中展开默认收起的「手动安装」，选择以下任一方式。两者启动或复用同一个 `omo-hil-controller.service`。
 
-- **[局域网 / USB 直连](hil.md#局域网和-usb-直连)**　AI 助手默认用安装账号运行 `omo start --autostart`。确认 `OMO: running` 和 `Boot autostart: yes` 后即可退出 SSH，板卡重启后也会自动启动 OMO。只想启动服务并保留原有设置时，使用 `omo start`。服务自动适应 USB 网卡接入和地址变化。
-- **SSH 隧道**　在电脑上运行网页给出的 SSH 命令并保持终端打开。命令建立端口转发，以 `board_services.py connect --origin` 临时授权当前网站，保留已有自启设置。核对终端中的网页来源，在「添加设备」填入设备 ID 和 `ws://127.0.0.1:50060`。更换来源后需关闭旧隧道并使用新网页提供的命令。
+- **[局域网 / USB 直连](hil.md#局域网和-usb-直连)**　AI 助手默认用安装账号运行 `omo start --autostart`，手动安装的第 2 步通过 SSH 运行同一条命令。确认 `OMO: running` 和 `Boot autostart: yes` 后即可退出 SSH，板卡重启后也会自动启动 OMO。只想启动服务并保留原有设置时，使用 `omo start`。服务自动适应 USB 网卡接入和地址变化。
+- **SSH 隧道**　展开「SSH 隧道选项」，在电脑上运行网页给出的 SSH 命令并保持终端打开。命令先以 `omo start --autostart` 启动服务并启用常驻和开机自启，成功后建立端口转发，以 `board_services.py connect --origin` 临时授权当前网站；常驻和开机自启没有配置成功时不会建立隧道。核对终端中的网页来源，在「添加设备」填入设备 ID 和 `ws://127.0.0.1:50060`。更换来源后需关闭旧隧道并使用新网页提供的命令。
 
 在板卡上，`omo status` 可查看服务状态、开机自启设置、设备 ID 和地址。`omo start` 和 `omo status` 都不显示令牌。使用直连时，用 `omo token` 查看当前的直连令牌。首次安装不带 `--token` 时使用公开默认值 `botworld`，共享网络请设置自定义令牌。查询状态和查看令牌都不会启动服务。只在新版 BotLab 中填入同一设备 ID、电脑可达的板卡私网 WS 地址和直连令牌。
 

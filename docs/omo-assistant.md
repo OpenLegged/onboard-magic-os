@@ -95,14 +95,14 @@ ssh user@board.local '~/.local/bin/omo start --autostart'
 
 若电脑无法访问板卡的私网 IPv4 地址或端口 `50060`，但可以通过 SSH 转发，或用户明确要求使用隧道，可提供以下步骤。无需重新安装，也无需直连令牌。
 
-1. 在直连失败对话框中，请用户点「使用 SSH 隧道连接」，填写板卡 SSH 地址（如 `user@board.local`）生成命令。也可以在「安装引导」中填好板卡 SSH 地址，展开「SSH 隧道选项」获取命令。
+1. 在直连失败对话框中，请用户点「使用 SSH 隧道连接」，填写板卡 SSH 地址（如 `user@board.local`）生成命令。也可以在「安装引导」中展开「手动安装」，填好板卡 SSH 地址，再展开「SSH 隧道选项」获取命令。
 2. 提供完整的隧道命令，请用户在电脑的终端运行并保持窗口打开。
 
    ```bash
-   ssh -t -o ExitOnForwardFailure=yes -o ServerAliveInterval=15 -L 127.0.0.1:50060:127.0.0.1:50060 user@board.local '~/.omo/runtime/current/bin/python -I ~/.omo/runtime/board_services.py connect --origin https://botlab.enkeebot.com'
+   ssh -t -o ExitOnForwardFailure=yes -o ServerAliveInterval=15 -L 127.0.0.1:50060:127.0.0.1:50060 user@board.local '~/.local/bin/omo start --autostart && ~/.omo/runtime/current/bin/python -I ~/.omo/runtime/board_services.py connect --origin https://botlab.enkeebot.com'
    ```
 
-   把 `user@board.local` 换成板卡的 SSH 目标，`--origin` 的值换成 BotLab 提示词中的实际网页来源。仅接受 HTTPS 或本机回环 HTTP 来源，只保留协议、主机和非默认端口。若来源缺失或无效，请用户从当前网页「SSH 隧道选项」复制命令，不要沿用示例来源。隧道须在终端前台运行。
+   把 `user@board.local` 换成板卡的 SSH 目标，`--origin` 的值换成 BotLab 提示词中的实际网页来源。仅接受 HTTPS 或本机回环 HTTP 来源，只保留协议、主机和非默认端口。若来源缺失或无效，请用户从当前网页「手动安装」里的「SSH 隧道选项」复制命令，不要沿用示例来源。隧道须在终端前台运行。命令先在板上运行 `omo start --autostart`，服务启动并核实常驻和开机自启后，才建立转发并授权网页；启动阶段报错时不会建立隧道，按文末常见问题处理后重试。
 3. 给出设备 ID 和 WS 地址 `ws://127.0.0.1:50060`。请用户核对终端中的 `Device ID` 和 `Gateway`，确认 `BotLab` 与当前网页来源一致。
 4. 在直连失败对话框中点「保存 SSH 地址并连接」。BotLab 会把该设备的 WS 地址改为 `ws://127.0.0.1:50060` 并发起连接。也可在添加或编辑设备时手动填写该地址，保存后按需点「连接」。
 5. 若浏览器提示，请允许 BotLab 访问本机回环地址（`127.0.0.1`）。
@@ -132,7 +132,7 @@ ssh user@board.local '~/.local/bin/omo start --autostart'
 | 下载或安装失败 | 检查电脑能否访问 GitHub 和 Python 包索引。若找不到匹配的依赖包，核对板卡的 Python 版本、架构和 glibc。若 SSH 或 SCP 失败，先核对目标和登录权限。若提示缺少 venv 或 systemd 用户服务，请在板卡上补齐环境后再试。 |
 | 计算内核构建失败 | 在板卡执行 `c++ --version` 核对工具链。找不到 `Python.h` 时补齐与 `python3` 匹配的开发头文件。若编译器报告缺少浮点字符转换支持，请升级 C++ 标准库和编译器，再重试第 1 步。 |
 | `~/.local/bin/omo` 路径冲突 | 安装预检会提示冲突，保留原有文件或符号链接。请先确认其用途并解决冲突，再重试第 1 步。 |
-| 开启 SSH 隧道时电脑的 50060 端口已占用 | 核对已有隧道。若板卡和网页来源相同，直接点「连接」。若切换板卡或网页来源，先关闭自己原有的隧道，再从新网页的「SSH 隧道选项」复制命令。保留未知进程。 |
+| 开启 SSH 隧道时电脑的 50060 端口已占用 | 核对已有隧道。若板卡和网页来源相同，直接点「连接」。若切换板卡或网页来源，先关闭自己原有的隧道，再从新网页「手动安装」里的「SSH 隧道选项」复制命令。保留未知进程。 |
 | 板卡端口或服务冲突 | 在板卡上用 `ss -ltnp` 核对回环和板卡私网地址的 50060 端口，用 `systemctl --user list-units --all 'botlab-*' 'omo-hil*'` 核对旧网关和 Agent。确认原服务用途和迁移安排后再处理，保留原配置和凭据。 |
 | 浏览器拒绝访问 | 先在浏览器中打开 BotLab 的网站设置，检查并允许相应访问后重试。直连和隧道都可能触发权限提示。浏览器可能分别管理本地网络和本机回环地址的权限，切换隧道不会自动授予权限。 |
 | 直连失败 | 重新运行第 2 步的启动命令，核对设备 ID 和 WS 地址。请用户在自己的终端用 `omo token` 核对连接令牌，自定义或旧版令牌需要替换预填的 `botworld`。确认 BotLab 页面通过 HTTPS 或本机回环地址打开。网卡地址变化后用 `omo status` 查看并更新 WS 地址。若电脑无法访问板卡私网地址的 `50060` 端口，但 SSH 允许端口转发，可选「使用 SSH 隧道连接」。 |
