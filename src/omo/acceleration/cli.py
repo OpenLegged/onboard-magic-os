@@ -55,17 +55,22 @@ def add_selection(parser):
 
 
 @contextmanager
-def selection(folders):
-    """Carry an explicit override through ROS re-exec and isolated controller launches."""
-    if folders is None:
-        yield
-        return
-    paths = [str(folder.expanduser().resolve()) for folder in folders]
-    if any(os.pathsep in path for path in paths):
-        raise OmoError(f"Accelerator paths cannot contain {os.pathsep!r}")
-    overrides = {"OMO_ACCELERATORS": os.pathsep.join(paths)}
-    if not paths:
-        overrides.update(OMO_ORT_PROVIDER="CPUExecutionProvider", OMO_ORT_CPU_OPT="0")
+def selection(folders, *, host_project=None):
+    """Carry host settings through ROS re-exec and isolated controller launches."""
+    overrides = {}
+    if folders is not None:
+        paths = [str(folder.expanduser().resolve()) for folder in folders]
+        if any(os.pathsep in path for path in paths):
+            raise OmoError(f"Accelerator paths cannot contain {os.pathsep!r}")
+        overrides["OMO_ACCELERATORS"] = os.pathsep.join(paths)
+        if not paths:
+            overrides.update(OMO_ORT_PROVIDER="CPUExecutionProvider", OMO_ORT_CPU_OPT="0")
+    if host_project is not None:
+        from ..adapter.manifest import MANIFEST_PATH, project_settings
+
+        settings = project_settings(Path(host_project) / MANIFEST_PATH)
+        if "OMO_ORT_THREADS" not in os.environ:
+            overrides["OMO_ORT_THREADS"] = str(settings.ort_threads)
     old = {name: os.environ.get(name) for name in overrides}
     try:
         os.environ.update(overrides)

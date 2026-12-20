@@ -269,6 +269,7 @@ def test_one_observation_per_step_with_independent_write_slots(managed, monkeypa
     assert log.current is log.active
     assert log.current.previous_left_ms == pytest.approx(21)
     assert log.current.last_write == len(writes)
+    assert log.first.first_output_ms == pytest.approx(1.)
 
 
 @pytest.mark.parametrize(("delayed", "complete"), [(False, False), (True, False), (True, True)])
@@ -336,6 +337,7 @@ def test_native_stream_prepares_once_per_decision_and_accounts_for_every_write(m
     assert [v.sequence for v in views if isinstance(v, live._Display)] == [1, 2, 3]
     assert not receipts
     assert guard.released and not guard.stop_confirmed and port.publish_attempted
+    assert log.first.requested_at + log.first.first_output_ms / 1000 == pytest.approx(guard.first_control_at)
     api.stream_start.assert_called_once()
     api.stream_stop.assert_called_once_with("node")
     port._check_writer.assert_called_once()

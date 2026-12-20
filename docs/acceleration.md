@@ -12,7 +12,7 @@
 | 只加速一个模型 | 启动时加 `--accelerator /opt/omo/models/vision`。参数指向下面验证过的目录 |
 | 加速多个模型 | 每个目录分别传一次 `--accelerator`，或在服务环境中设置 `OMO_ACCELERATORS=/opt/omo/models/vision:/opt/omo/models/actor` |
 | 本次只用 CPU | `--no-accelerators` 忽略环境中的加速目录，关闭可选 CPU 调优，强制 `CPUExecutionProvider` |
-| 只优化 CPU 路径 | 显式设置 `OMO_ORT_CPU_OPT=1`。纯 CPU 会话使用顺序执行、禁止线程池空转。静态 FP32 模型可复用已绑定的输入输出缓冲区。动态形状等不适用的模型保留普通 ORT 调用。线程数仍由 `OMO_ORT_THREADS` 控制 |
+| 只优化 CPU 路径 | 显式设置 `OMO_ORT_CPU_OPT=1`。纯 CPU 会话使用顺序执行、禁止线程池空转。静态 FP32 模型可复用已绑定的输入输出缓冲区。动态形状等不适用的模型保留普通 ORT 调用。此选项不改变[板端推理线程数](sim2real.md#板端推理线程数) |
 
 命令行选择适用于 `omo serve`、`omo ros serve`、`omo sim`、`omo wire host` 和 `omo ros host`。命令行覆盖环境变量，只影响本次进程及其控制器。配置目录按原始 ONNX 内容的 SHA-256 匹配，重命名不影响选择。内容相同的模型共用选择，内容变化后须重新准备和验证。未匹配模型沿用普通 ONNX Runtime 路径。同一摘要不能指定两个目录。
 

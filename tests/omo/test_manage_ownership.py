@@ -41,6 +41,14 @@ def configured(held):
     return deploy(held, {"lifecycle": complete_document()["lifecycle"], "calibration": None}, True)
 
 
+def test_invalid_threads_refused_before_any_handoff(device):
+    held, board = device
+    doc = {**complete_document(), "inference": {"ort_threads": False}}
+    reply = held.ask("start", **deploy(held, doc))
+    assert not reply["ok"] and "inference.ort_threads" in reply["error"]
+    assert not board.calls and not held.keeper.running
+
+
 def test_deploy_review_and_unapproved_start_never_run_commands(device):
     held, board = device
     args = deploy(held, complete_document())

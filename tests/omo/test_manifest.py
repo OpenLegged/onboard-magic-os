@@ -5,7 +5,13 @@ import pytest
 import yaml
 
 from omo.adapter import CommandStep, DampingStep, Lifecycle, project_lifecycle
-from omo.adapter.manifest import SCHEMA, ManifestError, load_manifest, validate_manifest
+from omo.adapter.manifest import (
+    SCHEMA,
+    ManifestError,
+    load_manifest,
+    project_settings,
+    validate_manifest,
+)
 from tests.omo.conftest import (
     EXAMPLE,
     TEMPLATE,
@@ -73,6 +79,36 @@ def test_adapter_check_ignores_missing_or_pending_stop_settings(legacy):
     manifest = validate_manifest(doc)
     assert manifest.ready and not manifest.pending
     assert not manifest.output_pending
+
+
+@pytest.mark.parametrize("threads", [1, 4, 64])
+def test_inference_only_hil_and_full_device_profile_share_thread_range(tmp_path, threads):
+    path = profile_path(tmp_path)
+    assert project_settings(path).ort_threads == 1
+    inference = {"ort_threads": threads}
+    path.write_text(yaml.safe_dump({"inference": inference}))
+    assert project_settings(path).ort_threads == threads
+    assert project_lifecycle(path) is None
+    path.write_text(yaml.safe_dump({**complete_document(), "inference": inference}))
+    assert load_manifest(path).ready
+    assert project_settings(path).ort_threads == threads
+
+
+@pytest.mark.parametrize("value", [0, -1, 65, True, 1.0, "2", None, [], {}])
+def test_invalid_thread_count_rejected_in_both_paths(tmp_path, value):
+    path = profile_path(tmp_path)
+    doc = {"inference": {"ort_threads": value}}
+    path.write_text(yaml.safe_dump(doc))
+    with pytest.raises(ManifestError, match=r"inference\.ort_threads"):
+        project_settings(path)
+    with pytest.raises(ManifestError, match=r"inference\.ort_threads"):
+        validate_manifest({**complete_document(), **doc})
+
+
+@pytest.mark.parametrize("inference", [None, 2, [], {"ort_provider": "other"}, {"ORT_THREADS": 8}])
+def test_project_inference_only_accepts_the_thread_option(inference):
+    with pytest.raises(ManifestError, match="inference"):
+        validate_manifest({**complete_document(), "inference": inference})
 
 
 def test_no_steps_need_no_approval(tmp_path):

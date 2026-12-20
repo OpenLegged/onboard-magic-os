@@ -6,7 +6,40 @@ from types import SimpleNamespace
 import pytest
 
 from omo.manage import KEPT_RUNS, Keeper
+from omo.real import timing
 from omo.real.control_log import ControlLog
+from omo.real.timing import StartupTiming
+
+
+def test_startup_keeps_first_publish_separate_from_feedback_age_and_command_times(monkeypatch):
+    clock = SimpleNamespace(now=12.)
+    monkeypatch.setattr(timing, "time", SimpleNamespace(monotonic=lambda: clock.now))
+    startup = StartupTiming({"start_at": 10., "launch_at": 11.5})
+
+    def run(argv, timeout):
+        clock.now += timeout
+        return argv
+
+    command = startup.time_commands(run)
+    with startup.phase("handoff"):
+        assert command("private", .75) == "private"
+        assert command("other", .25) == "other"
+    log = ControlLog(capacity=1)
+    step = log.request(14., 14., .005, .075)
+    assert step.request_ms == 0
+    assert "to_first_publish_ms" not in startup.report(log.first)
+    step.wrote(1, 14.036, 14.037, None)
+    step.wrote(2, 14.038, 14.039, None)
+    log.request(14.04, 14.04, 0., .075)
+    assert log.first is step and step not in log.rows
+    assert startup.report(log.first) == {
+        "phases_ms": {"prepare": 1500., "host": 500., "handoff": 1000.},
+        "on_start_ms": [750., 250.],
+        "to_first_request_ms": 4000., "to_first_publish_ms": 4037.,
+        "armed_to_first_request_ms": 1000.,
+        "launch_to_first_publish_ms": 2537., "first_request_to_publish_ms": 37.,
+    }
+
 
 
 def test_steps_are_bounded_and_separate_the_previous_command_from_new_calculation(tmp_path, monkeypatch):

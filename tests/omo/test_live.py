@@ -92,6 +92,31 @@ def test_unsupported_motion_keeps_capture_open_and_never_takes_ownership(local, 
     assert launched == [None]
 
 
+@pytest.mark.parametrize(("threads", "board", "expected"), [(None, None, 1), (3, None, 3), (3, 2, 2)])
+def test_real_controller_inherits_resolved_thread_count(local, monkeypatch, threads, board, expected):
+    page, _ = local
+    monkeypatch.delenv("OMO_ORT_THREADS", raising=False)
+    if board is not None:
+        monkeypatch.setenv("OMO_ORT_THREADS", str(board))
+    monkeypatch.setattr(page.bus, "paired_browser", lambda conn: page.bus.is_current(conn))
+    monkeypatch.setattr(sys.modules[__name__], "DRIVE",
+                        "import os\nprint('threads', os.environ['OMO_ORT_THREADS'])\n" + DRIVE)
+    doc = _profile().document
+    if threads is not None:
+        doc["inference"] = {"ort_threads": threads}
+    args = deploy(page, doc, True)
+    args.pop("seconds")
+    args["stream"] = STREAM
+    assert page.ask("robot.observe", **args)["ok"]
+    page.hear("robot.sample")
+    reply = page.ask("start", mode="real", device="demo", confirm_motion=True, **args)
+    assert reply["ok"], reply
+    assert reply["run"]["runtime"]["inference"]["intra_op_threads"] == expected
+    ended = page.ask("stop")["run"]
+    assert ended["released"]
+    assert f"threads {expected}" in [line for _, line in ended["lines"]]
+
+
 def test_live_request_bound_to_stream_device_build_and_motion_confirmation(local, monkeypatch):
     page, launched = local
     monkeypatch.setattr(page.bus, "paired_browser", lambda conn: page.bus.is_current(conn))
@@ -109,9 +134,12 @@ def test_live_request_bound_to_stream_device_build_and_motion_confirmation(local
         assert not page.ask("start", **{**args, **bad})["ok"]
         assert launched == [None]
     assert page.ask("robot.alive", stream=STREAM)["ok"]
+    before = time.monotonic()
     response = page.ask("start", **args)
     assert response["ok"], response
     run = response["run"]
+    assert before <= launched[-1]["start_at"] <= time.monotonic()
+    assert "start_at" not in run and "launch_at" not in run
     assert run["mode"] == "real" and run["stream"] == STREAM and page.keeper._monitor is None
     assert not page.ask("reset", **args, run_id=run["id"])["ok"]
     assert not page.ask("robot.observe", **args)["ok"]
@@ -122,6 +150,58 @@ def test_live_request_bound_to_stream_device_build_and_motion_confirmation(local
     assert page.hear("run.ended")["run"]["id"] == run["id"]
     assert not page.ask("start", **args)["ok"]
     assert len(launched) == 2
+
+
+def test_launch_stamp_only_for_drive(monkeypatch):
+    monkeypatch.setattr(monitor, "ros_command", lambda args: args)
+    assert monitor.command("dir", "demo")[-3:] == ["observe", "dir", "demo"]
+    start = time.monotonic()
+    args = monitor.command("dir", "demo", {"start_at": start})
+    assert args[-4:-1] == ["drive", "dir", "demo"]
+    options = json.loads(args[-1])
+    assert options["start_at"] == start <= options["launch_at"] <= time.monotonic()
+
+
+def _startup(lines):
+    raw, = [line.split(": ", 1)[1] for line in lines if line.startswith("omo-startup: ")]
+    return json.loads(raw)
+
+
+def test_manifest_load_failure_keeps_partial_startup_timing(tmp_path, monkeypatch, capsys):
+    def fail(_folder):
+        raise ValueError("private project detail")
+
+    monkeypatch.setattr(live, "load_manifest", fail)
+    with pytest.raises(ValueError, match="private project detail"):
+        live._drive(tmp_path, None, "demo", {}, None, log=live.ControlLog())
+    out = capsys.readouterr().out
+    startup = _startup(out.splitlines())
+    assert startup["failed_phase"] == "manifest"
+    assert "private" not in out and "to_first_request_ms" not in startup
+    assert "to_first_publish_ms" not in startup and "omo-result:" not in out
+
+
+def test_startup_stops_at_failed_command_without_recording_arguments(ros, tmp_path, monkeypatch, capsys):
+    from omo.adapter import validate_manifest
+
+    doc = _profile().document
+    doc["behaviors"]["hold"] = _first_calibration()["behaviors"]["hold"]
+    monkeypatch.setenv("HOME", str(tmp_path))
+    board = Board(running=BOTH)
+    board.fail[("down", BOTH[0])] = 1
+    monkeypatch.setattr(authority, "run_command", board.runner)
+    options = dict(confirm_motion=True, generation=5,
+                   calibration=dict(joint="joint1", amplitude=.01, frequency=1, duration=.09))
+    with pytest.raises(AuthorityError, match=r"on_start\[0\]"):
+        live._drive(tmp_path, validate_manifest(doc), "demo", options, Mock(return_value=True),
+                    log=live.ControlLog())
+    lines = capsys.readouterr().out.splitlines()
+    startup = _startup(lines)
+    assert startup["failed_phase"] == "handoff" and "inspect" not in startup["phases_ms"]
+    assert len(startup["on_start_ms"]) == 1
+    assert "to_first_request_ms" not in startup and "to_first_publish_ms" not in startup
+    assert "down" not in json.dumps(startup) and lines[-1].startswith("omo-result: ")
+    assert board.calls == [("down", BOTH[0])]
 
 
 def test_policy_process_reuses_real_controller_and_no_actuator_port(project, rig):
@@ -219,6 +299,17 @@ def test_project_runs_against_live_mock_ros_until_stop(project, rig, ros, monkey
     assert summary["file"] == "5.timing.csv" and summary["last_write"] == 10
     with (tmp_path / summary["file"]).open() as file:
         rows = list(csv.DictReader(file))
+    startup = _startup(lines)
+    phases = startup["phases_ms"]
+    assert set(phases) == {"prepare", "host", "manifest", "policy", "ros", "gc", "handoff", "inspect"}
+    assert phases["policy"] > 0 and phases["ros"] > 0
+    assert len(startup["on_start_ms"]) == 2  # exclude two restore commands
+    assert phases["handoff"] >= sum(startup["on_start_ms"]) + phases["inspect"]
+    assert startup["to_first_request_ms"] >= phases["policy"] + phases["ros"] + phases["handoff"]
+    assert 0 <= startup["armed_to_first_request_ms"] < startup["to_first_request_ms"]
+    assert "failed_phase" not in startup
+    assert startup["to_first_publish_ms"] - startup["to_first_request_ms"] == pytest.approx(
+        float(rows[0]["first_output_ms"]), abs=.0002)
     assert sum(int(r["writes"]) for r in rows) == 10
     assert len(rows) == summary["steps"]
     assert all(float(rows[0][k]) >= 0 for k in (
@@ -301,6 +392,11 @@ def test_sine_position_handoff_without_stop_rpc(ros, tmp_path, monkeypatch, caps
     else:
         live._drive(tmp_path, profile, "demo", options, lease, log=log)
     lines = capsys.readouterr().out.splitlines()
+    startup = _startup(lines)
+    assert "policy" not in startup["phases_ms"]
+    assert ("to_first_publish_ms" in startup) == (end != "early")
+    assert "failed_phase" not in startup
+    assert len(startup["on_start_ms"]) == 2
     if end == "restore_failed":
         assert 'omo-timing: {"save_error":"OSError"}' in lines
     else:
@@ -632,7 +728,9 @@ def test_first_control_failure_preserves_cause_without_fault_damping(ros, tmp_pa
     if problem == "expired":
         options.pop("calibration")
     with pytest.raises((AdapterError, AuthorityError, OSError)) as exc:
-        live._drive(tmp_path, validate_manifest(doc), "demo", options, Mock(return_value=True))
+        monkeypatch.chdir(tmp_path)
+        live._drive(tmp_path, validate_manifest(doc), "demo", options, Mock(return_value=True),
+                    log=live.ControlLog())
     text = str(exc.value)
     assert reason in text
     if problem == "expired":
@@ -643,6 +741,13 @@ def test_first_control_failure_preserves_cause_without_fault_damping(ros, tmp_pa
         assert "Stop failed" not in text and "damping" not in text
         assert ros.calls == ([] if problem == "inspection" else ["publisher", "destroy"])
     lines = capsys.readouterr().out.splitlines()
+    startup = _startup(lines)
+    assert "to_first_publish_ms" not in startup
+    if problem == "inspection":
+        assert startup["failed_phase"] == "inspect"
+        assert "to_first_request_ms" not in startup
+    elif problem == "publish":
+        assert startup["failed_phase"] == "first_publish"
     assert not any(line.startswith("omo-live: ") for line in lines)
     result = json.loads(lines[-1].partition("omo-result: ")[2])
     assert result["control_output"] == ("unconfirmed" if problem == "publish" else "not_attempted")

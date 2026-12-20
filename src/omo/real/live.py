@@ -16,7 +16,7 @@ import select
 import signal
 import sys
 import threading
-from contextlib import suppress
+from contextlib import ExitStack, suppress
 from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 
@@ -32,6 +32,7 @@ from .ros_port import RosPort, require_output
 from .samples import LiveSample
 from .sender import Sender, measurement_deadline, measurement_time
 from .supervisor import MotionConsent, Supervisor
+from .timing import StartupTiming
 from .worker import compute_worker, open_policy
 
 
@@ -376,10 +377,11 @@ def _send_loop(guard, port, alive, display, policy=None, sine=None, log=None):
         raise AuthorityError(guard.reason or "stop or on_stop unconfirmed")
 
 
-def _drive(folder, manifest, device, options, alive, log=None):
-    from contextlib import nullcontext
-
+def _prepare(folder, manifest, device, options):
     from .sine import Sine
+
+    if manifest is None:
+        manifest = load_manifest(folder)
     manifest = require_output(manifest, device, calibration="calibration" in options)
     if options.get("confirm_motion") is not True or "checks" in options:
         raise AuthorityError("motion confirmation required")
@@ -390,6 +392,25 @@ def _drive(folder, manifest, device, options, alive, log=None):
                        ttl_s=watchdog["ttl_s"], health_s=watchdog["health_s"],
                        confirmation_s=watchdog["health_s"])
     sine = Sine(manifest, options["calibration"]) if "calibration" in options else None
+    return manifest, guard, consent, sine
+
+
+def _drive(folder, manifest, device, options, alive, log=None):
+    startup = StartupTiming(options)
+
+    def report_startup():
+        if log is not None:
+            # Diagnostics must never mask a control failure or prevent the stop report.
+            with suppress(Exception):
+                print("omo-startup: " + _encode(startup.report(log.first)), flush=True)
+
+    try:
+        with startup.phase("manifest"):
+            manifest, guard, consent, sine = _prepare(folder, manifest, device, options)
+    except BaseException:
+        report_startup()
+        raise
+
     updates = queue.Queue(maxsize=2)
 
     def show():
@@ -438,11 +459,28 @@ def _drive(folder, manifest, device, options, alive, log=None):
     monitor.start()
     port = None
     try:
-        with nullcontext() if sine else open_policy(folder, alive, guard) as policy, RosPort(manifest, device, output=True) as port:
-            # Collect the import and discovery object graph before takeover.
-            gc.collect()
-            guard.acquire_and_arm(port.inspect_health, consent, check=alive.check)
-            _send_loop(guard, port, alive, display, policy, sine, log)
+        with ExitStack() as stack:
+            policy = None
+            if sine is None:
+                with startup.phase("policy"):
+                    policy = stack.enter_context(open_policy(folder, alive, guard))
+            with startup.phase("ros"):
+                port = stack.enter_context(RosPort(manifest, device, output=True))
+            with startup.phase("gc"):
+                gc.collect()
+
+            def inspect():
+                with startup.phase("inspect"):
+                    return port.inspect_health()
+
+            with startup.phase("handoff"):
+                guard.acquire_and_arm(inspect, consent, check=alive.check, startup=startup)
+            try:
+                _send_loop(guard, port, alive, display, policy, sine, log)
+            except Exception:
+                if guard.first_control_at is None and not guard.cancelled_before_control:
+                    startup.failed = "first_publish"
+                raise
     finally:
         if monitor.is_alive():
             try:
@@ -450,6 +488,7 @@ def _drive(folder, manifest, device, options, alive, log=None):
                 monitor.join(.2)
             except queue.Full:
                 pass
+        report_startup()
         if log is not None:
             try:
                 summary = log.save(guard.generation)
@@ -478,8 +517,8 @@ def main(args):
     alive = Lease()
     for sig in (signal.SIGINT, signal.SIGTERM):
         signal.signal(sig, alive.cancel)
-    manifest = load_manifest(folder)
     if args[0] == "observe":
+        manifest = load_manifest(folder)
         with RosPort(manifest, device) as port:
             while alive():
                 read = port.read()
@@ -488,7 +527,7 @@ def main(args):
                 print("omo-live: " + _encode(sample), flush=True)
                 time.sleep(1 / 30)
     elif args[0] == "drive":
-        _drive(folder, manifest, device, json.loads(args[3]), alive, log=ControlLog())
+        _drive(folder, None, device, json.loads(args[3]), alive, log=ControlLog())
 
 
 if __name__ == "__main__":

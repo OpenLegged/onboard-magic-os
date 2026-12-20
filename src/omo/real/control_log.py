@@ -95,7 +95,8 @@ class ControlLog:
         self.rows = deque(maxlen=capacity)
         self.count = 0
         self.current = self.ready = self.active = None
-        self._origin = self._loop = None
+        self.first: Step | None = None
+        self._loop = None
         self._map_ms = None
         self._sample_ms = 0.
         self._gap_ms = 0.
@@ -116,17 +117,19 @@ class ControlLog:
             self.current.max_loop_gap_ms = max(self.current.max_loop_gap_ms, self._gap_ms)
 
     def request(self, now, due, age, budget):
-        if self._origin is None:
-            self._origin = now
+        origin = now if self.first is None else self.first.requested_at
         interval = (now - self.current.requested_at) * 1000 if self.current else None
         self.count += 1
         active = self.active
-        previous = (active.output_deadline_ms - (now - self._origin) * 1000
+        previous = (active.output_deadline_ms - (now - origin) * 1000
                     if active and active.output_deadline_ms is not None else None)
-        self.current = Step(self.count, now, (now - self._origin) * 1000, interval,
+        self.current = Step(self.count, now, (now - origin) * 1000, interval,
                             max(0., now - due) * 1000, age * 1000, budget * 1000 if budget is not None else None,
                             previous_left_ms=previous,
                             max_sample_ms=self._sample_ms, max_loop_gap_ms=self._gap_ms, max_map_ms=self._map_ms)
+        # Keep the original receipt even after the bounded history wraps.
+        if self.first is None:
+            self.first = self.current
         self._map_ms = None
         self.rows.append(self.current)
         return self.current

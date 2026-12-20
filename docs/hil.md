@@ -92,9 +92,9 @@ SSH 临时授权或直连令牌让网页连接设备。带启停动作的项目�
 | 变量 | 含义 |
 | --- | --- |
 | `OMO_ORT_PROVIDER` | 默认 `auto`，遵循项目的 CPU/CUDA 选择。也可指定本机 ONNX Runtime 已安装的执行提供程序名，如 `CPUExecutionProvider`。显式指定的提供程序不可用或初始化失败时会报错。 |
-| `OMO_ORT_THREADS` | 可选的单算子并行线程数，范围 1 到 64。 |
+| `OMO_ORT_THREADS` | 单算子并行线程数，整数 1 到 64。板端 HIL 和真机策略优先采用此值，其次读取项目的 [`inference.ort_threads`](sim2real.md#板端推理线程数)，两者均未设置时使用 1。 |
 
-设备状态的 `runtime.inference` 显示请求的配置。模型加载时，运行日志中的 `omo-inference` 记录会话实际注册的提供程序及线程设置。提供程序列表不能说明每个算子都在同一硬件上执行。模型调用次数和推理耗时沿用控制器遥测。
+OMO 每次启动控制器时重新确定线程数，切换项目不会沿用上一个项目的设置。查看 `~/botlab/runs/<编号>.json` 中的 `runtime.inference.intra_op_threads` 可核对本次配置。模型加载时，同编号日志中的 `omo-inference` 记录会话实际注册的提供程序及线程设置。提供程序列表不能说明每个算子都在同一硬件上执行。模型调用次数和推理耗时沿用控制器遥测。
 
 ## 监控与指标
 

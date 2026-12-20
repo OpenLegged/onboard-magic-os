@@ -32,6 +32,7 @@ ADAPTER_INTERFACE_VERSION = 1
 COMMAND_FIELDS = ("effort", "position", "velocity", "kp", "kd")
 PD_EFFORT_MODES = ("zero", "feedforward")
 MANIFEST_PATH = Path("config/sim2real.yaml")
+DEFAULT_ORT_THREADS = 1
 CALIBRATION_SCHEMA = "omo.calibration.v1"
 
 _ID = re.compile(r"[a-z0-9][a-z0-9_-]{0,63}")
@@ -405,23 +406,48 @@ def _bind_damping(plan: Lifecycle, source: dict, profile: dict, control: Project
                    damping_topic=topic, damping_joints=len(names))
 
 
-def project_lifecycle(path: Path) -> Lifecycle | None:
-    """Return only steps needing execution and approval, skipping empty plans.
+@dataclass(frozen=True)
+class ProjectSettings:
+    """Settings shared by HIL and real runs, even without a device profile."""
+
+    lifecycle: Lifecycle | None = None
+    ort_threads: int = DEFAULT_ORT_THREADS
+
+
+def _ort_threads(document: dict) -> int:
+    inference = document.get("inference", {})
+    _require(isinstance(inference, dict), "inference", "must be a mapping")
+    for key in inference:
+        _require(key == "ort_threads", "inference", f"unknown field {key!r}")
+    threads = inference.get("ort_threads", DEFAULT_ORT_THREADS)
+    _require(type(threads) is int and 1 <= threads <= 64, "inference.ort_threads",
+             "must be an integer between 1 and 64")
+    return threads
+
+
+def project_settings(path: Path) -> ProjectSettings:
+    """Read the optional run settings before any device handoff.
 
     Command-only HIL needs no device profile. Damping requires the full manifest.
     """
     if not path.exists():
-        return None
+        return ProjectSettings()
     document = read_yaml(path)
     if document is None:
-        return None
+        return ProjectSettings()
     _require(isinstance(document, dict), "sim2real", "must be a mapping")
+    threads = _ort_threads(document)
     plan = _parse_lifecycle(document)
-    if plan is None or not (plan.on_start or plan.on_stop):
-        return None
-    if plan.damping is not None:
-        return validate_manifest(document, path=path).lifecycle
-    return plan
+    if plan is not None and plan.damping is not None:
+        plan = validate_manifest(document, path=path).lifecycle
+    if plan is not None and not (plan.on_start or plan.on_stop):
+        plan = None
+    return ProjectSettings(plan, threads)
+
+
+def project_lifecycle(path: Path) -> Lifecycle | None:
+    """Return only steps needing execution and approval, skipping empty plans."""
+    return project_settings(path).lifecycle
 
 
 def load_manifest(path: Path | str) -> Manifest:
@@ -593,6 +619,7 @@ def validate_manifest(document: Any, *, path: Path | None = None) -> Manifest:
     """Check a loaded manifest against the schema and collect its pending fields."""
     _require(isinstance(document, dict), "sim2real", "must be a mapping")
     source = document
+    _ort_threads(document)
     lifecycle = _parse_lifecycle(document)
     control = None
     if isinstance(document.get("robot"), dict) and "preset" in document["robot"]:
@@ -620,7 +647,8 @@ def validate_manifest(document: Any, *, path: Path | None = None) -> Manifest:
     for section in ("conditioning", "simulation"):
         if section in document:
             schema[section] = "map"
-    _check_object({key: value for key, value in document.items() if key != "lifecycle"}, schema, "", pending)
+    _check_object({key: value for key, value in document.items() if key not in ("lifecycle", "inference")},
+                  schema, "", pending)
     fields = (io["joint_command"] or {}).get("fields")
     selected = set(COMMAND_FIELDS).intersection(fields) if isinstance(fields, dict) else set()
     if selected and selected.isdisjoint(("kp", "kd")):
