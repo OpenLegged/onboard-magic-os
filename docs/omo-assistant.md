@@ -13,7 +13,7 @@ OMO 把 BotLab 项目部署到 Linux 板卡上，运行项目的控制器、控�
 - **安装前**　一次问清缺少的 SSH 用户名、地址和是否自定义直连令牌。已明确的选择无需重问。
 - **设备 ID**　首次安装默认使用 `omo`。BotLab 会按当前硬件列表从 `omo`、`omo-1`、`omo-2` 依次选取第一个未用的 ID。提示词带有建议 ID 时，优先用该值。你也可以根据已确认的真机型号、板卡名称或用途取一个容易辨认的 ID，例如 `go2-lab` 或 `rdk-x5`。用户指定了 ID 就按用户的要求，不必专门追问名称。升级或重装已有设备时保留板卡原 ID。
 - **ROS 环境**：板卡上装有 ROS 时，安装命令加 `--ros-setup <绝对路径>`，给出机器人实际使用的 ROS 环境脚本（原厂工作区 `setup.bash`）；安装器不会自动查找。路径可以查看板卡上原厂 ROS 节点进程的环境变量（`CMAKE_PREFIX_PATH`、`AMENT_PREFIX_PATH`、`COLCON_PREFIX_PATH`）来确定，是否需要向用户确认由你判断。没传时装出的 OMO 只能做网页仿真，之后带 `--ros-setup` 重装即可。升级时省略 `--ros-setup` 沿用已记录的路径。不要改动用户会话里已有的 `OMO_ROS_SETUP`。详见第 1 步「ROS 环境」。
-- **安装后默认直连**　在板卡上通过 SSH 运行 `omo start`，按第 2 步给出设备 ID 和电脑可达的局域网或 USB 网络 WS 地址。请用户在 BotLab 中连接。新设备的「连接令牌」已预填 `botworld`。使用自定义或旧版令牌时，请用户替换预填值。无需让用户选择连接方式或运行隧道命令。
+- **安装后默认直连并启用开机自启**　通过 SSH 运行 `omo start --autostart`，按第 2 步核对结果，再给出设备 ID 和电脑可达的局域网或 USB 网络 WS 地址。请用户在 BotLab 中连接。新设备的「连接令牌」已预填 `botworld`。使用自定义或旧版令牌时，请用户替换预填值。无需让用户选择连接方式或运行隧道命令。
 - **仅在直连地址或端口不可达，或用户明确要求时使用 SSH 隧道**　确认 SSH 允许端口转发后，按第 2 步的备用流程提供命令，用户在自己的终端运行并保持窗口打开。若浏览器拒绝访问，请先检查 BotLab 的网站设置并重试。
 
 ## 准备
@@ -72,18 +72,22 @@ OMO 把 BotLab 项目部署到 Linux 板卡上，运行项目的控制器、控�
 
 ## 2. 启动 OMO 并把连接信息交给用户
 
-首次安装后 OMO 处于停止状态。在电脑上执行下面的命令，把 `user@board.local` 换成板卡的 SSH 目标。
+在电脑上执行以下命令，使用安装 OMO 的板卡账号。默认让 OMO 在最后一个 SSH 会话关闭后继续运行，并在板卡重启后免登录启动。开机只启动 OMO 服务，不会自动运行项目。
 
 ```bash
-ssh user@board.local '~/.local/bin/omo start'
+ssh user@board.local '~/.local/bin/omo start --autostart'
 ```
 
-`omo start` 按需启动或复用服务，显示设备 ID 和候选地址。它不会启动项目、改变自启设置或显示令牌。只想查看状态时，把 `start` 换成 `status`。
+`--autostart` 需要启用 linger 时先尝试 `loginctl --no-ask-password enable-linger`，权限不足时仅为这一步尝试 `sudo -n`。整个过程不会提示输入或读取 sudo 密码。两次都无权启用时，按文末说明请用户或管理员授权。
+
+**核对结果**　命令成功退出，且输出包含 `OMO: running`、`Linger: yes`、`omo-hil.target: enabled` 和 `Boot autostart: yes`，才可告诉用户常驻和开机自启已配置。若退出码非零，即使看到 `running` 也要按文末排错。可用 `omo status` 只读核对。
+
+请告知用户，linger 会让该账号的 systemd 用户管理器在无人登录时也运行，影响该账号的其他用户服务。默认令牌 `botworld` 是公开的，共享网络请在第 1 步设置自定义令牌。若用户只想启动服务并保留现有设置，使用 `omo start`。未启用 linger 时，最后一个登录会话结束后服务可能停止。
 
 ### 默认通过局域网或 USB 网络直连
 
 1. 读取 `Device ID`。在 `Direct gateway candidates` 中选一个运行 BotLab 的电脑能访问的 WS 地址，如 `ws://192.168.1.20:50060`。优先选与 SSH 目标 IP 一致的地址。USB 需要提供网络接口。能在电脑上执行命令时，可用 `nc -z -w 2 192.168.1.20 50060` 等命令检查实际候选地址的端口。无法核实时列出候选地址供用户尝试。直连时不用 `SSH gateway` 的回环地址。
-2. 把 `omo start` 返回的实际设备 ID 和选好的 WS 地址交给用户。请用户打开 BotLab「硬件 → 添加设备」，核对预填的 ID 并填写 WS 地址。若板卡 ID 与预填值不同，请用板卡的实际 ID 替换。
+2. 把启动命令返回的实际设备 ID 和选好的 WS 地址交给用户。请用户打开 BotLab「硬件 → 添加设备」，核对预填的 ID 并填写 WS 地址。若板卡 ID 与预填值不同，请用板卡的实际 ID 替换。
 3. 新设备的「连接令牌」已预填 `botworld`。首次安装未指定 `--token` 时保留预填值。升级未指定 `--token` 时沿用板卡原有令牌。若使用自定义令牌或旧版安装器生成的随机令牌，请用户用实际令牌替换预填值。拿不准时，请用户在板卡终端运行 `omo token`，将 `Direct token` 的值直接填入网页。
 4. 保存新设备。空闲时 BotLab 会自动发起直连，若未自动连接，请点「连接」。按浏览器提示允许访问本地网络。网页和板卡用令牌派生密钥，在 `ws://` 上加密并认证消息，直连握手不会传输令牌。
 
@@ -136,7 +140,8 @@ ssh user@board.local '~/.local/bin/omo start'
 | 真机调试提示无法加载消息类型 | OMO 服务没有加载定义该消息的工作区。在板卡运行 `omo status` 查看已记录的 ROS 环境。没有或不对时，重做第 1 步并加 `--ros-setup 该工作区 setup.bash 的完整路径`。服务正在运行时先按下一行停止。 |
 | 升级或提示 OMO 正在运行 | 旧版需按此流程重做一次第 1 步以更新连接脚本。先在网页停止项目并确认结束，断开连接。如有 SSH 隧道，在其终端按 Ctrl+C。在电脑运行 `ssh user@board.local 'systemctl --user stop omo-hil.target'`，再从空目录重做第 1 步，按第 2 步连接。 |
 | 断开或重连 | 先在网页停止项目并确认结束，再断开设备。如使用 SSH，在隧道终端按 Ctrl+C 结束转发并撤销本次网页授权。断开连接不会主动停止服务。若服务已停止或 SSH 意外断开，只需重做第 2 步，重连后先核对上次运行状态。 |
-| 未启用 linger | 退出最后一个登录会话后，系统可能停止用户服务。第 2 步会按需启动。需要免登录自启时，还需启用 `omo-hil.target` 的自启，并请板卡管理员为该账户启用 `loginctl enable-linger`。 |
+| 无权启用 linger | 请用户以安装 OMO 的账号在板卡终端运行 `sudo loginctl enable-linger "$(id -u)"`，再运行 `~/.local/bin/omo start --autostart` 并按第 2 步核对。仅前一条命令使用 sudo。没有 sudo 权限时，请管理员为该账号启用 linger。 |
+| 旧版不识别 `--autostart` | 已有 `omo-hil.target` 和 `omo start` 时无需升级。以安装账号在板卡运行 `loginctl enable-linger "$(id -u)"`（权限不足时请管理员启用），再运行 `systemctl --user enable omo-hil.target && ~/.local/bin/omo start`。确认服务已运行，且 `loginctl show-user "$(id -u)" -p Linger` 返回 `Linger=yes`、`systemctl --user is-enabled omo-hil.target` 返回 `enabled`。 |
 
 ## 更多资料
 

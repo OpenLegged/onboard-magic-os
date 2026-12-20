@@ -24,13 +24,15 @@ OMO 把 BotLab 项目部署到 Linux 板卡上，运行项目的控制器、控�
 
 安装器在板卡上创建 `~/.local/bin/omo`。重新登录后可使用 `omo`。若终端找不到命令，可直接使用 `~/.local/bin/omo`，例如 `~/.local/bin/omo status`。
 
-**2. [局域网或 USB 直连](docs/hil.md#局域网和-usb-直连)**　在板卡终端按需启动服务，查看设备 ID 和候选地址。若服务已运行且有连接信息，可直接在网页连接。
+**2. [局域网或 USB 直连](docs/hil.md#局域网和-usb-直连)**　在电脑上用安装账号执行以下命令，启动 OMO 并配置免登录开机自启。服务在 SSH 退出后继续运行。板卡重启时只启动 OMO，不会自动运行项目。
 
 ```bash
-omo start
+ssh user@board.local '~/.local/bin/omo start --autostart'
 ```
 
-只想查看服务状态、设备 ID 和地址时，运行 `omo status`。这两条命令都不显示令牌。需要令牌时运行 `omo token`。它会显示设备 ID 和当前的直连令牌，不启动服务。
+确认输出中有 `OMO: running` 和 `Boot autostart: yes`。`--autostart` 会启用该账号的 linger 和 `omo-hil.target`。若权限不足或已安装旧版，见[排错说明](docs/omo-assistant.md#4-常见问题)。只想启动服务并保留现有设置时，在板卡运行 `omo start`。
+
+在板卡上用 `omo status` 查看服务状态、linger、自启设置、设备 ID 和地址。启动和查询状态都不显示令牌。需要令牌时运行 `omo token`。它会显示设备 ID 和当前的直连令牌，不启动服务。
 
 在新版 BotLab「添加设备」中填写设备 ID 和电脑可达的板卡私网地址（如 `ws://192.168.1.20:50060`），无需输入 Linux 账号密码或保持 SSH 隧道。新设备已预填默认令牌 `botworld`。如果板卡使用其他令牌，请替换预填值。请按浏览器提示允许访问本地网络。默认令牌是公开的，板卡所在网络里有其他人时，安装时用 `--token` 设自己的令牌。
 

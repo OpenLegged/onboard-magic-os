@@ -13,7 +13,7 @@ Use only the SSH target supplied by the user. Never guess an installed device’
 - **Before installing** ask in one message for any missing SSH username or address and whether the user wants a custom direct token. Skip choices the user has already made.
 - **Device ID** defaults to `omo` on a new board. BotLab selects the first unused ID in the current hardware list, starting with `omo`, then `omo-1`, `omo-2` and so on. Prefer the suggested ID if the prompt includes one. You may also choose a recognizable name based on the actual robot model, board name or role, such as `go2-lab` or `rdk-x5`. Honor any ID the user specifies. You do not need to ask just for a name. Keep the existing ID when upgrading or reinstalling.
 - **ROS environment**: when the board has ROS, add `--ros-setup <absolute path>` to the install command with the ROS environment script the robot's software actually uses (the vendor workspace's `setup.bash`); the installer never looks for it. You can find the path in the environment of the vendor's ROS node processes on the board (`CMAKE_PREFIX_PATH`, `AMENT_PREFIX_PATH`, `COLCON_PREFIX_PATH`); whether to confirm it with the user is your call. Without it the installed OMO serves web HIL only, and installing again with `--ros-setup` adds ROS. On an upgrade, omitting `--ros-setup` keeps the recorded path. Never change an `OMO_ROS_SETUP` the user session already provides. See ROS environment in step 1.
-- **Default to direct access after installation.** Run `omo start` on the board over SSH. Follow step 2 to give the user the device ID and a reachable LAN or USB network WS address. The user connects in BotLab. For new devices, **Connection token** is prefilled with `botworld`. Users with custom or older tokens need to replace it. Skip the choice of connection method and the tunnel command.
+- **Default to direct access and boot autostart after installation.** Run `omo start --autostart` over SSH. Verify the result in step 2, then give the user the device ID and a reachable LAN or USB network WS address. The user connects in BotLab. For new devices, **Connection token** is prefilled with `botworld`. Users with custom or older tokens need to replace it. Skip the choice of connection method and the tunnel command.
 - **Use the SSH tunnel only if the direct address or port is unreachable or the user explicitly requests it.** Confirm that SSH allows port forwarding and follow the fallback instructions in step 2. The user runs the command in their own terminal and keeps it open. If the browser denies access, check the site settings for BotLab first and retry.
 
 ## Before you start
@@ -72,18 +72,22 @@ The installer links `~/.local/bin/omo` to `~/.omo/runtime/current/bin/omo` on th
 
 ## 2. Start OMO and hand over the connection details
 
-A fresh install leaves OMO stopped. Run this command on the computer, replacing `user@board.local` with the board's SSH target.
+Run this command on the computer using the board account that installed OMO. It keeps OMO running after the last SSH session ends and starts it at boot without a login. Only the OMO service starts at boot. Projects stay stopped.
 
 ```bash
-ssh user@board.local '~/.local/bin/omo start'
+ssh user@board.local '~/.local/bin/omo start --autostart'
 ```
 
-`omo start` starts or reuses the service and shows the device ID and candidate addresses. It does not run a project, change the autostart setting or display a token. To check the state without starting anything, use `status` instead of `start`.
+When lingering needs to be enabled, `--autostart` first tries `loginctl --no-ask-password enable-linger`. If permission is denied, it tries `sudo -n` for this step only. It never prompts for or reads a sudo password. If both attempts are denied, follow Troubleshooting below to get help from the user or administrator.
+
+**Verify the result.** Report that OMO will stay online after logout and start at boot only if the command succeeds and shows `OMO: running`, `Linger: yes`, `omo-hil.target: enabled` and `Boot autostart: yes`. On a nonzero exit code, follow Troubleshooting below even if the output says `running`. Use `omo status` for a read-only check.
+
+Tell the user that lingering keeps the account's systemd user manager running without a login and affects other services under the same account. The default token `botworld` is public. Set a custom token in step 1 on shared networks. If the user wants to start OMO while preserving the current settings, use `omo start`. Without lingering, the service may stop after the last login session ends.
 
 ### Connect directly over LAN or USB networking by default
 
 1. Read the `Device ID`. From `Direct gateway candidates`, choose a WS address the computer running BotLab can reach, such as `ws://192.168.1.20:50060`. Prefer the IP address used for SSH if listed. USB must provide a network interface. If you can run commands on the computer, test the port using the actual candidate address, for example with `nc -z -w 2 192.168.1.20 50060`. Otherwise list the candidates for the user to try. Skip the `SSH gateway` loopback address for direct access.
-2. Give the user the actual device ID from `omo start` and the selected WS address. Under **Hardware → Add device**, have them check the prefilled ID and enter the WS address. If the ID differs, replace it with the actual board ID.
+2. Give the user the actual device ID from the start command and the selected WS address. Under **Hardware → Add device**, have them check the prefilled ID and enter the WS address. If the ID differs, replace it with the actual board ID.
 3. For new devices, **Connection token** is prefilled with `botworld`. Keep that value for a first install without `--token`. Upgrades without `--token` preserve the board's existing token. If the user set a custom token or an older installer generated a random token, have the user replace the prefilled value with that token. If unsure, they can run `omo token` in a terminal on the board and enter the `Direct token` value directly in BotLab.
 4. Save the new device. BotLab starts a direct connection automatically when idle. If it does not, click **Connect**. Allow local network access when the browser prompts. The page and board derive keys from the token to encrypt and authenticate messages over `ws://`. The direct handshake never sends the token.
 
@@ -140,7 +144,8 @@ Use only a trusted computer, board and website. Scripts on the paired origin can
 | Robot debugging cannot load a message type | The OMO service did not load the workspace that defines the message. Run `omo status` on the board to see the recorded ROS environment. When it is missing or wrong, repeat step 1 with `--ros-setup <full path of that workspace's setup.bash>`. Stop a running service first as described in the next row. |
 | Upgrade or “OMO is active” | Older installations need this one-time update to the connection helper. Stop the project in BotLab, wait for confirmation, disconnect and press Ctrl+C in the tunnel terminal if using SSH. On the computer, run `ssh user@board.local 'systemctl --user stop omo-hil.target'`, then repeat step 1 from an empty directory and connect with step 2. |
 | Disconnect or reconnect | Stop the project, wait for confirmation and disconnect. For SSH, press Ctrl+C in the tunnel terminal to end forwarding and revoke the current website authorization. Disconnecting leaves the service running. If services stop or SSH drops, repeat only step 2 and check the last run's status before starting again. |
-| Linger is disabled | The system may stop user services after the last login ends. Step 2 starts them on demand. For automatic startup at boot without login, enable autostart for `omo-hil.target` and ask the administrator to enable lingering for this account with `loginctl enable-linger`. |
+| Permission denied when enabling lingering | Have the user run `sudo loginctl enable-linger "$(id -u)"` in a board terminal as the account that installed OMO, then run `~/.local/bin/omo start --autostart` and verify the result in step 2. Use sudo only for the first command. If sudo is unavailable, ask the administrator to enable lingering for that account. |
+| Older version rejects `--autostart` | If the board has `omo-hil.target` and `omo start`, no upgrade is needed. As the account that installed OMO, run `loginctl enable-linger "$(id -u)"` on the board (ask the administrator if permission is denied), then `systemctl --user enable omo-hil.target && ~/.local/bin/omo start`. Verify that the service is running, `loginctl show-user "$(id -u)" -p Linger` returns `Linger=yes` and `systemctl --user is-enabled omo-hil.target` returns `enabled`. |
 
 ## Further reading
 

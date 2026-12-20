@@ -18,7 +18,8 @@
   simulated robot behind ``omo wire sim``, or ``--listen`` to wait for it.
   Needs ROS 1 or ROS 2.
 - ``omo start``, ``omo status`` and ``omo token`` — start the installed board
-  service, check its state or view its direct token.
+  service, check its state or view its direct token. Use ``omo start --autostart``
+  to keep OMO running after logout and start it at boot.
 - ``omo serve --device ID`` — one board gateway and web simulation
   service, with each project running in its own controller process. Uses
   ROS 1 or ROS 2 when available and a local connection on PCs without ROS.
@@ -350,9 +351,12 @@ def _cmd_board(args: argparse.Namespace) -> int:
     manager = root / "board_services.py"
     if manager.is_symlink() or not manager.is_file() or not python.is_file():
         return _error(OmoError("Install or upgrade OMO using step 1 of the BotLab board guide first"))
+    command = [str(python), "-I", str(manager), args.command]
+    if args.command == "start" and args.autostart:
+        command.append("--autostart")
     try:
         # No shell or captured output: what the manager prints reaches this terminal as it is.
-        return subprocess.run([str(python), "-I", str(manager), args.command]).returncode
+        return subprocess.run(command).returncode
     except OSError as exc:
         return _error(exc)
 
@@ -364,10 +368,17 @@ def build_parser() -> argparse.ArgumentParser:
 
     for action, description in (
         ("start", "start or reuse the installed OMO board service and show connection addresses"),
-        ("status", "show the installed board service state and addresses without starting it"),
+        ("status", "show service state, addresses, linger and boot settings without starting OMO"),
         ("token", "show the board's direct token for LAN and USB connections"),
     ):
-        commands.add_parser(action, help=description, description=description).set_defaults(func=_cmd_board)
+        board = commands.add_parser(action, help=description, description=description)
+        board.set_defaults(func=_cmd_board)
+        if action == "start":
+            board.add_argument(
+                "--autostart", action="store_true",
+                help="enable lingering for this account and enable omo-hil.target so OMO "
+                     "stays running after logout and starts at boot. May try sudo -n for loginctl enable-linger",
+            )
 
     from . import tasks
     tasks.register(commands)

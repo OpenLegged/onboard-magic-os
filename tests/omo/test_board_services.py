@@ -28,7 +28,6 @@ def rig(tmp_path, monkeypatch):
     monkeypatch.setattr(board, "PROC", tmp_path / "proc")
     original_usable, original_ready = board.ros_usable, board.ready
     monkeypatch.setattr(board, "ros_usable", lambda *_: None)
-    monkeypatch.setattr(board.subprocess, "run", lambda *_a, **_kw: pytest.fail("real service"))
     monkeypatch.setattr(board.socket, "socket", lambda *_a, **_kw: pytest.fail("real socket"))
     root = tmp_path / ".omo/runtime"
     key = f"{sys.implementation.cache_tag}/{'a' * 64}/{'b' * 64}"
@@ -40,14 +39,16 @@ def rig(tmp_path, monkeypatch):
     folder = tmp_path / ".config/systemd/user"
     services = {}
     commands, ports = [], []
-    session = SimpleNamespace(ros=None)
+    session = SimpleNamespace(ros=None, linger="no", logins=[])
 
     def systemctl(op, *args, timeout=25):
         if op == "show-environment":
             return "" if session.ros is None else f"PATH=/usr/bin\nOMO_ROS_SETUP={session.ros}\n"
         if op == "show":
-            unit = services.get(args[0], {"LoadState": "not-found", "ActiveState": "inactive"})
-            return "".join(f"{key}={value}\n" for key, value in unit.items())
+            units = [services.get(name, {"LoadState": "not-found", "ActiveState": "inactive"})
+                     for name in args if not name.startswith("--")]
+            return "\n".join("".join(f"{key}={value}\n" for key, value in unit.items())
+                             for unit in units)
         commands.append((op, *args))
         if op == "daemon-reload":
             for name in list(services):
@@ -57,14 +58,28 @@ def rig(tmp_path, monkeypatch):
                 services.setdefault(file.name, {"LoadState": "loaded", "ActiveState": "inactive",
                                                 "UnitFileState": "disabled",
                                                 "FragmentPath": str(file), "MainPID": 0})
+            services[board.TARGET]["Wants"] = board.CONTROLLER
         elif op == "disable":
             services[args[-1]]["UnitFileState"] = "disabled"
+        elif op == "enable":
+            assert args == (board.TARGET,)
+            services[board.TARGET]["UnitFileState"] = "enabled"
         elif op == "start":
             for name in args:
                 services[name].update(ActiveState="active", MainPID=list(services).index(name) + 100)
         else:
             pytest.fail(f"unexpected systemctl {op}")
         return ""
+
+    def loginctl(argv, *, stdin, capture_output, timeout, **kwargs):
+        assert stdin == subprocess.DEVNULL and capture_output and timeout <= 5
+        session.logins.append(argv)
+        uid = str(os.getuid())
+        if argv == ["loginctl", "show-user", uid, "--property=Linger"]:
+            return subprocess.CompletedProcess(argv, 0, f"Linger={session.linger}\n")
+        assert argv == ["loginctl", "--no-ask-password", "enable-linger", uid]
+        session.linger = "yes"
+        return subprocess.CompletedProcess(argv, 0)
 
     def proc_sockets(port=50060, address="0100007F", state="0A", inode=12):
         net = board.PROC / "net"
@@ -77,6 +92,7 @@ def rig(tmp_path, monkeypatch):
         (net / "tcp").write_text(f"header\n0: {address}:{port:04X} remote {state} - - - - - {inode}\n")
 
     original_ready = board.ready
+    monkeypatch.setattr(board.subprocess, "run", loginctl)
     monkeypatch.setattr(board, "systemctl", systemctl)
     monkeypatch.setattr(board, "check_free", ports.append)
     monkeypatch.setattr(board, "ready", lambda: True)
@@ -635,7 +651,137 @@ def test_start_reuses_one_service_before_and_after_ssh_without_disclosing_secret
     output = capsys.readouterr()
     assert "No private" in output.out
     assert direct not in output.out + output.err and internal not in output.out + output.err
+    assert not rig.commands and not rig.session.logins
+
+
+@pytest.mark.parametrize("setting", ["disabled", "enabled-runtime", "enabled"])
+@pytest.mark.parametrize("linger", ["no", "yes"])
+def test_autostart_persists_both_settings_once_and_reuses_the_service(
+        rig, monkeypatch, capsys, setting, linger):
+    from omo import network
+
+    monkeypatch.setattr(network, "private_addresses", lambda: ("192.168.7.2",))
+    board.main(INSTALL)
+    assert not rig.session.logins
+    rig.session.linger = linger
+    rig.services[board.TARGET]["UnitFileState"] = setting
+    rig.commands.clear()
+    capsys.readouterr()
+    assert board.main(["start", "--autostart"]) == 0
+    assert rig.commands == [("start", board.TARGET, board.CONTROLLER)] + (
+        [] if setting == "enabled" else [("enable", board.TARGET)])
+    assert rig.services[board.TARGET]["UnitFileState"] == "enabled"
+    assert rig.session.linger == "yes"
+    assert sum("enable-linger" in cmd for cmd in rig.session.logins) == (linger == "no")
+    rig.commands.clear()
+    rig.session.logins.clear()
+    assert board.main(["start", "--autostart"]) == 0
+    assert board.main(["status"]) == 0
+    assert not rig.commands and all("show-user" in cmd for cmd in rig.session.logins)
+    output = capsys.readouterr()
+    for line in ("OMO: running", "Linger: yes", "omo-hil.target: enabled", "Boot autostart: yes",
+                 "Device ID: omo-lab", "ws://192.168.7.2:50060"):
+        assert output.out.count(line) == 3
+    assert board.credentials(rig.env)[1] not in output.out + output.err
+    assert rig.direct.read_text().strip() not in output.out + output.err
+
+
+def test_linger_fallback_only_tries_noninteractive_sudo_for_installing_uid(monkeypatch):
+    calls = []
+
+    def denied(argv, *, stdin, capture_output, timeout):
+        assert stdin == subprocess.DEVNULL and capture_output and timeout <= 5
+        calls.append(argv)
+        return subprocess.CompletedProcess(argv, 1)
+
+    monkeypatch.setattr(board.os, "getuid", lambda: 1234)
+    monkeypatch.setattr(board.subprocess, "run", denied)
+    board.enable_linger()
+    command = ["loginctl", "--no-ask-password", "enable-linger", "1234"]
+    assert calls == [command, ["sudo", "-n", *command]]
+
+
+@pytest.mark.parametrize("failure", ["denied", "ineffective", "missing", "timeout", "malformed"])
+def test_autostart_never_claims_success_on_unverified_linger(rig, capsys, monkeypatch, failure):
+    from omo import network
+
+    monkeypatch.setattr(network, "private_addresses", lambda: ())
+    board.main(INSTALL)
+    capsys.readouterr()
+
+    def loginctl(argv, **kwargs):
+        if failure == "missing":
+            raise FileNotFoundError()
+        if failure == "timeout":
+            raise subprocess.TimeoutExpired(argv, 3)
+        if "show-user" in argv:
+            return subprocess.CompletedProcess(argv, 0, "garbage" if failure == "malformed" else "Linger=no\n")
+        return subprocess.CompletedProcess(argv, int(failure == "denied"), stderr="private error")
+
+    monkeypatch.setattr(board.subprocess, "run", loginctl)
+    with pytest.raises(SystemExit) as error:
+        board.main(["start", "--autostart"])
+    assert error.value.code == 1
+    assert rig.services[board.CONTROLLER]["ActiveState"] == "active"
+    output = capsys.readouterr()
+    assert "private error" not in output.err and "Boot autostart: yes" not in output.out
+    if failure in ("denied", "ineffective"):
+        assert f"sudo loginctl enable-linger {os.getuid()}" in output.err
+        expected = "no"
+    else:
+        assert "loginctl show-user" in output.err
+        expected = "unknown"
+    # Still show a usable, read-only snapshot when logind cannot be queried.
+    rig.commands.clear()
+    assert board.main(["status"]) == 0
+    output = capsys.readouterr()
+    assert "OMO: running" in output.out and f"Boot autostart: {expected}" in output.out
     assert not rig.commands
+
+
+def test_autostart_rejects_runtime_only_enablement(rig, capsys, monkeypatch):
+    board.main(INSTALL)
+    systemctl = board.systemctl
+
+    def temporary(op, *args, **kwargs):
+        result = systemctl(op, *args, **kwargs)
+        if op == "enable":
+            rig.services[board.TARGET]["UnitFileState"] = "enabled-runtime"
+        return result
+
+    monkeypatch.setattr(board, "systemctl", temporary)
+    with pytest.raises(SystemExit):
+        board.main(["start", "--autostart"])
+    output = capsys.readouterr()
+    assert "is-enabled omo-hil.target" in output.err and "Boot autostart: no" in output.out
+    assert not any("enable-linger" in cmd for cmd in rig.session.logins)
+
+
+@pytest.mark.parametrize("override", [{"Wants": ""}, {"DropInPaths": "/override.conf"},
+                                      {"FragmentPath": "/other/omo-hil.target"}])
+def test_status_cannot_confirm_boot_for_overridden_target(rig, monkeypatch, capsys, override):
+    from omo import network
+
+    monkeypatch.setattr(network, "private_addresses", lambda: ())
+    board.main(INSTALL)
+    rig.commands.clear()
+    rig.services[board.TARGET].update(UnitFileState="enabled", **override)
+    rig.session.linger = "yes"
+    assert board.main(["status"]) == 0
+    assert "Boot autostart: unknown" in capsys.readouterr().out
+    assert not rig.commands
+
+
+def test_autostart_never_persists_a_service_that_failed_readiness(rig, monkeypatch):
+    board.main(INSTALL)
+    rig.commands.clear()
+    monkeypatch.setattr(board, "ready", lambda: False)
+    times = iter([0, 21])
+    monkeypatch.setattr(board.time, "monotonic", lambda: next(times))
+    with pytest.raises(SystemExit):
+        board.main(["start", "--autostart"])
+    assert rig.commands == [("start", board.TARGET, board.CONTROLLER)]
+    assert not rig.session.logins
 
 
 @pytest.mark.parametrize(("stdin", "stdout"), [(False, False), (False, True), (True, False), (True, True)])
@@ -762,11 +908,13 @@ def test_status_is_one_read_only_snapshot_without_credentials_or_lock(rig, monke
     assert board.main(["status"]) == 0
     output = capsys.readouterr()
     assert not output.err and f"OMO: {label}" in output.out
+    assert "Linger: no\nomo-hil.target: disabled\nBoot autostart: no" in output.out
     assert ("omo start" in output.out) == (active_state in ("inactive", "failed"))
     assert "Device ID: omo-lab" in output.out and board.ENDPOINT in output.out
     assert "ws://192.168.7.2:50060" in output.out and "ws://169.254.4.5:50060" in output.out
     assert "omo token" in output.out and "Direct token:" not in output.out
-    assert len(calls) == 1 and calls[0][0][:2] == ("show", board.CONTROLLER) and calls[0][1] <= 3
+    assert len(calls) == 1 and calls[0][0][:3] == ("show", board.CONTROLLER, board.TARGET) and calls[0][1] <= 3
+    assert len(rig.session.logins) == 1 and "show-user" in rig.session.logins[0]
     assert not rig.commands and not rig.ports and not lock.exists()
     assert not rig.direct.exists() and not rig.env.exists()
 

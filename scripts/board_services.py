@@ -4,8 +4,9 @@
 Run preflight before install_release.py and install afterwards, using the same
 Python. To upgrade a running installation, finish the session first, then run
 systemctl --user stop omo-hil.target and repeat the installation. Installation
-preserves the target's login startup setting. Use start on the board or connect
-in an SSH terminal. Only connect grants temporary SSH browser access.
+preserves the target's login startup setting. Use start --autostart to enable
+the target and user lingering for unattended startup. Plain start and connect
+leave both settings unchanged. Only connect grants temporary SSH browser access.
 Status and token never start the controller or change its configuration.
 LAN and USB connections use the direct token: botworld on a new board unless
 --token names another. An installed token is kept across upgrades and replaced
@@ -242,10 +243,76 @@ def systemctl(*args: str, timeout: int = 25) -> str:
     return result.stdout
 
 
+def unit_states(*names: str, timeout: int = 25) -> list[dict]:
+    """systemctl show separates the requested units with a blank line."""
+    properties = "LoadState,ActiveState,FragmentPath,DropInPaths,UnitFileState,MainPID,Wants"
+    text = systemctl("show", *names, "--property=" + properties, timeout=timeout)
+    return [dict(line.split("=", 1) for line in block.splitlines() if "=" in line)
+            for block in text.strip().split("\n\n")]
+
+
 def status(name: str, *, timeout: int = 25) -> dict:
-    properties = "LoadState,ActiveState,FragmentPath,DropInPaths,UnitFileState,MainPID"
-    text = systemctl("show", name, "--property=" + properties, timeout=timeout)
-    return dict(line.split("=", 1) for line in text.splitlines() if "=" in line)
+    return unit_states(name, timeout=timeout)[0]
+
+
+def linger_state() -> str:
+    """An unavailable logind must not hide the service state in omo status."""
+    try:
+        result = subprocess.run(["loginctl", "show-user", str(os.getuid()), "--property=Linger"],
+                                stdin=subprocess.DEVNULL, capture_output=True, text=True,
+                                errors="replace", timeout=3)
+    except (OSError, subprocess.TimeoutExpired):
+        return "unknown"
+    if result.returncode == 0 and result.stdout.strip() in ("Linger=yes", "Linger=no"):
+        return result.stdout.strip().split("=")[1]
+    return "unknown"
+
+
+def enable_linger() -> None:
+    # An unattended SSH session must never wait for a password. Only loginctl
+    # may need privilege, and only for the UID that owns this installation.
+    command = ["loginctl", "--no-ask-password", "enable-linger", str(os.getuid())]
+    for argv in (command, ["sudo", "-n", *command]):
+        try:
+            result = subprocess.run(argv, stdin=subprocess.DEVNULL, capture_output=True, timeout=5)
+        except (OSError, subprocess.TimeoutExpired):
+            break
+        if result.returncode == 0 or os.getuid() == 0:
+            break
+
+
+def target_setting(target: dict) -> str:
+    # An enabled target supplied by another installation or missing the
+    # controller dependency does not establish that OMO will start at boot.
+    if (target.get("LoadState") != "loaded" or target.get("DropInPaths")
+            or target.get("FragmentPath") != str(Path.home() / ".config/systemd/user" / TARGET)
+            or CONTROLLER not in target.get("Wants", "").split()):
+        return "unknown"
+    return target.get("UnitFileState") or "unknown"
+
+
+def boot_settings(target: dict, *, enable: bool = False) -> None:
+    """Report the effective boot setting. Verify both changes before claiming success."""
+    setting = target_setting(target)
+    if enable and setting not in ("enabled", "unknown"):
+        systemctl("enable", TARGET)
+        setting = target_setting(status(TARGET))
+    linger = linger_state()
+    if enable and setting == "enabled" and linger == "no":
+        enable_linger()
+        linger = linger_state()
+    boot = "yes" if setting == "enabled" and linger == "yes" else "no"
+    if "unknown" in (setting, linger):
+        boot = "unknown"
+    print(f"Linger: {linger}\n{TARGET}: {setting}\nBoot autostart: {boot}")
+    if enable and setting != "enabled":
+        raise ValueError(f"Could not persistently enable {TARGET}. Check systemctl --user is-enabled {TARGET}.")
+    if enable and linger == "unknown":
+        raise ValueError(f"Cannot verify lingering. Check loginctl show-user {os.getuid()} -p Linger "
+                         "and retry omo start --autostart.")
+    if enable and linger == "no":
+        raise ValueError("OMO may stop after logout. Ask the board administrator to run "
+                         f"'sudo loginctl enable-linger {os.getuid()}', then retry 'omo start --autostart'.")
 
 
 def installed_release(root: Path) -> Path:
@@ -498,7 +565,7 @@ def ensure_services(root: Path, device: str) -> None:
         time.sleep(0.5)
 
 
-def start_service(root: Path) -> tuple[str, str, str]:
+def start_service(root: Path, *, autostart: bool = False) -> tuple[str, str, str]:
     """Serialize startup with installs and other connects, never the SSH session."""
     import fcntl
 
@@ -507,6 +574,11 @@ def start_service(root: Path) -> tuple[str, str, str]:
         device, internal = credentials(root / "board.env")
         direct = direct_token(root / "direct.token", internal)
         ensure_services(root, device)
+        if autostart:
+            if direct == DEFAULT_DIRECT_TOKEN:
+                print("OMO: the default direct token is public. Use --token when installing "
+                      "on a shared network.", file=sys.stderr)
+            boot_settings(status(TARGET), enable=True)
         return device, internal, direct
 
 
@@ -527,9 +599,9 @@ def connection_details(device: str) -> None:
         print("No private LAN or USB address detected. Connect the network and run omo status.")
 
 
-def start_board(root: Path, show_token: bool) -> None:
+def start_board(root: Path, show_token: bool, autostart: bool) -> None:
     """Start or reuse the service without granting a browser an SSH session."""
-    device, _, direct = start_service(root)
+    device, _, direct = start_service(root, autostart=autostart)
     print("OMO: running")
     connection_details(device)
     print(f"Direct token file: {root / 'direct.token'}")
@@ -554,7 +626,7 @@ def board_status(root: Path) -> None:
     ros = recorded_ros(root)
     if not match or unit != unit_files(root, installed_release(root), match[1], ros)[CONTROLLER]:
         raise ValueError("OMO services do not match the installed release. Run step 1 again.")
-    service = status(CONTROLLER, timeout=3)
+    service, target = unit_states(CONTROLLER, TARGET, timeout=3)
     if (service.get("LoadState") != "loaded" or service.get("DropInPaths")
             or service.get("FragmentPath") != str(path)):
         raise ValueError("Check the installed OMO controller unit and systemd user manager.")
@@ -562,6 +634,7 @@ def board_status(root: Path) -> None:
               "activating": "starting", "deactivating": "stopping", "reloading": "reloading"}
     state = labels.get(service.get("ActiveState"), "unknown")
     print(f"OMO: {state}")
+    boot_settings(target)
     connection_details(match[1])
     if ros:
         print(f"ROS environment: {ros}")
@@ -627,6 +700,9 @@ def main(argv=None) -> int:
             cmd.add_argument("--wheelhouse-sha256", required=True)
     start = commands.add_parser("start", help="Start OMO as needed and list the board's connection details")
     start.add_argument("--root", type=Path, default=Path("~/.omo/runtime"))
+    start.add_argument("--autostart", action="store_true",
+                       help="Enable omo-hil.target and account lingering for startup without login. "
+                            "May try sudo -n for loginctl enable-linger")
     start.add_argument("--show-token", action="store_true", help="Display the direct token")
     for name, help_text in (
         ("status", "Show service state and connection details without starting OMO"),
@@ -646,7 +722,7 @@ def main(argv=None) -> int:
             except KeyboardInterrupt:
                 return 0
         elif args.op == "start":
-            start_board(root, args.show_token)
+            start_board(root, args.show_token, args.autostart)
         elif args.op == "status":
             board_status(root)
         elif args.op == "token":

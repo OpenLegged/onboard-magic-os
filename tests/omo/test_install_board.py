@@ -160,7 +160,8 @@ def test_download_and_stage_same_revision(monkeypatch, tmp_path, device, revisio
     monkeypatch.setattr(subprocess, "run", run)
     board.install("run@board.local", device, revision, ros_setup, token)
     output = capsys.readouterr().out
-    assert all(part in output for part in ("omo start", "omo status", "omo token", ".local/bin"))
+    assert "ssh run@board.local '~/.local/bin/omo start --autostart'" in output
+    assert all(part in output for part in ("lingering", "omo status", "omo token", ".local/bin"))
     assert "board_services.py" not in output and "--show-token" not in output
     assert [c[0] for c in calls] == [sys.executable, sys.executable, sys.executable, "scp", "ssh"]
 
