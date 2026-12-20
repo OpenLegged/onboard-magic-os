@@ -52,11 +52,15 @@ def status(ws, n):
     reply = json.loads(text)
     assert topic == REPLY and reply["ok"] and reply["id"] == n
     assert reply["capabilities"]["hardware_output"] is False
+    assert reply["ros_version"] is None and reply["ros"] is None
     return reply["simulation"]
 
 
 def test_single_service_keeps_project_management_and_forgets_disconnected_page(tmp_path, monkeypatch):
     monkeypatch.setenv("BOTLAB_HIL_GATEWAY_TOKEN", TOKEN)
+    # The local service doesn't use ROS, even if the launching shell advertises it.
+    monkeypatch.setenv("ROS_DISTRO", "humble")
+    monkeypatch.setenv("ROS_VERSION", "2")
     started = queue.Queue()
     create = serve._gateway
     released = threading.Event()

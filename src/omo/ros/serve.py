@@ -17,7 +17,7 @@ from ..manage import _ORPHAN_GUARD, Keeper, host_duration
 from ..web_sim import WebSimulation
 from ..wire.bus import WireBus
 from .bus import require_ros, simulation_bus
-from .runtime import ros_session
+from .runtime import ros_session, ros_version
 
 DEFAULT_ROOT = Path("~/botlab")
 
@@ -75,7 +75,9 @@ def _gateway(device, port, root, wire, *, direct_host=None, direct_token_file=No
         from ..network import MultiServer
 
         board_token = read_token(direct_token_file)
-        if secrets.compare_digest(board_token, token) or secrets.compare_digest(board_token[5:], token):
+        # An earlier installer put the random value behind the omo1. prefix.
+        if (secrets.compare_digest(board_token, token)
+                or (board_token.startswith("omo1.") and secrets.compare_digest(board_token[5:], token))):
             raise OmoError("Board pairing and SSH credentials must differ")
 
     host = direct_host if direct else "127.0.0.1"
@@ -228,12 +230,14 @@ def run(
 
             with hil_cpus():
                 return _run_service(None, wire, root, command=command, **options)
+        # Only report a backend after require_ros() succeeded. Offline tools default to 2.
+        options.update(ros=os.environ.get("ROS_DISTRO"), ros_version=ros_version())
         if device is not None:
             from ..local import hil_cpus
 
             with hil_cpus(), ros_session(managed=True):
-                return _run_service(None, wire, root, managed_ros=True, ros=os.environ.get("ROS_DISTRO"), **options)
+                return _run_service(None, wire, root, managed_ros=True, **options)
         with simulation_bus("omo_web_sim", namespace) as bus:
-            return _run_service(bus, wire, root, ros=os.environ.get("ROS_DISTRO"), **options)
+            return _run_service(bus, wire, root, **options)
     finally:
         wire.close()

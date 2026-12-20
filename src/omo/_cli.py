@@ -18,7 +18,7 @@
   simulated robot behind ``omo wire sim``, or ``--listen`` to wait for it.
   Needs ROS 1 or ROS 2.
 - ``omo start``, ``omo status`` and ``omo token`` — start the installed board
-  service, check its state or view its direct credential in a private terminal.
+  service, check its state or view its direct token.
 - ``omo serve --device ID`` — one board gateway and web simulation
   service, with each project running in its own controller process. Uses
   ROS 1 or ROS 2 when available and a local connection on PCs without ROS.
@@ -351,7 +351,7 @@ def _cmd_board(args: argparse.Namespace) -> int:
     if manager.is_symlink() or not manager.is_file() or not python.is_file():
         return _error(OmoError("Install or upgrade OMO using step 1 of the BotLab board guide first"))
     try:
-        # No shell or captured output. The manager checks the actual TTY before showing a token.
+        # No shell or captured output: what the manager prints reaches this terminal as it is.
         return subprocess.run([str(python), "-I", str(manager), args.command]).returncode
     except OSError as exc:
         return _error(exc)
@@ -365,7 +365,7 @@ def build_parser() -> argparse.ArgumentParser:
     for action, description in (
         ("start", "start or reuse the installed OMO board service and show connection addresses"),
         ("status", "show the installed board service state and addresses without starting it"),
-        ("token", "show the board's direct token in a private interactive terminal"),
+        ("token", "show the board's direct token for LAN and USB connections"),
     ):
         commands.add_parser(action, help=description, description=description).set_defaults(func=_cmd_board)
 

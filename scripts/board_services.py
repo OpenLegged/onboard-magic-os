@@ -7,6 +7,13 @@ systemctl --user stop omo-hil.target and repeat the installation. Installation
 preserves the target's login startup setting. Use start on the board or connect
 in an SSH terminal. Only connect grants temporary SSH browser access.
 Status and token never start the controller or change its configuration.
+LAN and USB connections use the direct token: botworld on a new board unless
+--token names another. An installed token is kept across upgrades and replaced
+only when --token names a different one. omo token shows it.
+On a board with ROS the service loads the trusted setup.bash that --ros-setup
+names: the ROS environment script the robot's own software loads, given by
+absolute path. It is never looked for. Without the option an earlier record
+is kept; with none the service starts without one, for web HIL.
 """
 from __future__ import annotations
 
@@ -22,6 +29,8 @@ import subprocess
 import sys
 import tempfile
 import time
+from contextlib import contextmanager
+from dataclasses import dataclass, field
 from pathlib import Path
 
 TARGET = "omo-hil.target"
@@ -33,8 +42,14 @@ PORT = 50060
 ADDRESS = f"127.0.0.1:{PORT}"
 ENDPOINT = f"ws://{ADDRESS}"
 DEVICE = r"[A-Za-z0-9_][A-Za-z0-9_-]{0,63}"
+# The installer's default, the operator's own or the random value an earlier
+# installer generated. All of them must pass unquoted on a shell command line,
+# which rules out shell syntax. Keep in step with omo.board_channel.read_token.
+DIRECT_TOKEN = r"[A-Za-z0-9][A-Za-z0-9._+-]{0,127}"
+DEFAULT_DIRECT_TOKEN = "botworld"
 HEADER = "# OMO HIL board service manager\n"
 PROC = Path("/proc")
+ROS_RECORD = "ros.env"
 
 
 def digest(value: str) -> str:
@@ -55,7 +70,8 @@ def atomic_write(path: Path, data: str, *, create: bool = False) -> None:
             os.replace(staged, path)
 
 
-def read_private(path: Path) -> str:
+@contextmanager
+def _private(path: Path):
     # Validate the same descriptor we read. Don't follow symlinks or block on a FIFO.
     fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     with os.fdopen(fd, "rb") as file:
@@ -63,6 +79,11 @@ def read_private(path: Path) -> str:
         if (not stat.S_ISREG(metadata.st_mode) or metadata.st_uid != os.getuid()
                 or stat.S_IMODE(metadata.st_mode) != 0o600 or metadata.st_nlink != 1):
             raise ValueError(f"Expected a private, owner-only 0600 file at {path}")
+        yield file
+
+
+def read_private(path: Path) -> str:
+    with _private(path) as file:
         return file.read(1024).decode("ascii", errors="replace")
 
 
@@ -76,19 +97,125 @@ def credentials(path: Path) -> tuple[str, str]:
     return match.groups()
 
 
+def reused(token: str | None, internal: str | None) -> bool:
+    """The direct token is never the SSH credential, whole or behind the old prefix."""
+    return internal is not None and token in (internal, "omo1." + internal)
+
+
+def direct_token_option(value: str) -> str:
+    """Validate --token before anything on the board is read or changed."""
+    if not re.fullmatch(DIRECT_TOKEN, value):
+        raise ValueError("Use 1-128 ASCII letters, digits or . _ + - as the direct token, "
+                         "starting with a letter or digit")
+    return value
+
+
 def direct_token(path: Path, internal: str | None) -> str:
-    match = re.fullmatch(r"(omo1\.([A-Za-z0-9_-]{43}))\n?", read_private(path))
-    if not match or match[2] == internal:
+    match = re.fullmatch(rf"({DIRECT_TOKEN})\n?", read_private(path))
+    if not match or reused(match[1], internal):
         raise ValueError(f"Invalid or reused OMO direct token at {path}, refusing to replace it")
     return match[1]
 
 
-def unit_files(root: Path, release: Path, device: str) -> dict[str, str]:
+def recorded_ros(root: Path) -> str | None:
+    """The environment script an earlier installation recorded for the service."""
+    path = root / ROS_RECORD
+    if not path.is_symlink() and not path.exists():
+        return None
+    with _private(path) as file:
+        text = file.read(4097).decode("utf-8")
+    match = re.fullmatch(r"OMO_ROS_SETUP=(.+)\n", text)
+    if not match or not match[1].startswith("/") or not match[1].isprintable():
+        raise ValueError(f"Invalid OMO ROS environment record at {path}, refusing to replace it")
+    return match[1]
+
+
+def ros_setup(value: str) -> str:
+    """An operator-named script: absolute, free of control characters and present."""
+    if not value.startswith("/") or not value.isprintable() or not Path(value).is_file():
+        raise ValueError(f"ROS setup must be an existing absolute file path on the board: {value!r}")
+    return value
+
+
+def session_ros() -> str | None:
+    """OMO_ROS_SETUP the administrator already exports to user services."""
+    return next((line.partition("=")[2] for line in systemctl("show-environment").splitlines()
+                 if line.startswith("OMO_ROS_SETUP=")), None)
+
+
+ROS_SCRIPT = 'source "$1" >&2 || exit 3; shift; exec "$@"'
+ROS_PROBE = "from omo.ros.runtime import require_ros; require_ros()"
+
+
+def ros_usable(release: Path, setup: str) -> str | None:
+    """Why OMO's interpreter cannot load ROS from this environment, or None when it can."""
+    try:
+        done = subprocess.run(
+            ["/bin/bash", "--noprofile", "--norc", "-c", ROS_SCRIPT, "omo-ros", setup,
+             str(release / "bin/python"), "-c", ROS_PROBE],
+            env={"PATH": "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+                 "HOME": str(Path.home()), "PYTHONNOUSERSITE": "1"},
+            stdin=subprocess.DEVNULL, capture_output=True, text=True, errors="replace", timeout=180)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return str(exc) or "timed out"
+    if not done.returncode:
+        return None
+    lines = [line.strip() for line in done.stderr.splitlines() if line.strip()]
+    return (lines[-1] if lines else f"exit code {done.returncode}")[:300]
+
+
+@dataclass
+class RosEnvironment:
+    """What the service loads before ROS, and where that choice came from."""
+
+    previous: str | None  # recorded by an earlier installation
+    setup: str | None = None
+    source: str | None = None  # option, recorded or environment
+    notes: list[str] = field(default_factory=list)
+
+
+def ros_environment(root: Path, release: Path | None, option: str | None) -> RosEnvironment:
+    """The script the operator named, the earlier record, or nothing.
+
+    The robot's ROS environment is never looked for: whoever installs names its
+    absolute path with --ros-setup, and an installation without the option keeps
+    what an earlier one recorded. A variable the administrator already exports to
+    user services is never overridden. A newly named script is tried with the
+    installed interpreter, when the release is there: one that does not give OMO
+    a ROS runtime is refused and nothing is changed."""
+    ros = RosEnvironment(previous=recorded_ros(root))
+    if option is not None:
+        ros.setup, ros.source = ros_setup(option), "option"
+    elif ros.previous is not None and Path(ros.previous).is_file():
+        ros.setup, ros.source = ros.previous, "recorded"
+        return ros
+    elif session := session_ros():
+        ros.source = "environment"
+        ros.notes.append(f"OMO: ROS environment {session} is set for user sessions, not by the "
+                         "installer, and was left unchanged. To keep it over reboots, install "
+                         "again with --ros-setup.")
+    else:
+        if ros.previous is not None:
+            ros.notes.append(f"OMO: the ROS environment recorded earlier, {ros.previous}, "
+                             "no longer exists.")
+        ros.notes.append("OMO: no ROS environment is set. Web HIL works without one. When the board "
+                         "has ROS, install again with --ros-setup followed by the absolute path of the "
+                         "setup.bash the robot's software loads.")
+    if release is not None and ros.source == "option" and (reason := ros_usable(release, ros.setup)):
+        raise ValueError(f"ROS setup {ros.setup} gives this OMO no ROS runtime: {reason}")
+    if ros.source == "option":
+        ros.notes.append(f"OMO: ROS environment set to {ros.setup}.")
+    return ros
+
+
+def unit_files(root: Path, release: Path, device: str, ros: str | None = None) -> dict[str, str]:
     # Pin automatic restarts to the verified release even if current moves.
     command = [release / "bin/omo", "serve", "--device", device, "--listen", ADDRESS,
                "--root", Path.home() / "botlab", "--direct-token-file", root / "direct.token"]
     start = " ".join(json.dumps(str(part).replace("%", "%%").replace("$", "$$"), ensure_ascii=False)
                      for part in command)
+    # The service sources this trusted script before ROS. It brings the vendor messages.
+    environment = ["Environment=OMO_ROS_SETUP=" + json.dumps(ros.replace("%", "%%"), ensure_ascii=False)] if ros else []
     files = {
         TARGET: ("[Unit]\nDescription=OMO board services\n"
                  f"Wants={CONTROLLER}\n\n[Install]\nWantedBy=default.target\n"),
@@ -96,6 +223,7 @@ def unit_files(root: Path, release: Path, device: str) -> dict[str, str]:
             "[Unit]", "Description=OMO board controller", f"PartOf={TARGET}", "",
             "[Service]", "Type=exec", "UMask=0077", "Environment=PYTHONNOUSERSITE=1",
             "EnvironmentFile=" + str(root / "board.env").replace("%", "%%"),
+            *environment,
             "UnsetEnvironment=PYTHONPATH PYTHONHOME", "UnsetEnvironment=BOTLAB_HIL_TOKEN",
             # Let the keeper interrupt its host and finish any handoff before
             # systemd kills remaining processes in the service's cgroup.
@@ -261,8 +389,14 @@ def manage(root: Path, args: argparse.Namespace) -> dict:
     elif device is None and args.op == "install":
         device = "omo-" + secrets.token_hex(8)
     new_direct = not direct.exists() and not direct.is_symlink()
-    if not new_direct:
-        direct_token(direct, internal)
+    stored = None if new_direct else direct_token(direct, internal)
+    # --token names the direct token: a new board's, or a different one in place
+    # of what an earlier installation left. Omitted, a new board gets the default
+    # and an installed token is kept.
+    chosen = None if args.token is None else direct_token_option(args.token)
+    if reused(chosen, internal):
+        raise ValueError("The direct token must differ from the SSH credential")
+    replace = not new_direct and chosen is not None and chosen != stored
     if args.op == "preflight":
         if not all(re.fullmatch("[0-9a-f]{64}", h) for h in (args.sha256, args.wheelhouse_sha256)):
             raise ValueError("Expected lower-case SHA-256 digests")
@@ -273,20 +407,24 @@ def manage(root: Path, args: argparse.Namespace) -> dict:
     check_existing(storage, device)
     # On a new board only install assigns an automatic ID. Preflight checks
     # for conflicts without publishing a temporary ID or writing any units.
-    files = unit_files(root, release, device or "")
+    # It reports the ROS environment the same way; only install tries and records it.
+    ros = ros_environment(root, None if args.op == "preflight" else release, args.ros_setup)
+    files = unit_files(root, release, device or "", ros.setup)
     changed, states, retired = inspect_units(folder, files, env)
     changed |= new_direct
     for name, state in states.items():
         if state not in ("inactive", "active", "failed"):
             raise ValueError(f"{name} is transitioning. Retry when stable.")
     if "active" in states.values():
-        if changed or set(states.values()) != {"active"}:
+        # A replaced token is read when the controller next starts: stop it first.
+        if changed or replace or set(states.values()) != {"active"}:
             raise ValueError(f"OMO is active. Finish the session, run systemctl --user stop {TARGET} "
                              "and retry the installation.")
     else:
         check_free(PORT)
     report = {"device": device, "gateway": ENDPOINT, "target": TARGET,
-              "release": release.name, "changed": changed or need_link}
+              "release": release.name, "changed": changed or need_link,
+              "ros_setup": ros.setup, "ros_setup_source": ros.source}
     if args.op == "preflight":
         return report
     if internal is None:
@@ -294,7 +432,15 @@ def manage(root: Path, args: argparse.Namespace) -> dict:
         atomic_write(env, f"# device={device}\nBOTLAB_HIL_GATEWAY_TOKEN={token}\n"
                      f"BOTLAB_HIL_TOKEN={token}\n", create=True)
     if new_direct:
-        atomic_write(direct, f"omo1.{secrets.token_urlsafe(32)}\n", create=True)
+        atomic_write(direct, f"{chosen or DEFAULT_DIRECT_TOKEN}\n", create=True)
+    elif replace:  # The service is stopped here: it reads the token when it next starts.
+        atomic_write(direct, f"{chosen}\n")
+    if ros.setup != ros.previous:
+        record = root / ROS_RECORD
+        if ros.setup is None:
+            record.unlink()
+        else:
+            atomic_write(record, f"OMO_ROS_SETUP={ros.setup}\n", create=ros.previous is None)
     if changed:
         folder.mkdir(parents=True, exist_ok=True)
         for name, setting in retired.items():
@@ -313,11 +459,20 @@ def manage(root: Path, args: argparse.Namespace) -> dict:
     if need_link:
         launcher.parent.mkdir(parents=True, exist_ok=True)
         launcher.symlink_to(root / "current/bin/omo")
+    notes = list(ros.notes)
+    # Never echo the token itself. The default needs no note: install_board.py names it.
+    if replace:
+        notes.append("OMO: direct token replaced with the one given with --token. "
+                     "BotLab needs the new token for direct connections.")
+    elif new_direct and chosen is not None:
+        notes.append("OMO: direct connections use the token given with --token.")
+    for note in notes:
+        print(note, file=sys.stderr)
     return {**report, "token_file": str(env), "direct_token_file": str(direct)}
 
 
 def ensure_services(root: Path, device: str) -> None:
-    files = unit_files(root, installed_release(root), device)
+    files = unit_files(root, installed_release(root), device, recorded_ros(root))
     deadline = time.monotonic() + 20
     # Stopping the target can return before its members finish stopping.
     while True:
@@ -372,15 +527,8 @@ def connection_details(device: str) -> None:
         print("No private LAN or USB address detected. Connect the network and run omo status.")
 
 
-def require_terminal() -> None:
-    if not (sys.stdin.isatty() and sys.stdout.isatty()):
-        raise ValueError("Use omo token only in a private interactive terminal on the board")
-
-
 def start_board(root: Path, show_token: bool) -> None:
     """Start or reuse the service without granting a browser an SSH session."""
-    if show_token:
-        require_terminal()
     device, _, direct = start_service(root)
     print("OMO: running")
     connection_details(device)
@@ -388,7 +536,7 @@ def start_board(root: Path, show_token: bool) -> None:
     if show_token:  # Older setup guides use start --show-token.
         print(f"Direct token: {direct}")
     else:
-        print("To view the direct token, run omo token in a private terminal.")
+        print("To view the direct token, run omo token.")
 
 
 def board_status(root: Path) -> None:
@@ -403,7 +551,8 @@ def board_status(root: Path) -> None:
             raise ValueError("Expected a user-owned OMO controller unit")
         unit = file.read(65536)
     match = re.search(rf' "--device" "({DEVICE})" ', unit)
-    if not match or unit != unit_files(root, installed_release(root), match[1])[CONTROLLER]:
+    ros = recorded_ros(root)
+    if not match or unit != unit_files(root, installed_release(root), match[1], ros)[CONTROLLER]:
         raise ValueError("OMO services do not match the installed release. Run step 1 again.")
     service = status(CONTROLLER, timeout=3)
     if (service.get("LoadState") != "loaded" or service.get("DropInPaths")
@@ -414,13 +563,14 @@ def board_status(root: Path) -> None:
     state = labels.get(service.get("ActiveState"), "unknown")
     print(f"OMO: {state}")
     connection_details(match[1])
+    if ros:
+        print(f"ROS environment: {ros}")
     if state in ("stopped", "failed"):
         print("Run omo start to bring the service online.")
-    print("To view the direct token, run omo token in a private terminal.")
+    print("To view the direct token, run omo token.")
 
 
 def show_board_token(root: Path) -> None:
-    require_terminal()
     device, internal = credentials(root / "board.env")
     token = direct_token(root / "direct.token", internal)
     print(f"Device ID: {device}\nDirect token: {token}")
@@ -464,15 +614,23 @@ def main(argv=None) -> int:
         cmd = commands.add_parser(name)
         cmd.add_argument("--root", type=Path, default=Path("~/.omo/runtime"))
         cmd.add_argument("--device", help="Use this ID or keep the stored ID (random on first install)")
+        cmd.add_argument("--ros-setup", help="ROS environment for the service: the absolute path of the "
+                                             "setup.bash the robot's software loads. Pass it whenever the board "
+                                             "has ROS; web HIL works without it. Omit to keep the one an earlier "
+                                             "installation recorded")
+        cmd.add_argument("--token", help="Direct token for LAN and USB connections: botworld on a first "
+                                         "installation unless given here. 1-128 ASCII letters, digits or "
+                                         ". _ + -, starting with a letter or digit. Omit to keep an installed "
+                                         "token; a different value replaces it")
         if name == "preflight":
             cmd.add_argument("--sha256", required=True)
             cmd.add_argument("--wheelhouse-sha256", required=True)
     start = commands.add_parser("start", help="Start OMO as needed and list the board's connection details")
     start.add_argument("--root", type=Path, default=Path("~/.omo/runtime"))
-    start.add_argument("--show-token", action="store_true", help="Display the direct token in a private terminal")
+    start.add_argument("--show-token", action="store_true", help="Display the direct token")
     for name, help_text in (
         ("status", "Show service state and connection details without starting OMO"),
-        ("token", "Show the existing direct token in a private terminal"),
+        ("token", "Show the existing direct token"),
     ):
         cmd = commands.add_parser(name, help=help_text)
         cmd.add_argument("--root", type=Path, default=Path("~/.omo/runtime"))

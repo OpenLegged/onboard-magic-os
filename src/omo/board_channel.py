@@ -1,7 +1,7 @@
 """Authenticated records for the managed board's LAN and USB WebSockets.
 
 The board and page each contribute a fresh 32-byte challenge. Only someone
-with the provisioned random token can produce the first valid HIL record.
+who knows the provisioned token can produce the first valid HIL record.
 Neither a token nor an SSH authorization ever travels on this listener.
 See BotLab src/platform/boardChannel.ts for the other end.
 """
@@ -29,6 +29,10 @@ from ._errors import OmoError
 
 _AUTH_TIMEOUT = 5
 _TAG = 16
+# The installer's default, the operator's own (--token) or the random value an
+# earlier installer generated behind the omo1. prefix. In step with the
+# installer's DIRECT_TOKEN: it runs before this package exists on the board.
+_TOKEN = rb"[A-Za-z0-9][A-Za-z0-9._+-]{0,127}"
 
 
 def read_token(path: Path) -> str:
@@ -39,8 +43,8 @@ def read_token(path: Path) -> str:
             info = os.fstat(fd)
             if (stat.S_ISREG(info.st_mode) and info.st_uid == os.geteuid()
                     and stat.S_IMODE(info.st_mode) == 0o600 and info.st_nlink == 1):
-                data = handle.read(64)
-                if re.fullmatch(rb"omo1\.[a-zA-Z0-9_-]{43}\n?", data):
+                data = handle.read(256)
+                if re.fullmatch(_TOKEN + rb"\n?", data):
                     return data.rstrip(b"\n").decode("ascii")
     except OSError:
         pass
@@ -111,6 +115,14 @@ class _PairedStream(WebSocketStream):
 class _BoardGateway(Gateway):
     """Only the bound device is exposed. No native bearer, /session or /agent route."""
 
+    def __init__(self, token, local):
+        # The pinned runtime's direct=True demands a 16-512 character token for its
+        # plaintext listener. This one authenticates with encrypted records and takes
+        # whatever the installer recorded, the short default included, so it is built
+        # without that check. The object still reports itself as direct.
+        super().__init__(token, local=local)
+        self.direct = True
+
     def handler(self, websocket):
         device, paired = self.local
         headers = websocket.request.headers
@@ -138,7 +150,7 @@ class _BoardGateway(Gateway):
 def private_server(host, port, token, device, paired):
     if not valid_direct_host(host):
         raise OmoError("A private board listener requires a LAN or USB IPv4 address")
-    gateway = _BoardGateway(token, local=(device, paired), direct=True)
+    gateway = _BoardGateway(token, local=(device, paired))
 
     def bind(handler):
         # Keep the pinned runtime's shutdown handling, including pre-auth sockets.

@@ -4,7 +4,9 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import shutil
 import stat
+import subprocess
 import sys
 from pathlib import Path
 from types import SimpleNamespace
@@ -24,6 +26,8 @@ CONNECT = ["connect", "--origin", "http://127.0.0.1:5177"]
 def rig(tmp_path, monkeypatch):
     monkeypatch.setenv("HOME", str(tmp_path))
     monkeypatch.setattr(board, "PROC", tmp_path / "proc")
+    original_usable, original_ready = board.ros_usable, board.ready
+    monkeypatch.setattr(board, "ros_usable", lambda *_: None)
     monkeypatch.setattr(board.subprocess, "run", lambda *_a, **_kw: pytest.fail("real service"))
     monkeypatch.setattr(board.socket, "socket", lambda *_a, **_kw: pytest.fail("real socket"))
     root = tmp_path / ".omo/runtime"
@@ -36,8 +40,11 @@ def rig(tmp_path, monkeypatch):
     folder = tmp_path / ".config/systemd/user"
     services = {}
     commands, ports = [], []
+    session = SimpleNamespace(ros=None)
 
     def systemctl(op, *args, timeout=25):
+        if op == "show-environment":
+            return "" if session.ros is None else f"PATH=/usr/bin\nOMO_ROS_SETUP={session.ros}\n"
         if op == "show":
             unit = services.get(args[0], {"LoadState": "not-found", "ActiveState": "inactive"})
             return "".join(f"{key}={value}\n" for key, value in unit.items())
@@ -76,7 +83,8 @@ def rig(tmp_path, monkeypatch):
     return SimpleNamespace(root=root, folder=folder, release=release, services=services,
                            commands=commands, ports=ports, env=root / "board.env",
                            entry=root / "board_services.py", direct=root / "direct.token", ready=original_ready,
-                           proc_sockets=proc_sockets)
+                           proc_sockets=proc_sockets, session=session, ros=root / board.ROS_RECORD,
+                           home=tmp_path, usable=original_usable)
 
 
 def test_cli_link_follows_current_and_can_be_restored_without_a_restart(rig, capsys):
@@ -146,10 +154,10 @@ def test_preflight_then_repeat_install_does_not_restart_or_rotate(rig, capsys):
     assert rig.entry.read_bytes() == Path(board.__file__).read_bytes()
     assert stat.S_IMODE(rig.env.stat().st_mode) == 0o600
     _, token = board.credentials(rig.env)
+    # A new board gets the public default. The installer never prints the SSH credential.
     direct = board.direct_token(rig.direct, token)
-    assert direct.startswith("omo1.") and len(direct) == 48 and token not in direct
+    assert direct == board.DEFAULT_DIRECT_TOKEN and token not in direct
     assert token not in output.out + output.err + str(rig.commands)
-    assert direct not in output.out + output.err + str(rig.commands)
     assert rig.commands == [("daemon-reload",)]
     assert all(unit["ActiveState"] == "inactive" for unit in rig.services.values())
     units = {file.name: file.read_text() for file in rig.folder.iterdir()}
@@ -576,10 +584,8 @@ def test_unsafe_direct_credential_never_overwritten_or_disclosed(rig, issue, cap
         rig.direct.unlink()
         rig.direct.symlink_to(rig.env if issue == "symlink" else rig.root / "missing")
     else:
-        rig.direct.write_text(f"omo1.{internal}" if issue == "reused" else token + "!invalid")
+        rig.direct.write_text(f"omo1.{internal}" if issue == "reused" else "two words")
     inode = rig.direct.lstat().st_ino
-    monkeypatch.setattr(sys.stdin, "isatty", lambda: True)
-    monkeypatch.setattr(sys.stdout, "isatty", lambda: True)
     for command in (PREFLIGHT, INSTALL, ["start"], CONNECT, ["token"]):
         with pytest.raises(SystemExit):
             board.main(command)
@@ -634,7 +640,8 @@ def test_start_reuses_one_service_before_and_after_ssh_without_disclosing_secret
 
 @pytest.mark.parametrize(("stdin", "stdout"), [(False, False), (False, True), (True, False), (True, True)])
 @pytest.mark.parametrize("argv", [["start", "--show-token"], ["token"]])
-def test_show_direct_token_requires_interactive_terminal(rig, monkeypatch, capsys, stdin, stdout, argv):
+def test_show_direct_token_needs_no_interactive_terminal(rig, monkeypatch, capsys, stdin, stdout, argv):
+    # An AI assistant reads the token over plain SSH, with no terminal on either end.
     from omo import network
 
     monkeypatch.setattr(network, "private_addresses", lambda: ("192.168.7.2",))
@@ -644,18 +651,81 @@ def test_show_direct_token_requires_interactive_terminal(rig, monkeypatch, capsy
     rig.commands.clear()
     monkeypatch.setattr(sys.stdin, "isatty", lambda: stdin)
     monkeypatch.setattr(sys.stdout, "isatty", lambda: stdout)
-    if stdin and stdout:
-        assert board.main(argv) == 0
-    else:
-        monkeypatch.setattr(board, "read_private", lambda *_: pytest.fail("read before terminal check"))
-        with pytest.raises(SystemExit):
-            board.main(argv)
-    if not (stdin and stdout) or argv == ["token"]:
-        assert not rig.commands
+    assert board.main(argv) == 0
+    assert rig.commands == ([("start", board.TARGET, board.CONTROLLER)] if argv[0] == "start" else [])
     output = capsys.readouterr()
     assert internal not in output.out + output.err
     assert direct not in output.err
-    assert output.out.count(direct) == int(stdin and stdout)
+    assert output.out.count(direct) == 1
+
+
+OWN_TOKEN = ["install", "--device", "omo-lab", "--token", "lab-robot.2026+X"]
+
+
+def test_a_named_direct_token_replaces_the_default_and_is_never_echoed(rig, capsys):
+    assert board.main([*PREFLIGHT, "--token", "lab-robot.2026+X"]) == 0
+    assert not rig.direct.exists()
+    assert board.main(OWN_TOKEN) == 0
+    output = capsys.readouterr()
+    token = board.direct_token(rig.direct, board.credentials(rig.env)[1])
+    assert rig.direct.read_text() == "lab-robot.2026+X\n"
+    assert stat.S_IMODE(rig.direct.stat().st_mode) == 0o600
+    assert "--token" in output.err and "replaced" not in output.err
+    assert token not in output.out + output.err + str(rig.commands)
+    assert token not in "".join(path.read_text() for path in rig.folder.iterdir())
+    rig.commands.clear()
+    for argv in (PREFLIGHT, INSTALL):
+        # Omitted, the option keeps the installed token: neither the default nor a new value.
+        assert board.main(argv) == 0
+        assert not json.loads(capsys.readouterr().out)["changed"]
+    assert board.main([*OWN_TOKEN]) == 0 and not rig.commands  # The same value changes nothing.
+    assert rig.direct.read_text() == "lab-robot.2026+X\n"
+
+
+@pytest.mark.parametrize("value", ["", "two words", ".lead", "a" * 129, "lab;rm", "令牌", "lab\nnext"])
+def test_an_unusable_direct_token_is_refused_before_anything_changes(rig, capsys, value):
+    for argv in (PREFLIGHT, INSTALL):
+        with pytest.raises(SystemExit):
+            board.main([*argv, "--token", value])
+        assert "direct token" in capsys.readouterr().err
+    # A leading hyphen is an option to the argument parser, never a token.
+    with pytest.raises(SystemExit):
+        board.main([*PREFLIGHT, "--token", "-lead"])
+    assert capsys.readouterr().err
+    assert not rig.direct.exists() and not rig.env.exists() and not rig.commands
+
+
+def test_a_different_direct_token_replaces_the_installed_one_only_while_stopped(rig, capsys):
+    board.main(OWN_TOKEN)
+    board.ensure_services(rig.root, "omo-lab")
+    before = rig.direct.read_bytes()
+    for argv in (PREFLIGHT, INSTALL):
+        with pytest.raises(SystemExit):
+            board.main([*argv, "--token", "lab-robot.new"])
+        assert "systemctl --user stop omo-hil.target" in capsys.readouterr().err
+        assert rig.direct.read_bytes() == before
+    for unit in rig.services.values():
+        unit["ActiveState"] = "inactive"
+    rig.commands.clear()
+    # The same token is also accepted behind the prefix an earlier installer added.
+    rig.direct.write_text("omo1." + "A" * 43 + "\n")
+    assert board.direct_token(rig.direct, None) == "omo1." + "A" * 43
+    assert board.main(["install", "--token", "lab-robot.new"]) == 0
+    output = capsys.readouterr()
+    assert rig.direct.read_text() == "lab-robot.new\n"
+    assert "--token" in output.err and "lab-robot.new" not in output.out + output.err
+    # The unit files do not name the token, so replacing it rewrites none of them.
+    assert not rig.commands and board.direct_token(rig.direct, None) == "lab-robot.new"
+
+
+def test_the_direct_token_is_never_the_ssh_credential(rig, capsys):
+    board.main(INSTALL)
+    internal = board.credentials(rig.env)[1]
+    for value in (internal, "omo1." + internal):
+        with pytest.raises(SystemExit):
+            board.main(["install", "--token", value])
+        assert "SSH credential" in capsys.readouterr().err
+    assert board.direct_token(rig.direct, internal) == board.DEFAULT_DIRECT_TOKEN
 
 
 @pytest.mark.parametrize(("active_state", "label"), [
@@ -747,3 +817,242 @@ def test_token_works_while_stopped_and_never_starts_or_writes(rig, capsys, monke
         board.main(["token"])
     output = capsys.readouterr()
     assert not rig.direct.exists() and not output.out and internal not in output.err
+
+
+# -- the ROS environment of the service -----------------------------------------------------
+
+# The robot's ROS environment is never looked for: whoever installs names its script.
+NO_ROS = ("OMO: no ROS environment is set. Web HIL works without one. When the board has ROS, "
+          "install again with --ros-setup followed by the absolute path of the setup.bash the "
+          "robot's software loads.\n")
+
+
+def script(rig, name: str = "vendor_ws/install/setup.bash") -> str:
+    """A ROS environment script somewhere on the fake board, outside any usual place."""
+    path = rig.home / "opt/robot" / name
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("# generated\n")
+    return str(path)
+
+
+def unit(rig) -> str:
+    return (rig.folder / board.CONTROLLER).read_text()
+
+
+def test_a_named_ros_setup_is_recorded_once_and_kept_over_upgrades(rig, capsys):
+    named = script(rig)
+    assert board.main([*PREFLIGHT, "--ros-setup", named]) == 0
+    output = capsys.readouterr()
+    report = json.loads(output.out)
+    assert report["ros_setup"] == named and report["ros_setup_source"] == "option"
+    assert not output.err and not rig.ros.exists() and not rig.commands
+    assert board.main([*INSTALL, "--ros-setup", named]) == 0
+    output = capsys.readouterr()
+    report = json.loads(output.out)
+    assert report["ros_setup"] == named and report["ros_setup_source"] == "option"
+    assert "ros_candidates" not in report
+    assert output.err == f"OMO: ROS environment set to {named}.\n"
+    assert rig.ros.read_text() == f"OMO_ROS_SETUP={named}\n"
+    assert stat.S_IMODE(rig.ros.stat().st_mode) == 0o600
+    assert f'EnvironmentFile={rig.env}\nEnvironment=OMO_ROS_SETUP="{named}"\n' in unit(rig)
+    assert rig.commands == [("daemon-reload",)]
+    record = rig.ros.stat().st_ino
+    rig.commands.clear()
+    for argv in (PREFLIGHT, INSTALL):  # An upgrade keeps it and does not ask again.
+        assert board.main(argv) == 0
+        output = capsys.readouterr()
+        report = json.loads(output.out)
+        assert not report["changed"] and not output.err
+        assert report["ros_setup"] == named and report["ros_setup_source"] == "recorded"
+    assert not rig.commands and rig.ros.stat().st_ino == record
+    other = script(rig, "lab_ws/install/setup.bash")  # Replaced only when another one is named.
+    rig.commands.clear()
+    assert board.main([*INSTALL, "--ros-setup", other]) == 0
+    output = capsys.readouterr()
+    report = json.loads(output.out)
+    assert report["ros_setup"] == other and report["changed"]
+    assert output.err == f"OMO: ROS environment set to {other}.\n"
+    assert rig.ros.read_text() == f"OMO_ROS_SETUP={other}\n" and rig.commands == [("daemon-reload",)]
+    board.ensure_services(rig.root, "omo-lab")
+    assert board.main(["status"]) == 0
+    assert f"ROS environment: {other}\n" in capsys.readouterr().out
+
+
+def test_the_ros_environment_is_never_looked_for(rig, capsys):
+    # Where an installer once looked, and a process that loaded it: neither counts.
+    found = rig.home / "vendor_ws/install"
+    (found / "share/vendor_msgs/msg").mkdir(parents=True)
+    (found / "share/vendor_msgs/msg/State.msg").write_text("# generated\n")
+    (found / "setup.bash").write_text("# generated\n")
+    task = board.PROC / "7"
+    task.mkdir(parents=True)
+    (task / "comm").write_text("vendor_node\n")
+    (task / "environ").write_bytes(f"CMAKE_PREFIX_PATH={found}:/opt/ros/noetic\0".encode())
+    assert board.main(PREFLIGHT) == 0
+    output = capsys.readouterr()
+    report = json.loads(output.out)
+    assert report["ros_setup"] is None and report["ros_setup_source"] is None and not output.err
+    assert board.main(INSTALL) == 0
+    output = capsys.readouterr()
+    report = json.loads(output.out)
+    assert report["ros_setup"] is None and report["ros_setup_source"] is None
+    assert output.err == NO_ROS
+    assert not rig.ros.exists() and "OMO_ROS_SETUP" not in unit(rig)
+    shutil.rmtree(task)
+
+
+def test_a_session_variable_is_never_overridden(rig, capsys):
+    rig.session.ros = "/srv/vendor/env/setup.bash"
+    assert board.main(PREFLIGHT) == 0
+    output = capsys.readouterr()
+    report = json.loads(output.out)
+    assert report["ros_setup"] is None and report["ros_setup_source"] == "environment"
+    assert not output.err
+    assert board.main(INSTALL) == 0
+    output = capsys.readouterr()
+    assert json.loads(output.out)["ros_setup"] is None
+    assert output.err == (f"OMO: ROS environment {rig.session.ros} is set for user sessions, not by "
+                          "the installer, and was left unchanged. To keep it over reboots, install "
+                          "again with --ros-setup.\n")
+    assert not rig.ros.exists() and "OMO_ROS_SETUP" not in unit(rig)
+    named = script(rig)  # Naming one is the installer's user asking for it.
+    rig.commands.clear()
+    assert board.main([*INSTALL, "--ros-setup", named]) == 0
+    output = capsys.readouterr()
+    assert json.loads(output.out)["ros_setup"] == named
+    assert output.err == f"OMO: ROS environment set to {named}.\n"
+    assert rig.ros.read_text() == f"OMO_ROS_SETUP={named}\n"
+
+
+def test_a_vanished_record_is_reported_and_never_replaced_on_its_own(rig, capsys):
+    first = script(rig)
+    assert board.main([*INSTALL, "--ros-setup", first]) == 0
+    capsys.readouterr()
+    Path(first).unlink()
+    rig.commands.clear()
+    assert board.main(PREFLIGHT) == 0
+    output = capsys.readouterr()
+    assert json.loads(output.out)["ros_setup"] is None and not output.err
+    assert board.main(INSTALL) == 0
+    output = capsys.readouterr()
+    assert json.loads(output.out)["ros_setup"] is None
+    assert output.err == f"OMO: the ROS environment recorded earlier, {first}, no longer exists.\n" + NO_ROS
+    assert not rig.ros.exists() and "OMO_ROS_SETUP" not in unit(rig)
+    assert rig.commands == [("daemon-reload",)]
+    second = script(rig, "new_ws/install/setup.bash")
+    rig.commands.clear()
+    assert board.main([*INSTALL, "--ros-setup", second]) == 0
+    output = capsys.readouterr()
+    assert json.loads(output.out)["ros_setup"] == second
+    assert output.err == f"OMO: ROS environment set to {second}.\n"
+    assert rig.ros.read_text() == f"OMO_ROS_SETUP={second}\n"
+
+
+def test_a_ros_setup_that_gives_no_ros_runtime_is_refused(rig, monkeypatch, capsys):
+    named = script(rig)
+    monkeypatch.setattr(board, "ros_usable", lambda *_: "No module named 'rclpy'")
+    assert board.main([*PREFLIGHT, "--ros-setup", named]) == 0  # Preflight only reads.
+    output = capsys.readouterr()
+    assert json.loads(output.out)["ros_setup"] == named and not output.err
+    with pytest.raises(SystemExit):
+        board.main([*INSTALL, "--ros-setup", named])
+    assert (f"ROS setup {named} gives this OMO no ROS runtime: No module named 'rclpy'"
+            in capsys.readouterr().err)
+    assert not rig.commands and not rig.ros.exists() and not rig.env.exists()
+    monkeypatch.setattr(board, "ros_usable", lambda *_: None)
+    assert board.main([*INSTALL, "--ros-setup", named]) == 0
+    capsys.readouterr()
+    # On an installed board a refused one changes nothing: the earlier record stays.
+    other = script(rig, "lab_ws/install/setup.bash")
+    monkeypatch.setattr(board, "ros_usable", lambda _, setup: None if setup == named else "exit code 3")
+    rig.commands.clear()
+    saved = {file: file.read_bytes()
+             for file in (rig.env, rig.direct, rig.folder / board.CONTROLLER, rig.ros)}
+    with pytest.raises(SystemExit):
+        board.main([*INSTALL, "--ros-setup", other])
+    assert f"ROS setup {other} gives this OMO no ROS runtime: exit code 3" in capsys.readouterr().err
+    assert not rig.commands
+    assert all(file.read_bytes() == value for file, value in saved.items())
+    monkeypatch.setattr(board, "ros_usable", lambda *_: "exit code 3")
+    assert board.main(INSTALL) == 0  # The record is never tried anew.
+    output = capsys.readouterr()
+    assert json.loads(output.out)["ros_setup"] == named and not output.err
+
+
+@pytest.mark.parametrize("value", ["ws/install/setup.bash", "~/ws/install/setup.bash",
+                                   "/missing/setup.bash", "/ws/setup\n.bash", ""])
+def test_ros_setup_must_be_an_existing_absolute_path(rig, value, capsys):
+    for argv in (PREFLIGHT, INSTALL):
+        with pytest.raises(SystemExit):
+            board.main([*argv, "--ros-setup", value])
+    assert "ROS setup must be an existing absolute file path on the board" in capsys.readouterr().err
+    assert not rig.env.exists() and not rig.ros.exists() and not rig.commands
+
+
+@pytest.mark.parametrize("change", ["mode", "contents", "relative", "symlink", "hardlink"])
+def test_record_drift_is_refused_without_being_replaced(rig, change, capsys):
+    named = script(rig)
+    assert board.main([*INSTALL, "--ros-setup", named]) == 0
+    capsys.readouterr()
+    rig.commands.clear()
+    if change == "mode":
+        rig.ros.chmod(0o644)
+    elif change == "contents":
+        rig.ros.write_text("OMO_ROS_SETUP=/other/setup.bash\nOTHER=1\n")
+    elif change == "relative":
+        rig.ros.write_text("OMO_ROS_SETUP=relative/setup.bash\n")
+    else:
+        rig.ros.unlink()
+        if change == "symlink":
+            rig.ros.symlink_to(rig.release / "release.json")
+        else:
+            os.link(rig.entry, rig.ros)
+    saved = {file: file.read_bytes() for file in (rig.env, rig.entry, rig.folder / board.CONTROLLER)}
+    for argv in (PREFLIGHT, INSTALL, [*INSTALL, "--ros-setup", named]):
+        with pytest.raises(SystemExit):
+            board.main(argv)
+    output = capsys.readouterr()
+    assert ("Invalid OMO ROS environment record" in output.err) == (change in ("contents", "relative"))
+    assert not rig.commands
+    assert all(file.read_bytes() == value for file, value in saved.items())
+
+
+def test_unit_quotes_the_recorded_path_the_way_systemd_reads_it(rig, capsys):
+    special = script(rig, "vendor ws 100%/install/setup.bash")
+    assert board.main([*INSTALL, "--ros-setup", special]) == 0
+    capsys.readouterr()
+    line = next(part for part in unit(rig).splitlines() if part.startswith("Environment=OMO_ROS_SETUP="))
+    assert line == 'Environment=OMO_ROS_SETUP=' + json.dumps(special.replace("%", "%%"), ensure_ascii=False)
+    assert json.loads(line.partition("OMO_ROS_SETUP=")[2].replace("%%", "%")) == special
+    assert board.recorded_ros(rig.root) == special
+    rig.commands.clear()
+    assert board.main(["status"]) == 0
+    assert f"ROS environment: {special}\n" in capsys.readouterr().out
+
+
+def test_ros_usable_sources_the_script_for_the_release_interpreter(rig, monkeypatch):
+    calls = []
+
+    def failing(args, **options):
+        calls.append((args, options))
+        return subprocess.CompletedProcess(args, 1, "", "bash: line 1: x\n\n  ROS 2 is not available  \n")
+
+    monkeypatch.setattr(board.subprocess, "run", failing)
+    setup = "/home/user/ws/install/setup.bash"
+    assert rig.usable(rig.release, setup) == "ROS 2 is not available"
+    args, options = calls[0]
+    assert args[:6] == ["/bin/bash", "--noprofile", "--norc", "-c", board.ROS_SCRIPT, "omo-ros"]
+    assert args[6:] == [setup, str(rig.release / "bin/python"), "-c", board.ROS_PROBE]
+    assert set(options["env"]) == {"PATH", "HOME", "PYTHONNOUSERSITE"}
+    assert options["env"]["HOME"] == str(Path.home()) and options["env"]["PYTHONNOUSERSITE"] == "1"
+    assert options["stdin"] == subprocess.DEVNULL and options["timeout"] >= 60
+    monkeypatch.setattr(board.subprocess, "run", lambda args, **_: subprocess.CompletedProcess(args, 0, "", ""))
+    assert rig.usable(rig.release, setup) is None
+    monkeypatch.setattr(board.subprocess, "run", lambda args, **_: subprocess.CompletedProcess(args, 2, "", ""))
+    assert rig.usable(rig.release, setup) == "exit code 2"
+
+    def slow(args, **_):
+        raise subprocess.TimeoutExpired(args, 30)
+
+    monkeypatch.setattr(board.subprocess, "run", slow)
+    assert "timed out" in rig.usable(rig.release, setup)
