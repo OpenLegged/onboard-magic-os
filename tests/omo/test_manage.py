@@ -893,6 +893,7 @@ def test_the_service_carries_the_graph_to_the_stream_and_is_managed_on_it(tmp_pa
         status = ask("status")
         assert status["ok"] and status["service"] == "omo" and status["root"] == str(root)
         assert status["capabilities"]["pause"] is True
+        assert status["ros_version"] == 2
         assert (status["ros"], status["projects"], status["run"]) == (os.environ.get("ROS_DISTRO"), [], None)
         record = deploy_as_the_page(ask)
         assert record["current_build_id"] == START["build_id"]

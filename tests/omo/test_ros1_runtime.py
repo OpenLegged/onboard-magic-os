@@ -103,7 +103,7 @@ def test_managed_gateway_is_lazy_isolated_and_reuses_rospy(rospy, monkeypatch, t
 
     def gateway(bus, wire, root, *, managed_ros, namespace, timeout, ros, **options):
         assert not rospy.init_node.called
-        assert managed_ros and ros == "noetic"
+        assert managed_ros and ros == "noetic" and options["ros_version"] == 1
         assert os.environ["ROS_IP"] == "127.0.0.1" and "ROS_HOSTNAME" not in os.environ
         device = manage._host_environment()
         assert (device["ROS_HOSTNAME"], device["ROS_IP"]) == ("device.local", "192.0.2.3")

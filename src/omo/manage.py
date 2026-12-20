@@ -529,6 +529,7 @@ class Keeper:
         simulation_only: bool = False,
         inspection: Callable[[], dict] | None = None,
         ros: str | None = None,
+        ros_version: int | None = None,
         namespace: str = "/omo",
         timeout: float = 5.0,
         grace: float = GRACE_S,
@@ -547,6 +548,7 @@ class Keeper:
         self._runtime = _runtime_record()
         self._inspection = inspection
         self._ros = ros
+        self._ros_version = ros_version
         self._namespace = namespace
         self._timeout = timeout
         self._grace = grace
@@ -708,6 +710,7 @@ class Keeper:
             "runtime": self._runtime,
             "python": platform.python_version(),
             "ros": self._ros,
+            "ros_version": self._ros_version,
             "namespace": self._namespace,
             "root": str(self._store.root),
             "chunk": CHUNK,

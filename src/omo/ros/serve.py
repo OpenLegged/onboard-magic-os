@@ -17,7 +17,7 @@ from ..manage import _ORPHAN_GUARD, Keeper, host_duration
 from ..web_sim import WebSimulation
 from ..wire.bus import WireBus
 from .bus import require_ros, simulation_bus
-from .runtime import ros_session
+from .runtime import ros_session, ros_version
 
 DEFAULT_ROOT = Path("~/botlab")
 
@@ -230,12 +230,14 @@ def run(
 
             with hil_cpus():
                 return _run_service(None, wire, root, command=command, **options)
+        # Only report a backend after require_ros() succeeded. Offline tools default to 2.
+        options.update(ros=os.environ.get("ROS_DISTRO"), ros_version=ros_version())
         if device is not None:
             from ..local import hil_cpus
 
             with hil_cpus(), ros_session(managed=True):
-                return _run_service(None, wire, root, managed_ros=True, ros=os.environ.get("ROS_DISTRO"), **options)
+                return _run_service(None, wire, root, managed_ros=True, **options)
         with simulation_bus("omo_web_sim", namespace) as bus:
-            return _run_service(bus, wire, root, ros=os.environ.get("ROS_DISTRO"), **options)
+            return _run_service(bus, wire, root, **options)
     finally:
         wire.close()
