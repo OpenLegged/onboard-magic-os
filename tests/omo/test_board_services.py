@@ -718,7 +718,9 @@ def test_a_different_direct_token_replaces_the_installed_one_only_while_stopped(
     assert not rig.commands and board.direct_token(rig.direct, None) == "lab-robot.new"
 
 
-def test_the_direct_token_is_never_the_ssh_credential(rig, capsys):
+def test_the_direct_token_is_never_the_ssh_credential(rig, capsys, monkeypatch):
+    # A random leading "-" or "_" would fail --token parsing or validation before the reuse check.
+    monkeypatch.setattr(board.secrets, "token_urlsafe", lambda _: "A" * 43)
     board.main(INSTALL)
     internal = board.credentials(rig.env)[1]
     for value in (internal, "omo1." + internal):
