@@ -26,7 +26,7 @@ def command(folder, device, options=None):
     args = [sys.executable, "-u", "-m", "omo.real.live",
             "observe" if options is None else "drive", str(folder), device]
     if options is not None:
-        args.append(json.dumps(options, allow_nan=False))
+        args.append(json.dumps({**options, "launch_at": time.monotonic()}, allow_nan=False))
     return ros_command(args)
 
 

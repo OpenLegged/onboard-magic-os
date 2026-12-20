@@ -5,6 +5,11 @@
 # 网页 HIL 可省略本文件。只执行外部命令时，单独提供 lifecycle 即可。
 # HIL 含阻尼时须提供机型清单，因为停止时可能向真机发送全关节指令。
 
+# 板端 HIL 和真机策略共用的 ONNX Runtime 单算子线程数，默认 1。
+# 可选填 1 到 64 的整数。板端服务的 OMO_ORT_THREADS 优先。
+# inference:
+#   ort_threads: 2
+
 adapter:
   id: null # 稳定的配置标识，使用小写字母、数字、连字符或下划线
   version: null # 适配配置的版本字符串

@@ -32,7 +32,7 @@ def args(root, **changes):
 def task(tmp_path, monkeypatch):
     local = tasks.BoardTask(tasks._directory(tmp_path), args(tmp_path))
     monkeypatch.setattr(local.store, "current", lambda project: local.build)
-    monkeypatch.setattr(local, "unpack", lambda folder: None)
+    monkeypatch.setattr(local, "unpack", lambda folder: 1)
     monkeypatch.setattr(local, "prepare", lambda: ("driver_stop", time.monotonic()))
     monkeypatch.setattr(tasks, "command", lambda *a: [
         sys.executable, "-I", "-c", SENDER, json.dumps({"released": True, "stop_confirmed": True}),
@@ -178,9 +178,29 @@ def test_task_opens_and_checks_the_selected_controller_archive(tmp_path):
     publish(task.store, "owner", MANIFEST, pack_archive(ARM))
     folder = tmp_path / "workspace"
     folder.mkdir()
-    task.unpack(folder)
+    assert task.unpack(folder) == 1
     for name, data in ARM:
         assert (folder / name).read_bytes() == data
+
+
+def test_local_task_passes_project_threads_to_sender(tmp_path, monkeypatch):
+    from tests.omo.test_hil_store import publish
+    from tests.omo.test_manage import ARM, controller_manifest, pack_archive
+
+    files = [*ARM, ("config/sim2real.yaml", b"inference: {ort_threads: 2}")]
+    manifest = controller_manifest(files)
+    options = args(tmp_path, project_id=manifest["project"]["id"], build_id=manifest["build_id"])
+    task = tasks.BoardTask(tasks._directory(tmp_path), options)
+    publish(task.store, "owner", manifest, pack_archive(files))
+    monkeypatch.delenv("OMO_ORT_THREADS", raising=False)
+    monkeypatch.setattr(task, "prepare", lambda: ("driver_stop", time.monotonic()))
+    monkeypatch.setattr(tasks, "command", lambda *args: [
+        sys.executable, "-I", "-c", "import os; print(os.environ['OMO_ORT_THREADS']); "
+        "print('omo-result: ' + __import__('sys').argv[1])",
+        json.dumps({"released": True, "stop_confirmed": True}),
+    ])
+    assert task.run()["phase"] == "ended"
+    assert (task.directory / (task.state["id"] + ".log")).read_text().strip() == "2"
 
 
 def completed_handoff(**changes):

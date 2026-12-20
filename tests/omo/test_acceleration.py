@@ -102,9 +102,9 @@ def test_explicit_serve_flags_override_and_restore_environment(board, toolkit, m
     assert os.environ["OMO_ACCELERATORS"] == "old"
     assert main(["serve", "--device", "test", "--no-accelerators"]) == 0
     assert os.environ["OMO_ACCELERATORS"] == "old"
-    assert seen == [{"provider": "auto", "accelerators": [
+    assert seen == [{"provider": "auto", "intra_op_threads": 1, "accelerators": [
         {"backend": "rknn", "onnx_sha256": runtime.file_digest(MODEL)},
-    ]}, {"provider": "CPUExecutionProvider"}]
+    ]}, {"provider": "CPUExecutionProvider", "intra_op_threads": 1}]
     assert str(folder) not in json.dumps(seen)
     assert "OMO_ORT_PROVIDER" not in os.environ and "OMO_ORT_CPU_OPT" not in os.environ
 

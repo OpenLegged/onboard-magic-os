@@ -31,7 +31,7 @@ Q1-Boxing/
 | BotLab 项目 | 模型、控制器、策略和动作资源，观测来源、历史初始化、动作语义 | 全部 |
 | [`config/runtime.yaml`](https://github.com/OpenLegged/onboard-magic-os/blob/main/examples/arm/config/runtime.yaml) | 项目名、策略频率、物理频率及可选的过渡时长、重力偏差检查和 PD 目标角范围开关 | 项目控制器、OMO 仿真与实测回放 |
 | [`*.preset.yaml`](https://github.com/OpenLegged/onboard-magic-os/blob/main/examples/arm/arm.preset.yaml) | 原生关节名称、策略与电机顺序、默认姿态、动作缩放、增益、位置范围和转速限矩曲线 | 控制器和绑定预设的真机适配 |
-| 项目中的 `config/sim2real.yaml` | 原厂接口、关节与传动映射、能力、硬件限位、控制权、保护与自检。其 `calibration` 段记录单机身份、标定版本、关节方向与零位、IMU 安装旋转与零偏 | 真机、录制回放及 HIL 的项目启停 |
+| 项目中的 `config/sim2real.yaml` | 原厂接口、关节与传动映射、能力、硬件限位、控制权、保护、自检和板端推理线程数。其 `calibration` 段记录单机身份、标定版本、关节方向与零位、IMU 安装旋转与零偏 | 真机、录制回放及 HIL 的推理与项目启停 |
 | 本次运行选择 | 项目版本、目标设备、场景、连接、命名空间、时钟与调度方式 | 全部 |
 
 **运行参数**　以下为 `config/runtime.yaml` 示例。`_label` 只用于 BotLab 界面显示。`transition_s` 由需要起始过渡的控制器显式使用，单位为秒。
@@ -48,6 +48,19 @@ gravity_guard: {reference: assets/gravity.csv, threshold_deg: 30.0, count_thresh
 在 `controller.py` 中通过 `read_config("config/runtime.yaml")` 读取运行参数，将 `name`、`control_hz`、`physics_hz` 传给 `project()`，通过 `Robot(..., preset="q1.preset.yaml")` 加载预设。BotLab 工程树中的「已接入」只表示文件被项目代码引用，不代表设备已连接或启停步骤已授权。
 
 运行参数、预设和真机清单都随项目打包。更改标定会改变项目内容摘要。共享项目时请检查设备标识与标定数据，换机时更新对应标定。
+
+### 板端推理线程数
+
+板端 HIL 和真机策略共用 ONNX Runtime 的单算子线程数，默认为 1。要将某个项目改为 2 个线程，请在 `config/sim2real.yaml` 顶层添加以下配置。HIL 项目可以只写这一段，无需补齐真机清单。
+
+```yaml
+inference:
+  ort_threads: 2
+```
+
+`ort_threads` 只接受 1 到 64 的整数，不能写成字符串、浮点数或布尔值。板端服务显式设置的 `OMO_ORT_THREADS` 优先于项目配置。此设置不影响浏览器本地仿真。
+
+修改线程数后重新部署项目并启动新一轮运行，无需重启板端服务。若 `lifecycle.on_stop` 包含阻尼，清单内容参与[启停授权](#板端控制权交接)校验，修改线程数后可能需要重新确认授权。
 
 ## 2. 真机适配
 
@@ -66,7 +79,7 @@ gravity_guard: {reference: assets/gravity.csv, threshold_deg: 30.0, count_thresh
 
 绑定预设时，必须从清单中删除 `joints.canonical_order`、`io.rates.control_hz` 以及整个 `conditioning` 和 `simulation` 段，即使值为空也会被拒绝。预设含 `jointPositionLimits` 时，省略 `limits.position` 才会继承该范围，显式写 `null` 表示仍待填写。若预设不含范围，保留 `limits.position` 键。[实测计算](https://github.com/OpenLegged/onboard-magic-os/blob/main/src/omo/replay.py)要求项目只含一台机器人，并核对控制器实际使用的预设、模型原生关节顺序、转速限矩曲线和 PD 目标角范围开关。
 
-字段和类型以[清单校验器](https://github.com/OpenLegged/onboard-magic-os/blob/main/src/omo/adapter/manifest.py)为准。保留模板中的必填字段，未核实的值可填 `null`。读取完整清单时会拒绝重复键、已定义结构中的未知字段和缺失的必填字段。允许省略的项包括 `limits.slew`、`behaviors.hold`、`io.imu`、`io.clocks`、`io.freshness`、`protection` 及其子项、`calibration` 和 `lifecycle`。是否允许启动由具体操作决定。
+字段和类型以[清单校验器](https://github.com/OpenLegged/onboard-magic-os/blob/main/src/omo/adapter/manifest.py)为准。保留模板中的必填字段，未核实的值可填 `null`。读取完整清单时会拒绝重复键、已定义结构中的未知字段和缺失的必填字段。允许省略的项包括 `limits.slew`、`behaviors.hold`、`io.imu`、`io.clocks`、`io.freshness`、`protection` 及其子项、`calibration`、`inference` 和 `lifecycle`。是否允许启动由具体操作决定。
 
 | 字段 | 子项与含义 |
 | --- | --- |
@@ -79,6 +92,7 @@ gravity_guard: {reference: assets/gravity.csv, threshold_deg: 30.0, count_thresh
 | `limits` | `position`、`velocity`、`effort` 和 `gains` 分别限制位置、速度、力矩和增益。可选的 `slew` 限制控制器目标角或直接力矩的变化率 |
 | `behaviors` | `standby`、`stop`、`hold`、`stand` 分别描述待机、停止、保持和站立行为 |
 | `io` | `inputs` 和 `outputs` 描述[话题映射](#按项目名称绑定-ros-话题)，兼容 `joint_state`、`imu` 和 `joint_command`，可选 `services` 列出服务，`rates`、`qos`、`clocks`、`freshness` 描述频率、服务质量、时钟和时效 |
+| `inference` | `ort_threads` 指定[板端推理线程数](#板端推理线程数) |
 | `lifecycle` | `on_start`、`on_stop` 分别列出启动和停止步骤。可选 `command_timeout_s` 为单条命令的超时秒数，默认 25 |
 | `protection` | `sender_watchdog` 和 `hal_or_hardware_watchdog` 分别描述发送端超时处理和底层独立保护 |
 | `selfcheck` | 只读自检列表 |

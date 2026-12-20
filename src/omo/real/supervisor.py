@@ -22,7 +22,7 @@ from ..contract import CONTROL, EFFORT, STOP, CommandFrame, Receipt, _number, ch
 from .graph import describe
 from .proposals import output_gate
 from .samples import map_recording
-from .timing import deadline_error, topic_timeout
+from .timing import StartupTiming, deadline_error, topic_timeout
 
 
 @dataclass(frozen=True)
@@ -122,7 +122,7 @@ class Supervisor:
     def acquire_and_arm(self, inspect_health: Callable[[], tuple[dict, Health]],
                         consent: MotionConsent | None = None, *,
                         runner: Runner | None = None, sleep=time.sleep,
-                        check: Callable[[], None] | None = None):
+                        check: Callable[[], None] | None = None, startup: StartupTiming | None = None):
         """Run on_start under the device lock, then inspect the live command path.
 
         Authorization must cover this exact trusted profile, including every command.
@@ -142,7 +142,9 @@ class Supervisor:
         try:
             if check:
                 check()
-            seat = authority.acquire(lifecycle, runner, clock=self.clock, sleep=sleep, check=check)
+            # Only wrap on_start. Rollback and on_stop use the original runner.
+            start_runner = startup.time_commands(runner) if startup else runner
+            seat = authority.acquire(lifecycle, start_runner, clock=self.clock, sleep=sleep, check=check)
             acquired = self.clock()
             if check:
                 check()

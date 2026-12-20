@@ -236,6 +236,26 @@ protection:
 
 接收时间只能衡量数据抵达板端以后的等待，无法确认从传感器采样到接收的延迟，也不能证明多路传感器已同步。若测量已经使用共同的 ROS 时钟，可配置 `clocks: {joint_state: ros, imu: ros}` 按源时间戳检查。只做关节标定时只检查关节输入。
 
+### 板端启动耗时
+
+在 BotLab 启动真机策略或标定后，等本轮结束，在板端的 `~/botlab/runs/<运行编号>.log` 查找 `omo-startup:`。例如查看第 80 次运行可用 `grep '^omo-startup:' ~/botlab/runs/80.log`。这行 JSON 用板端同一单调时钟计时，单位为毫秒。控制期间只在内存保留时间，关闭控制端口后输出。HIL 和只读预览不生成这行记录。
+
+| 字段 | 计时范围 |
+| --- | --- |
+| `to_first_request_ms` | OMO 开始处理本次启动请求到首个策略请求，或标定的首个目标计算。板端独立任务从每次启动或恢复该段任务时算起 |
+| `first_request_to_publish_ms` | 首个请求到首次确认发布完成，对应逐帧 CSV 首步的 `first_output_ms`。原生周期写入取发送线程回执的实际完成时刻 |
+| `to_first_publish_ms` | 从处理启动请求到首次确认发布，等于上面两段的和，末位可能因舍入略有差异 |
+| `launch_to_first_publish_ms` | 从准备启动控制子进程到首次确认发布。这个起点早于运行记录的 `started_at`，网页收到运行状态还会有网络延迟 |
+| `armed_to_first_request_ms` | 完成接管到首个请求，包含启用发送端口与首次采样 |
+
+要定位启动慢的环节，先看 `phases_ms`。其中 `prepare` 包含板端验证项目和关闭观察进程，`host` 包含准备启动命令、加载 ROS 环境和启动 Python，`manifest` 是读取并检查设备配置。随后依次是 `policy`（计算进程启动至策略就绪，标定时省略）、`ros`（初始化 ROS 端口及发现输入）、`gc`（主动垃圾回收）和 `handoff`（接管控制权）。
+
+`handoff` **已包含**顶层 `on_start_ms` 数组和 `phases_ms.inspect` 的耗时，失败时还可能包含回滚。数组按项目中 `lifecycle.on_start` 的顺序记录实际执行过的每条命令耗时，只记时长。用它分辨具体哪条命令耗时较长。`inspect` 包含接管后检查 ROS 通信、等待接收端和新鲜反馈。
+
+启动阶段抛出异常时，`failed_phase` 标出失败环节。接管后至首次发布前的异常记为 `first_publish`。未到达的请求或未确认的首发没有相应耗时字段，提前取消时结合 `omo-result` 和运行记录判断。进程未能启动、被强制结束或设备断电时可能没有启动日志。
+
+以上统计不含浏览器点击到板端收到请求、驱动执行与电机响应。逐帧 CSV 仍从首次计算请求计时，反馈到首次发布的耗时取同一行的 `age_ms + first_output_ms`。
+
 ### 板端逐帧耗时
 
 真机运行或标定结束后，在板上查看 `~/botlab/runs/<运行编号>.timing.csv`。项目每次请求计算记一行，重复发布同一目标只增加 `writes`。标定每次生成正弦目标记一行。BotLab 日志中的 `omo-timing` 给出文件名、最后请求的步号 `last_step`、最后确认发布的步号 `last_sent` 和发布序号 `last_write`。

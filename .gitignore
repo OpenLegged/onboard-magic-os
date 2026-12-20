@@ -24,3 +24,6 @@ MUJOCO_LOG.TXT
 /src/omo/_native*.pyd
 /src/omo/_ros_native*.so
 /src/omo/_ros1_native*.so
+
+# macOS Finder metadata
+.DS_Store

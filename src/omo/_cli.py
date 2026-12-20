@@ -489,7 +489,11 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: list[str] | None = None) -> int:
     try:
         args = build_parser().parse_args(argv)
-        with acceleration.selection(getattr(args, "accelerators", None)):
+        # The keeper already validated the project for managed ROS and local HIL.
+        standalone = ((args.func is _cmd_ros_host and not args.managed)
+                      or (args.func is _cmd_wire_host and args.local_fd is None))
+        with acceleration.selection(getattr(args, "accelerators", None),
+                                    host_project=args.project if standalone else None):
             return args.func(args)
     except OmoError as error:
         return _error(error)

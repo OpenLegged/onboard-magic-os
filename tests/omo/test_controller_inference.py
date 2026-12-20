@@ -1,15 +1,18 @@
 """The same provider policy applies inside both HIL and isolated real controllers."""
 
 import json
+import os
 from pathlib import Path
 from unittest.mock import Mock
 
 import pytest
 from botlab.inference import OnnxSessionPool, controller_inference_info, shared_session_pool
 
-from omo import manage
+from omo import _cli, manage
 from omo._errors import OmoError
 from omo.real.worker import open_policy
+from tests.omo.test_manage import Managed, a_host
+from tests.omo.test_manage_ownership import deploy
 from tests.omo.test_real_policy import project as project
 from tests.omo.test_real_supervisor import rig as rig
 from tests.test_static_control_plan import deployed as deployed
@@ -26,10 +29,61 @@ def clean_env(monkeypatch):
     monkeypatch.delenv("OMO_ORT_THREADS", raising=False)
 
 
-def test_auto_does_not_claim_a_provider_or_thread_count(monkeypatch):
+def test_board_defaults_to_one_thread_without_changing_sdk_defaults(monkeypatch):
     monkeypatch.setattr(ort, "get_available_providers", lambda: pytest.fail("probed ORT in gateway"))
     assert controller_inference_info() == {"provider": "auto"}
-    assert manage._runtime_record()["inference"] == {"provider": "auto"}
+    assert manage._runtime_record()["inference"] == {"provider": "auto", "intra_op_threads": 1}
+
+
+@pytest.mark.parametrize("board", [None, 3])
+def test_hil_resolves_each_run_without_leaking_project_settings(tmp_path, monkeypatch, board):
+    if board is not None:
+        monkeypatch.setenv("OMO_ORT_THREADS", str(board))
+    script = ("import omo; from botlab.inference import OnnxSessionPool; "
+              f"OnnxSessionPool().get('model', {str(MODEL.resolve())!r})")
+    page = Managed(tmp_path, command=a_host(script))
+    page.connect()
+    try:
+        for doc, requested in [({"inference": {"ort_threads": 2}}, 2), ({}, 1)]:
+            expected = board or requested
+            start = page.ask("start", **deploy(page, doc))
+            assert start["ok"], start
+            assert start["run"]["runtime"]["inference"]["intra_op_threads"] == expected
+            run = page.hear("run.ended")["run"]
+            assert run["ended"] == "finished", run
+            assert run["runtime"] == start["run"]["runtime"]
+            log = next(line for _, line in run["lines"] if line.startswith("omo-inference: "))
+            assert json.loads(log.split(": ", 1)[1])["model"]["intra_op_threads"] == expected
+            assert page.ask("status")["runtime"]["inference"]["intra_op_threads"] == (board or 1)
+            assert os.getenv("OMO_ORT_THREADS") == (str(board) if board else None)
+    finally:
+        page.close()
+
+
+@pytest.mark.parametrize("transport", ["ros", "wire"])
+def test_standalone_host_uses_temporary_project_threads(tmp_path, monkeypatch, transport, capsys):
+    config = tmp_path / "config"
+    config.mkdir()
+    (config / "sim2real.yaml").write_text("inference: {ort_threads: 2}")
+    seen = []
+
+    def host(args):
+        seen.append(controller_inference_info()["intra_op_threads"])
+        return 0
+
+    monkeypatch.setattr(_cli, f"_cmd_{transport}_host", host)
+    args = [transport, "host", str(tmp_path), "--seconds", "1"]
+    if transport == "wire":
+        args.extend(["--to", "127.0.0.1:12345"])
+    assert _cli.main(args) == 0
+    assert "OMO_ORT_THREADS" not in os.environ
+    monkeypatch.setenv("OMO_ORT_THREADS", "4")
+    assert _cli.main(args) == 0
+    (config / "sim2real.yaml").write_text("inference: {ort_threads: false}")
+    assert _cli.main(args) == 1
+    assert "inference.ort_threads" in capsys.readouterr().err
+    assert seen == [2, 4]
+    assert os.environ["OMO_ORT_THREADS"] == "4"
 
 
 @pytest.mark.parametrize("invalid", ["", "0", "65", "-1", "1.5", "auto"])
@@ -103,9 +157,10 @@ def test_deployed_control_plan_reports_inference_on_its_normal_telemetry_path(de
     assert shared_session_pool().session_info() == {}
 
 
-def test_isolated_policy_reports_actual_provider_before_driving(project, rig, monkeypatch, capsys):
+@pytest.mark.parametrize("threads", [1, 3])
+def test_isolated_policy_reports_actual_provider_before_driving(project, rig, monkeypatch, capsys, threads):
     monkeypatch.setenv("OMO_ORT_PROVIDER", CPU)
-    monkeypatch.setenv("OMO_ORT_THREADS", "1")
+    monkeypatch.setenv("OMO_ORT_THREADS", str(threads))
     controller = project / "controller.py"
     source = controller.read_text().replace("import Robot", "import Robot, Model, concat")
     source = source.replace(
@@ -117,4 +172,4 @@ def test_isolated_policy_reports_actual_provider_before_driving(project, rig, mo
         line = capsys.readouterr().err.strip()
         assert line.startswith("omo-inference: ")
         report = json.loads(line[len("omo-inference: "):])
-        assert list(report.values()) == [{"providers": [CPU], "intra_op_threads": 1}]
+        assert list(report.values()) == [{"providers": [CPU], "intra_op_threads": threads}]
