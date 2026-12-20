@@ -73,6 +73,9 @@ struct Message {
           fields(other.fields), data(std::exchange(other.data, nullptr)) {}
 };
 
+int64_t ros_clock_ns() {
+    return duration_cast<nanoseconds>(system_clock::now().time_since_epoch()).count();
+}
 using MessageType = std::string;
 #include "ros_reader.hpp"
 
@@ -97,9 +100,7 @@ struct Reader : ReaderBuffer {
         const auto result = rcl_take(&sub, target, nullptr, nullptr);
         if (result == RCL_RET_SUBSCRIPTION_TAKE_FAILED) return false;
         check(result);
-        const auto arrival = omo::monotonic();
-        const auto wall = duration_cast<nanoseconds>(system_clock::now().time_since_epoch()).count();
-        return accept(stream, arrival, wall);
+        return accept(stream);
     }
 };
 
@@ -198,16 +199,9 @@ struct Node {
     }
     size_t take_ready(RosStream* owner, bool watch, bool drain) {
         if (watch && owner && wait.guard_conditions[0]) stream_event(*owner, nullptr);
-        const auto n = readers.size();
-        for (size_t k = 0; k < n; ++k) {
-            auto i = (next + k) % n;
-            if (wait.subscriptions[i] && readers[i]->take(owner)) {
-                if (drain) continue;
-                next = (i + 1) % n;
-                return i;
-            }
-        }
-        return n;
+        return take_ready_inputs(readers.size(), next, drain, [&](size_t i) {
+            return wait.subscriptions[i] && readers[i]->take(owner);
+        });
     }
 };
 
@@ -222,9 +216,6 @@ Node& get(PyObject* value) {
 }
 
 #include "ros_mapping.hpp"
-int64_t ros_clock_ns() {
-    return duration_cast<nanoseconds>(system_clock::now().time_since_epoch()).count();
-}
 #include "ros2_values.hpp"
 #include "ros_command_header.hpp"
 #include "ros_feedback.hpp"

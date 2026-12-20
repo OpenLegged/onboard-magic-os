@@ -6,6 +6,7 @@
 #include <ros/callback_queue.h>
 #include <ros/message_event.h>
 #include <atomic>
+#include <condition_variable>
 #include <cstring>
 #include <map>
 #include <vector>
@@ -103,29 +104,88 @@ int64_t ros_clock_ns() { return static_cast<int64_t>(ros::Time::now().toNSec());
 using MessageType = Type;
 #include "ros_reader.hpp"
 
+struct InputWaitSet {
+    std::mutex mutex;
+    std::condition_variable changed;
+    size_t pending = 0;
+};
+
+// One roscpp SubscriptionQueue per reader. roscpp adds a callback for each
+// queued item, but not when replacing an item at the configured depth. Keep
+// the notifications here and leave the packets in roscpp until take().
+struct InputQueue final : ros::CallbackQueueInterface {
+    InputWaitSet& inputs;
+    ros::CallbackInterfacePtr callback;
+    uint64_t owner = 0;
+    size_t queued = 0;
+    bool ready = false;  // snapshot owned by the single polling thread
+
+    explicit InputQueue(InputWaitSet& inputs) : inputs(inputs) {}
+
+    void addCallback(const ros::CallbackInterfacePtr& cb, uint64_t id) override {
+        std::lock_guard<std::mutex> lock(inputs.mutex);
+        if (!callback) {
+            callback = cb;
+            owner = id;
+        }
+        ++queued;
+        if (++inputs.pending == 1) inputs.changed.notify_one();
+    }
+    void removeByID(uint64_t id) override {
+        std::lock_guard<std::mutex> lock(inputs.mutex);
+        if (owner != id) return;
+        inputs.pending -= queued;
+        queued = 0;
+        callback.reset();
+    }
+    bool dispatch() {
+        if (!ready) return false;
+        ros::CallbackInterfacePtr cb;
+        {
+            std::lock_guard<std::mutex> lock(inputs.mutex);
+            if (!queued) return false;
+            cb = callback;
+            --queued;
+            --inputs.pending;
+        }
+        // Never hold the wait-set lock while entering roscpp or decoding.
+        const auto result = cb->call();
+        if (result == ros::CallbackInterface::TryAgain) {
+            std::lock_guard<std::mutex> lock(inputs.mutex);
+            if (callback == cb) {
+                ++queued;
+                ++inputs.pending;
+            }
+        }
+        return result == ros::CallbackInterface::Success;
+    }
+};
+
 struct Reader : ReaderBuffer {
     using Event = ros::MessageEvent<const Packet>;
     std::string expected;
     int latched = -1;
+    int64_t transport_ns = 0;
+    double taken_at = 0;
+    InputQueue queue;
     std::optional<Event> pending;
     ros::Subscriber sub;
 
-    Reader(ros::NodeHandle& node, ros::CallbackQueue& queue, Reader*& ready,
+    Reader(ros::NodeHandle& node, InputWaitSet& inputs,
            Type type, const std::string& topic, int depth)
-        : ReaderBuffer(type) {
+        : ReaderBuffer(type), queue(inputs) {
         ros::SubscribeOptions options(topic, depth, type->md5, type->type);
         options.transport_hints.tcpNoDelay();
         options.callback_queue = &queue;
-        // Only poll() dispatches this queue. Wait without the GIL, then
-        // resolve the active stream at the handoff to avoid racing arm/stop.
         options.helper = boost::make_shared<ros::SubscriptionCallbackHelperT<const Event&>>(
-            [this, &ready](const Event& event) { pending.emplace(event); ready = this; });
+            [this](const Event& event) { pending.emplace(event); });
         UnlockPython release;
         sub = node.subscribe(options);
         if (!sub) throw std::runtime_error("ROS 1 subscription failed for " + topic);
     }
 
     bool take(RosStream* stream) {
+        if (!queue.dispatch() || !pending) return false;
         const auto event = std::move(*pending);
         pending.reset();
         const auto& header = event.getConnectionHeader();
@@ -139,13 +199,13 @@ struct Reader : ReaderBuffer {
         auto latch = field("latching");
         if (latched >= 0 && (latch.empty() ? "0" : latch) != (latched ? "1" : "0"))
             throw std::runtime_error("ROS 1 latching differs from sim2real.yaml");
-        const auto wall = static_cast<int64_t>(event.getReceiptTime().toNSec());
-        const auto age = std::max<int64_t>(0, ros_clock_ns() - wall);
-        const auto arrival = omo::monotonic() - age * 1e-9;
         const auto& bytes = event.getMessage()->bytes;
         std::lock_guard<std::mutex> lock(mutex);
         ros1_wire::decode(message.fields, *(staging ? staging->data : message.data), bytes.data(), bytes.size());
-        return accept(stream, arrival, wall);
+        if (!accept(stream)) return false;
+        transport_ns = static_cast<int64_t>(event.getReceiptTime().toNSec());
+        taken_at = received;
+        return true;
     }
 };
 
@@ -224,12 +284,13 @@ struct Writer {
 
 struct Node {
     ros::NodeHandle handle;
-    ros::CallbackQueue queue, status;
+    InputWaitSet inputs;
+    ros::CallbackQueue status;
     ros::AsyncSpinner spinner{1, &status};
     std::vector<std::unique_ptr<Reader>> readers;
     std::vector<std::unique_ptr<Writer>> writers;
     std::shared_ptr<RosStream> stream;
-    Reader* ready = nullptr;
+    size_t next = 0;
     bool polling = false;
 
     Node() { spinner.start(); }
@@ -248,16 +309,16 @@ struct Node {
     }
     bool wait_ready(int64_t ns, bool) {
         if (!ros::ok()) throw std::runtime_error("ROS 1 node shut down");
-        ready = nullptr;
-        queue.callOne(ros::WallDuration().fromNSec(ns));
-        return ready != nullptr;
+        std::unique_lock<std::mutex> lock(inputs.mutex);
+        if (!inputs.pending && (ns <= 0 || !inputs.changed.wait_for(
+                lock, nanoseconds(ns), [&] { return inputs.pending != 0; }))) return false;
+        for (auto& r : readers) r->queue.ready = r->queue.queued != 0;
+        return true;
     }
     size_t take_ready(RosStream* owner, bool, bool drain) {
-        if (ready->take(owner) && !drain) {
-            for (size_t i = 0; i < readers.size(); ++i)
-                if (readers[i].get() == ready) return i;
-        }
-        return readers.size();
+        return take_ready_inputs(readers.size(), next, drain, [&](size_t i) {
+            return readers[i]->take(owner);
+        });
     }
 };
 
@@ -450,8 +511,29 @@ PyObject* endpoint(PyObject* args) {
         return PyLong_FromSize_t(n.writers.size() - 1);
     }
     if (n.polling) throw std::runtime_error("cannot add subscriptions during a spin");
-    n.readers.emplace_back(std::make_unique<Reader>(n.handle, n.queue, n.ready, type, topic, depth));
+    auto reader = std::make_unique<Reader>(n.handle, n.inputs, type, topic, depth);
+    // subscribe() releases the GIL. A poll may now be scanning the wait set.
+    if (n.polling || n.stream) {
+        UnlockPython release;
+        reader.reset();
+        throw std::runtime_error("cannot add subscriptions during a spin or stream");
+    }
+    n.readers.emplace_back(std::move(reader));
     return PyLong_FromSize_t(n.readers.size() - 1);
+}
+
+// Diagnostic only. Match the generation against latest() before measuring
+// queue delay. This timestamp never renews or backdates the watchdog.
+PyObject* transport_receipt(PyObject* args) {
+    PyObject* obj;
+    Py_ssize_t index;
+    if (!PyArg_ParseTuple(args, "On", &obj, &index)) return nullptr;
+    auto& r = *get(obj).readers.at(index);
+    std::lock_guard<std::mutex> lock(r.mutex);
+    // Handoff can restore an inspected sample on a repeated sensor stamp.
+    if (!r.sequence || r.received != r.taken_at) Py_RETURN_NONE;
+    return Py_BuildValue("(KL)", static_cast<unsigned long long>(r.sequence),
+                         static_cast<long long>(r.transport_ns));
 }
 
 PyObject* bind_input(PyObject* args) {
@@ -501,6 +583,7 @@ PyMethodDef methods[] = {
 #include "ros_methods.inc"
     {"name", call<name>, METH_NOARGS, nullptr},
     {"now_ns", call<now_ns>, METH_NOARGS, nullptr},
+    {"transport_receipt", call<transport_receipt>, METH_VARARGS, nullptr},
     {"shutdown", call<shutdown_context>, METH_NOARGS, nullptr},
     {"bind_input", call<bind_input>, METH_VARARGS, nullptr},
     {"bind_writer", call<bind_writer>, METH_VARARGS, nullptr},
