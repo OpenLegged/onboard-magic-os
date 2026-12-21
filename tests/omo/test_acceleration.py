@@ -36,7 +36,7 @@ def board(tmp_path, lite):
     lite.rknn_runtime.get_tensor_attr.side_effect = lambda i, is_output: attr(
         "action" if is_output else "obs", [1, 1]
     )
-    lite.inference.side_effect = lambda inputs, data_format: [inputs[0]]
+    lite.inference.side_effect = lambda inputs: [inputs[0]]
     samples = tmp_path / "sample.npz"
     np.savez(samples, obs=np.array([[[0.0]], [[-2.0]], [[1.5]]], dtype=np.float32))
     return tmp_path / "board model", samples
@@ -141,7 +141,7 @@ def test_recheck_rejects_wrong_magnitude_direction_or_nonfinite_and_revokes(
     folder, samples = board
     prepare(MODEL, folder, backend="rknn")
     verify(MODEL, folder, samples=samples)
-    lite.inference.side_effect = lambda inputs, data_format: [inputs[0] * np.float32(gain)]
+    lite.inference.side_effect = lambda inputs: [inputs[0] * np.float32(gain)]
     with pytest.raises(ValueError, match="verification failed|Invalid accelerator output"):
         verify(MODEL, folder, samples=samples)
     monkeypatch.setenv("OMO_ACCELERATORS", str(folder))

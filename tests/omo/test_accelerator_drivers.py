@@ -1,5 +1,6 @@
 """Exercise the OMO hardware adapters with SDK-shaped doubles on a CPU host."""
 
+import ctypes
 import sys
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -8,6 +9,43 @@ import numpy as np
 import pytest
 
 from omo.acceleration import bpu, rknn
+
+
+class Librknnrt:
+    """The four vendor calls. ``infer`` maps flat input arrays to outputs, in port order."""
+
+    def __init__(self, infer):
+        self.infer, self.fail, self.formats, self.released = infer, None, [], 0
+        for name in ("inputs_set", "run", "outputs_get", "outputs_release"):
+            setattr(self, "rknn_" + name, self._entry(name))
+
+    def _entry(self, name):
+        def call(context, *args):
+            assert context == 77
+            return -1 if self.fail == name else getattr(self, "_" + name)(*args) or 0
+        return call
+
+    @staticmethod
+    def _array(item):
+        return np.ctypeslib.as_array(
+            ctypes.cast(item.buf, ctypes.POINTER(ctypes.c_float)), (item.size // 4,))
+
+    def _inputs_set(self, count, items):
+        assert [items[i].index for i in range(count)] == list(range(count))
+        assert all(items[i].type == items[i].pass_through == 0 for i in range(count))
+        self.formats.append([items[i].fmt for i in range(count)])
+        self.arrays = [self._array(items[i]).copy() for i in range(count)]
+
+    def _run(self, _extend):
+        self.results = self.infer(self.arrays)
+
+    def _outputs_get(self, count, items, _extend):
+        for i, value in enumerate(self.results):
+            assert items[i].index == i and items[i].want_float and items[i].is_prealloc
+            self._array(items[i])[:] = value
+
+    def _outputs_release(self, _count, _items):
+        self.released += 1
 
 
 def attr(name, dims, fmt=0):
@@ -27,6 +65,10 @@ def lite(monkeypatch):
     rt.get_tensor_attr.side_effect = lambda i, is_output: (
         attr(b"out", [1, 3, 4, 2], 1) if is_output else ports[i]
     )
+    rt.context, rt.lib = 77, SimpleNamespace(_name="/vendor/librknnrt.so")
+    model.inference.side_effect = lambda inputs: inputs[:1]
+    model.native = Librknnrt(model.inference)
+    monkeypatch.setattr(ctypes, "CDLL", lambda path: model.native)
     monkeypatch.setitem(sys.modules, "rknnlite.api", SimpleNamespace(RKNNLite=Mock(return_value=model)))
     return model
 
@@ -44,14 +86,11 @@ def test_rknn_runtime_order_mixed_layouts_and_roundtrip(lite, tmp_path):
     assert outputs == [{"name": "out", "dtype": "float32", "shape": shape}]
     image = np.arange(24, dtype=np.float32).reshape(shape)
     state = image[..., ::-1]
-    lite.inference.side_effect = lambda inputs, data_format: [inputs[0]]
     result = backend.infer(handle, {"state": state, "image": image})
-    args = lite.inference.call_args.kwargs
-    assert args["data_format"] == ["nhwc", "nchw"]
-    first, second = args["inputs"]
-    assert first.flags.c_contiguous and second.flags.c_contiguous
-    np.testing.assert_array_equal(first, image.transpose(0, 2, 3, 1))
-    np.testing.assert_array_equal(second, state)
+    first, second = lite.native.arrays
+    assert lite.native.formats == [[1, 0]] and lite.native.released == 1  # NHWC, NCHW
+    np.testing.assert_array_equal(first, image.transpose(0, 2, 3, 1).ravel())
+    np.testing.assert_array_equal(second, state.ravel())
     np.testing.assert_array_equal(result["out"], image)
     assert result["out"].flags.c_contiguous and result["out"].dtype == np.float32
     backend.close(handle)
@@ -61,26 +100,26 @@ def test_rknn_runtime_order_mixed_layouts_and_roundtrip(lite, tmp_path):
         backend.infer(handle, {})
 
 
-def test_rknn_repeats_inference_although_the_vendor_rewrites_the_format_list(lite, tmp_path):
+def test_rknn_results_survive_the_next_inference(lite, tmp_path):
     backend = rknn.create_backend()
     handle, _, _ = backend.load(tmp_path / "policy.rknn")
-    formats = []
+    data = np.ones([1, 2, 3, 4], np.float32)
+    first, second = (backend.infer(handle, {"state": data, "image": data * k})["out"] for k in (1, 2))
+    np.testing.assert_array_equal(first, data)
+    np.testing.assert_array_equal(second, data * 2)
 
-    def inference(inputs, data_format):
-        formats.append(list(data_format))
-        data_format[:] = [3] * len(data_format)
-        return [inputs[0]]
 
-    lite.inference.side_effect = inference
-    data = np.zeros([1, 2, 3, 4], np.float32)
-    for _ in range(2):
+@pytest.mark.parametrize("step", ["inputs_set", "run", "outputs_get", "outputs_release"])
+def test_rknn_reports_the_vendor_call_that_failed(lite, tmp_path, step):
+    backend = rknn.create_backend()
+    handle, _, _ = backend.load(tmp_path / "policy.rknn")
+    lite.native.fail = step
+    data = np.ones([1, 2, 3, 4], np.float32)
+    with pytest.raises(RuntimeError, match=f"RKNN {step} failed with code -1"):
         backend.infer(handle, {"state": data, "image": data})
-    assert formats == [["nhwc", "nchw"]] * 2
 
 
 def test_rknn_prefers_the_installed_runtime_only_while_loading(lite, tmp_path, monkeypatch):
-    import ctypes
-
     from omo.acceleration import auto
 
     opened = []
@@ -88,7 +127,10 @@ def test_rknn_prefers_the_installed_runtime_only_while_loading(lite, tmp_path, m
     class Library:
         def __init__(self, name, *args, **kwargs):
             opened.append(name)
+            for call in ("inputs_set", "run", "outputs_get", "outputs_release"):
+                setattr(self, "rknn_" + call, Mock())
 
+    lite.rknn_runtime.lib._name = "vendor"
     monkeypatch.setattr(ctypes, "CDLL", Library)
     monkeypatch.setattr(auto, "npu_home", lambda: tmp_path)
     library = tmp_path / "lib" / "librknnrt.so"
@@ -97,10 +139,10 @@ def test_rknn_prefers_the_installed_runtime_only_while_loading(lite, tmp_path, m
     library.parent.mkdir()
     library.touch()
     rknn.create_backend().load(tmp_path / "policy.rknn")
-    assert opened == ["/usr/lib/librknnrt.so", str(library)] and ctypes.CDLL is Library
+    assert opened == ["/usr/lib/librknnrt.so", "vendor", str(library), "vendor"] and ctypes.CDLL is Library
 
 
-@pytest.mark.parametrize("failure", ["load", "init", "missing", "duplicate", "dynamic", "layout"])
+@pytest.mark.parametrize("failure", ["load", "init", "missing", "context", "duplicate", "dynamic", "layout"])
 def test_rknn_releases_on_load_failure(lite, tmp_path, failure):
     if failure == "load":
         lite.load_rknn.return_value = -1
@@ -108,6 +150,8 @@ def test_rknn_releases_on_load_failure(lite, tmp_path, failure):
         lite.init_runtime.return_value = -2
     elif failure == "missing":
         lite.rknn_runtime = None
+    elif failure == "context":
+        lite.rknn_runtime.context = 0
     else:
         bad = {
             "duplicate": attr("same", [1, 2]),
@@ -120,17 +164,15 @@ def test_rknn_releases_on_load_failure(lite, tmp_path, failure):
     lite.release.assert_called_once_with()
 
 
-def test_rknn_rejects_wrong_layout_and_output_count(lite, tmp_path):
+def test_rknn_rejects_wrong_layout(lite, tmp_path):
     backend = rknn.create_backend()
     handle, _, _ = backend.load(tmp_path / "policy.rknn")
     data = np.ones((1, 2, 3, 4), dtype=np.float32)
     with pytest.raises(ValueError, match="input shape"):
         backend.infer(handle, {"image": data.reshape(1, 3, 4, 2)})
+    with pytest.raises(ValueError, match="input shape"):
+        backend.infer(handle, {"image": data[:, :1], "state": data})
     lite.inference.assert_not_called()
-    for outputs in ([], [data]):
-        lite.inference.return_value = outputs
-        with pytest.raises(RuntimeError, match="RKNN"):
-            backend.infer(handle, {"image": data, "state": data})
     backend.close(handle)
 
 

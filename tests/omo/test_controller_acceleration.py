@@ -46,7 +46,7 @@ def verified(tmp_path, hbm, lite):
     lite.rknn_runtime.get_tensor_attr.side_effect = lambda i, is_output: attr(
         "action" if is_output else "obs", [1, 1]
     )
-    lite.inference.side_effect = lambda inputs, data_format: [inputs[0]]
+    lite.inference.side_effect = lambda inputs: [inputs[0]]
 
     def build(backend):
         directory = tmp_path / backend
