@@ -463,7 +463,8 @@ def _drive(folder, manifest, device, options, alive, log=None):
             policy = None
             if sine is None:
                 with startup.phase("policy"):
-                    policy = stack.enter_context(open_policy(folder, alive, guard))
+                    kwargs = {"keyboard_fd": options["keyboard_fd"]} if "keyboard_fd" in options else {}
+                    policy = stack.enter_context(open_policy(folder, alive, guard, **kwargs))
             with startup.phase("ros"):
                 port = stack.enter_context(RosPort(manifest, device, output=True))
             with startup.phase("gc"):
@@ -511,7 +512,7 @@ def _drive(folder, manifest, device, options, alive, log=None):
 
 def main(args):
     if args[0] == "compute":
-        compute_worker(Path(args[1]), int(args[2]), int(args[3]))
+        compute_worker(Path(args[1]), *map(int, args[2:]))
         return
     folder, device = Path(args[1]), args[2]
     alive = Lease()

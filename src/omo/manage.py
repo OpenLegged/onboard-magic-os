@@ -17,6 +17,7 @@ says unasked is a notice: an event, such as a run that ended.
     projects.remove         remove one inactive controller build
     robot.observe/close     attach/detach a read-only ROS monitor on a paired device
     robot.alive             renew this browser's live session
+    robot.input             replace the running policy's driving-key snapshot
     start                   simulation by default, real only from a verified live session
     ownership.approve       confirm a pending handoff review, without starting a run
     reset                   reset the current HIL controller and scene in place
@@ -373,6 +374,7 @@ class _Run:
         self.workspace = workspace
         self.record = record
         self.process = process
+        self.keyboard = None
         self.log = log
         self.handoff: authority.Authority | None = None
         self.device_lock = None
@@ -573,6 +575,7 @@ class Keeper:
             "robot.observe": self._observe,
             "robot.close": self._detach,
             "robot.alive": self._alive,
+            "robot.input": self._input,
             "ownership.approve": self._approve,
             "reset": self._reset,
             "stop": self._stop,
@@ -656,7 +659,8 @@ class Keeper:
             self._store.cancel_stagings(self._owner)
 
     def _answer(self, request: dict) -> None:
-        if request["op"] not in {"ownership.approve", "status", "log", "projects.list", "inspect", "robot.alive"}:
+        if request["op"] not in {"ownership.approve", "status", "log", "projects.list", "inspect",
+                                 "robot.alive", "robot.input"}:
             self._approval = None
         try:
             op = self._ops.get(request["op"])
@@ -803,6 +807,19 @@ class Keeper:
         elif self._monitor and self._monitor.stream == stream:
             heartbeat(self._monitor.process)
         return {}
+
+    def _input(self, request):
+        """A snapshot never renews the lease or changes the selected deployment."""
+        self._paired()
+        with self._lock:
+            run = self._run
+            if (not run or run.keyboard is None or run.connection != self._connection
+                    or run.record["mode"] != "real" or run.record.get("calibration") is not None
+                    or run.ended_by or run.exited.is_set() or run.record.get("restoring")
+                    or type(request.get("run_id")) is not int or request["run_id"] != run.record["id"]
+                    or not request.get("stream") or request["stream"] != run.record.get("stream")):
+                raise Refused("No matching live policy for driving input")
+            return {"accepted": run.keyboard.receive(request, time.monotonic())}
 
     def _unpack(self, project, build, workspace, *, current=False, target="hil"):
         with self._store.transaction():
@@ -966,16 +983,22 @@ class Keeper:
         simulation = self._simulation.status() if self._simulation is not None else None
         namespace = self._namespace
         log = open(self._runs / f"{number}.log", "w", encoding="utf-8")
+        keyboard = None
         try:
             if physical:
+                from .real.keyboard import KeyboardSender
                 from .real.monitor import command as live_command
                 from .real.monitor import heartbeat
                 self._paired()
-                command = live_command(folder, self._device, {**physical, "generation": number})
+                options = {**physical, "generation": number}
+                if "calibration" not in physical:
+                    keyboard = KeyboardSender()
+                    options["keyboard_fd"] = keyboard.reader.fileno()
+                command = live_command(folder, self._device, options)
             with (self._channel.attach(self._connection) if self._channel and not physical else nullcontext()) as link:
                 env = _host_environment(ort_threads=ort_threads)
                 inference = {**self._runtime["inference"], "intra_op_threads": int(env["OMO_ORT_THREADS"])}
-                fd = None
+                fd = keyboard.reader.fileno() if keyboard is not None else None
                 if isinstance(link, str):
                     namespace = link
                     command = [*host_command(folder, seconds, timeout, namespace), "--managed"]
@@ -1000,12 +1023,18 @@ class Keeper:
                     bufsize=1,
                     env=env,
                 )
+                if keyboard is not None:
+                    keyboard.reader.close()
                 if physical:
                     heartbeat(process)
         except OSError as error:
+            if keyboard is not None:
+                keyboard.close()
             log.close()
             raise Refused(f"cannot start the control host: {error}") from error
         except BaseException:
+            if keyboard is not None:
+                keyboard.close()
             log.close()
             raise
         record = {
@@ -1027,7 +1056,9 @@ class Keeper:
             "pid": process.pid,
             "started_at": time.time(),
         }
-        return _Run(record, process, log, workspace, idle_marker)
+        run = _Run(record, process, log, workspace, idle_marker)
+        run.keyboard = keyboard
+        return run
 
     def _next_run_number(self) -> int:
         numbers = [0]
@@ -1172,6 +1203,8 @@ class Keeper:
                 run.feed(line.rstrip("\n"))
         code = run.process.wait()
         run.exited.set()
+        if run.keyboard is not None:
+            run.keyboard.close()
         if overdue is not None:
             overdue.cancel()
         ended = _how_it_ended(run, code)
