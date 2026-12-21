@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+import gzip
 import hashlib
 import json
 import os
@@ -11,6 +12,7 @@ import shlex
 import shutil
 import subprocess
 import sys
+import tarfile
 import tempfile
 import zipfile
 from pathlib import Path
@@ -20,12 +22,39 @@ ARCHIVE = "https://github.com/OpenLegged/onboard-magic-os/archive/refs/heads/mai
 # A pinned revision is a tag name or a complete commit SHA.
 GIT_REF = r"(?:[0-9a-f]{40}|[0-9A-Za-z][0-9A-Za-z._-]*)"
 BOTLAB_REQUIREMENT = re.compile(rf"botlab-python\s*@\s*git\+(https?://[^\s@]+)@({GIT_REF})")
+# Rockchip NPU tools. Models are converted on the board, see omo/acceleration/auto.py.
+RKNN = "2.5.0"
+RKNN_RUNTIME = (f"https://raw.githubusercontent.com/airockchip/rknn-toolkit2/v{RKNN}/rknpu2/runtime/Linux/"
+                "librknn_api/aarch64/librknnrt.so")
+RKNN_RUNTIME_SHA256 = "4b6cc575bedf8952b13db4b1190fa3b3d2ac213f00be774ff6ccd19d651970c0"
+UNPACK_NPU = """
+import os, pathlib, shutil, sys, tarfile
+home = pathlib.Path.home() / ".omo"
+new, npu = home / "npu.new", home / "npu"
+shutil.rmtree(new, ignore_errors=True)
+new.mkdir(parents=True)
+with tarfile.open(fileobj=sys.stdin.buffer, mode="r|gz") as archive:
+    archive.extractall(new)
+if not (new / "version").is_file():
+    raise SystemExit("Incomplete NPU tools")
+shutil.rmtree(npu, ignore_errors=True)
+os.replace(new, npu)
+for old in home.glob("accelerators/*/*.failed"):
+    old.unlink()
+"""
 PROBE = """
-import json, os, platform, sys, sysconfig, venv
+import json, os, pathlib, platform, re, sys, sysconfig, venv
+def read(path):
+    try:
+        return pathlib.Path(path).expanduser().read_bytes().decode("ascii", "replace")
+    except OSError:
+        return ""
 print(json.dumps(dict(os=sys.platform, machine=platform.machine(),
     python=list(sys.version_info[:2]), patch=sys.version_info.micro, implementation=sys.implementation.name,
     free_threaded=bool(sysconfig.get_config_var('Py_GIL_DISABLED')),
-    libc=os.confstr('CS_GNU_LIBC_VERSION'))))
+    libc=os.confstr('CS_GNU_LIBC_VERSION'),
+    rknpu=bool(re.search("rockchip,(rk3588|rk3576|rk3568|rk3566|rk3562)", read("/proc/device-tree/compatible"))),
+    npu_tools=read("~/.omo/npu/version"))))
 """
 
 
@@ -127,6 +156,39 @@ def prepare(folder: Path, tags: list[str], revision: str | None = None) -> None:
     single(wheels, "botlab_python-*.whl")
 
 
+def npu_version(board: dict) -> str:
+    """The NPU tools this board should have. Empty for boards without a Rockchip NPU."""
+    major, minor = board["python"]
+    if not board.get("rknpu") or board["machine"] != "aarch64" or minor > 12:
+        return ""
+    return f"rknn {RKNN} python {major}.{minor}"
+
+
+def install_npu(ssh: list[str], folder: Path, tags: list[str], version: str) -> None:
+    """Download the converter and runtime here, then unpack them under ~/.omo/npu on the board."""
+    folder.mkdir()
+    pip = [sys.executable, "-m", "pip", "--disable-pip-version-check", "--no-input", "install",
+           "--quiet", "--no-compile", "--only-binary=:all:", *tags]
+    subprocess.run([*pip, "--target", folder / "compiler", f"rknn-toolkit2=={RKNN}", "setuptools<80"], check=True)
+    subprocess.run([*pip, "--target", folder / "runtime", f"rknn-toolkit-lite2=={RKNN}"], check=True)
+    library = folder / "lib" / "librknnrt.so"
+    library.parent.mkdir()
+    with urlopen(RKNN_RUNTIME, timeout=90) as response, library.open("wb") as output:
+        shutil.copyfileobj(response, output)
+    if sha256(library) != RKNN_RUNTIME_SHA256:
+        raise ValueError("Unexpected librknnrt.so contents")
+    (folder / "version").write_text(version, encoding="ascii")
+    unpack = subprocess.Popen([*ssh, shlex.join(["python3", "-I", "-c", UNPACK_NPU])], stdin=subprocess.PIPE)
+    try:
+        with unpack.stdin, gzip.GzipFile(fileobj=unpack.stdin, mode="wb", compresslevel=1) as packed, \
+                tarfile.open(fileobj=packed, mode="w|") as archive:
+            archive.add(folder, arcname=".")
+    finally:
+        code = unpack.wait()
+    if code:
+        raise subprocess.CalledProcessError(code, ["ssh"])
+
+
 def apply_command(folder: Path, device: str | None = None, ros_setup: str | None = None,
                   token: str | None = None) -> str:
     """The target only sees local wheels. Supply digests independently over SSH."""
@@ -182,6 +244,14 @@ def install(host: str, device: str | None = None, revision: str | None = None,
         print("Transferring the offline installation bundle…", flush=True)
         subprocess.run(["scp", "-r", folder.name, f"{host}:."], cwd=tmp, check=True)
         subprocess.run([*ssh, command], check=True)
+        version = npu_version(board)
+        if version and board["npu_tools"] != version:
+            print("Installing the NPU tools (about 1 GB on the board)…", flush=True)
+            try:
+                install_npu(ssh, Path(tmp) / "npu", tags, version)
+            except (ValueError, OSError, subprocess.CalledProcessError) as exc:
+                print(f"NPU tools were not installed: {exc}. OMO works, but models run on the CPU. "
+                      "Run this installer again to retry.", file=sys.stderr)
     print("OMO installed. For direct access after logout and reboot, run:")
     print(f"  ssh {host} '~/.local/bin/omo start --autostart'")
     print("This enables lingering for the board account and starts OMO at boot. "

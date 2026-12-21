@@ -4,7 +4,7 @@ OMO 把 BotLab 项目部署到 Linux 板卡上，运行项目的控制器、控�
 
 - **[控制计划与板端任务](docs/control-plan.md)**　静态图可直接部署。独立任务由板端显式启动和管理。
 - **[网页 HIL](docs/hil.md)**　板卡计算控制指令，网页收到指令后推进物理仿真。无 ROS 时走本地进程通道，有 ROS 2 时走 ROS 话题。两种环境都运行完整控制器，模型推理是其中一步。
-- **[可选硬件加速](docs/acceleration.md)**　按模型选择 RKNN、RDK BPU 或 CPU，对照验证后由使用者启用。
+- **[硬件加速](docs/acceleration.md)**　模型默认在 NPU 或 BPU 上运行，与 CPU 结果对照通过后启用。
 - **[真机调试](docs/real-ros-port.md)**　从工具箱启动数据采集或关节标定，也可以在板卡上运行项目。进入模式本身不会采集数据或启动电机。
 
 [文档索引](docs/README.md) · [当前架构](docs/architecture.md) · [机型配置](docs/sim2real.md) · [English guide](docs/omo-assistant.en.md) · [Python SDK and CLI](docs/sdk-cli.md)
