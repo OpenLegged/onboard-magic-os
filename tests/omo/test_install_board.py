@@ -118,7 +118,7 @@ def test_download_and_stage_same_revision(monkeypatch, tmp_path, device, revisio
             ]
             assert len(botlab_requirement) == 1
             assert botlab_requirement[0].endswith("botlab_python-0.4.1-py3-none-any.whl")
-            assert {"cryptography>=42", "cffi", "typing-extensions>=4.13.2", "Pillow>=10"}.issubset(args)
+            assert {"cryptography>=42", "cffi", "typing-extensions>=4.13.2", "Pillow>=10", "numba>=0.58"}.issubset(args)
             assert args[-1] == "pip"
             (folder / "pip-25-py3-none-any.whl").write_bytes(b"pip")
         elif args[0] == "scp":

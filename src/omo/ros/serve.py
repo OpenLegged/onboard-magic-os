@@ -136,6 +136,7 @@ def _run_service(bus, wire, root, *, namespace, timeout, inspection, device, por
 
     try:
         keeper.start()
+        keeper.prepare()
         # systemd sends TERM to the local service. Follow the Ctrl-C path and
         # keep a second TERM from interrupting rollback or restoration. ROS
         # and embedding applications own their own signal handling.

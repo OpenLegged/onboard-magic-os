@@ -21,6 +21,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
+from ..control_loop import all_cpus
 from .runtime import file_digest, verified
 
 DEVICE_TREE = Path("/proc/device-tree/compatible")
@@ -103,11 +104,6 @@ def convert(model: Path, work: Path, chip: str) -> None:
     accelerate("verify", "--artifact", str(built), "--samples", str(samples))
 
 
-def _all_cpus() -> None:
-    # The service stays on the small cores. A one-time conversion may use every core.
-    os.sched_setaffinity(0, range(os.cpu_count() or 1))
-
-
 def _convert_process(model: Path, out: Path, chip: str, deadline: float) -> str | None:
     """Convert one model. Returns the reason when it has to stay on the CPU."""
     failed = out.with_suffix(".failed")
@@ -118,7 +114,7 @@ def _convert_process(model: Path, out: Path, chip: str, deadline: float) -> str 
         process = subprocess.Popen(
             [sys.executable, "-m", "omo.acceleration.auto", str(model), work, chip],
             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace",
-            preexec_fn=_all_cpus, start_new_session=True,
+            preexec_fn=all_cpus, start_new_session=True,
         )
         try:
             output, _ = process.communicate(timeout=max(0.1, deadline - time.monotonic()))
@@ -152,7 +148,9 @@ def prepare_project(folder: Path, *, wait: bool = True, timeout: float = TIMEOUT
         models.setdefault(file_digest(path), path)
     cache = cache_home() / chip
     deadline = time.monotonic() + timeout
-    held = wait and _busy.acquire(timeout=timeout)
+    # The service may be converting another project. That does not concern a project that is ready.
+    missing = any(not verified(cache / key) for key in models)
+    held = wait and missing and _busy.acquire(timeout=max(0.0, timeout))
     try:
         reasons = _convert_missing(models, cache, backend, chip, deadline, held)
     finally:

@@ -36,7 +36,7 @@
 
 网页用户只需在板卡安装 `onboard-magic-os`。电脑如需[本地 SDK 和 CLI](sdk-cli.md)，可安装同一个发行包。BotLab 在已配对设备上检测到 `omo` 管道后启用[完整控制器 HIL](hil.md)。既有部署可查阅[旧模型 Agent 手册](archive/model-service.md)或[分机调试记录](archive/model-service.md#分机调试)。
 
-以下入口共用 Python 3.8+ 和 OMO 的 `runtime` 依赖，包括固定 tag 的 `botlab-python[runtime]`、用于[加密直连](board-channel.md)的 `cryptography>=42`，以及解码网页相机 JPEG 的 `Pillow>=10`。持续集成覆盖标准 CPython 3.8 至 3.13，网页 HIL 的 OMOB v1 线协议也在其中。3.8、3.9 主要面向依赖旧系统 Python 的板卡。新环境建议选用仍在维护、与设备 ROS 和消息包兼容的 Python 版本。
+以下入口共用 Python 3.8+ 和 OMO 的 `runtime` 依赖，包括固定 tag 的 `botlab-python[runtime]`、用于[加密直连](board-channel.md)的 `cryptography>=42`，解码网页相机 JPEG 的 `Pillow>=10`，以及编译控制图执行循环的 `numba>=0.58`。持续集成覆盖标准 CPython 3.8 至 3.13，网页 HIL 的 OMOB v1 线协议也在其中。3.8、3.9 主要面向依赖旧系统 Python 的板卡。新环境建议选用仍在维护、与设备 ROS 和消息包兼容的 Python 版本。
 
 Python 3.8 和 3.9 解析到 `websockets` 13.1 和 MuJoCo 3.2 或 3.3 系列。离线安装还要求目标架构、解释器 ABI 和 glibc 版本对应的二进制包齐全。OMO 本身是纯 Python；板端只在可选的 ROS 收发扩展可用时按目标 Python 的头文件重新编译，不能直接复制其他 Python 版本的扩展。
 
@@ -154,7 +154,7 @@ python3 -m pip download --dest bundle/wheels --only-binary=:all: \
   --platform manylinux2014_aarch64 --platform manylinux_2_17_aarch64 \
   --platform manylinux_2_27_aarch64 --platform manylinux_2_28_aarch64 \
   --platform manylinux_2_31_aarch64 \
-  "cryptography>=42" cffi "typing-extensions>=4.13.2" "Pillow>=10" \
+  "cryptography>=42" cffi "typing-extensions>=4.13.2" "Pillow>=10" "numba>=0.58" \
   "botlab-python[runtime] @ $botlab_uri" pip
 shasum -a 256 "$wheel"
 python3 bundle/install_release.py digest bundle/wheels
