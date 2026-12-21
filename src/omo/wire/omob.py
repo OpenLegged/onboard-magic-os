@@ -114,7 +114,7 @@ def _floats(values):
     value that is not finite."""
     if values is None or not np.isfinite(values).all():
         return None
-    return tuple(float(value) for value in values)
+    return tuple(values.tolist())
 
 
 def _float32(values) -> bytes:
@@ -410,7 +410,10 @@ class OmobLink:
         """A command as BotLab's page reads it: the frame, then the telemetry
         it announces in a frame of its own."""
         omob = self._omob
-        frame, telemetry = transport.decode_web_command(_text(message))
+        if isinstance(message, transport.RelayCommand):  # the relay already read and checked it
+            frame, telemetry = message.frame, message.telemetry
+        else:
+            frame, telemetry = transport.decode_web_command(_text(message))
         if not isinstance(frame, CommandFrame):
             raise ValueError("[omo] what was published as a command is not one")
         document = {

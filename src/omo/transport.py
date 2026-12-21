@@ -516,6 +516,18 @@ def decode_web_command(text: str):
 _FRAME_FIELDS = frozenset(CommandFrame.__dataclass_fields__)
 
 
+class RelayCommand(str):
+    """A command's JSON text, with the frame and display data the relay read from it.
+    The page's binary wire writes those. Reading the text again would double the work."""
+
+    __slots__ = ("frame", "telemetry")
+
+    def __new__(cls, text, frame, telemetry):
+        command = super().__new__(cls, text)
+        command.frame, command.telemetry = frame, telemetry
+        return command
+
+
 def decode_relay_command(text: str):
     """Decode once and identify unchanged BotLab controls for the web relay.
 
