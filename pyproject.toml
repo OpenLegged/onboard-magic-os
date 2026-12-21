@@ -85,9 +85,6 @@ exclude = ["src/omo/*.so", "src/omo/*.pyd"]
 [tool.hatch.build.targets.wheel]
 packages = ["src/omo"]
 
-[tool.hatch.build.targets.wheel.hooks.custom]
-path = "hatch_build.py"
-
 # The package ships no UI: the editor/WASM runtime is a separate versioned
 # archive cached on demand. OMO's docs ride along as omo/docs so local AI
 # agents can read them after pip install; botlab/docs belongs to the
@@ -105,7 +102,6 @@ include = [
   "scripts",
   "docs",
   "README.md",
-  "hatch_build.py",
   "pyproject.toml",
 ]
 

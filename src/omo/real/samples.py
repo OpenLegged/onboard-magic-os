@@ -9,7 +9,6 @@ from operator import is_, itemgetter
 from botlab.compat import zip
 
 from .._errors import AdapterError
-from .._kernel import native
 from ..adapter import CALIBRATION_SCHEMA, Manifest
 from ..contract import IDLE, ImuSample, InputStatus, JointSample, RobotState
 
@@ -49,10 +48,6 @@ def _scale(unit, expected, alt):
 
 
 def _joints(msg, spec, layout, calibration, *, raw=False):
-    if native is not None and hasattr(native, "joint_state"):
-        joints = native.joint_state(msg, spec, layout, calibration, raw, JointSample)
-        if joints is not NotImplemented:
-            return joints
     return _python_joints(msg, spec, layout, calibration, raw=raw)
 
 

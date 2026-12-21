@@ -6,7 +6,6 @@ from collections import OrderedDict
 import pytest
 
 from omo._errors import AdapterError
-from omo._kernel import native
 from omo.contract import JointSample
 from omo.real import samples
 
@@ -45,35 +44,7 @@ def test_maps_both_message_layouts_without_vendor_order_assumptions(monkeypatch,
     else:
         expected = (JointSample("a", math.pi + 0.25, -math.pi / 2, 3.0),
                     JointSample("b", math.pi / 2 + 0.125, -math.pi, 2.0))
-    if hasattr(native, "joint_state"):
-        assert native.joint_state(*args, raw, JointSample) == expected
-        with monkeypatch.context() as patch:
-            patch.setattr(samples, "_python_joints", lambda *a, **kw: pytest.fail("unexpected fallback"))
-            assert samples._joints(*args, raw=raw) == expected
-    monkeypatch.setattr(samples, "native", None)
     assert samples._joints(*args, raw=raw) == expected
-
-
-@pytest.mark.skipif(not hasattr(native, "joint_state"), reason="optional C++ extension")
-def test_snapshot_consumes_current_fields_and_order_before_constructing_samples():
-    msg, spec, layout, calibration = snapshot()
-    args = (msg, spec, layout, calibration)
-    rows = msg["feedback"]["motors"]
-    first = native.joint_state(*args, False, JointSample)
-    rows.reverse()
-    assert native.joint_state(*args, False, JointSample) == first
-    spec["units"].update(position="rad", velocity="rad/s")
-    rows[0]["rate"] = 2**53 + 1
-    calibration["a"]["direction"] = 1
-    layout["canonical_order"].reverse()
-    expected = samples._python_joints(*args)
-
-    def construct(*values):
-        rows.clear()
-        layout.clear()
-        return JointSample(*values)
-
-    assert native.joint_state(*args, False, construct) == expected
 
 
 @pytest.mark.parametrize("corrupt", [
@@ -100,8 +71,6 @@ def test_bad_readings_have_the_same_failure_and_diagnostic(corrupt):
     corrupt(*args)
     with pytest.raises((AdapterError, ValueError, KeyError, OverflowError)) as expected:
         samples._python_joints(*args)
-    if hasattr(native, "joint_state"):
-        assert native.joint_state(*args, False, JointSample) is NotImplemented
     with pytest.raises(type(expected.value)) as actual:
         samples._joints(*args)
     assert str(actual.value) == str(expected.value)
@@ -110,7 +79,5 @@ def test_bad_readings_have_the_same_failure_and_diagnostic(corrupt):
 def test_invalid_nested_reading_does_not_return_partial_state():
     args = snapshot()
     args[0]["feedback"]["motors"][-1]["enc"].clear()
-    if hasattr(native, "joint_state"):
-        assert native.joint_state(*args, True, JointSample) is NotImplemented
     with pytest.raises(AdapterError, match=r"missing field enc\.angle"):
         samples._joints(*args, raw=True)

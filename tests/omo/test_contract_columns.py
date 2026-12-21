@@ -1,4 +1,4 @@
-"""The native column kernels and their Python fallback share one contract."""
+"""State and output columns: exact numeric validation, no partial reads."""
 
 import json
 import math
@@ -6,12 +6,10 @@ import math
 import pytest
 
 from omo import contract, transport
-from omo._kernel import native
 
 
-@pytest.fixture(params=[None, native] if native is not None else [None])
-def columns(monkeypatch, request):
-    monkeypatch.setattr(contract, "native", request.param)
+@pytest.fixture
+def columns():
     return contract
 
 
@@ -73,53 +71,23 @@ def test_state_never_publishes_partial_coordinates_or_simulation_data(broken):
     assert result.sim_data is None
 
 
-@pytest.mark.skipif(native is None, reason="optional C++ extension")
-def test_native_handles_builtin_columns_without_falling_back():
-    assert native.finite_column([0, -1.0]) is True
-    assert native.float_column([0, -1.0]) == (0.0, -1.0)
-    assert native.valid_indices([0, 1], 2) is True
-    for bad in (True, 10**400, math.inf):
-        assert native.finite_column([0, bad]) is False
-        assert native.float_column([0, bad]) is None
-    assert native.valid_indices([True], 2) is False
-    assert native.valid_indices([10**400], 2) is False
-
-
-@pytest.mark.skipif(native is None, reason="optional C++ extension")
-def test_native_functions_decline_non_lists_and_wrong_argument_counts():
-    for value in (None, 42, {}, (1, 2)):
-        assert native.float_column(value) is NotImplemented
-        assert native.finite_column(value) is NotImplemented
-        assert native.valid_indices(value, 3) is NotImplemented
-    with pytest.raises(TypeError):
-        native.float_column()
-    with pytest.raises(TypeError):
-        native.finite_column([], [])
-    with pytest.raises(TypeError):
-        native.valid_indices([])
-
-
-@pytest.mark.parametrize("key,value", [
-    (None, None), ("kps", [1, True]), ("effortMax", [0, -2]),
-    ("effortMin", [0, 2**53 + 1]), ("effortMax", [0, 10**400]),
-    ("qposIndices", [2, 5]), ("qvelIndices", [0, -1]), ("ctrlIndices", [1, 1]),
-    ("ctrlIndices", [0, 64]), ("target", []), ("target", [0, math.inf]),
-    ("kds", [0, -0.0]), ("kds", [1]), ("kds", (0, 1)),
+@pytest.mark.parametrize("key,value,verdict", [
+    (None, None, None), ("kps", [1, True], "non-finite substepPd value"),
+    ("effortMax", [0, -2], "substepPd effortMin exceeds effortMax"),
+    ("effortMin", [0, 2**53 + 1], "substepPd effortMin exceeds effortMax"),
+    ("effortMax", [0, 10**400], "non-finite substepPd value"),
+    ("qposIndices", [2, 5], "invalid substepPd.qposIndices index"),
+    ("qvelIndices", [0, -1], "invalid substepPd.qvelIndices index"),
+    ("ctrlIndices", [1, 1], "duplicate substepPd actuator"), ("ctrlIndices", [0, 64], None),
+    ("target", [], "incomplete substepPd buffers"), ("target", [0, math.inf], "non-finite substepPd value"),
+    ("kds", [0, -0.0], None), ("kds", [1], "incomplete substepPd buffers"),
+    ("kds", (0, 1), "incomplete substepPd buffers"),
 ])
-def test_batched_output_checks_have_the_same_verdict_and_diagnostics(key, value, monkeypatch):
+def test_output_checks_give_the_verdict_and_diagnostic(key, value, verdict):
     pd = {"target": [.5, 1.0], "kps": [1, 2], "kds": [.25, .1],
           "effortMin": [-1., -1], "effortMax": [1, 2**53],
           "ctrlIndices": [0, 1], "qposIndices": [1, 2], "qvelIndices": [2, 1]}
     if key is not None:
         pd[key] = value
     dimensions = {"nu": 65, "nq": 5, "nv": 4}
-    with monkeypatch.context() as patch:
-        patch.setattr(contract, "native", None)
-        expected = contract.check_output({"substepPd": pd}, dimensions)
-    assert contract.check_output({"substepPd": pd}, dimensions) == expected
-    if native is not None:
-        ok = native.pd_columns(contract._pd_columns(pd), (65, 5, 4))
-        if key is None:
-            assert ok
-        if expected:
-            assert not ok
+    assert contract.check_output({"substepPd": pd}, dimensions) == verdict

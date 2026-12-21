@@ -13,8 +13,8 @@ import pytest
 
 from omo import _build_ros as builder
 from omo import _build_ros1 as ros1
-from omo import _native
 from scripts import install_release as installer
+from tests.omo.kernel_stub import build_stub
 
 
 @pytest.fixture()
@@ -194,7 +194,8 @@ def test_offline_release_checks_ros_digest_without_loading_it(tmp_path, module):
     (hil / "gateway.py").write_text("def make_server(): pass")
     (tmp_path / "omo/gateway.py").write_text("def serve_controller(): pass")
     record.unlink()
-    kernel = Path(shutil.copy2(_native.__file__, tmp_path / "omo"))
+    (tmp_path / "stub").mkdir()
+    kernel = Path(shutil.copy2(build_stub(tmp_path / "stub"), tmp_path / "omo"))
     check(error="Missing OMO kernel methods")
     (tmp_path / "omo/_kernel.py").write_text("from . import _native as native")
     (tmp_path / "omo/_build_ros.py").touch()
@@ -222,3 +223,28 @@ def test_offline_release_checks_ros_digest_without_loading_it(tmp_path, module):
     check(error=f"changed: {module}")
     kernel.unlink()
     check(error="Missing required OMO C++ kernel", rollback=True)
+
+
+def test_a_release_built_without_the_kernel_records_no_native_digest(tmp_path):
+    for name in ("omo", "botlab"):
+        (tmp_path / name).mkdir()
+        (tmp_path / name / "__init__.py").write_text("__version__ = '1.0'")
+    for name in ("mujoco", "numpy", "onnxruntime", "rfc8785", "websockets", "yaml"):
+        (tmp_path / f"{name}.py").touch()
+    (tmp_path / "omo/gateway.py").write_text("def serve_controller(): pass")
+    (tmp_path / "omo/_build_ros.py").touch()
+    hil = tmp_path / "botlab/hil"
+    hil.mkdir()
+    (hil / "protocol.py").write_text("VERSION = 2")
+    (hil / "gateway.py").write_text("def make_server(): pass")
+    dist = tmp_path / "onboard_magic_os-1.0.dist-info"
+    dist.mkdir()
+    (dist / "METADATA").write_text("Name: onboard-magic-os\nVersion: 1.0\n")
+    (dist / "RECORD").write_text("omo/_build_ros.py,,\nomo/gateway.py,,\nbotlab/hil/protocol.py,,\nbotlab/hil/gateway.py,,\n")
+    result = subprocess.run([
+        sys.executable, "-I", "-S", "-c",
+        "import sys; sys.prefix=sys.argv[1]; sys.path.insert(0, sys.prefix)\n" + installer.CHECK, str(tmp_path),
+    ], capture_output=True, text=True)
+    assert result.returncode == 0, result.stderr
+    runtime = json.loads(result.stdout)
+    assert "native_sha256" not in runtime and runtime["ros_native_sha256"] is None

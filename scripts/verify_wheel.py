@@ -21,7 +21,6 @@ import signal
 import socket
 import subprocess
 import sys
-import sysconfig
 import threading
 import time
 import urllib.error
@@ -82,15 +81,12 @@ import onnxruntime
 import websockets
 from botlab.hil import gateway, protocol
 from omo.gateway import serve_controller
-from omo._kernel import native
 from omo._pin import BOTLAB_VERSION, REQUIREMENT, verify as verify_botlab
 
 prefix = Path(sys.prefix).resolve()
 omo_root = Path(omo.__file__).resolve().parent
 botlab_root = Path(botlab.__file__).resolve().parent
 assert prefix in omo_root.parents, omo_root
-assert Path(native.__file__).resolve().parent == omo_root
-assert callable(native.Plan) and callable(native.joint_command)
 assert prefix in botlab_root.parents, botlab_root
 assert botlab_root != omo_root, (botlab_root, omo_root)
 pinned = verify_botlab()
@@ -141,8 +137,8 @@ def _dist_info_file(archive: zipfile.ZipFile, names: set[str], filename: str) ->
     return matches[0]
 
 
-def verify_archive(wheel: Path) -> bool:
-    """Verify the archive and report whether the installer must compile the kernel."""
+def verify_archive(wheel: Path) -> None:
+    """Verify the archive: pure Python, with the ROS extension sources the installer builds."""
     import configparser
     from email.parser import Parser
 
@@ -159,14 +155,11 @@ def verify_archive(wheel: Path) -> bool:
             "omo/acceleration/prepare.py", "omo/acceleration/compilers.py", "omo/acceleration/bpu.py",
             "omo/acceleration/rknn.py", "omo/gateway.py", "omo/board_channel.py", "omo/network.py",
             "omo/__init__.py", "omo/_cli.py", "omo/__main__.py",
-            "omo/_version.py", "omo/_pin.py", "omo/_plan_kernel.py", "omo/_prepared.py",
+            "omo/_version.py", "omo/_pin.py", "omo/_prepared.py",
             "omo/host.py", "omo/local.py", "omo/manage.py", "omo/ros/serve.py", "omo/web_sim.py",
             "omo/hil/__init__.py", "omo/hil/agent.py", "omo/hil/gateway.py", "omo/hil/store.py",
             "omo/sim/limits.py",
-            "omo/_kernel.py", "omo/_build_native.py", "omo/native/module.cpp", "omo/native/graph.cpp",
-            "omo/native/clip.cpp", "omo/native/stateful.cpp",
-            "omo/native/math.cpp", "omo/native/columns.cpp", "omo/native/wire.cpp", "omo/native/observations.cpp",
-            "omo/native/joints.cpp", "omo/native/joint_state.cpp", "omo/_build_ros.py",
+            "omo/_build_ros.py",
             "omo/_clock.py",
             "omo/native/python_compat.hpp", "omo/native/joint_command.hpp", "omo/native/ros_joint_command.hpp",
             "omo/native/ros.cpp", "omo/native/ros_fields.hpp", "omo/ros/native.py",
@@ -181,12 +174,10 @@ def verify_archive(wheel: Path) -> bool:
             "omo/real/mapped_inputs.py", "omo/real/mapped_outputs.py",
         })
         binaries = {name for name in names if name.endswith((".so", ".pyd", ".dylib"))}
-        portable = wheel.name.endswith("-none-any.whl")
-        if portable:
-            if binaries:
-                raise ValueError("portable wheel must not contain host binaries")
-        elif binaries != {"omo/_native" + sysconfig.get_config_var("EXT_SUFFIX")}:
-            raise ValueError("platform wheel must contain only the matching omo._native binary")
+        if not wheel.name.endswith("-none-any.whl"):
+            raise ValueError("the wheel must be portable: OMO ships no compiled kernel")
+        if binaries:
+            raise ValueError("portable wheel must not contain host binaries")
         if any(".wasm" in name for name in names):
             raise ValueError("core wheel must not contain WASM runtimes (including compressed copies)")
         if any(name.startswith(("omo/ui/", "botlab/ui/")) for name in names):
@@ -206,7 +197,6 @@ def verify_archive(wheel: Path) -> bool:
         missing = required - names
         if missing:
             raise ValueError(f"wheel is missing required files: {', '.join(sorted(missing))}")
-        return portable
 
 
 def native_editor_smoke(out: Path, cli: Path, project: Path, env: dict[str, str]) -> dict:
@@ -306,7 +296,7 @@ def main(argv: list[str] | None = None) -> int:
     dependency = args.botlab_wheel.resolve() if args.botlab_wheel else None
     if dependency is not None and (not dependency.is_file() or not dependency.match("botlab_python-*.whl")):
         parser.error("--botlab-wheel must name an existing botlab_python wheel")
-    build_kernel = verify_archive(wheel)
+    verify_archive(wheel)
     digest = hashlib.sha256(wheel.read_bytes()).hexdigest()
     runtime = args.browser_runtime.resolve() if args.browser_runtime else None
     if runtime is not None and not runtime.is_file():
@@ -355,8 +345,6 @@ def main(argv: list[str] | None = None) -> int:
             run("install", [*install, "--no-deps", str(wheel)])
         else:
             run("install", [*install, f"{wheel}[runtime]"])
-        if build_kernel:
-            run("build-kernel", [str(python), "-I", "-m", "omo._build_native"])
         run("installed", [str(python), "-I", "-c", CHECK_INSTALL, str(wheel)])
         run("omo-version", [str(omo), "--version"])
         run("omo-help", [str(python), "-I", "-m", "omo", "--help"])

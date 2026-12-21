@@ -12,9 +12,6 @@ from contextlib import ExitStack
 from typing import TYPE_CHECKING
 
 from ._errors import AdapterError, OmoError
-from ._kernel import check as check_kernel
-from ._kernel import install as install_kernel
-from ._kernel import required as kernel_required
 from .gravity_guard import load_gravity_guard, policy_gravity
 from .hil_subscription import simulation_fields
 from .observations import Observations
@@ -52,16 +49,10 @@ class CompiledProject:
     graph consumes normalized samples supplied by the caller.
     """
 
-    def __init__(self, directory, *, require_native=None):
-        """Open the project for compute-only stepping.
-
-        ``require_native`` fails the open unless the C++ kernel runs every
-        control plan; ``None`` takes it from ``OMO_REQUIRE_NATIVE_KERNEL``.
-        """
+    def __init__(self, directory):
+        """Open the project for compute-only stepping."""
         from botlab import open_headless
 
-        # Plans are described for the kernel as they compile: it is attached first.
-        install_kernel()
         self._gravity_guard = load_gravity_guard(directory)
         self._run = open_headless(directory)
         try:
@@ -70,10 +61,6 @@ class CompiledProject:
             # adapter's: they go on the physics botlab-python built.
             self.torque_speed, self.limit_pd_target_to_joint_range = simulation_limits.install(
                 self.physics, directory, self.robot_resources,
-            )
-            self.kernel = check_kernel(
-                self._run.session,
-                require_native=kernel_required() if require_native is None else require_native,
             )
         except BaseException:
             self._run.close()

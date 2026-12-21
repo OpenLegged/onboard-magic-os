@@ -22,7 +22,7 @@ OMO 把 BotLab 项目部署到 Linux 板卡上，运行项目的控制器、控�
 
 - 电脑需要 Python 3.8+、pip、ssh 和 scp。macOS 或 Linux 命令还使用 curl，Windows 命令使用 PowerShell 和 `py -3`。
 - 板卡需支持 SSH，使用 x86_64 或 aarch64 Linux、glibc 2.17+、标准 CPython 3.8+（启用 GIL）、venv 和 systemd 用户服务。
-- **板卡上**须提前备好 C++17 编译器 `c++`、匹配的 C++ 标准库和 Python 开发头文件 `Python.h`。使用 libstdc++ 9 或 10 时，[计算内核](install-release.md#执行内核)会调用 CPython 处理浮点转换。电脑无需安装编译器。
+- 板卡无需 C++ 编译器：OMO 是纯 Python。仅当要使用可选的 ROS 1 或 ROS 2 收发扩展时，板卡才需要 `c++` 与匹配的 Python 开发头文件 `Python.h`，缺少时安装器跳过扩展。
 - glibc 2.17 是安装器的预检下限。实际要求取决于目标平台可用的二进制依赖包。Python 3.8 的 ARM64 离线包已在 glibc 2.31 对应的平台标签下验证下载。
 - 安装和启动都经 SSH 执行。SSH 需要输入密码或确认主机指纹时，命令会在终端里询问。这时请用户在自己的终端里运行本文的命令。
 
@@ -58,7 +58,7 @@ OMO 把 BotLab 项目部署到 Linux 板卡上，运行项目的控制器、控�
 }
 ```
 
-安装器通过 SSH 预检板卡，在电脑上下载 [OMO 官方仓库](https://github.com/OpenLegged/onboard-magic-os) 的指定版本（默认 `main`）和运行依赖（含 `cryptography`），传到板卡离线安装。板卡编译并验证必装的 [C++ 计算内核](install-release.md#执行内核)，通过后安装器再配置设备和 systemd 用户单元。ROS 1 和 ROS 2 收发扩展可选。首次安装不启动服务，也不启用登录自启。升级保留原自启设置，遇到正在使用的旧版会提示先停止服务。看到 `OMO installed` 后继续。
+安装器通过 SSH 预检板卡，在电脑上下载 [OMO 官方仓库](https://github.com/OpenLegged/onboard-magic-os) 的指定版本（默认 `main`）和运行依赖（含 `cryptography`），传到板卡离线安装。板卡不编译计算内核；如检测到 ROS 环境，会编译并验证可选的 ROS 1 和 ROS 2 收发扩展，通过后安装器再配置设备和 systemd 用户单元。首次安装不启动服务，也不启用登录自启。升级保留原自启设置，遇到正在使用的旧版会提示先停止服务。看到 `OMO installed` 后继续。
 
 **ROS 环境**　板卡上装有 ROS 时，安装就要给出机器人实际使用的 ROS 环境脚本，即原厂工作区的 `setup.bash`：安装器不自动查找它，在安装命令后加 `--ros-setup /绝对路径/setup.bash`。真机调试要加载原厂消息包，OMO 服务靠这个脚本找到它们。路径向机器人厂商或现场确认；也可以在板卡上查看原厂 ROS 节点进程的环境变量（`CMAKE_PREFIX_PATH`、`AMENT_PREFIX_PATH`、`COLCON_PREFIX_PATH`），其中工作区结果空间下的 `setup.bash` 就是。没有 `/opt/ros`、原厂进程也不带这些变量时，板卡上没有 ROS，不必传。只给 `/opt/ros/<发行版>/setup.bash` 不够，它不含原厂消息包。网页 HIL 不需要 ROS。
 
@@ -130,7 +130,6 @@ ssh user@board.local '~/.local/bin/omo start --autostart'
 | 情况 | 处理方法 |
 | --- | --- |
 | 下载或安装失败 | 检查电脑能否访问 GitHub 和 Python 包索引。若找不到匹配的依赖包，核对板卡的 Python 版本、架构和 glibc。若 SSH 或 SCP 失败，先核对目标和登录权限。若提示缺少 venv 或 systemd 用户服务，请在板卡上补齐环境后再试。 |
-| 计算内核构建失败 | 在板卡执行 `c++ --version` 核对工具链。找不到 `Python.h` 时补齐与 `python3` 匹配的开发头文件。若编译器报告缺少浮点字符转换支持，请升级 C++ 标准库和编译器，再重试第 1 步。 |
 | `~/.local/bin/omo` 路径冲突 | 安装预检会提示冲突，保留原有文件或符号链接。请先确认其用途并解决冲突，再重试第 1 步。 |
 | 开启 SSH 隧道时电脑的 50060 端口已占用 | 核对已有隧道。若板卡和网页来源相同，直接点「连接」。若切换板卡或网页来源，先关闭自己原有的隧道，再从新网页「手动安装」里的「SSH 隧道选项」复制命令。保留未知进程。 |
 | 板卡端口或服务冲突 | 在板卡上用 `ss -ltnp` 核对回环和板卡私网地址的 50060 端口，用 `systemctl --user list-units --all 'botlab-*' 'omo-hil*'` 核对旧网关和 Agent。确认原服务用途和迁移安排后再处理，保留原配置和凭据。 |

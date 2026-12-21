@@ -20,24 +20,8 @@ from email.parser import Parser
 from pathlib import Path
 
 BUILD = """
-from importlib import metadata, util
-from pathlib import Path
+from importlib import util
 
-# A platform wheel already owns its kernel. Rebuilding would invalidate RECORD.
-# The portable board bundle instead supplies C++ sources and a required builder.
-spec = util.find_spec("omo._native")
-if spec is None:
-    if util.find_spec("omo._build_native") is None:
-        raise RuntimeError("OMO requires a native kernel or its offline builder (omo._build_native)")
-    from omo import _build_native
-    output = _build_native.build()
-    if not output:
-        raise RuntimeError("Missing required OMO C++ kernel after build")
-    print(f"Built {output}")
-else:
-    files = metadata.distribution("onboard-magic-os").files or ()
-    if not any(file.locate() == Path(spec.origin) and file.hash and file.hash.mode == "sha256" for file in files):
-        raise RuntimeError("Prebuilt OMO C++ kernel is missing from wheel RECORD or lacks a SHA-256 digest")
 if util.find_spec("omo._build_ros") is not None:
     from omo import _build_ros
     output = _build_ros.build(optional=True)
@@ -60,16 +44,19 @@ for file in d.files or ():
         if base64.urlsafe_b64encode(digest).rstrip(b"=").decode() != file.hash.value:
             raise RuntimeError(f"Installed file differs from RECORD: {file}")
 # The target-specific extensions are built after pip, outside the wheel's RECORD.
-# Check all before importing the kernel. ROS is loaded only in its own environment.
+# Check all of them without loading any: ROS is loaded only in its own environment.
 extra = {}
 files = {str(file) for file in d.files or ()}
 record = pathlib.Path(sys.prefix) / "release.json"
 previous = json.loads(record.read_text())["runtime"] if record.exists() else None
+# A release that still ships omo._native (its builder is in the wheel) keeps its kernel checks, so a
+# rollback to it is verified as before. Wheels made after the kernel was dropped have neither the
+# builder nor the extension and record no native digest.
 # Only an explicit rollback may return to a recorded Python-only release.
 legacy = "--rollback" in sys.argv[1:] and previous is not None and previous.get("native_sha256") is None
 for builder, module in (("_build_native", "_native"), ("_build_ros", "_ros_native"), ("_build_ros1", "_ros1_native")):
-    if f"omo/{builder}.py" not in files and (module != "_native" or legacy):
-        continue  # Keep the original manifest shape for older releases.
+    if f"omo/{builder}.py" not in files:
+        continue  # Keep the original manifest shape for older releases; new wheels ship no kernel.
     spec = util.find_spec(f"omo.{module}")
     digest = None
     if spec is not None:

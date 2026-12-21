@@ -8,14 +8,8 @@ Declare robot projects with
 in the browser with one command — MuJoCo WASM physics and ONNX Runtime Web
 inference. Native CPython execution is available with `--native`.
 
-Every OMO installation requires the C++ compute kernel (`omo._native`).
-Installing from source builds and checks it locally. Use standard CPython 3.8+
-with the GIL enabled, matching development headers and a C++17 toolchain.
-With libstdc++ 9 or 10, the kernel uses CPython for floating-point conversions.
-On Linux and macOS, put `c++` on `PATH`. On Windows, install the MSVC C++
-build tools and CPython import libraries, then run the install from Visual Studio Developer PowerShell
-with `cl.exe` on `PATH` for your Python architecture. A matching platform wheel
-already includes the kernel. The ROS 1 and ROS 2 transport extensions are optional.
+OMO is pure Python: it ships no compiled compute kernel, so installing it needs no C++
+toolchain. The optional ROS 1 and ROS 2 transport extensions are the only C++ parts.
 
 ```bash
 # In a clean Python 3.8+ virtual environment on the computer
@@ -538,8 +532,7 @@ uv sync --locked --extra dev
 uv run --no-sync pytest
 ```
 
-The editable install compiles and verifies the kernel. After editing C++ sources,
-rebuild with `uv run --no-sync python -m omo._build_native` and restart the process.
+The editable install compiles nothing.
 The `dev` extra includes the `runtime` dependencies (mujoco, onnxruntime, numpy,
 websockets) for the native runtime tests.
 
@@ -572,17 +565,13 @@ python scripts/verify_wheel.py "$WHEEL" \
   --out tmp/wheel-acceptance
 ```
 
-The default `uv build --wheel` output includes a freshly built kernel and
-carries Python, ABI and platform tags. For [cross-platform board bundles](install-release.md#手动准备离线包进阶),
-`OMO_BOARD_BUNDLE=1 uv build --wheel` creates an intermediate `py3-none-any` wheel
-containing kernel sources. The board installer compiles the kernel on the target.
-Installing this intermediate wheel with pip alone leaves OMO without a usable kernel.
+`uv build --wheel` produces a portable `py3-none-any` wheel. The same wheel serves every
+platform, including [cross-platform board bundles](install-release.md#手动准备离线包进阶).
 
-The verifier checks the pinned botlab-python sources and the OMO kernel in a new environment. Use `--botlab-wheel` to supply the matching local package.
+The verifier checks the pinned botlab-python sources and the installed OMO package in a new environment. Use `--botlab-wheel` to supply the matching local package.
 
 Use a new output directory for each run. The verifier installs the candidate
-with `[runtime]` into a fresh, isolated venv. For a board bundle, it compiles
-the kernel in that environment. For either wheel, it loads the kernel, checks
+with `[runtime]` into a fresh, isolated venv. It checks
 the installed docs, the absence of any UI snapshot and all four command entry
 points, then runs `omo sim`, `botlab docs`, `ui status`, `validate`, a bounded
 native `run --headless` simulation and `build`.
@@ -603,8 +592,8 @@ acceptance is a separate required step: serve `site/` using an ordinary static
 server, open it at a nested URL without isolation headers, and verify the robot
 runs and can be dragged. The script deliberately records `browser_verified: false`.
 
-CI runs the verifier with `--source-wheel` for both a platform wheel built from
-the source distribution and the portable board bundle. These checks cover
-kernel loading, docs, CLI, compilation, OMO simulation and headless MuJoCo.
+CI runs the verifier with `--source-wheel` for the portable wheel built from
+the source distribution. These checks cover
+package loading, docs, CLI, OMO simulation and headless MuJoCo.
 Candidate acceptance also requires the browser archive, interactive editor
 and site checks.

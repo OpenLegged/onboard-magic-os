@@ -34,23 +34,16 @@ jobs:
       - name: Lint
         run: uv run --no-sync ruff check .
 
-      - name: Verify the editable install built the required kernel
-        run: uv run --no-sync python -I -c "from omo._kernel import native; print(native.__file__)"
 
-      - name: Test package and native runtime behavior
+      - name: Test package and runtime behavior
         run: |
           mkdir -p tmp
           uv run --no-sync pytest --basetemp=tmp/pytest
 
-      - name: Verify native processor parity with frozen browser traces
+      - name: Verify processor parity with frozen browser traces
         run: uv run --no-sync pytest tests/omo/test_golden_replay.py
 
-      - name: Verify platform wheel from the source distribution
+      - name: Verify the portable wheel from the source distribution
         run: |
-          uv build --python .venv/bin/python --out-dir tmp/platform-wheel
-          uv run --no-sync python scripts/verify_wheel.py tmp/platform-wheel/*-cp*.whl --source-wheel --out tmp/platform-check
-
-      - name: Verify the offline board bundle builds its kernel on the target
-        run: |
-          OMO_BOARD_BUNDLE=1 uv build --wheel --out-dir tmp/board-wheel
-          uv run --no-sync python scripts/verify_wheel.py tmp/board-wheel/*-none-any.whl --source-wheel --out tmp/board-check
+          uv build --wheel --out-dir tmp/wheel
+          uv run --no-sync python scripts/verify_wheel.py tmp/wheel/*-none-any.whl --source-wheel --out tmp/wheel-check
