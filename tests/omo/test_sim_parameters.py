@@ -1,6 +1,7 @@
 """Declared parameter snapshots are consumed with the matching simulation state."""
 
 import json
+import math
 from contextlib import closing
 from dataclasses import replace
 
@@ -118,3 +119,31 @@ def test_rejects_invalid_or_measured_parameters_without_leaking_a_partial_update
         with pytest.raises(RuntimeError, match=message):
             project.compute(replace(sample, parameters={"gain": gain, "mode": mode}), simulation=True)
     assert list(project.compute(sample, simulation=True).control) == [0.25, 0]
+
+
+def test_a_limit_float32_cannot_hold_is_accepted_and_nothing_past_it(tmp_path):
+    np = pytest.importorskip("numpy")
+    pytest.importorskip("mujoco")
+    pytest.importorskip("onnxruntime")
+    source = '''from math import pi
+from botlab import Robot, PolicyController, project
+project("arm", control_hz=50, physics_hz=200, parameters={{
+    "turn": {{"default": 0, "range": [-pi / 2, pi / 2]}},
+    "gain": {{"default": 0, "range": [-1, 1]}},
+}})
+robot = Robot("robot.xml", config={config!r})
+def create_controller(sim):
+    return PolicyController(robot, control=robot.commands("turn", "gain").action())
+'''
+    limit = float(np.float32(math.pi / 2))
+    assert limit > math.pi / 2
+    with closing(CompiledProject(write_arm_project(tmp_path / "arm", controller=source))) as project:
+        project.prepare()
+        project.reset()
+        sample = SimAdapter(project.physics.model, project.physics.data).snapshot()
+        for sign in (1, -1):
+            project.compute(replace(sample, parameters={"turn": sign * limit, "gain": 0.5}), simulation=True)
+            assert list(project.telemetry()["readback"].values()) == pytest.approx([sign * math.pi / 2, 0.5])
+        for bad in ({"turn": 1.5708, "gain": 0}, {"turn": 0, "gain": 1.000001}):
+            with pytest.raises(RuntimeError, match="outside its range"):
+                project.compute(replace(sample, parameters=bad), simulation=True)

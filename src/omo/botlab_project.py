@@ -6,6 +6,7 @@ Only the adapter advances physics.
 
 from __future__ import annotations
 
+import ctypes
 import math
 from collections.abc import Mapping
 from contextlib import ExitStack
@@ -30,6 +31,10 @@ def _finite_values(values):
     return {key: float(value) for key, value in values.items()
             if isinstance(key, str) and key and len(key) <= 256
             and type(value) in (int, float) and math.isfinite(value)}
+
+
+def _float32(value) -> float:
+    return ctypes.c_float(value).value
 
 
 def _page_plays_the_scene(event) -> None:
@@ -265,6 +270,16 @@ class CompiledProject:
                 if not isinstance(state.parameters, Mapping) or state.parameters.keys() != declared.keys():
                     raise AdapterError("browser parameters must match the project's declarations")
 
+        def slider_values():
+            """What the page sent, with a limit that float32 rounded outwards (pi/2) put back."""
+            values = dict(state.parameters)
+            for name, value in values.items():
+                declared = self._run.manifest["parameters"][name]
+                for limit in (declared.get("min"), declared.get("max")):
+                    if limit is not None and value != limit and _float32(value) == _float32(limit):
+                        values[name] = limit
+            return values
+
         check_parameters()
         if state.controls is not None:
             self.observations.validate_controls(state.controls, simulation=simulation)
@@ -276,7 +291,8 @@ class CompiledProject:
         step = session.compute_control(ControllerInput(
             index=self._step_index, last_action=self._last_action, fill_observations=fill,
             reset=reset_scene if reset is not None else None,
-            parameters=state.parameters, commands=state.controls,
+            parameters=slider_values() if state.parameters else state.parameters,
+            commands=state.controls,
         ))
         if guard:
             guard.commit(deviations)
