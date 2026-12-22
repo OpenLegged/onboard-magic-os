@@ -111,10 +111,14 @@ def _count(value) -> bool:
 
 def _floats(values):
     """A section's values as the contract's tuple of floats — ``None`` without one, or with a
-    value that is not finite."""
-    if values is None or not np.isfinite(values).all():
+    value that is not finite. The check is the column's sum: a NaN or an infinity reaches it
+    whatever else the column holds, and float32 values cannot overflow it."""
+    if values is None:
         return None
-    return tuple(values.tolist())
+    column = values.tolist()
+    if not math.isfinite(sum(column)):
+        return None
+    return tuple(column)
 
 
 def _shortest(value) -> float:
