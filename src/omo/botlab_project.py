@@ -315,6 +315,7 @@ class CompiledProject:
         self._measurement_plan.close()
         if hasattr(self, "observations"):
             self.observations.release_controls()
+            self.observations.reset()
         self._run.session.reset_for_run(reset_physics=reset_physics)
         if self._gravity_guard:
             self._gravity_guard.reset()

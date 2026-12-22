@@ -97,21 +97,21 @@ class Observations:
                     self.sim_fields.add("xpos")
         self._free_roots = free_roots
         self._measurement_bindings = None
-        self._readers = ()
-        if web:
-            self._prepare_readers(measured=False)
-        else:
+        # The state-fed bindings run as one compiled program (botlab ``_observe``); its entry
+        # checks are validate's coordinate and quaternion checks. OMO's controller requires
+        # Numba (CompiledProject refuses to open without it).
+        from botlab._runtime._observe import ObservationRunner
+
+        self._runner = ObservationRunner(model, quaternions=tuple(self._quaternions))
+        self._skip_key = self._compiled = None
+        if not web:
             self._joint_names = tuple(layout.actuation)
             self._joint_entries = tuple(layout.actuation.values())
 
-    def _prepare_readers(self, *, measured):
-        from ._prepared import prepare_reader
-
-        self._readers = tuple(
-            None if b["nodeId"] in self.subscription.sources else
-            prepare_reader(b, self.model, self._free_roots, measured=measured)
-            for b in self.bindings
-        )
+    def reset(self):
+        """Build the program again: the state and the bindings start over."""
+        self._runner.reset()
+        self._skip_key = self._compiled = None
 
     def validate_controls(self, controls, *, simulation):
         if not simulation:
@@ -124,7 +124,9 @@ class Observations:
             raise AdapterError(f"invalid simulation controls: {error}") from error
         self._browser_input = True
 
-    def validate(self, state: RobotState, *, simulation: bool) -> dict:
+    def validate(self, state: RobotState, *, simulation: bool, coordinates: bool = True) -> dict:
+        """Check a state. ``coordinates`` off leaves qpos / qvel and the quaternions to the
+        compiled program, which checks them in the same call that reads them."""
         if simulation and state.measurements is not None:
             raise AdapterError("hardware measurements require a measured state")
         if not simulation and (self.web or state.sensors is not None or state.parameters is not None):
@@ -152,7 +154,7 @@ class Observations:
                     f"simulation requires full qpos[{self.model.nq}] and qvel[{self.model.nv}]"
                     " including floating base and passive joints"
                 )
-            if not _finite_coordinates(state.qpos) or not _finite_coordinates(state.qvel):
+            if coordinates and (not _finite_coordinates(state.qpos) or not _finite_coordinates(state.qvel)):
                 raise AdapterError("non-finite simulation coordinates")
             fields = {} if state.sim_data is None else state.sim_data
             if not isinstance(fields, Mapping):
@@ -167,7 +169,8 @@ class Observations:
                 if (not isinstance(values, tuple) or len(values) != size
                         or not all(map(math.isfinite, values))):
                     raise AdapterError(f"simulation requires finite sim_data.{name}[{size}]")
-            if any(not _unit_quaternion(state.qpos[i:i + 4]) for i in self._quaternions):
+            if coordinates and any(
+                    not _unit_quaternion(state.qpos[i:i + 4]) for i in self._quaternions):
                 raise AdapterError("invalid floating base or ball-joint quaternion")
         if not self.web:
             self._validate_joint_sample(state, valid, simulation)
@@ -222,7 +225,7 @@ class Observations:
     def fill(self, state, last_action, parameters, *, simulation):
         import numpy as np
 
-        samples = self.validate(state, simulation=simulation)
+        samples = self.validate(state, simulation=simulation, coordinates=False)
         if state.status not in (IDLE, ACTIVE):
             raise AdapterError(f"cannot compute from a {state.status} state")
         model = self.model
@@ -257,24 +260,54 @@ class Observations:
                     release_command_node(binding["nodeId"])
             self._browser_input = False
 
+    def _skipped(self, simulation):
+        """The bindings another path fills: the page's subscription, and on a measured state the
+        sensor query and the IMU-typed nodes (the measured IMU sample is read in Python)."""
+        sources = self.subscription.sources
+        return [
+            index for index, binding in enumerate(self.bindings)
+            if binding["nodeId"] in sources
+            or (not simulation and binding["type"] in ("obs-mujoco-query", *_IMU))
+        ]
+
+    def _program(self, simulation):
+        """The compiled program and the bindings it leaves to this class, in their order."""
+        key = self._skip_key
+        if key is None or key[0] is not self.bindings or key[1] != simulation:
+            self._skip_key = key = (self.bindings, simulation, frozenset(self._skipped(simulation)))
+        program = self._runner.program(self.bindings, key[2])
+        cached = self._compiled
+        if cached is None or cached[0] is not program:
+            self._compiled = cached = (program, tuple(
+                index for index in range(len(self.bindings)) if index not in program.written))
+        return program, cached[1]
+
     def _fill_bindings(self, state, context, simulation):
         import numpy as np
 
         samples = context.get("samples", {})
+        from botlab._runtime._observe import ObservationError
         from botlab.observations import (
             fill_observation,
             projected_gravity_from_quaternion,
             transform_vector,
         )
 
-        for index, binding in enumerate(self.bindings):
+        program, pending = self._program(simulation)
+        last_action = context.get("last_action")
+        if not self._runner.usable(program, last_action):
+            pending = tuple(index for index in pending if index not in program.skip)
+        else:
+            try:
+                program.run(context["data"].qpos, context["data"].qvel, last_action, simulation)
+            except ObservationError as error:
+                raise AdapterError(str(error)) from None
+        for index in pending:
+            binding = self.bindings[index]
             source = self.subscription.sources.get(binding["nodeId"])
             if source in samples:
                 # The page has already run the reader, including user transforms.
                 binding["processor"].set_data_all(samples[source])
-                continue
-            reader = self._readers[index] if self.web and index < len(self._readers) else None
-            if reader is not None and reader(binding, context["data"], context["last_action"]):
                 continue
             kind = binding["type"]
             if not simulation and kind == "obs-mujoco-query":
