@@ -52,25 +52,53 @@ def test_every_pd_column_is_checked_once(output, column, value):
     output.check(SimpleNamespace(control=None, substep_pd=pd_payload()))
 
 
-def test_effort_bounds_indices_and_shapes_are_the_plans_and_checked_again_when_replaced(output):
+def test_effort_bounds_indices_and_shapes_are_checked_every_step(output):
     with pytest.raises(AdapterError, match="effortMin exceeds effortMax at index 1"):
         output.check(SimpleNamespace(control=None, substep_pd=pd_payload(effort_min=[-5.0, 6.0])))
-    with pytest.raises(AdapterError, match="invalid substepPd.qpos_indices index"):
+    with pytest.raises(AdapterError, match="invalid substepPd.qposIndices index at 1"):
         output.check(SimpleNamespace(control=None, substep_pd=pd_payload(qpos_indices=[0, 3])))
-    with pytest.raises(AdapterError, match="duplicate substepPd actuator"):
+    with pytest.raises(AdapterError, match="invalid substepPd.ctrlIndices index at 1"):
+        output.check(SimpleNamespace(control=None, substep_pd=pd_payload(ctrl_indices=[1, 2])))
+    with pytest.raises(AdapterError, match="invalid substepPd.qvelIndices index at 0"):
+        output.check(SimpleNamespace(control=None, substep_pd=pd_payload(qvel_indices=[2, 0])))
+    with pytest.raises(AdapterError, match="duplicate substepPd actuator at index 1"):
         output.check(SimpleNamespace(control=None, substep_pd=pd_payload(ctrl_indices=[1, 1])))
     with pytest.raises(AdapterError, match="incomplete substepPd buffers"):
         output.check(SimpleNamespace(control=None, substep_pd=pd_payload(kds=[0.5])))
     with pytest.raises(AdapterError, match="incomplete substepPd buffers"):
         output.check(SimpleNamespace(control=None, substep_pd={k: v for k, v in pd_payload().items() if k != "kds"}))
+    # A processor may change an index array in place: it is read again at every step, not
+    # remembered from the object it was.
     good = pd_payload()
     output.check(SimpleNamespace(control=None, substep_pd=good))
-    # The same index arrays are not looked at again; a replaced one is.
-    good["qvel_indices"][:] = [9, 9]
+    good["qvel_indices"][:] = [0, 1]
     output.check(SimpleNamespace(control=None, substep_pd=good))
-    output.reset()
-    with pytest.raises(AdapterError, match="invalid substepPd.qvel_indices index"):
+    good["qvel_indices"][:] = [9, 9]
+    with pytest.raises(AdapterError, match="invalid substepPd.qvelIndices index at 0"):
         output.check(SimpleNamespace(control=None, substep_pd=good))
+    good["qvel_indices"][:] = [0, 1]
+    good["ctrl_indices"][:] = [1, 1]
+    with pytest.raises(AdapterError, match="duplicate substepPd actuator at index 1"):
+        output.check(SimpleNamespace(control=None, substep_pd=good))
+
+
+def test_the_frame_of_one_plan_is_checked_without_being_stacked(output):
+    payload = pd_payload()
+    frame = np.stack([payload[key] for key in ("target", "kps", "kds", "effort_min", "effort_max")])
+    for k, key in enumerate(("target", "kps", "kds", "effort_min", "effort_max")):
+        payload[key] = frame[k]
+    payload["target"][1] = np.inf
+    with pytest.raises(AdapterError, match="non-finite substepPd value in target at index 1"):
+        output.check(SimpleNamespace(control=None, substep_pd=payload))
+    payload["target"][1] = 1.0
+    payload["effort_max"][0] = -6.0
+    with pytest.raises(AdapterError, match="effortMin exceeds effortMax at index 0"):
+        output.check(SimpleNamespace(control=None, substep_pd=payload))
+    # Index columns that are lists or another integer type are read the same way.
+    payload = pd_payload()
+    payload["ctrl_indices"] = [0, 1]
+    payload["qpos_indices"] = np.array([0, 1], dtype=np.int32)
+    output.check(SimpleNamespace(control=None, substep_pd=payload))
 
 
 def test_lists_from_a_custom_controller_are_checked_the_same_way(output):

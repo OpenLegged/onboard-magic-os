@@ -347,6 +347,9 @@ class Observations:
         program, pending = self._program(simulation)
         last_action = context.get("last_action")
         if not self._runner.usable(program, last_action):
+            # Every binding by fill_observation, which hands the processors other buffers: the
+            # loop copies them itself again, and the program is built anew at the next step.
+            program.release()
             pending = tuple(index for index in range(len(self.bindings)) if index not in program.skip)
         else:
             try:

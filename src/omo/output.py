@@ -6,6 +6,12 @@ import math
 from dataclasses import replace
 
 import numpy as np
+from botlab._runtime._checks import (
+    PD_BOUNDS,
+    PD_CTRL_INDEX,
+    PD_DUPLICATE,
+    PD_NONFINITE,
+)
 from botlab.compat import zip
 
 from ._errors import AdapterError
@@ -30,6 +36,8 @@ from .contract import (
 PD_COLUMNS = ("target", "kps", "kds", "effort_min", "effort_max")
 PD_INDICES = {"ctrl_indices": "nu", "qpos_indices": "nq", "qvel_indices": "nv"}
 PD_KEYS = {*PD_COLUMNS, *PD_INDICES}
+#: The index columns in the order ``pd_check`` reports them, by the name the wire carries.
+PD_INDEX_NAMES = ("ctrlIndices", "qposIndices", "qvelIndices")
 
 
 def _index_key(values):
@@ -42,29 +50,23 @@ def _index_key(values):
 class BrowserOutput:
     """The web scene can include passive coordinates after the project robots.
 
-    What the step's arrays are checked against — the keys, the lengths, where each PD index
-    column may point — is the plan's, so it is settled once (again when an index array is
-    replaced or after a reset). Each step checks the action's columns once, in compiled code,
-    before anything is turned into the lists the wire carries.
+    Every step's action is checked in compiled code before anything is turned into the lists the
+    wire carries: the control vector's values, and a substep-PD payload's five columns (finite,
+    effortMin never above effortMax) and three index columns (in range, no actuator twice) in one
+    call, whatever the plan does to its index arrays between steps.
     """
 
     mode = BOTLAB
 
     def __init__(self, model, info):
-        from botlab._runtime._checks import first_greater, nonfinite
+        from botlab._runtime._checks import nonfinite, pd_check
 
         dims = info.dimensions
         if dims["nu"] != model.nu or dims["nq"] < model.nq or dims["nv"] < model.nv:
             raise AdapterError("the simulation dimensions do not match the project")
         self.dimensions = {"nq": model.nq, "nv": model.nv, "nu": model.nu}
         self._nu = model.nu
-        self._nonfinite, self._greater = nonfinite(), first_greater()
-        self._nonfinite64, self._greater64 = nonfinite(np.float64), first_greater(np.float64)
-        self._indices = None  # the index columns a frame was last checked against
-
-    def reset(self):
-        """The plan starts over: its index columns are looked at again."""
-        self._indices = None
+        self._nonfinite, self._nonfinite64, self._pd_check = nonfinite(), nonfinite(np.float64), pd_check()
 
     def check(self, result):
         """Refuse a step whose action is not whole and finite, naming the column and place."""
@@ -72,8 +74,6 @@ class BrowserOutput:
         nu = self._nu
         if control is not None and type(control) is not np.ndarray:
             control = np.asarray(control, dtype=np.float64)  # a custom controller's list
-        if pd is not None and type(pd["target"]) is not np.ndarray:
-            pd = {key: np.asarray(value) for key, value in pd.items()}
         if control is not None:
             if control.size != nu:
                 raise AdapterError(f"expected finite ctrl[{nu}]")
@@ -84,30 +84,33 @@ class BrowserOutput:
             if control is None:
                 raise AdapterError(f"expected finite ctrl[{nu}]")
             return
-        if pd.keys() != PD_KEYS:
-            raise AdapterError("incomplete substepPd buffers")
         width = len(pd["target"])
-        if not width or any(len(column) != width for column in pd.values()):
+        if pd.keys() != PD_KEYS or any(len(column) != width for column in pd.values()):
             raise AdapterError("incomplete substepPd buffers")  # a group's PD covers its own joints
-        for key in PD_COLUMNS:
-            column = pd[key]
-            bad = (self._nonfinite64 if column.dtype == np.float64 else self._nonfinite)(column)
-            if bad >= 0:
-                raise AdapterError(f"non-finite substepPd value in {key} at index {bad}")
-        greater = self._greater64 if pd["effort_min"].dtype == np.float64 else self._greater
-        if (bad := greater(pd["effort_min"], pd["effort_max"])) >= 0:
-            raise AdapterError(f"substepPd effortMin exceeds effortMax at index {bad}")
-        indices = tuple(pd[key] for key in PD_INDICES)
-        known = self._indices
-        if known is None or any(a is not b for a, b in zip(indices, known)):
-            dimensions = self.dimensions
-            for key, values in zip(PD_INDICES, indices):
-                length = dimensions[PD_INDICES[key]]
-                if int(values.min()) < 0 or int(values.max()) >= length:
-                    raise AdapterError(f"invalid substepPd.{key} index")
-            if len(set(pd["ctrl_indices"].tolist())) != len(pd["ctrl_indices"]):
-                raise AdapterError("duplicate substepPd actuator")
-            self._indices = indices
+        # The five value columns as one float64 (5, width) frame: the frame botlab-python
+        # filled for a single plan, or stacked for a composed one.
+        columns = [pd[key] for key in PD_COLUMNS]
+        frame = columns[0].base
+        if (frame is None or frame.ndim != 2 or frame.dtype != np.float64 or frame.shape[0] != len(PD_COLUMNS)
+                or any(column.base is not frame for column in columns)):
+            frame = np.stack([np.asarray(column, dtype=np.float64) for column in columns])
+        indices = [pd[key] if type(pd[key]) is np.ndarray and pd[key].dtype == np.int64 else
+                   np.asarray(pd[key], dtype=np.int64) for key in PD_INDICES]
+        dimensions = self.dimensions
+        problem = self._pd_check(frame, *indices, nu, dimensions["nq"], dimensions["nv"])
+        if problem:
+            raise AdapterError(self._problem(problem))
+
+    @staticmethod
+    def _problem(problem):
+        code, column, index = problem >> 56, (problem >> 48) & 0xFF, problem & 0xFFFFFFFFFFFF
+        if code == PD_NONFINITE:
+            return f"non-finite substepPd value in {PD_COLUMNS[column]} at index {index}"
+        if code == PD_BOUNDS:
+            return f"substepPd effortMin exceeds effortMax at index {index}"
+        if code == PD_DUPLICATE:
+            return f"duplicate substepPd actuator at index {index}"
+        return f"invalid substepPd.{PD_INDEX_NAMES[code - PD_CTRL_INDEX]} index at {index}"
 
     def frame(self, state, result, *, session, sequence, validity_s,
               controller="omo", task="run") -> CommandFrame:
