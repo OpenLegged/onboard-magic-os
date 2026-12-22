@@ -124,7 +124,7 @@ def _unmask_in_place(payload: memoryview, key: bytes) -> None:
     words, tail = divmod(size, 4)
     if words:
         body = np.frombuffer(payload, "<u4", words)
-        body ^= np.frombuffer(key, "<u4")[0]
+        body ^= int.from_bytes(key, "little")
     for index in range(size - tail, size):
         payload[index] ^= key[index & 3]
 
