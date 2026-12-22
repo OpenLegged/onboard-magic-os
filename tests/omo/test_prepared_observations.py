@@ -44,7 +44,7 @@ class PlainReaders(ObservationRunner):
 
     def program(self, bindings, skip=()):
         return SimpleNamespace(written=frozenset(), rest=(), skip=frozenset(skip), has_actions=False,
-                               run=lambda *args: None)
+                               skipped=(), readopt=lambda: None, run=lambda *args: None)
 
 
 def test_live_values_match_unprepared_sdk_for_scoped_robot(scene):

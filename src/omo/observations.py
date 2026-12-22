@@ -351,9 +351,14 @@ class Observations:
         else:
             try:
                 program.run(context["data"].qpos, context["data"].qvel,
-                            last_action if program.has_actions else None, simulation)
+                            last_action if program.has_actions else None, simulation,
+                            context.get("parameters"))
             except _ObservationError as error:
                 raise AdapterError(str(error)) from None
+            # A command node the program left to fill_observation this step (an injected
+            # vector, the page's touch buttons): in its place among the others.
+            if program.skipped:
+                pending = tuple(sorted((*pending, *program.skipped)))
         for index in pending:
             binding = self.bindings[index]
             source = self.subscription.sources.get(binding["nodeId"])
@@ -385,3 +390,5 @@ class Observations:
                 binding["processor"].set_data(transform_vector(np.asarray(vector, dtype=np.float32), binding["data"]))
             else:
                 fill_observation(binding, context)
+        if program.skipped:
+            program.readopt()
