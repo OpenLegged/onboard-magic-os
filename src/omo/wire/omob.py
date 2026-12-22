@@ -372,6 +372,31 @@ class OmobLink:
                 sensors[name] = slots
         return sensors or None
 
+    # -- changing hands ---------------------------------------------------------
+
+    def export(self) -> dict:
+        """What another reader of the same page needs to read on where this
+        one stopped: the samples kept for the generation, the generation, the
+        parameters a reset declared, and the samples' numbering. A command
+        whose telemetry is still awaited is not carried: the link changes
+        hands only between runs."""
+        return {
+            "samples": {name: {"floats": s.floats, "images": s.images, "age": s.age, "angles": s.angles}
+                        for name, s in self._samples.items()},
+            "generation": self._generation, "parameters": self._parameters, "seq": self._sample_seq,
+        }
+
+    def restore(self, record: dict) -> None:
+        """Read on from where the process that exported ``record`` stopped."""
+        self._samples.clear()
+        for name, kept in record["samples"].items():
+            samples = _Samples()
+            samples.floats, samples.images = dict(kept["floats"]), dict(kept["images"])
+            samples.age, samples.angles = kept["age"], kept["angles"]
+            self._samples[name] = samples
+        self._generation, self._parameters, self._sample_seq = record["generation"], record["parameters"], record["seq"]
+        self._awaiting = None
+
     # -- what goes to the peer -------------------------------------------------
 
     def encode(self, topic: str, message, *, keep: bool = False) -> list:

@@ -64,7 +64,42 @@ class WebSimulation:
         self._confirmed = False
         self._last: CommandFrame | None = None
         self._seen = 0.0
+        self._sent_at = 0.0
         self._reason = reason
+
+    def export(self) -> dict:
+        """What another process needs to stand in for this endpoint as it is:
+        the page's description and last state, the clock's offset, and the
+        gate's bookkeeping. ``_seen`` is the reader's own clock and is not
+        carried: :meth:`restore` stamps it again."""
+        with self._lock:
+            return {
+                "info": self.info, "state": self.state, "link": self._link, "epoch": self._epoch,
+                "offset": self._offset, "commands": self._command_count, "session": self._session,
+                "stop": self._stop, "confirmed": self._confirmed, "last": self._last, "reason": self._reason,
+                "pending": self._pending, "sent_at": self._sent_at,
+            }
+
+    def restore(self, record: dict) -> None:
+        """Take over from the process that exported ``record``, as it stood."""
+        with self._lock:
+            self.info, self.state = record["info"], record["state"]
+            self._link, self._epoch, self._offset = record["link"], record["epoch"], record["offset"]
+            self._command_count = record["commands"]
+            self._session, self._stop, self._confirmed = record["session"], record["stop"], record["confirmed"]
+            self._last, self._reason, self._pending, self._sent_at = (
+                record["last"], record["reason"], record["pending"], record["sent_at"])
+            self._seen = time.monotonic()
+
+    def announce(self) -> None:
+        """Tell a host that joins now what the adapter is and where it is, as
+        the page's own frames would have."""
+        with self._lock:
+            info, state = self.info, self.state
+        if info is not None:
+            self._emit(INFO, info)
+        if state is not None:
+            self._publish_state()
 
     def _detach(self, _):
         with self._lock:

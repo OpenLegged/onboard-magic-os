@@ -27,7 +27,7 @@ import sys
 from pathlib import Path
 
 from botlab.hil import gateway as botlab_gateway
-from botlab.hil.gateway import RECV_TIMEOUT, Gateway
+from botlab.hil.gateway import RECV_TIMEOUT, Gateway, _LocalServer
 from botlab.hil.protocol import (
     GATEWAY_LOOPBACK_HOSTS,
     LEASE_RELEASE_CLOSE_CODE,
@@ -42,7 +42,7 @@ AUTH_TIMEOUT = 5
 GATEWAY_UNIT = "botlab-hil-gateway.service"
 
 
-def make_server(gateway, host, port):
+def make_server(gateway, host, port, *, bind=None):
     """botlab-python's server behind one rule of OMO's own: this gateway binds
     loopback only.
 
@@ -51,9 +51,16 @@ def make_server(gateway, host, port):
     device reaches LAN and USB through the encrypted listener that
     ``--direct-token-file`` adds (``omo.board_channel``), and elsewhere through
     an SSH tunnel.
+
+    ``bind(handler, host, port)`` makes the listener: botlab-python's, over
+    ``websockets``, unless the paired service passes OMO's own
+    (:mod:`omo.wire.ws`) — the page link of a built-in device changes hands
+    with its socket, and only a server OMO reads itself can let it.
     """
     if host not in GATEWAY_LOOPBACK_HOSTS:
         raise HilError("Gateway requires a loopback address; use SSH forwarding for remote clients")
+    if bind is not None:
+        return _LocalServer(gateway, lambda handler: bind(handler, host, port))
     return botlab_gateway.make_server(gateway, host, port)
 
 

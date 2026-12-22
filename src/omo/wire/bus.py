@@ -157,6 +157,30 @@ class WireBus:
     def connected(self) -> bool:
         return self._stream is not None
 
+    @property
+    def stream(self):
+        """The stream the page is read on and written to; ``None`` without a page."""
+        return self._stream
+
+    def export_codec(self) -> dict | None:
+        """The OMOB codec's state for this page — the sensor samples it keeps
+        for the generation, the declared parameters — or ``None`` while the
+        page speaks the JSON envelope."""
+        return None if self._link is None else self._link.export()
+
+    def frames(self, topic: str, text, *, keep: bool = False) -> list[bytes]:
+        """The frames that carry one publication on the page's wire — what
+        :meth:`publish` would write, for somewhere else to write."""
+        return self._encode(topic, text, keep)
+
+    def seed_codec(self, record) -> None:
+        """Read the page's OMOB frames on from where another process left
+        off (see :meth:`export_codec`). ``None`` leaves the wire to be told
+        by the page's first frame, as ever."""
+        if record is not None:
+            self._link = self._page_link()
+            self._link.restore(record)
+
     def is_current(self, connection: int) -> bool:
         """Queued work belongs to one live peer, including its gateway lease."""
         stream = self._stream

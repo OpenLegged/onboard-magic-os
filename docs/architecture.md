@@ -28,23 +28,21 @@ flowchart TB
     end
     subgraph Board["电脑或板卡上的 OMO"]
         subgraph Service["常驻服务 omo-hil-controller.service"]
-            Gateway["控制器网关"]
+            Gateway["设备网关 · 配对、部署、升级"]
             Manager["Keeper · 版本、运行、授权、日志"]
-            WebSim["通用仿真节点"]
             Gateway <--> Manager
-            Gateway <--> WebSim
         end
         Host["HIL 控制子进程 · 项目运行时"]
         Monitor["只读采集子进程"]
         Sender["真机发送子进程 · ROS、标定、停止"]
         Worker["真机策略子进程 · 项目运行时"]
-        Manager -.->|启动与监督| Host
+        Manager -.->|启动与监督；运行中只走管理帧| Host
         Manager <-->|只读采集| Monitor
         Manager <-->|启动、续租、停止、监控| Sender
-        WebSim <-->|通用 ROS 话题或本地通道| Host
         Sender <-->|观测与目标| Worker
     end
-    Page <-->|SSH 转发或局域网 / USB 加密直连| Gateway
+    Page <-->|局域网 / USB 加密直连；运行中由控制子进程直接读写| Gateway
+    Page <-.->|一拍的 COMMAND / STATE / RECEIPT / SENSOR| Host
     Device["真机原厂 ROS 节点"]
     Device -->|反馈| Monitor
     Device <-->|按项目 YAML 映射| Sender
@@ -54,13 +52,13 @@ flowchart TB
 ### 配对与部署
 
 1. [安装器](https://github.com/OpenLegged/onboard-magic-os/blob/main/scripts/board_services.py)配置一个用户服务 `omo-hil-controller.service`。SSH 脚本的 `connect` 和板卡上的 `omo start` 都按需启动同一个进程。AI 安装流程使用 `omo start --autostart`，在服务就绪后启用 `omo-hil.target` 和账号的 linger，使服务退出登录后继续运行、开机时自动启动。`omo status` 只读服务状态、自启设置、设备 ID 和地址。`omo token` 显示已有的直连令牌。网关在 `127.0.0.1:50060` 接受 SSH 转发，自动跟踪局域网和 USB 网卡，在私网 IPv4 地址上使用同一端口。SSH 按网页来源临时授权，私网通过独立令牌建立[应用层加密连接](board-channel.md)。
-2. [控制器网关](https://github.com/OpenLegged/onboard-magic-os/blob/main/src/omo/ros/serve.py)为两个入口共用一个设备 ID、独占锁和 `~/botlab` 目录。认证后，两种连接可使用相同的部署、仿真和真机功能。网页完成 HIL v2 的 `hello` 和 `pipe.open`（`omo`）后，部署管理与网页 HIL v3 消息复用该连接。
+2. [控制器网关](https://github.com/OpenLegged/onboard-magic-os/blob/main/src/omo/ros/serve.py)为两个入口共用一个设备 ID、独占锁和 `~/botlab` 目录。认证后，两种连接可使用相同的部署、仿真和真机功能。网页完成 HIL v2 的 `hello` 和 `pipe.open`（`omo`）后，部署管理与网页 HIL v3 消息复用该连接。运行期间这条连接的 socket 交给控制子进程直接读写，网关只中转管理帧；见[页面链路与控制器进程](page-link.md)。
 3. [管理器](https://github.com/OpenLegged/onboard-magic-os/blob/main/src/omo/manage.py)按 `project_id` 和 `build_id` 管理部署，每个项目只有一个当前版本。部署只保存并选择构建。运行时展开指定版本到临时目录，创建本次子进程，保存实际构建、日志和结果。详见[版本选择](hil.md#选择构建版本)。
 4. 项目 Python 在板端服务账号下运行。子进程和环境过滤用于管理运行状态，项目仍拥有该账号的系统权限。请只运行可信项目。网页连接授权、项目启停授权和本次真机动作确认各自独立。
 
 ### 网页 HIL
 
-[通用仿真节点](https://github.com/OpenLegged/onboard-magic-os/blob/main/src/omo/web_sim.py)负责连接网页与[控制宿主](https://github.com/OpenLegged/onboard-magic-os/blob/main/src/omo/host.py)。它核对模型维度和时钟，按项目需要接收输入和传感器数据，还原网页发送的增量。它不推进物理，也无需模仿某款机器人的原厂 ROS 节点。
+[通用仿真端点](https://github.com/OpenLegged/onboard-magic-os/blob/main/src/omo/web_sim.py)负责连接网页与[控制宿主](https://github.com/OpenLegged/onboard-magic-os/blob/main/src/omo/host.py)。它核对模型维度和时钟，按项目需要接收输入和传感器数据，还原网页发送的增量。它不推进物理，也无需模仿某款机器人的原厂 ROS 节点。配对服务里，这个端点在运行期间位于控制子进程内，与宿主同进程：网页的连接整条交给它，每拍不穿越进程边界（[页面链路](page-link.md)）。
 
 1. 网页在第 n 拍采样。控制进程通过[远端适配器](https://github.com/OpenLegged/onboard-magic-os/blob/main/src/omo/remote.py)取得这一拍的观测、参数和用户输入。
 2. 控制器返回 `ctrl`、`substepPd` 或两者的组合，连同监控、指标、决策和场景事件交给网页。OMO 不用本地物理引擎重建这一拍，也不额外转换项目输出的力矩。
@@ -103,8 +101,7 @@ flowchart TB
 
 | 条件 | 实际路径 |
 | --- | --- |
-| `omo serve --device ID` 且有可用 ROS 1 或 ROS 2 | [RosSimulation](https://github.com/OpenLegged/onboard-magic-os/blob/main/src/omo/ros/managed.py) 为每次 HIL 运行分配 `/omo/sim/run_<随机值>`（默认前缀）。服务内的 `omo_web_sim` 节点与独立宿主的 `omo_host` 节点通过[七个通用话题](hil.md#统一状态与指令)在本机通信 |
-| 配对环境没有 ROS | [LocalSimulation](https://github.com/OpenLegged/onboard-magic-os/blob/main/src/omo/local.py) 为本次 HIL 创建私有套接字对，以二进制传递完整样本和指令。网页协议保持相同，真机仍需 ROS |
+| `omo serve --device ID`，有无 ROS 1 或 ROS 2 | [LocalSimulation](https://github.com/OpenLegged/onboard-magic-os/blob/main/src/omo/local.py) 把网页连接的 socket 交给控制子进程，由它直接与网页收发；服务与控制器之间只有一条传管理帧的私有套接字对。见[页面链路与控制器进程](page-link.md)。服务进程仍加载 ROS，供真机路径使用 |
 | 独立 `omo serve` 不带设备 ID | 提供本地管道。`omo ros serve` 显式要求 ROS 1 或 ROS 2。自管入口见[进阶使用环境](install-release.md#进阶使用环境) |
 | 配对 HIL 和真机使用 ROS 1 | 优先加载 `omo._ros1_native`，通过 `roscpp` 收发 TCPROS 话题。缺少扩展时使用 `rospy`。服务调用始终使用 `rospy`。需要已有的 ROS Master，配对 HIL 使用本机回环地址 |
 | 配对 HIL 和真机使用 ROS 2 | 优先加载 `omo._ros_native`，通过 `rcl` 收发话题。缺少扩展时使用 `rclpy`。服务发现与调用始终使用 `rclpy` |
@@ -124,7 +121,7 @@ Python 负责项目加载、依赖排序、会话与资源管理，也执行控�
 - **控制图**　[算子描述](https://github.com/OpenLegged/botlab-python/blob/main/src/botlab/_runtime/_plan_description.py)标识内置处理器、参数和运行前提。控制图由 botlab-python 的执行器运行：编译时把同一依赖层级的同类小节点（motion 采样、模式选择、条件选择、空间数学、仿射、向量算术、比较、纯观测）合并成批量 NumPy 计算，输出共用一块连续数组，结果与逐节点执行按位一致。模型节点沿用原处理器、ONNX Runtime 会话、控制分频和推理统计。
 - **观测**　项目准备阶段解析[观测绑定](https://github.com/OpenLegged/onboard-magic-os/blob/main/src/omo/_prepared.py)和静态变换。常用浮动基座观测、关节量和上一拍动作由预先绑定的读取函数填充，静态输入未变时跳过校验。遇到独立传感器样本、动态回调或配置改变时，沿用逐项读取逻辑。网页传来的传感器样本始终优先。
 
-网页显示的通信与调度耗时是估算值，包含网络、编解码、板内传输和调度。单独测量编解码无法反映整个环节的耗时。
+网页显示的通信与调度耗时是估算值，包含网络、编解码、板内传输和调度。单独测量编解码无法反映整个环节的耗时。网页 HIL 的一拍已不再有板内传输：控制器进程直接读写网页连接。
 
 ### 执行计划的边界
 

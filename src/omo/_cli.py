@@ -145,13 +145,18 @@ def _stopped_by_an_interrupt(host) -> int:
     return 130
 
 
-def _run_remote(host, seconds: float) -> int:
-    """Let an outstanding ROS spin or wire write finish before sending STOP."""
+def _run_remote(host, seconds: float, *, terminate: bool = False) -> int:
+    """Let an outstanding ROS spin or wire write finish before sending STOP.
+
+    ``terminate`` has a SIGTERM end the run the way Ctrl-C does — the service
+    that started this host sends one when an interrupt goes unanswered — so
+    a host that still can hands its link back before it goes."""
     from .host import STANDBY
 
     main = threading.current_thread() is threading.main_thread()
-    if main:
-        previous = signal.signal(signal.SIGINT, lambda *_: host.adapter.request_interrupt())
+    deferred = lambda *_: host.adapter.request_interrupt()
+    previous = signal.signal(signal.SIGINT, deferred) if main else None
+    previous_term = signal.signal(signal.SIGTERM, deferred) if terminate and main else None
     try:
         summary = host.run(seconds)
         _print_summary(summary)
@@ -162,6 +167,8 @@ def _run_remote(host, seconds: float) -> int:
     finally:
         if main:
             signal.signal(signal.SIGINT, previous)
+            if previous_term is not None:
+                signal.signal(signal.SIGTERM, previous_term)
 
 
 def _cmd_ros_host(args: argparse.Namespace) -> int:
@@ -241,20 +248,22 @@ def _cmd_wire_host(args: argparse.Namespace) -> int:
     host = None
     try:
         if args.local_fd is not None:
-            from .local import HostPort
+            # Behind the paired service: it handed over the page link (the socket the
+            # page is on, with the record keys and counts) on a descriptor of its own.
+            from .local import run_direct
 
-            bus = HostPort(args.local_fd, args.timeout)
-            endpoint = "local HIL service"
-        else:
-            address = _address(args.to)
-            bus = WireBus()
-            bus.dial(*address)
-            endpoint = f"{address[0]}:{address[1]}"
+            if args.page_fd is None:
+                raise OmoError("a controller behind the paired service is given the page link too (--page-fd)")
+            return run_direct(args.project, args.local_fd, args.page_fd, timeout=args.timeout,
+                              seconds=args.seconds, describe=_describe, run=_run_remote)
+        address = _address(args.to)
+        bus = WireBus()
+        bus.dial(*address)
         try:
             adapter = RemoteAdapter(bus, timeout_s=args.timeout)
             with ControlHost(args.project, adapter=adapter) as host:
                 _describe(host)
-                print(f"adapter: {adapter.target_id} at {endpoint}")
+                print(f"adapter: {adapter.target_id} at {address[0]}:{address[1]}")
                 return _run_remote(host, args.seconds)
         finally:
             bus.close()
@@ -481,6 +490,7 @@ def build_parser() -> argparse.ArgumentParser:
     endpoint = wire_host.add_mutually_exclusive_group(required=True)
     endpoint.add_argument("--to", help="the adapter's address, host:port")
     endpoint.add_argument("--local-fd", type=int, help=argparse.SUPPRESS)
+    wire_host.add_argument("--page-fd", type=int, help=argparse.SUPPRESS)
     acceleration.add_selection(wire_host)
     _host_duration(wire_host)
     wire_host.add_argument(

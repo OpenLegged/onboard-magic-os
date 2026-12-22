@@ -75,6 +75,8 @@ SSH 临时授权或直连令牌让网页连接设备。带启停动作的项目�
 | 浏览器阻止连接 | 打开 BotLab 的网站设置，检查本地网络或本机访问权限，然后重试。浏览器可能分别管理私网地址和回环地址的权限，切换隧道不会自动授予权限 |
 | 直连失败 | 运行 `omo status` 核对服务状态、设备 ID 和地址，用 `omo token` 核对令牌。若电脑无法访问板卡的私网端口 `50060`，但 SSH 允许端口转发，可选「使用 SSH 隧道连接」 |
 | 提示设备忙 | 一个设备同一时刻只接受一个控制连接。核对其他标签页或客户端是否通过 SSH 或直连占用设备 |
+| 运行中连接断开，重连后运行记录为 crashed/killed | 控制器进程带着网页连接异常退出（被强杀、段错误），无法安全续读记录计数，服务关闭了链路。查看该次运行的 `<编号>.log`；正常停止不会断链 |
+| 设备面板提示要升级 OMO，不能运行 | 板端 OMO 仍在网关里中转每一拍。在设备面板经同一条连接上传升级包，重启服务后重连 |
 | 连上后只有模型推理入口 | 核对网页和板端版本，确认 HIL v2 握手后的设备声明包含 `pipes: ["omo"]`。当前发行包只提供完整控制器 |
 | 部署成功但无法开始 | 核对所选构建、网页场景、协议版本、时钟和必需的观测通道。若弹出启停授权窗口，先核对步骤再确认 |
 | 停止未确认或启停步骤失败 | 保留控制台中的运行编号，查看[回执与会话](#远端回执与会话)。涉及真机时，先确认现场状态和已完成的步骤，避免直接重试 |
@@ -146,9 +148,9 @@ OMO 每次启动控制器时重新确定线程数，切换项目不会沿用上�
 
 ### 统一状态与指令
 
-板卡安装器配置的 `omo-hil-controller.service` 运行 `omo serve --device ID --direct-token-file 文件路径`。[服务进程](https://github.com/OpenLegged/onboard-magic-os/blob/main/src/omo/ros/serve.py)包含网关、部署管理和通用仿真节点。每次 HIL 项目启动时，服务创建独立的控制器进程。网页与 OMO 间使用网页 HIL 协议 v3，离线关节后端使用 v2。网关初始握手使用 HIL v2，打开管道后由仿真端点核对 v3。
+板卡安装器配置的 `omo-hil-controller.service` 运行 `omo serve --device ID --direct-token-file 文件路径`。[服务进程](https://github.com/OpenLegged/onboard-magic-os/blob/main/src/omo/ros/serve.py)包含网关和部署管理。每次 HIL 项目启动时，服务创建独立的控制器进程，并把网页连接的 socket 交给它：运行期间网页的每一帧都由控制器进程直接读写，服务只中转设备管理帧（[页面链路与控制器进程](page-link.md)）。网页与 OMO 间使用网页 HIL 协议 v3，离线关节后端使用 v2。网关初始握手使用 HIL v2，打开管道后由仿真端点核对 v3。
 
-- 配对服务按[板端环境](real-ros-port.md#选择-ros-版本)选择 ROS 1 或 ROS 2。[仿真节点](https://github.com/OpenLegged/onboard-magic-os/blob/main/src/omo/ros/managed.py) `omo_web_sim` 与宿主 `omo_host` 在同机通信，每次运行分配新命名空间 `/omo/sim/run_<随机值>`，`--namespace` 可替换前缀 `/omo`。ROS 1 需要已运行的本机 ROS Master，`ROS_MASTER_URI` 须为回环地址。
+- 配对服务按[板端环境](real-ros-port.md#选择-ros-版本)选择 ROS 1 或 ROS 2 加载，但网页 HIL 不经过 ROS：控制子进程与网页直接收发，服务与控制器之间是私有套接字对。`RosSimulation` 与 `omo ros host --managed` 仍是 ROS 话题上的通用仿真节点实现，供独立 `omo ros serve` 之外的链路使用。
 - 仿真与真机共用 [RosEndpoints](https://github.com/OpenLegged/onboard-magic-os/blob/main/src/omo/ros/endpoints.py)，话题收发优先加载对应的 [C++ 扩展](install-release.md#执行内核)。ROS 1 使用 `omo._ros1_native`，缺少时使用 `rospy`。ROS 2 使用 `omo._ros_native`，缺少时使用 `rclpy`。已有扩展加载失败时报告错误。独立运行 `omo ros sim`、`omo ros host` 或 `omo ros relay` 时仍使用各自的 Python 后端。
 - [未配置 ROS 的环境](https://github.com/OpenLegged/onboard-magic-os/blob/main/src/omo/ros/runtime.py)使用[本地进程通道](https://github.com/OpenLegged/onboard-magic-os/blob/main/src/omo/local.py)，通过私有套接字对传输数据。已配置的 ROS 环境无法加载或存在多个无法区分的安装时，服务报错。显式运行 `omo ros serve` 必须有 ROS 1 或 ROS 2。
 

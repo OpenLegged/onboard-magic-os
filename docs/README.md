@@ -4,7 +4,7 @@
 
 ## 部署与调试
 
-- [网页 HIL](hil.md)涵盖 SSH 隧道、[局域网和 USB 直连](hil.md#局域网和-usb-直连)、部署、同步步进和监控指标。开发者另见[直连协议](board-channel.md)。
+- [网页 HIL](hil.md)涵盖 SSH 隧道、[局域网和 USB 直连](hil.md#局域网和-usb-直连)、部署、同步步进和监控指标。开发者另见[直连协议](board-channel.md)与[页面链路与控制器进程](page-link.md)（运行期间控制器进程直接读写网页连接）。
 - [机型配置](sim2real.md)说明配置文件的分工和授权范围。填写时可对照 [YAML 模板](config/sim2real.yaml)。
 - [真机调试](real-ros-port.md)涵盖数据采集、关节标定、策略输出、停止结果和逐帧耗时。
 - [安装与发行](install-release.md)包含依赖、离线部署、升级和回退。

@@ -10,11 +10,13 @@ from botlab.inference import controller_inference_info
 from .contract import WEB_PROTOCOL
 
 
-def serve_controller(stream, wire) -> None:
+def serve_controller(stream, wire, *, wrap=None) -> None:
     """Only discovery and opening the controller pipe belong on the outer wire.
 
     Keep the same stream (including any buffered bytes and the SSH lease)
-    throughout. After the ack only WireBus may write to it.
+    throughout. After the ack only WireBus may write to it — through ``wrap``
+    when the service gives one: the paired service wraps the stream in its
+    page link, which a run's controller process takes over.
     """
     stream.settimeout(120)
     message = receive(stream)
@@ -36,4 +38,4 @@ def serve_controller(stream, wire) -> None:
         send(stream, {"ok": False, "error": "Open the omo pipe for controller deployment and execution"})
         return
     send(stream, {"ok": True, "pipe": "omo"})
-    wire.serve_peer(stream)
+    wire.serve_peer(wrap(stream) if wrap is not None else stream)

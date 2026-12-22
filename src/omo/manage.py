@@ -74,6 +74,12 @@ from .ownership_approval import ApprovalRequired, PendingApproval, require_appro
 REQUEST = MANAGE_REQUEST
 REPLY = MANAGE_REPLY
 EVENT = MANAGE_EVENT
+#: What a paired service with a simulation endpoint declares in ``status``:
+#: a run's page link is handed to the controller process whole — socket, record
+#: keys and counts — and the controller answers the page itself, with nothing
+#: of a control period forwarded through the service. A page that requires it
+#: refuses an OMO without it instead of running on a forwarding path.
+DIRECT_LINK = {"version": 1}
 
 #: One deployment chunk as it travels: raw bytes in base64 inside a JSON
 #: envelope, a third larger than the bytes — a quarter of the bus's longest
@@ -737,6 +743,7 @@ class Keeper:
                 "hardware_output": False,
                 **({"robot_debug": 1} if paired else {}),
                 **({"upgrade": self._upgrade.capability()} if paired and self._upgrade else {}),
+                **({"direct_link": DIRECT_LINK} if self._simulation is not None and self._channel is not None else {}),
                 "projects": 1, "deploymentVersions": 1, "stagedDeploy": 1,
             },
             "simulation": self._simulation.status() if self._simulation is not None else None,
@@ -1048,21 +1055,18 @@ class Keeper:
             with (self._channel.attach(self._connection) if self._channel and not physical else nullcontext()) as link:
                 env = _host_environment(ort_threads=ort_threads)
                 inference = {**self._runtime["inference"], "intra_op_threads": int(env["OMO_ORT_THREADS"])}
-                fd = None
-                if isinstance(link, str):
-                    namespace = link
-                    command = [*host_command(folder, seconds, timeout, namespace), "--managed"]
-                    from .ros.runtime import configure_managed_host
-
-                    configure_managed_host(env)
-                elif not physical:
+                fds = ()
+                if not physical:
                     command = self._command(folder, seconds, timeout)
                     if link is not None:
-                        fd = link
-                        command = [*command, "--local-fd", str(fd)]
+                        # The page link (the socket the page is on, with the record keys and
+                        # counts) and the channel back to this service, inherited by number.
+                        page_fd, channel_fd = link
+                        fds = (page_fd, channel_fd)
+                        command = [*command, "--local-fd", str(channel_fd), "--page-fd", str(page_fd)]
                 process = subprocess.Popen(
                     command,
-                    pass_fds=() if fd is None else (fd,),
+                    pass_fds=fds,
                     cwd=str(self._runs),  # Resolve the installed host before importing any project code.
                     stdin=subprocess.PIPE if physical else subprocess.DEVNULL,
                     stdout=subprocess.PIPE,
@@ -1247,6 +1251,12 @@ class Keeper:
         run.exited.set()
         if overdue is not None:
             overdue.cancel()
+        if self._channel is not None and not physical:
+            # The controller is gone: its channel ends here, and the page link is the
+            # service's again — from what the controller handed back — before the
+            # page is asked for the idle marker below.
+            with suppress(OSError):
+                self._channel.disconnect()
         ended = _how_it_ended(run, code)
         result = {"stop_confirmed": None, "released": None}
         for _, line in reversed(run.tail()):
@@ -1316,9 +1326,6 @@ class Keeper:
             if handoff.failed:
                 ended = "failed"
                 reason = (f"{reason}. " if reason else "") + handoff.failed
-        if self._channel is not None and not physical:
-            with suppress(OSError):
-                self._channel.disconnect()
         with suppress(OSError):
             run.log.close()
             run.workspace.cleanup()
