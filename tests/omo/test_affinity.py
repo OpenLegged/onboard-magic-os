@@ -92,6 +92,11 @@ def test_standalone_host_restores_affinity_after_an_error(tmp_path, monkeypatch)
 
 @pytest.mark.skipif(sys.platform != "linux", reason="Linux scheduling API")
 def test_compute_child_inherits_fds_but_sender_keeps_its_mask(project, rig):
+    from botlab._runtime import _tape
+
+    # Like the service, compile before starting the single-core worker so
+    # compilation time cannot consume the policy handshake timeout.
+    assert _tape.compile_kernels()
     allowed = os.sched_getaffinity(0)
     target = {min(allowed)}
     with open_policy(project, lambda: True, rig.guard, sorted(target)) as policy:
