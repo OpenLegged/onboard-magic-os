@@ -154,7 +154,10 @@ def _run_remote(host, seconds: float, *, terminate: bool = False) -> int:
     from .host import STANDBY
 
     main = threading.current_thread() is threading.main_thread()
-    deferred = lambda *_: host.adapter.request_interrupt()
+
+    def deferred(*_):
+        host.adapter.request_interrupt()
+
     previous = signal.signal(signal.SIGINT, deferred) if main else None
     previous_term = signal.signal(signal.SIGTERM, deferred) if terminate and main else None
     try:

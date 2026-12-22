@@ -17,10 +17,9 @@ import threading
 from contextlib import closing
 from pathlib import Path
 
-from botlab.hil.wsstream import WebSocketStream
-
 import numpy as np
 import pytest
+from botlab.hil.wsstream import WebSocketStream
 
 from omo.botlab_project import CompiledProject
 from omo.host import STANDBY, ControlHost
@@ -33,8 +32,8 @@ from omo.wire import WireBus, omob
 from tests.omo.conftest import write_arm_project
 from tests.omo.gateway_support import DEVICE, ORIGIN, TOKEN, browser_socket, session_socket
 from tests.omo.test_board_gateway import open_pipe
-from tests.omo.test_manage import deploy_as_the_page
 from tests.omo.test_hil_subscription import CONTROLLER
+from tests.omo.test_manage import deploy_as_the_page
 from tests.omo.test_omob_chain import PERIOD, STEPS, read
 
 if omob.load() is None:  # a broken pin or install, never a reason to skip (see test_omob_wire.py)

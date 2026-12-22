@@ -585,7 +585,7 @@ class LocalSimulation(WebSimulation):
         """The run is over. The channel ends once the controller gave the link
         back — or is gone without taking it — and what waited on it is told."""
         with self._lock:
-            sock, self._host, self._owner = self._host, None, None
+            self._host = self._owner = None
             done, self._reset_done = self._reset_done, None
             relay = self._relay
             if done is not None:
