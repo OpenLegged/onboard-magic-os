@@ -28,6 +28,9 @@ from .contract import check_frame as validate
 from .manage import Refused
 from .wire.bus import FrameTooLarge
 
+#: Most controls that may wait for their receipts at once in realtime.
+MAX_UNANSWERED_COMMANDS = 16
+
 
 class WebSimulation:
     def __init__(self, bus, page, *, timeout: float = 5.0):
@@ -57,6 +60,11 @@ class WebSimulation:
             text = transport.encode_receipt(value)
         self.bus.publish(topic, text, keep=topic == INFO)
 
+    def _set_page_realtime(self, enabled: bool) -> None:
+        setter = getattr(self.page, "set_realtime", None)
+        if setter is not None:
+            setter(enabled)
+
     def _clear(self, reason):
         self.info = self.state = self._pending = None
         self._session = None
@@ -65,6 +73,34 @@ class WebSimulation:
         self._last: CommandFrame | None = None
         self._seen = 0.0
         self._reason = reason
+        # Realtime round: the clock only ever comes from a reset and takes
+        # effect on the page's new description or first state.
+        self._clock = None
+        self._pending_clock = None
+        self._pending_reset = False
+        self._latest = None  # latest state read at its fixed meta this round
+        self._last_fast = None  # the previous one, for sequence and clock checks
+        self._trusted_stamp = None
+        self._origin = None  # the initial state's stamp
+        self._due_k = 0  # grid index of the next state to deliver
+        self._skipped = 0
+        self._busy = False
+        self._last_applied = None
+        self._unanswered = {}
+        self._set_page_realtime(False)
+
+    @property
+    def skipped_states(self) -> int:
+        """Control periods skipped because the controller was slow in realtime."""
+        return self._skipped
+
+    def _forget_disconnected_clock(self) -> None:
+        if (self._clock is not None or self._pending_reset) and (
+                not self.page.connected or self._link != self.page.connection):
+            self._clock = None
+            self._pending_clock = None
+            self._pending_reset = False
+            self._set_page_realtime(False)
 
     def _detach(self, _):
         with self._lock:
@@ -81,6 +117,7 @@ class WebSimulation:
 
     def _issue(self):
         """Check readiness under the simulation lock without building a UI report."""
+        self._forget_disconnected_clock()
         if not self._connected():
             return "waiting for the simulation connection"
         if self._stop and not self._confirmed:
@@ -114,7 +151,8 @@ class WebSimulation:
         """Compare before launch and after exit to prove no command reached the page."""
         with self._lock:
             if (self._issue() is None and self.state.status == IDLE
-                    and self._session is None and self._pending is None):
+                    and self._session is None and self._pending is None
+                    and not self._unanswered):
                 return self._link, self._command_count
             return None
 
@@ -122,6 +160,7 @@ class WebSimulation:
         with self._lock:
             if self._connected() and self._stop and not self._confirmed:
                 return
+            pending_reset, pending_clock = self._pending_reset, self._pending_clock
             self._link = self.page.connection
             self._clear(None)
             try:
@@ -132,11 +171,55 @@ class WebSimulation:
                 self._reason = str(error)
                 return
             self.info = info
+            if (pending_reset and isinstance(pending_clock, dict)
+                    and pending_clock.get("mode") == "realtime" and info.offers_realtime):
+                self._clock = dict(pending_clock)
+                self._set_page_realtime(True)
             self._emit(INFO, info)
 
     def _observe(self, text):
         """A state off the page link: its JSON text, or — on BotLab's wire —
         the state itself, with the sensors read for it."""
+        with self._lock:
+            info = self.info
+            if info is None or not self._connected():
+                return
+            self._maybe_start_pending_round(text)
+            if self._clock is None:
+                if not isinstance(text, (str, RobotState)):
+                    # A realtime link closed before its round took effect: read it whole.
+                    text = text.decode()
+                self._observe_lockstep(text)
+                return
+            self._observe_realtime(text)
+
+    def _maybe_start_pending_round(self, text) -> None:
+        """A page that follows a reset with a state and no new description."""
+        if not self._pending_reset or not isinstance(self._pending_clock, dict):
+            return
+        if getattr(self, "_state", None) is None and self.state is None:
+            return
+        if getattr(text, "status", None) != IDLE or getattr(text, "sequence", None) != 0:
+            return
+        if getattr(text, "session", None) is not None:
+            return
+        previous = self._last_fast if self._last_fast is not None else self.state
+        if previous is None:
+            previous_generation = None
+        else:
+            previous_generation = previous.generation
+            if previous is not self._last_fast and self._offset:
+                previous_generation -= self._offset
+        if previous_generation is not None and text.generation == previous_generation:
+            return
+        info, clock = self.info, self._pending_clock
+        self._clear(None)
+        self.info = info
+        if clock.get("mode") == "realtime" and info.offers_realtime:
+            self._clock = dict(clock)
+            self._set_page_realtime(True)
+
+    def _observe_lockstep(self, text):
         with self._lock:
             info = self.info
             if info is None or not self._connected():

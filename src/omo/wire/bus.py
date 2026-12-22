@@ -143,6 +143,7 @@ class WireBus:
         self._speaks_page_wire = page_wire
         # The peer's wire: BotLab's (omo.wire.omob.OmobLink) once the peer spoke it, or the JSON envelope.
         self._shared_images = None
+        self._realtime = False
         self._link = self._page_link() if page_wire else None
         self._drop_listeners = []
 
@@ -163,6 +164,13 @@ class WireBus:
             link = self._link
             if link is not None:
                 link.close()
+
+    def set_realtime(self, enabled: bool) -> None:
+        """Whether this side's BotLab link parses STATES lazily. Kept across
+        reconnect, where the next link is built with the same setting."""
+        self._realtime = bool(enabled)
+        if self._link is not None:
+            self._link.set_realtime(self._realtime)
 
     @property
     def now(self) -> float:
@@ -456,7 +464,9 @@ class WireBus:
         frames = load()
         if frames is None:
             raise OmoError(f"the peer speaks OMOB v1 and its codec cannot be loaded: {missing()}")
-        return OmobLink(frames, self._shared_images)
+        link = OmobLink(frames, self._shared_images)
+        link.set_realtime(self._realtime)
+        return link
 
     def _lost(self, why: str) -> None:
         with self._lock:

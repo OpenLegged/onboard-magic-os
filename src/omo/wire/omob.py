@@ -138,6 +138,10 @@ def _floats(values):
     return tuple(values.tolist())
 
 
+def _broken(detail: str) -> ValueError:
+    return ValueError(f"[omo] what came from the peer is not an OMOB v1 frame: {detail}")
+
+
 def _shortest(value) -> float:
     """The number the page's slider showed. A float32 0.85 widens to 0.8500000238, over a
     limit of 0.85. Its shortest spelling is the 0.85 that was sent."""
@@ -182,7 +186,8 @@ def _image(entry, store=None, *, release=None):
 class _Samples:
     """The latest sample of each of one sensor's slots, in the order the controller reads them: a
     float sensor's slots by index; a camera's images by channel, then the frame's age, then its
-    gimbal angles."""
+    gimbal angles. Kept as an immutable snapshot: a new sample copies the old slot table rather
+    than mutating a state's snapshot in place."""
 
     __slots__ = ("floats", "images", "age", "angles", "store")
 
@@ -192,6 +197,15 @@ class _Samples:
         self.age = None
         self.angles = None
         self.store = None
+
+    def copied(self) -> _Samples:
+        other = _Samples()
+        other.floats = dict(self.floats)
+        other.images = dict(self.images)
+        other.age = self.age
+        other.angles = self.angles
+        other.store = self.store
+        return other
 
     def keep(self, entry, store=None) -> None:
         # An image is 2-D, whatever carries it: a camera's depth goes out as 16-bit or as the floats
@@ -276,6 +290,56 @@ def _declared(project):
     return list(project["parameters"]) if project and "parameters" in project else None
 
 
+_STATE_STRING_TABLE = 32
+_STATE_FIXED_AT = 48
+_STATE_TAIL_AT = 48 + 48
+_STATE_RESERVED_AT = 48 + 56
+_STATE_INPUTS_AT = 112
+_STATE_STR_REF = struct.Struct("<II")
+_STATE_FIXED = struct.Struct("<BBHIIIII")
+_STATE_TAIL = struct.Struct("<qII")
+_STATE_RESERVED = struct.Struct("<II")
+
+
+class PendingState:
+    """A realtime STATE frame read only at its fixed header and string references.
+
+    The board receives states faster than the controller consumes them. An intermediate state
+    is checked and stored as its original bytes with the sensor snapshot it was sampled with;
+    only the state actually delivered to the controller is decoded whole. ``decode()`` builds
+    that state from the same frame and the same sensor snapshot, never from newer samples."""
+
+    __slots__ = (
+        "frame", "target_id", "generation", "sequence", "stamp", "status", "paused",
+        "reason", "session", "last_applied_command_seq", "_link", "_samples", "_parameters",
+    )
+
+    def __init__(self, link, frame, target_id, generation, sequence, stamp, status, paused,
+                 reason, session, last_applied_command_seq, samples, parameters):
+        self._link = link
+        self.frame = frame
+        self.target_id = target_id
+        self.generation = generation
+        self.sequence = sequence
+        self.stamp = stamp
+        self.status = status
+        self.paused = paused
+        self.reason = reason
+        self.session = session
+        self.last_applied_command_seq = last_applied_command_seq
+        self._samples = samples
+        self._parameters = parameters
+
+    def decode(self) -> RobotState:
+        """The whole state, with references of its own to its images."""
+        return self._link._decode_pending(self)
+
+    def release(self) -> None:
+        """Drop this state's references to its images: once, when it is replaced or delivered."""
+        samples, self._samples = self._samples, None
+        self._link._release_sensors(self._link._sensors_of(samples))
+
+
 class OmobLink:
     """One peer's OMOB link: what came off it, decoded; what goes onto it, encoded."""
 
@@ -289,6 +353,12 @@ class OmobLink:
         self._parameters = None
         self._awaiting = None  # (command, sequence, generation): one that announced a telemetry frame
         self._sample_seq = 0
+        self._realtime = False
+
+    def set_realtime(self, enabled: bool) -> None:
+        """In realtime a STATE is checked at its fixed meta on arrival and decoded
+        whole only when the service hands it to the controller (or forwards it)."""
+        self._realtime = bool(enabled)
 
     def set_shared_images(self, store) -> None:
         """Use shared slots for images decoded from now on (service private link)."""
@@ -324,7 +394,11 @@ class OmobLink:
 
     def release_message(self, topic: str, message) -> None:
         """Release a state that will never be handed to this service."""
-        if topic == STATE and self._shared is not None and isinstance(message, RobotState):
+        if topic != STATE or self._shared is None:
+            return
+        if isinstance(message, PendingState):
+            message.release()
+        elif isinstance(message, RobotState):
             self._release_sensors(message.sensors)
 
     def _discard_arrived(self, arrived: list, start: int) -> None:
@@ -376,6 +450,8 @@ class OmobLink:
         if kind == omob.OMO_STATE:
             if self._awaiting is not None:
                 raise OmoError(_PROMISED)
+            if self._realtime:
+                return STATE, self._read_pending(frame, header), False
             return STATE, self._read_state(frame), False
         if kind == omob.OMO_RECEIPT:
             return RECEIPT, _receipt(omob.decode_omo_receipt_frame(frame)), False
@@ -411,6 +487,15 @@ class OmobLink:
         the rest readable and adds one invalid input, as on the JSON wire, so
         the host stops instead of computing on a guess."""
         view = self._omob.decode_omo_state_frame(frame)
+        # A state of a generation with no sample yet — a device that restarted — is told without the
+        # one before it, and so is a state queued from before a reset: neither may use the other's.
+        sensors = self._sensors() if self._generation == view.generation else None
+        if self._generation is None or view.generation > self._generation:
+            self._clear_samples()
+            self._generation = view.generation
+        return self._state_from_view(view, sensors, self._parameters)
+
+    def _state_from_view(self, view, sensors, names) -> RobotState:
         bad = []
         qpos = _floats(view.qpos)
         qvel = _floats(view.qvel)
@@ -433,25 +518,86 @@ class OmobLink:
                 bad.append("controls")
         parameters = None
         if view.parameters is not None:
-            names = self._parameters
             values = _floats(view.parameters)
             if names is None or values is None or len(names) != len(values):
                 bad.append("parameters")
             else:
                 parameters = dict(zip(names, map(_shortest, view.parameters)))
-        # A state of a generation with no sample yet — a device that restarted — is told without the
-        # one before it, and so is a state queued from before a reset: neither may use the other's.
-        sensors = self._sensors() if self._generation == view.generation else None
-        if self._generation is None or view.generation > self._generation:
-            self._clear_samples()
-            self._generation = view.generation
         state = RobotState(
             view.target_id, view.generation, view.sequence, view.stamp, view.status,
             (), _inputs(view.inputs, bool(bad)), None, view.reason, qpos, qvel, view.session,
-            sim_data, controls, parameters, sensors, view.paused,
+            sim_data, controls, parameters, sensors, view.paused, None,
+            view.last_applied_command_seq,
         )
         self._retain_sensors(sensors)
         return state
+
+    def _read_pending(self, frame: bytes, header) -> PendingState:
+        """Read a realtime state's fixed meta and keep the frame for a later full decode."""
+        omob = self._omob
+        mv = memoryview(frame)
+        if len(mv) < _STATE_INPUTS_AT:
+            raise _broken("STATE is shorter than its fixed meta")
+        meta_flags, desc_count, str_off, str_len, desc_off = struct.unpack_from("<HHIII", mv, _STATE_STRING_TABLE)
+        input_count = struct.unpack_from("<H", mv, _STATE_FIXED_AT + 2)[0]
+        fixed_end = _STATE_INPUTS_AT + input_count * _STATE_STR_REF.size
+        meta_end = HEADER_BYTES + header.meta_size
+        if meta_end < fixed_end:
+            raise _broken("the meta block ends before the fixed meta does")
+        if meta_flags != 0:
+            raise _broken(f"meta_flags 0x{meta_flags:x} sets bits v1 does not define")
+        if str_off < fixed_end or str_off + str_len > meta_end:
+            raise _broken("the string table lies outside the meta block")
+        if desc_off < str_off + str_len or desc_off % 8 != 0 or desc_off + desc_count * 32 > meta_end:
+            raise _broken("the descriptor table lies outside the meta block or is not aligned")
+        (status_code, flags, _header_inputs, _njoints, _nq, _nv, _parameters, _controls) = (
+            _STATE_FIXED.unpack_from(mv, _STATE_FIXED_AT))
+        reserved0, reserved1 = _STATE_RESERVED.unpack_from(mv, _STATE_RESERVED_AT)
+        if status_code >= len(omob.STATUS_NAMES):
+            raise _broken(f"STATE status {status_code} is not one of idle, active, stopped, fault")
+        if flags & 0xC0 or reserved0 or reserved1:
+            raise _broken("STATE sets reserved bits")
+
+        def string(at):
+            offset, length = _STATE_STR_REF.unpack_from(mv, at)
+            if offset == 0xFFFFFFFF:
+                if length:
+                    raise _broken("a null string reference has a length")
+                return None
+            if offset + length > str_len:
+                raise _broken("a string reference lies outside the string table")
+            try:
+                return bytes(mv[str_off + offset:str_off + offset + length]).decode("utf-8")
+            except UnicodeDecodeError as error:
+                raise _broken("a string reference is not UTF-8") from error
+
+        target_id = string(_STATE_FIXED_AT + 24)
+        if target_id is None or target_id == "":
+            raise _broken("STATE names no target")
+        reason = string(_STATE_FIXED_AT + 32)
+        session = string(_STATE_FIXED_AT + 40)
+        if bool(flags & 0x08) != (reason is not None) or bool(flags & 0x04) != (session is not None):
+            raise _broken("STATE flags and string references disagree on its reason or session")
+        last_applied = (_STATE_TAIL.unpack_from(mv, _STATE_TAIL_AT)[0]
+                        if flags & 0x02 else None)
+        generation = header.generation
+        samples = dict(self._samples) if self._generation == generation else None
+        if self._generation is None or generation > self._generation:
+            self._clear_samples()
+            self._generation = generation
+        pending = PendingState(
+            self, frame, target_id, generation, header.seq, header.stamp,
+            omob.STATUS_NAMES[status_code], bool(flags & 0x01), reason, session,
+            last_applied, samples, self._parameters,
+        )
+        self._retain_sensors(self._sensors_of(samples))
+        return pending
+
+    def _decode_pending(self, pending: PendingState) -> RobotState:
+        """Decode a realtime state whole against the sensor snapshot it was sampled with."""
+        view = self._omob.decode_omo_state_frame(pending.frame)
+        return self._state_from_view(
+            view, self._sensors_of(pending._samples), pending._parameters)
 
     def _sensor(self, frame: bytes, generation: int) -> None:
         """Keep the latest sample of every slot the frame carries, for its generation."""
@@ -464,13 +610,27 @@ class OmobLink:
         elif generation < self._generation:
             return  # of a generation the robot has left
         for entry in omob.decode_omo_sensor_frame(frame):
-            self._samples.setdefault(entry.id, _Samples()).keep(entry, self._shared)
+            samples = self._samples.get(entry.id)
+            if samples is None:
+                samples = _Samples()
+            elif self._realtime:
+                # Copy on write: a pending state that holds the old table keeps it. The table's
+                # own references move to the copy; a pending state holds references of its own.
+                samples = samples.copied()
+            samples.keep(entry, self._shared)
+            self._samples[entry.id] = samples
 
     def _sensors(self):
         """Every sensor's slots in the order the controller reads them, or ``None`` with no sample."""
+        return self._sensors_of(self._samples)
+
+    @staticmethod
+    def _sensors_of(samples):
+        if not samples:
+            return None
         sensors = {}
-        for name, samples in self._samples.items():
-            slots = samples.slots()
+        for name, sample in samples.items():
+            slots = sample.slots()
             if slots:
                 sensors[name] = slots
         return sensors or None
@@ -562,6 +722,8 @@ class OmobLink:
             "controls": None if state.controls is None else list(state.controls),
             "parameters": None,
         }
+        if state.last_applied_command_seq is not None:
+            document["last_applied_command_seq"] = state.last_applied_command_seq
         if state.parameters is not None:
             names = self._parameters
             if names is None or set(names) != set(state.parameters):
