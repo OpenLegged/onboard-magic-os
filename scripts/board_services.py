@@ -15,6 +15,11 @@ On a board with ROS the service loads the trusted setup.bash that --ros-setup
 names: the ROS environment script the robot's own software loads, given by
 absolute path. It is never looked for. Without the option an earlier record
 is kept; with none the service starts without one, for web HIL.
+
+A WebSocket upgrade reaches this script through the running OMO service after
+BotLab uploaded a package. It runs in its own systemd unit, installs beside
+the running release, restarts the service and restores the previous release
+if any step fails.
 """
 from __future__ import annotations
 
@@ -24,6 +29,7 @@ import json
 import os
 import re
 import secrets
+import shutil
 import socket
 import stat
 import subprocess
@@ -582,6 +588,63 @@ def start_service(root: Path, *, autostart: bool = False) -> tuple[str, str, str
         return device, internal, direct
 
 
+def run_step(command: list, timeout: int | None = None) -> None:
+    """One installer step. Keep its last line as the reason to show in BotLab."""
+    result = subprocess.run([str(part) for part in command], stdout=sys.stderr, stderr=subprocess.PIPE,
+                            text=True, timeout=timeout)
+    sys.stderr.write(result.stderr)
+    if result.returncode:
+        lines = result.stderr.strip().splitlines()
+        raise ValueError(lines[-1][-500:] if lines else f"{command[2]} exited with {result.returncode}")
+
+
+def restart_release(root: Path, manager: Path) -> None:
+    """Point the units at the current release with its own manager, then start it."""
+    systemctl("stop", TARGET, CONTROLLER, timeout=200)  # longer than TimeoutStopSec
+    run_step([sys.executable, "-I", manager, "install", "--root", root])
+    # start reads the network helpers of the release it belongs to.
+    run_step([installed_release(root) / "bin/python", "-I", root / "board_services.py",
+              "start", "--root", root])
+
+
+def upgrade(root: Path, package: Path, identifier: str) -> None:
+    info = json.loads((package / "omo-upgrade.json").read_text(encoding="utf-8"))
+    state = {"id": identifier, "revision": info["revision"]}
+
+    def report(name: str, **details) -> None:
+        atomic_write(root / "upgrade.json", json.dumps({**state, "state": name, **details}))
+
+    try:
+        before = installed_release(root)
+        previous = package / "previous_services.py"
+        previous.write_bytes((root / "board_services.py").read_bytes())
+        install = [sys.executable, "-I", package / "install_release.py", "--root", root]
+        pip, = (package / "wheels").glob("pip-*.whl")
+        restarting = False
+        try:
+            # The running service is pinned to its own release and stays up for this long step.
+            run_step([*install, "install", package / info["wheel"], "--wheelhouse", package / "wheels",
+                      "--pip", pip, "--sha256", info["sha256"],
+                      "--wheelhouse-sha256", info["wheelhouse_sha256"]])
+            report("restarting")
+            restarting = True
+            restart_release(root, package / "board_services.py")
+        except (ValueError, OSError, subprocess.SubprocessError) as exc:
+            if installed_release(root) != before:
+                run_step([*install, "rollback"])
+            if restarting:
+                restart_release(root, previous)
+            report("failed", error=str(exc), restored=True)
+            raise
+        report("done")
+    except (ValueError, OSError, KeyError, subprocess.SubprocessError) as exc:
+        if json.loads((root / "upgrade.json").read_text(encoding="utf-8"))["state"] != "failed":
+            report("failed", error=str(exc), restored=False)
+        raise
+    finally:
+        shutil.rmtree(package.parent, ignore_errors=True)
+
+
 def connection_details(device: str) -> None:
     """Report network candidates even if the service is stopped or still starting."""
     from omo.network import private_addresses
@@ -710,6 +773,10 @@ def main(argv=None) -> int:
     ):
         cmd = commands.add_parser(name, help=help_text)
         cmd.add_argument("--root", type=Path, default=Path("~/.omo/runtime"))
+    cmd = commands.add_parser("upgrade", help="Install a package uploaded by BotLab. Used by the OMO service")
+    cmd.add_argument("--root", type=Path, required=True)
+    cmd.add_argument("--package", type=Path, required=True)
+    cmd.add_argument("--id", required=True)
     connect = commands.add_parser("connect", help="Start OMO as needed and authorize BotLab for this SSH session")
     connect.add_argument("--root", type=Path, default=Path("~/.omo/runtime"))
     connect.add_argument("--origin", required=True)
@@ -721,6 +788,8 @@ def main(argv=None) -> int:
                 connect_browser(root, args.origin)
             except KeyboardInterrupt:
                 return 0
+        elif args.op == "upgrade":
+            upgrade(root, args.package.resolve(strict=True), args.id)
         elif args.op == "start":
             start_board(root, args.show_token, args.autostart)
         elif args.op == "status":

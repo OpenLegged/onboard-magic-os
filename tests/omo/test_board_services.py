@@ -1206,3 +1206,69 @@ def test_ros_usable_sources_the_script_for_the_release_interpreter(rig, monkeypa
 
     monkeypatch.setattr(board.subprocess, "run", slow)
     assert "timed out" in rig.usable(rig.release, setup)
+@pytest.mark.parametrize("fails", [None, "install_release", "start"])
+def test_upgrade_restarts_on_the_new_release_or_restores_the_old_one(rig, monkeypatch, fails):
+    package = rig.root / "upgrade/package"
+    (package / "wheels").mkdir(parents=True)
+    (package / "wheels/pip-25-py3-none-any.whl").touch()
+    (package / "omo-upgrade.json").write_text(json.dumps(
+        {"revision": "dev-2", "wheel": "omo.whl", "sha256": "a" * 64, "wheelhouse_sha256": "b" * 64}))
+    rig.entry.write_text(board.HEADER + "old")
+    new = rig.root / "releases/new"
+    (new / "bin").mkdir(parents=True)
+    (new / "bin/omo").touch(mode=0o700)
+    (new / "release.json").write_text("{}")
+    (rig.root / "upgrade.json").write_text('{"state": "installing"}')
+    steps, states = [], []
+
+    def point(release):
+        (rig.root / "current").unlink()
+        (rig.root / "current").symlink_to(release)
+
+    def run_step(command, timeout=None):
+        script, words = Path(command[2]).name, [str(item) for item in command[3:]]
+        op = next(word for word in ("rollback", "install", "start") if word in words)
+        steps.append((script, op))
+        states.append(json.loads((rig.root / "upgrade.json").read_text())["state"])
+        if script == "install_release.py":
+            if op == "install" and fails == "install_release":
+                raise ValueError("no compiler")
+            point(new if op == "install" else rig.release)
+        elif op == "start":
+            assert Path(command[0]) == board.installed_release(rig.root) / "bin/python"
+            if fails == "start" and board.installed_release(rig.root) == new:
+                raise ValueError("not ready")
+
+    stops = []
+    monkeypatch.setattr(board, "run_step", run_step)
+    monkeypatch.setattr(board, "systemctl", lambda *args, **kw: stops.append(args))
+    code = None
+    try:
+        code = board.main(["upgrade", "--root", str(rig.root), "--package", str(package), "--id", "f" * 64])
+    except SystemExit as exit_:
+        code = exit_.code
+    state = json.loads((rig.root / "upgrade.json").read_text())
+    assert not package.parent.exists()
+    assert state["id"] == "f" * 64 and state["revision"] == "dev-2"
+    if fails is None:
+        assert code == 0 and state["state"] == "done" and board.installed_release(rig.root) == new
+        assert steps == [("install_release.py", "install"), ("board_services.py", "install"),
+                         ("board_services.py", "start")]
+        assert states == ["installing", "restarting", "restarting"] and len(stops) == 1
+        return
+    assert code and state["state"] == "failed" and state["restored"]
+    assert board.installed_release(rig.root) == rig.release
+    if fails == "install_release":
+        # The running service was never touched.
+        assert not stops and steps == [("install_release.py", "install")]
+        assert state["error"] == "no compiler"
+    else:
+        assert steps[3:] == [("install_release.py", "rollback"), ("previous_services.py", "install"),
+                             ("board_services.py", "start")]
+        assert state["error"] == "not ready" and len(stops) == 2
+
+
+def test_step_failure_keeps_the_last_line_as_the_reason():
+    board.run_step([sys.executable, "-I", "-c", "pass"])
+    with pytest.raises(ValueError, match="^why$"):
+        board.run_step([sys.executable, "-I", "-c", "import sys; sys.exit('noise\\nwhy')"])

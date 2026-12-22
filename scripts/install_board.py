@@ -1,4 +1,9 @@
-"""Install OMO on a Linux board from the user's computer. No board internet needed."""
+"""Install OMO on a Linux board from the user's computer. No board internet needed.
+
+The first installation goes over SSH, because no OMO service is listening yet.
+Afterwards make a package with --pack and upload it in BotLab over the existing
+WebSocket connection.
+"""
 from __future__ import annotations
 
 import argparse
@@ -190,15 +195,18 @@ def install_npu(ssh: list[str], folder: Path, tags: list[str], version: str) -> 
         raise subprocess.CalledProcessError(code, ["ssh"])
 
 
+def wheelhouse_sha256(wheels: Path) -> str:
+    manifest = "".join(f"{sha256(p)}  {p.name}\n" for p in sorted(wheels.glob("*.whl")))
+    return hashlib.sha256(manifest.encode()).hexdigest()
+
+
 def apply_command(folder: Path, device: str | None = None, ros_setup: str | None = None,
                   token: str | None = None) -> str:
     """The target only sees local wheels. Supply digests independently over SSH."""
     wheel = single(folder, "onboard_magic_os-*.whl")
     wheels = folder / "wheels"
     pip = single(wheels, "pip-*.whl")
-    manifest = "".join(f"{sha256(p)}  {p.name}\n" for p in sorted(wheels.glob("*.whl")))
-    checks = ["--sha256", sha256(wheel), "--wheelhouse-sha256",
-              hashlib.sha256(manifest.encode()).hexdigest()]
+    checks = ["--sha256", sha256(wheel), "--wheelhouse-sha256", wheelhouse_sha256(wheels)]
     services = ["python3", "-I", "board_services.py"]
     options = ["--device", device] if device is not None else []
     if ros_setup is not None:
@@ -216,6 +224,50 @@ def apply_command(folder: Path, device: str | None = None, ros_setup: str | None
     cleanup = f"import shutil; shutil.rmtree({folder.name!r}, ignore_errors=True)"
     return ("( " + " && ".join(map(shlex.join, commands)) + " ); status=$?; "
             + shlex.join(["python3", "-I", "-c", cleanup]) + '; exit "$status"')
+
+
+def platform_spec(value: str) -> dict:
+    """The board BotLab shows, as machine-python-glibc, e.g. aarch64-3.10.12-2.35."""
+    match = re.fullmatch(r"(x86_64|aarch64)-3\.(\d{1,2})\.(\d{1,3})-(2\.\d{1,2})", value)
+    if not match:
+        raise argparse.ArgumentTypeError("Use machine-python-glibc, e.g. aarch64-3.10.12-2.35.")
+    return dict(os="linux", machine=match[1], implementation="cpython", python=[3, int(match[2])],
+                patch=int(match[3]), free_threaded=False, libc="glibc " + match[4])
+
+
+def pack(output: Path, board: dict, revision: str | None = None) -> None:
+    """Write the package that BotLab uploads to a board already running OMO."""
+    if revision is not None and not re.fullmatch(GIT_REF, revision):
+        raise ValueError("OMO revision must be a complete commit SHA or a tag name")
+    tags = wheel_tags(board)
+    print(f"Preparing OMO {revision or 'main'} for {board['machine']} {board['python']}…", flush=True)
+    with tempfile.TemporaryDirectory(prefix="omo-board-") as tmp:
+        folder = Path(tmp) / "package"
+        folder.mkdir()
+        prepare(folder, tags, revision)
+        write_package(folder, output, board, revision or "main")
+    print(f"Saved {output} ({output.stat().st_size / 1e6:.0f} MB). Open the device details in BotLab and choose this file.")
+
+
+def write_package(folder: Path, output: Path, board: dict, revision: str) -> None:
+    wheel = single(folder, "onboard_magic_os-*.whl")
+    (folder / "omo-upgrade.json").write_text(json.dumps({
+        "format": 1, "revision": revision, "machine": board["machine"], "python": board["python"],
+        "wheel": wheel.name, "sha256": sha256(wheel), "wheelhouse_sha256": wheelhouse_sha256(folder / "wheels"),
+    }), encoding="utf-8")
+    staged = output.with_name(output.name + ".part")
+    try:
+        with tarfile.open(staged, "w", format=tarfile.USTAR_FORMAT) as archive:
+            for path in sorted(folder.rglob("*")):
+                if path.is_file():
+                    # Regular files only, with nothing of this computer's account or clock.
+                    entry = tarfile.TarInfo(path.relative_to(folder).as_posix())
+                    entry.size = path.stat().st_size
+                    with path.open("rb") as source:
+                        archive.addfile(entry, source)
+        os.replace(staged, output)
+    finally:
+        staged.unlink(missing_ok=True)
 
 
 def install(host: str, device: str | None = None, revision: str | None = None,
@@ -265,7 +317,12 @@ def install(host: str, device: str | None = None, revision: str | None = None,
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("host", type=destination, help="SSH destination, e.g. user@board.local")
+    parser.add_argument("host", nargs="?", type=destination,
+                        help="SSH destination of a first installation, e.g. user@board.local")
+    parser.add_argument("--pack", type=Path, metavar="FILE",
+                        help="write an upgrade package for BotLab to upload, without connecting to the board")
+    parser.add_argument("--platform", type=platform_spec, metavar="MACHINE-PYTHON-GLIBC",
+                        help="the board --pack is for, as BotLab shows it")
     parser.add_argument("--device", help="Device ID. Keep the stored ID or generate one if omitted.")
     parser.add_argument("--revision", help="install the OMO tag or commit tested with the browser")
     parser.add_argument("--ros-setup", help="ROS environment for the board's OMO service: the absolute "
@@ -283,8 +340,15 @@ def main() -> int:
             if executable:
                 os.execv(executable, [executable, *sys.argv])
         parser.error("Install Python 3.8+ with pip on this computer.")
+    if args.pack is None and (args.host is None or args.platform is not None):
+        parser.error("name the board to install on, or use --pack FILE with --platform")
+    if args.pack is not None and (args.host is not None or args.device is not None or args.platform is None):
+        parser.error("--pack needs --platform and takes no board or --device")
     try:
-        install(args.host, args.device, args.revision, args.ros_setup, args.token)
+        if args.pack is not None:
+            pack(args.pack, args.platform, args.revision)
+        else:
+            install(args.host, args.device, args.revision, args.ros_setup, args.token)
     except (ValueError, OSError, KeyError, zipfile.BadZipFile, subprocess.CalledProcessError) as exc:
         if isinstance(exc, subprocess.CalledProcessError):
             parser.exit(1, f"Installation stopped: {exc.cmd[0]} exited with code {exc.returncode}.\n")

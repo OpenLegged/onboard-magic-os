@@ -22,6 +22,7 @@ says unasked is a notice: an event, such as a run that ended.
     reset                   reset the current HIL controller and scene in place
     stop                    end the run: interrupt, then terminate, then kill
     log                     what the run printed, from a line on
+    system.stage/put/install   replace the installed OMO itself, see omo.upgrade
 
 The on-disk run record outlives the link. A real session requires continuing
 heartbeats from its original paired browser. Reconnecting cannot resume it.
@@ -532,6 +533,7 @@ class Keeper:
         channel=None,
         device: str | None = None,
         inspection: Callable[[], dict] | None = None,
+        upgrade=None,
         ros: str | None = None,
         ros_version: int | None = None,
         namespace: str = "/omo",
@@ -550,6 +552,7 @@ class Keeper:
         self._monitor = None
         self._runtime = _runtime_record()
         self._inspection = inspection
+        self._upgrade = upgrade
         self._ros = ros
         self._ros_version = ros_version
         self._namespace = namespace
@@ -580,6 +583,9 @@ class Keeper:
             "reset": self._reset,
             "stop": self._stop,
             "log": self._log,
+            "system.stage": self._system,
+            "system.put": self._system,
+            "system.install": self._system,
         }
 
     def start(self) -> None:
@@ -653,7 +659,7 @@ class Keeper:
                 except queue.Empty:
                     if self._connection is not None and not self._bus.is_current(self._connection):
                         self._drop_link()
-                        self._store.cancel_stagings(self._owner)
+                        self._cancel_uploads()
                         self._connection = None
                     continue
                 if asked is None or self._thread is None:
@@ -668,13 +674,18 @@ class Keeper:
                     continue
                 if self._connection != connection:
                     self._drop_link()
-                    self._store.cancel_stagings(self._owner)
+                    self._cancel_uploads()
                     self._approval = None
                     self._connection, self._owner = connection, object()
                 self._answer(request)
         finally:
             self._close_monitor()
-            self._store.cancel_stagings(self._owner)
+            self._cancel_uploads()
+
+    def _cancel_uploads(self) -> None:
+        self._store.cancel_stagings(self._owner)
+        if self._upgrade is not None:
+            self._upgrade.cancel()
 
     def _answer(self, request: dict) -> None:
         if request["op"] not in {"ownership.approve", "status", "log", "projects.list", "inspect", "robot.alive"}:
@@ -717,6 +728,7 @@ class Keeper:
     def _status(self, request: dict) -> dict:
         with self._lock:
             run = self._run.record if self._run is not None else self._last
+        paired = bool(self._device and self._bus.paired_browser(self._connection))
         return {
             "service": "omo",
             "capabilities": {
@@ -725,7 +737,8 @@ class Keeper:
                 "pause": self._simulation is not None,
                 "inspect": self._inspection is not None,
                 "hardware_output": False,
-                **({"robot_debug": 1} if self._device and self._bus.paired_browser(self._connection) else {}),
+                **({"robot_debug": 1} if paired else {}),
+                **({"upgrade": self._upgrade.capability()} if paired and self._upgrade else {}),
                 "projects": 1, "deploymentVersions": 1, "stagedDeploy": 1,
             },
             "simulation": self._simulation.status() if self._simulation is not None else None,
@@ -739,7 +752,25 @@ class Keeper:
             "chunk": CHUNK,
             "projects": self._store.list(),
             "run": run,
+            "upgrade": self._upgrade.status() if self._upgrade is not None else None,
         }
+
+    def _system(self, request: dict) -> dict:
+        self._paired()
+        if self._upgrade is None:
+            raise Refused("this OMO was not installed by the board installer and cannot upgrade itself")
+        if request["op"] == "system.put":
+            return self._upgrade.put(request)
+        if request["op"] == "system.stage":
+            return self._upgrade.stage(request)
+        if self.running or self._monitor is not None:
+            raise Refused("Stop the active controller and close robot debugging before upgrading OMO")
+        return self._upgrade.install()
+
+    def _not_upgrading(self) -> None:
+        # The upgrade restarts this service. Nothing may be controlling a robot then.
+        if self._upgrade is not None and self._upgrade.active:
+            raise Refused("An OMO upgrade is in progress")
 
     def _upload(self, request: dict) -> dict:
         op = request["op"]
@@ -795,7 +826,7 @@ class Keeper:
 
     def _paired(self):
         if not self._device or self._thread is None or not self._bus.paired_browser(self._connection):
-            raise Refused("Real debugging requires a paired browser on the board gateway")
+            raise Refused("This requires a paired browser on the board gateway")
 
     def _stream_event(self, connection, event, **payload):
         self._bus.publish(EVENT, json.dumps({"event": event, **payload}, allow_nan=False),
@@ -851,6 +882,7 @@ class Keeper:
         self._paired()
         if self.running:
             raise Refused("Stop the active controller first")
+        self._not_upgrading()
         selection = _build(request)
         stream = _text(request, "stream", re.compile(r"[A-Za-z0-9_-]{16,64}"), "stream")
         self._close_monitor()
@@ -919,6 +951,7 @@ class Keeper:
         with self._lock:
             if self._run is not None:
                 raise Refused(f"a run is going (run {self._run.record['id']})")
+        self._not_upgrading()
         if self._simulation is not None and not physical:
             self._simulation.check_ready()
         number = self._next_run_number()
