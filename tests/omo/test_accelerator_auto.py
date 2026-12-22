@@ -66,6 +66,12 @@ def test_new_model_is_converted_once_and_then_selected(board, monkeypatch):
     assert list(runtime.selected()) == [runtime.digest(b"a")]
 
 
+def test_ready_project_does_not_wait_for_another_projects_conversion(board):
+    artifact(auto.cache_home() / "rk3588" / runtime.digest(b"a"), runtime.digest(b"a"))
+    with auto._busy:
+        assert auto.prepare_project(board[1], timeout=0.0) == ["omo: models/a.onnx: NPU"]
+
+
 @pytest.mark.parametrize("name, value", [("OMO_ACCELERATORS", ""), ("OMO_ORT_PROVIDER", "CPUExecutionProvider")])
 def test_operator_can_turn_it_off(board, monkeypatch, name, value):
     artifact(auto.cache_home() / "rk3588" / runtime.digest(b"a"), runtime.digest(b"a"))

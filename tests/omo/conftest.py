@@ -5,6 +5,9 @@ import re
 import sys
 from pathlib import Path
 
+import pytest
+
+from omo import control_loop
 from omo.contract import CONTROL, EFFORT, POSITION_PD, STOP, CommandFrame, Effort, PositionPd
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -15,6 +18,16 @@ BEHAVIORS = ("standby", "stop", "hold", "stand")
 IO = ("joint_state", "imu", "joint_command", "rates", "qos", "clocks", "freshness")
 LIMITS = ("position", "velocity", "effort", "gains", "slew")
 PROTECTION = ("sender_watchdog", "hal_or_hardware_watchdog", "stop_receipt")
+
+
+@pytest.fixture(autouse=True)
+def no_control_loop_compilation(request, monkeypatch):
+    """A service in a test never compiles the loop into the real home: in a fresh CI
+    environment that takes longer than a test waits for a reply. test_control_loop
+    exercises the compilation itself."""
+    if request.module.__name__.rsplit(".", 1)[-1] != "test_control_loop":
+        monkeypatch.setattr(control_loop, "compile_once",
+                            lambda cancelled: "omo: control plans run through NumPy: not compiled in tests")
 
 
 def hide_ros(monkeypatch):

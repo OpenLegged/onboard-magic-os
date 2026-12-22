@@ -35,7 +35,7 @@ classifiers = [
 dependencies = [
   "PyYAML>=6.0",
   "rfc8785>=0.1.4,<0.2",
-  "botlab-python @ git+https://github.com/OpenLegged/botlab-python@dev-20261220",
+  "botlab-python @ git+https://github.com/OpenLegged/botlab-python@dev-20261221",
 ]
 
 [project.urls]
@@ -59,6 +59,8 @@ runtime = [
   # The BotLab page sends a camera's RGB as JPEG (OMOB v1); the frame codec
   # decodes it with the first of PyTurboJPEG, OpenCV and Pillow it finds.
   "Pillow>=10",
+  # Compiles botlab-python's control plan loop, once per installation.
+  "numba>=0.58",
 ]
 dev = [
   "pytest>=8.0",

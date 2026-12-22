@@ -68,7 +68,10 @@ def lite(monkeypatch):
     rt.context, rt.lib = 77, SimpleNamespace(_name="/vendor/librknnrt.so")
     model.inference.side_effect = lambda inputs: inputs[:1]
     model.native = Librknnrt(model.inference)
-    monkeypatch.setattr(ctypes, "CDLL", lambda path: model.native)
+    real = ctypes.CDLL
+    # Only the vendor library: other packages (llvmlite for one) load theirs through ctypes too.
+    monkeypatch.setattr(ctypes, "CDLL", lambda path, *args, **kwargs: (
+        model.native if path == "/vendor/librknnrt.so" else real(path, *args, **kwargs)))
     monkeypatch.setitem(sys.modules, "rknnlite.api", SimpleNamespace(RKNNLite=Mock(return_value=model)))
     return model
 

@@ -146,9 +146,10 @@ def prepare(folder: Path, tags: list[str], revision: str | None = None) -> None:
     # OMO's own runtime extra explicitly. pip download evaluates environment
     # markers against the host and can skip a dependency needed by the target
     # (notably typing-extensions on 3.8-3.10 when preparing on newer Python).
-    # Pillow decodes the JPEG the BotLab page sends a camera's RGB as.
+    # Pillow decodes the JPEG the BotLab page sends a camera's RGB as. Numba compiles
+    # the control plan loop when the service first starts.
     subprocess.run([*pip, "download", "--dest", wheels, "--only-binary=:all:", *tags,
-                    "cryptography>=42", "cffi", "typing-extensions>=4.13.2", "Pillow>=10",
+                    "cryptography>=42", "cffi", "typing-extensions>=4.13.2", "Pillow>=10", "numba>=0.58",
                     f"botlab-python[runtime] @ {botlab_wheel.resolve().as_uri()}", "pip"], check=True)
     # pip download can copy its local input alongside the dependencies.
     (wheels / wheel.name).unlink(missing_ok=True)

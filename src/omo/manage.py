@@ -54,10 +54,10 @@ from pathlib import Path
 
 from botlab.hil.protocol import HilError
 
-from . import __version__, authority, plan_contract
+from . import __version__, authority, control_loop, plan_contract
 from . import _clock as time
 from ._errors import AuthorityError, OmoError
-from .acceleration.auto import converts, prepare_project
+from .acceleration.auto import TIMEOUT, converts, prepare_project
 from .adapter.manifest import DEFAULT_ORT_THREADS, MANIFEST_PATH, project_settings
 from .bus import MANAGE_EVENT, MANAGE_REPLY, MANAGE_REQUEST
 from .hil.store import (
@@ -484,6 +484,8 @@ def _host_environment(*, ort_threads: int | None = None) -> dict[str, str]:
         # A board override wins. Only the controller child sees the project setting.
         env.setdefault("OMO_ORT_THREADS", str(ort_threads))
     env["PYTHONUNBUFFERED"] = "1"
+    if not control_loop.ready():
+        env["BOTLAB_COMPILED_LOOP"] = "0"
     return env
 
 
@@ -555,6 +557,8 @@ class Keeper:
         self._grace = grace
         self._queue: queue.Queue = queue.Queue()
         self._thread: threading.Thread | None = None
+        self._preparation: threading.Thread | None = None
+        self._closing = threading.Event()
         self._lock = threading.Lock()
         self._run: _Run | None = None
         self._last: dict | None = None
@@ -586,8 +590,26 @@ class Keeper:
         self._thread = threading.Thread(target=self._work, name="omo-manage", daemon=True)
         self._thread.start()
 
+    def prepare(self) -> None:
+        """Do the one-time work of the installation and of every deployed project now, in the
+        background, so that starting a controller has none of it left."""
+        def convert():
+            for project in self._store.list():
+                self._accelerate(project["id"], project["current_build_id"])
+
+        def work():
+            print(control_loop.compile_once(self._closing), flush=True)
+            if converts() and not self._closing.is_set():
+                threading.Thread(target=convert, daemon=True).start()
+
+        self._preparation = threading.Thread(target=work, name="omo-prepare", daemon=True)
+        self._preparation.start()
+
     def close(self) -> None:
         """Answer what was asked, end a run that is going, and stop."""
+        self._closing.set()
+        if self._preparation is not None:
+            self._preparation.join()
         thread = self._thread
         if thread is None:
             return
@@ -915,7 +937,11 @@ class Keeper:
                     self._paired()
                 require_approved(self._store.root, project, lifecycle)
             # Before any control authority is taken: a model may still be converting.
-            acceleration = prepare_project(Path(workspace.name), wait=not physical)
+            # The page waits 120 s for a start, so both share one limit.
+            if not physical:
+                control_loop.wait(TIMEOUT + start_at - time.monotonic())
+            acceleration = prepare_project(Path(workspace.name), wait=not physical,
+                                           timeout=TIMEOUT + start_at - time.monotonic())
             if physical:
                 self._physical(request, project, build)
             self._close_monitor()
