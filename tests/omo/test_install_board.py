@@ -8,6 +8,7 @@ import os
 import shlex
 import subprocess
 import sys
+import tarfile
 import zipfile
 from pathlib import Path
 
@@ -265,3 +266,37 @@ def test_npu_tools_replace_the_old_ones_and_clear_remembered_failures(monkeypatc
     assert sorted(path.name for path in npu.iterdir()) == ["compiler", "lib", "runtime", "version"]
     assert (npu / "lib/librknnrt.so").read_bytes() == b"library" and not failed.exists()
     assert installed == ["compiler", "runtime"] * 2
+def test_pack_is_for_the_board_named_and_never_connects(monkeypatch, tmp_path):
+    seen = []
+
+    def prepare(folder, tags, revision):
+        seen.append((tags, revision))
+        (folder / "wheels").mkdir()
+        (folder / "wheels/pip-25-py3-none-any.whl").write_bytes(b"pip")
+        (folder / "onboard_magic_os-0.1-py3-none-any.whl").write_bytes(b"omo")
+        for name in ("install_release.py", "board_services.py"):
+            (folder / name).write_text(name)
+
+    monkeypatch.setattr(board, "prepare", prepare)
+    monkeypatch.setattr(subprocess, "run", lambda *a, **k: pytest.fail("unexpected SSH"))
+    out = tmp_path / "omo.tar"
+    monkeypatch.setattr(sys, "argv", ["install_board.py", "--pack", str(out), "--platform",
+                                      "aarch64-3.10.12-2.35", "--revision", "dev-1"])
+    assert board.main() == 0
+    (tags, revision), = seen
+    assert "3.10.12" in tags and "manylinux_2_35_aarch64" in tags and revision == "dev-1"
+    with tarfile.open(out) as archive:
+        info = json.load(archive.extractfile("omo-upgrade.json"))
+        assert "wheels/pip-25-py3-none-any.whl" in archive.getnames()
+    assert info["machine"] == "aarch64" and info["python"] == [3, 10] and info["revision"] == "dev-1"
+    assert info["sha256"] == hashlib.sha256(b"omo").hexdigest()
+
+
+@pytest.mark.parametrize("args", [[], ["--pack", "x"], ["u@h", "--platform", "aarch64-3.10.12-2.35"],
+                                  ["u@h", "--pack", "x", "--platform", "aarch64-3.10.12-2.35"],
+                                  ["--pack", "x", "--platform", "aarch64"]])
+def test_pack_and_first_install_are_separate(monkeypatch, args):
+    monkeypatch.setattr(sys, "argv", ["install_board.py", *args])
+    with pytest.raises(SystemExit) as stopped:
+        board.main()
+    assert stopped.value.code == 2

@@ -246,6 +246,14 @@ python3 -I board_services.py install
 
 ### 由板卡安装器管理的服务
 
+**经 WS 直连升级（推荐）。** 停止项目后，在 BotLab 的设备详情中展开「升级 OMO」。先在联网电脑上制作升级包，再在网页选择文件上传。`--platform` 的值由网页按板卡给出，格式为 `架构-Python-glibc`。
+
+```bash
+python3 install_board.py --pack omo.tar --platform aarch64-3.10.12-2.35 --revision 版本标识
+```
+
+只有已配对的加密连接能上传。板端核对 SHA-256、架构和 Python 版本后，由独立的 `omo-upgrade.service` 在原版本旁安装，再更新服务绑定的版本并重启。安装或启动失败时恢复原版本。结果写入 `~/.omo/runtime/upgrade.json`，日志用 `journalctl --user -u omo-upgrade` 查看。设备 ID、令牌和 `~/botlab` 保持不变。以下为首次安装或旧版 OMO 使用的 SSH 流程。
+
 安装器在切换发行版本前预检服务配置和运行状态。若需替换运行中服务的配置，预检会提示 `OMO is active` 并中止安装。
 
 先在网页停止项目、核对结果并断开设备，关闭 SSH 隧道。记录设备 ID、项目和构建 ID，保留原有服务配置、设备凭据及项目目录。在电脑上用 `ssh user@board.local 'systemctl --user stop omo-hil.target'` 停止该板的服务，替换为已确认的 SSH 目标。升级时回到[两步安装指南](omo-assistant.md)，从空目录重新安装并连接。省略 `--device` 即可沿用原设备 ID，已记录的 ROS 环境同样沿用，无需再传 `--ros-setup`。板端保留已有内部凭据和直连令牌，旧安装缺少 `direct.token` 时会写入默认令牌 `botworld`；带不同的 `--token` 可替换直连令牌。安装器拒绝覆盖不同的设备 ID。

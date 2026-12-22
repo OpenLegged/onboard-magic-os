@@ -14,6 +14,7 @@ from pathlib import Path
 
 from .._errors import OmoError
 from ..manage import _ORPHAN_GUARD, Keeper, host_duration
+from ..upgrade import installed
 from ..web_sim import WebSimulation
 from ..wire.bus import WireBus
 from .bus import require_ros, simulation_bus
@@ -107,7 +108,8 @@ def _run_service(bus, wire, root, *, namespace, timeout, inspection, device, por
     keeper = Keeper(
         wire, root, namespace=namespace, timeout=timeout, simulation=simulation,
         device=device,
-        inspection=(lambda: _inspection(inspection)) if inspection else None, **options,
+        inspection=(lambda: _inspection(inspection)) if inspection else None,
+        upgrade=installed() if device is not None else None, **options,
     )
     server = None
     if device is not None:
