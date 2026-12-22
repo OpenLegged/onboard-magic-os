@@ -57,7 +57,15 @@ class CompiledProject:
     def __init__(self, directory):
         """Open the project for compute-only stepping."""
         from botlab import open_headless
+        from botlab._runtime import _tape
 
+        # The controller's hot path (the compiled loop, the model nodes' checks) is compiled
+        # code; there is no NumPy path to fall back to, so this is settled before anything loads.
+        if _tape.kernel() is None:
+            raise OmoError(
+                "the OMO controller needs Numba on this machine: install it with "
+                "pip install 'botlab-python[fast]' (or pip install numba) and restart"
+            )
         self._gravity_guard = load_gravity_guard(directory)
         self._run = open_headless(directory)
         try:

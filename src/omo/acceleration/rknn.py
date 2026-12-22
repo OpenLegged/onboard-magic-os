@@ -39,10 +39,12 @@ class _Calls:
         # A separate object, so these signatures do not reach the vendor package's own calls.
         self._lib = ctypes.CDLL(path)
         size, pointer = ctypes.c_uint32, ctypes.c_void_p
+        self._calls = []  # (the function, its name for the error, the arguments after the context)
         for name, args in (("inputs_set", (size, pointer)), ("run", (pointer,)),
                            ("outputs_get", (size, pointer, pointer)), ("outputs_release", (size, pointer))):
             call = getattr(self._lib, "rknn_" + name)
             call.argtypes, call.restype = (ctypes.c_uint64, *args), ctypes.c_int
+            self._calls.append((call, name))
         self._context = context
 
         def buffers(ports, nhwc):
@@ -63,17 +65,15 @@ class _Calls:
         self._out = (_Output * len(outputs))(*(
             _Output(1, 1, i, buffer.ctypes.data, buffer.nbytes)
             for i, buffer in enumerate(self._targets)))
-
-    def _check(self, name, *args):
-        status = getattr(self._lib, "rknn_" + name)(self._context, *args)
-        if status != 0:
-            raise RuntimeError(f"RKNN {name} failed with code {status}")
+        self._arguments = [(len(self._in), self._in), (None,), (len(self._out), self._out, None), (len(self._out), self._out)]
 
     def run(self):
-        self._check("inputs_set", len(self._in), self._in)
-        self._check("run", None)
-        self._check("outputs_get", len(self._out), self._out, None)
-        self._check("outputs_release", len(self._out), self._out)
+        """One inference over the resident buffers: four calls, nothing looked up or built."""
+        context = self._context
+        for (call, name), arguments in zip(self._calls, self._arguments):
+            status = call(context, *arguments)
+            if status != 0:
+                raise RuntimeError(f"RKNN {name} failed with code {status}")
 
 
 @dataclass
@@ -184,21 +184,11 @@ class RknnBackend:
             runtime.release()
             raise
 
-    def infer(self, handle: _Handle, inputs):
-        import numpy as np
-
+    def bind(self, handle: _Handle) -> _Calls:
+        """The model's resident buffers and their run: the controller writes, runs and reads."""
         if handle.runtime is None:
             raise RuntimeError("RKNN model is closed")
-        for port, target in zip(handle.inputs, handle.calls.inputs, strict=True):
-            name = port["name"]
-            value = np.asarray(inputs[name], dtype=np.float32)
-            # Checked first, because copying would broadcast a smaller array without an error.
-            if value.shape != target.shape:
-                raise ValueError(f"Unexpected RKNN input shape for {name!r}: {value.shape}")
-            np.copyto(target, value)
-        handle.calls.run()
-        return {port["name"]: np.array(value, order="C")
-                for port, value in zip(handle.outputs, handle.calls.outputs, strict=True)}
+        return handle.calls
 
     def close(self, handle: _Handle) -> None:
         if handle.runtime is not None:

@@ -122,7 +122,11 @@ def verify(model, folder, *, samples, options=None, min_cosine=0.99, max_relativ
     with closing(AcceleratorSession(spec, path, options or {})) as session:
         for inputs in feeds:
             expected = reference.run(None, inputs)
-            actual = session.run(None, inputs)
+            bound = session.bind({name: tuple(port.shape) for name, port in session._inputs.items()})
+            for name, buffer in bound.inputs.items():
+                buffer[...] = inputs[name].reshape(buffer.shape)
+            bound.run()
+            actual = [bound.outputs[name] for name in session._outputs]
             for ref, result in zip(expected, actual, strict=True):
                 cosine, error = _compare(ref, result)
                 worst_cosine = min(worst_cosine, cosine)
