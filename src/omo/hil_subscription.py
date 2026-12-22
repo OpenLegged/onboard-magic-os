@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import json
 
+import numpy as np
 from botlab.compat import zip
 
 from ._errors import AdapterError
@@ -65,6 +66,8 @@ class HilSubscription:
         self.fields = set() if web else simulation_fields(bindings)
         self.sensors = {}
         self.sources = {}
+        #: The fixed buffer the samples are copied into, its check and the places of the slots.
+        self._buffer, self._check, self._places = None, None, None
         slots = {}
         for binding in bindings:
             kind, data = binding["type"], binding["data"]
@@ -102,30 +105,52 @@ class HilSubscription:
         return project
 
     def read(self, samples):
-        """Check the entire sensor snapshot before passing any slot to the SDK."""
+        """Check the entire sensor snapshot before passing any slot to the SDK.
+
+        Every slot is copied into one fixed float32 buffer (``np.frombuffer`` of the sample,
+        then one copy) whose views are the SDK's inputs, and one compiled call checks the whole
+        buffer. The places of the slots are settled here, once."""
         if not self.sensors and samples is None:
             return {}
-        import numpy as np
-
         if samples is None or samples.keys() != self.sensors.keys():
             raise AdapterError(f"expected sensor samples for {sorted(self.sensors)}")
-        values = {}
-        for node, spec in self.sensors.items():
+        places = self._places
+        if places is None:
+            from botlab._runtime._checks import nonfinite
+
+            buffer, places, start = np.zeros(sum(sum(spec["dims"]) for spec in self.sensors.values()), np.float32), [], 0
+            for node, spec in self.sensors.items():
+                views = []
+                for size in spec["dims"]:
+                    views.append(buffer[start:start + size])
+                    start += size
+                places.append((node, spec, views))
+            self._buffer, self._check = buffer, nonfinite()
+            self._places = places = tuple(places)
+        buffer = self._buffer
+        start = 0
+        for node, spec, _views in places:
             slots = samples[node]
-            if len(slots) != len(spec["dims"]):
+            dims = spec["dims"]
+            if len(slots) != len(dims):
                 raise AdapterError(f"wrong number of sensor outputs for {node}")
-            outputs = []
-            for index, (raw, size) in enumerate(zip(slots, spec["dims"], strict=True)):
-                if not isinstance(raw, bytes) or len(raw) != size * 4:
+            for index, (raw, size) in enumerate(zip(slots, dims, strict=True)):
+                if type(raw) is not bytes or len(raw) != size * 4:
                     raise AdapterError(f"sensor {node} output {index} requires {size} floats")
-                vector = np.frombuffer(raw, dtype="<f4")
-                if not np.isfinite(vector).all():
-                    raise AdapterError(f"non-finite sensor output for {node}")
-                outputs.append(vector)
+                np.copyto(buffer[start:start + size], np.frombuffer(raw, dtype="<f4"))
+                start += size
+        bad = self._check(buffer)
+        if bad >= 0:
+            for node, spec, _views in places:
+                if bad < sum(spec["dims"]):
+                    raise AdapterError(f"non-finite sensor output for {node} at index {bad}")
+                bad -= sum(spec["dims"])
+        values = {}
+        for node, spec, views in places:
             if spec["type"] == "obs-camera" and spec["data"].get("includeAgeSteps"):
                 # A depth frame's age follows the image, before any gimbal angles.
-                age = float(outputs[1][0])
+                age = float(views[1][0])
                 if not age.is_integer() or not 0 <= age <= spec["data"]["maxAgeSteps"]:
                     raise AdapterError(f"invalid frame age for {node}")
-            values[node] = outputs
+            values[node] = views
         return values

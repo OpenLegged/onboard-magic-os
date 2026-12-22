@@ -1,10 +1,13 @@
-"""Prepared web readers consume live, validated state and fresh transform settings."""
+"""The compiled observation program consumes live, validated state and the configuration it
+was built from; what it leaves to the SDK's readers runs in order, and still checks."""
 
 from dataclasses import replace
 from functools import wraps
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
+from botlab._runtime._observe import ObservationRunner
 
 from omo._errors import AdapterError
 from omo.contract import IDLE, InputStatus, RobotState
@@ -36,6 +39,14 @@ def scene():
     return model, state
 
 
+class PlainReaders(ObservationRunner):
+    """No compiled program: every binding goes through fill_observation, as before there was one."""
+
+    def program(self, bindings, skip=()):
+        return SimpleNamespace(written=frozenset(), rest=(), skip=frozenset(skip), has_actions=False,
+                               run=lambda *args: None)
+
+
 def test_live_values_match_unprepared_sdk_for_scoped_robot(scene):
     model, state = scene
     nodes = [
@@ -45,34 +56,42 @@ def test_live_values_match_unprepared_sdk_for_scoped_robot(scene):
         binding("obs-dof-vel", 2, indices=[0, 1], scale=0.05),
     ]
     reads = Observations(model, None, nodes, web=True)
-    assert all(reads._readers)
     previous = np.array([0.2, -0.0], dtype=np.float32)
     data = reads.fill(state, previous, {}, simulation=True)
     assert not data.qpos.flags.writeable and not data.qvel.flags.writeable
-    first = [node["processor"].output_buffers[0] for node in nodes]
+    assert reads._compiled[0].written == frozenset(range(len(nodes)))  # every node, in one call
+    # Copies: the buffers are the program's, and it writes them again at the next step.
+    first = [node["processor"].output_buffers[0].copy() for node in nodes]
     expected = [a.tobytes() for a in first]
     previous.fill(8)
     reads.fill(replace(state, qpos=(*state.qpos[:-1], 0.8)), previous, {}, simulation=True)
-    assert expected == [a.tobytes() for a in first]
     assert reads.values()["obs-actions"] == [8, 8]
-    reads._readers = ()
+    reads._runner = PlainReaders(model)
+    reads.reset()
     reads.fill(state, np.array([0.2, -0.0], np.float32), {}, simulation=True)
     assert expected == [node["processor"].output_buffers[0].tobytes() for node in nodes]
 
 
-def test_in_place_mapping_changes_and_invalid_samples_are_not_cached(scene):
+def test_in_place_mapping_changes_apply_after_a_reset_and_bad_samples_fail(scene):
     model, state = scene
     node = binding("obs-dof-pos", 2, indices=[0, 1], scale=[0.0, 1.0])
     reads = Observations(model, None, [node], web=True)
     reads.fill(state, None, {}, simulation=True)
     node["data"]["scale"][0] = -0.0
     reads.fill(state, None, {}, simulation=True)
+    # The program was built from the configuration as it was: an edit in place is not seen.
+    assert not np.signbit(reads.values()["obs-dof-pos"][0])
+    reads.reset()
+    reads.fill(state, None, {}, simulation=True)
     assert np.signbit(reads.values()["obs-dof-pos"][0])
     node["data"]["indices"][1] = 9
+    reads.reset()
     with pytest.raises(ValueError, match="source index 9"):
         reads.fill(state, None, {}, simulation=True)
     with pytest.raises(AdapterError, match="non-finite simulation coordinates"):
         reads.fill(replace(state, qvel=(*state.qvel[:-1], float("nan"))), None, {}, simulation=True)
+    with pytest.raises(AdapterError, match=r"qpos\[3:7\] is not a unit quaternion"):
+        reads.fill(replace(state, qpos=(*state.qpos[:3], 2.0, 0.0, 0.0, 0.0, *state.qpos[7:])), None, {}, simulation=True)
 
 
 def test_web_sensor_precedes_root_and_bad_previous_action_still_fails(scene):
@@ -83,7 +102,7 @@ def test_web_sensor_precedes_root_and_bad_previous_action_still_fails(scene):
     state = replace(state, sensors={"obs-base-ang-vel": (raw,)})
     reads.fill(state, None, {}, simulation=True)
     assert reads.values() == {"obs-base-ang-vel": [4, 5, 6], "obs-actions": [0, 0]}
-    with pytest.raises(ValueError, match="obs-actions must contain finite numbers"):
+    with pytest.raises(AdapterError, match=r"obs-actions.*last action value 2 must be finite"):
         reads.fill(state, np.array([1, 2, np.nan], np.float32), {}, simulation=True)
 
 
@@ -117,9 +136,10 @@ def test_batch_callback_fallback_preserves_order_and_validation(scene):
     assert reads.values()["obs-actions"] == [3., 0.]
     assert len(seen) == 1 and seen[0].tobytes() == np.array(state.qpos[-2:], np.float32).tobytes()
     del b["processor"].set_data
-    with pytest.raises(ValueError, match="obs-actions must contain finite numbers"):
+    with pytest.raises(ValueError, match=r"obs-actions.*finite"):
         reads.fill(state, np.array([0., np.inf], np.float32), {}, simulation=True)
-    with np.errstate(over="raise"), pytest.raises(FloatingPointError):
+    # A joint position past float32 overflows the observation: refused, naming the node.
+    with pytest.raises(AdapterError, match=r"obs-dof-pos.*value 1 is not finite"):
         reads.fill(replace(state, qpos=(*state.qpos[:-1], 1e300)), None, {}, simulation=True)
 
 

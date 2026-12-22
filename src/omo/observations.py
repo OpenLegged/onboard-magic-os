@@ -13,16 +13,34 @@ from dataclasses import dataclass
 from types import MappingProxyType, SimpleNamespace
 from typing import TYPE_CHECKING
 
+import numpy as np
 from botlab.compat import zip
 
 from ._errors import AdapterError
-from .contract import ACTIVE, IDLE, MUJOCO_CTRL, SIM_DATA_SHAPES, RobotState
+from .contract import ACTIVE, IDLE, MUJOCO_CTRL, SIM_DATA_SHAPES, SIMULATION_INPUTS, RobotState
 from .hil_subscription import HilSubscription
 
 if TYPE_CHECKING:
     from numpy import ndarray
 
 _IMU = {"obs-base-ang-vel", "obs-projected-gravity", "obs-imu"}
+#: What the step's path reads, resolved at the first ``Observations`` (see its ``__init__``).
+_FILL_OBSERVATION = (None, None, None)
+_ObservationError = ValueError
+
+
+class _Fields(set):
+    """``sim_fields`` with a version: the layout of the state's buffers is rebuilt when it grows."""
+
+    version = 0
+
+    def add(self, name):
+        self.version += 1
+        return super().add(name)
+
+    def update(self, *others):
+        self.version += 1
+        return super().update(*others)
 
 
 def _unit_quaternion(values):
@@ -74,7 +92,8 @@ class Observations:
         # Match the SDK readers: a floating base supplies its own position,
         # orientation and velocity in qpos/qvel. A fixed base needs body data.
         self.subscription = HilSubscription(model, bindings, web=web, free_roots=free_roots)
-        self.sim_fields = self.subscription.fields
+        self.sim_fields = _Fields(self.subscription.fields)
+        self.subscription.fields = self.sim_fields
         for binding in bindings:
             kind, config = binding["type"], binding["data"]
             pose = kind == "obs-commands" and config.get("poseVelocityCommand") in (True, "true", 1, "1")
@@ -100,9 +119,18 @@ class Observations:
         # The state-fed bindings run as one compiled program (botlab ``_observe``); its entry
         # checks are validate's coordinate and quaternion checks. OMO's controller requires
         # Numba (CompiledProject refuses to open without it).
-        from botlab._runtime._observe import ObservationRunner
+        from botlab._runtime._checks import nonfinite
+        from botlab._runtime._observe import ObservationError, ObservationRunner
+        from botlab.observations import fill_observation as fill
+        from botlab.observations import projected_gravity_from_quaternion, transform_vector
 
+        # Resolved here, once: nothing is imported on the step's path.
+        global _FILL_OBSERVATION, _ObservationError
+        _FILL_OBSERVATION = (fill, projected_gravity_from_quaternion, transform_vector)
+        _ObservationError = ObservationError
         self._runner = ObservationRunner(model, quaternions=tuple(self._quaternions))
+        self._check64 = nonfinite(np.float64)
+        self._sim_layout = None
         self._skip_key = self._compiled = None
         if not web:
             self._joint_names = tuple(layout.actuation)
@@ -138,13 +166,16 @@ class Observations:
             raise AdapterError("invalid target, generation, sequence or session")
         if not math.isfinite(state.stamp) or state.stamp < 0:
             raise AdapterError("state timestamp must be finite and non-negative")
-        valid = {item.name: item.valid for item in state.inputs}
-        required_input = "simulation" if self.web else "joint_state"
-        if len(valid) != len(state.inputs) or not valid.get(required_input):
-            raise AdapterError(f"state must include one valid {required_input} input")
-        for item in state.inputs:
-            if not item.valid:
-                raise AdapterError(f"input {item.name!r} is not valid")
+        inputs = state.inputs
+        valid = None
+        if inputs is not SIMULATION_INPUTS:  # the one input a page sends: nothing to look at per item
+            valid = {item.name: item.valid for item in inputs}
+            required_input = "simulation" if self.web else "joint_state"
+            if len(valid) != len(inputs) or not valid.get(required_input):
+                raise AdapterError(f"state must include one valid {required_input} input")
+            for item in inputs:
+                if not item.valid:
+                    raise AdapterError(f"input {item.name!r} is not valid")
         if self.web and (state.joints or state.imu is not None):
             raise AdapterError("browser samples carry simulation buffers only")
         if simulation:
@@ -156,25 +187,55 @@ class Observations:
                 )
             if coordinates and (not _finite_coordinates(state.qpos) or not _finite_coordinates(state.qvel)):
                 raise AdapterError("non-finite simulation coordinates")
-            fields = {} if state.sim_data is None else state.sim_data
-            if not isinstance(fields, Mapping):
-                raise AdapterError("sim_data must be a mapping")
-            if missing := self.sim_fields.difference(fields):
-                raise AdapterError("missing simulation fields: " + ", ".join(f"sim_data.{k}" for k in sorted(missing)))
-            for name, values in fields.items():
-                if name not in SIM_DATA_SHAPES:
-                    raise AdapterError(f"unknown simulation field sim_data.{name}")
-                dimension, width = SIM_DATA_SHAPES[name]
-                size = getattr(self.model, dimension) * width
-                if (not isinstance(values, tuple) or len(values) != size
-                        or not all(map(math.isfinite, values))):
-                    raise AdapterError(f"simulation requires finite sim_data.{name}[{size}]")
+            self._check_sim_data(state.sim_data)
             if coordinates and any(
                     not _unit_quaternion(state.qpos[i:i + 4]) for i in self._quaternions):
                 raise AdapterError("invalid floating base or ball-joint quaternion")
         if not self.web:
             self._validate_joint_sample(state, valid, simulation)
         return samples
+
+    def _check_sim_data(self, fields):
+        """The state's dynamic buffers: their names and sizes are settled once per set of
+        fields; each step copies them into one float64 buffer and checks it in one call."""
+        layout = self._sim_layout
+        if layout is None or layout[0] != self.sim_fields.version:
+            columns, offset = [], 0
+            for name in sorted(self.sim_fields):
+                dimension, width = SIM_DATA_SHAPES[name]
+                columns.append((name, offset, getattr(self.model, dimension) * width))
+                offset += columns[-1][2]
+            layout = self._sim_layout = (
+                self.sim_fields.version, tuple(columns), frozenset(self.sim_fields), np.zeros(offset, np.float64))
+        _version, columns, names, buffer = layout
+        fields = {} if fields is None else fields
+        if not isinstance(fields, Mapping):
+            raise AdapterError("sim_data must be a mapping")
+        if missing := names - fields.keys():
+            raise AdapterError("missing simulation fields: " + ", ".join(f"sim_data.{k}" for k in sorted(missing)))
+        for name in fields:
+            if name not in SIM_DATA_SHAPES:
+                raise AdapterError(f"unknown simulation field sim_data.{name}")
+        for name, offset, size in columns:
+            values = fields[name]
+            if not isinstance(values, tuple):
+                raise AdapterError(f"simulation requires finite sim_data.{name}[{size}]")
+            try:
+                np.copyto(buffer[offset:offset + size], values)
+            except (TypeError, ValueError):
+                raise AdapterError(f"simulation requires finite sim_data.{name}[{size}]") from None
+        bad = self._check64(buffer)
+        if bad >= 0:
+            for name, offset, size in columns:
+                if bad < offset + size:
+                    raise AdapterError(f"simulation requires finite sim_data.{name}[{size}]")
+        for name in fields.keys() - names:  # a field the project does not read: checked as it comes
+            dimension, width = SIM_DATA_SHAPES[name]
+            size = getattr(self.model, dimension) * width
+            values = fields[name]
+            if (not isinstance(values, tuple) or len(values) != size
+                    or not all(map(math.isfinite, values))):
+                raise AdapterError(f"simulation requires finite sim_data.{name}[{size}]")
 
     def _validate_joint_sample(self, state, valid, simulation):
         layout = self.layout.actuation
@@ -223,8 +284,6 @@ class Observations:
         return {b["nodeId"]: b["processor"].output_buffers[0].tolist() for b in self.bindings}
 
     def fill(self, state, last_action, parameters, *, simulation):
-        import numpy as np
-
         samples = self.validate(state, simulation=simulation, coordinates=False)
         if state.status not in (IDLE, ACTIVE):
             raise AdapterError(f"cannot compute from a {state.status} state")
@@ -283,24 +342,17 @@ class Observations:
         return program, cached[1]
 
     def _fill_bindings(self, state, context, simulation):
-        import numpy as np
-
         samples = context.get("samples", {})
-        from botlab._runtime._observe import ObservationError
-        from botlab.observations import (
-            fill_observation,
-            projected_gravity_from_quaternion,
-            transform_vector,
-        )
-
+        fill_observation, projected_gravity_from_quaternion, transform_vector = _FILL_OBSERVATION
         program, pending = self._program(simulation)
         last_action = context.get("last_action")
         if not self._runner.usable(program, last_action):
-            pending = tuple(index for index in pending if index not in program.skip)
+            pending = tuple(index for index in range(len(self.bindings)) if index not in program.skip)
         else:
             try:
-                program.run(context["data"].qpos, context["data"].qvel, last_action, simulation)
-            except ObservationError as error:
+                program.run(context["data"].qpos, context["data"].qvel,
+                            last_action if program.has_actions else None, simulation)
+            except _ObservationError as error:
                 raise AdapterError(str(error)) from None
         for index in pending:
             binding = self.bindings[index]
