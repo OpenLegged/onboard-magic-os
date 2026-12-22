@@ -4,9 +4,11 @@ import csv
 import json
 import sys
 import threading
+from pathlib import Path
 from unittest.mock import Mock
 
 import pytest
+import yaml
 
 from omo import _clock as time
 from omo import authority, manage
@@ -14,7 +16,7 @@ from omo._errors import AuthorityError
 from omo.contract import CONTROL
 from omo.real import live, monitor
 from tests.omo.test_authority import BOTH, Board
-from tests.omo.test_manage import Managed
+from tests.omo.test_manage import ARM, PROJECT, Managed
 from tests.omo.test_manage_ownership import deploy
 from tests.omo.test_real_policy import project as project
 from tests.omo.test_real_sender import stamp
@@ -157,14 +159,14 @@ def test_live_request_bound_to_stream_device_build_and_motion_confirmation(local
 def test_heartbeat_during_project_preparation(local, monkeypatch, step):
     page, launched = local
     monkeypatch.setattr(page.bus, "paired_browser", page.bus.is_current)
-    monkeypatch.setattr(sys.modules[__name__], "OBSERVER", OBSERVER.replace("calibrated=True", "calibrated=False"))
-    args = deploy(page, _first_calibration(), step != "approval")
+    args = deploy(page, _calibration_and_policy(), step != "approval")
     args.pop("seconds")
     args.update(stream=STREAM)
     assert page.ask("robot.observe", **args)["ok"]
     page.hear("robot.sample")
-    args.update(mode="real", device="demo", confirm_motion=True,
-                calibration=dict(joint="joint1", amplitude=.01, frequency=1, duration=.25))
+    args.update(mode="real", device="demo", confirm_motion=True)
+    if step != "models":
+        args["calibration"] = dict(joint="joint1", amplitude=.01, frequency=1, duration=.25)
     op = "start"
     if step == "approval":
         args = page.ask("start", **args)["review"]
@@ -204,15 +206,16 @@ def test_heartbeat_during_project_preparation(local, monkeypatch, step):
     if step == "approval":
         assert page.replies[1]["approved"] and launched == [None]
     else:
-        assert launched[1]["calibration"] == args["calibration"]
+        assert launched[1].get("calibration") == args.get("calibration")
         page.ask("stop")
 
 
+@pytest.mark.parametrize("calibrating", [False, True])
 @pytest.mark.parametrize("cancel", ["stop", "robot.close", "disconnect", "stale", "failure"])
-def test_no_delayed_handoff_after_interrupted_preparation(local, monkeypatch, cancel):
+def test_no_delayed_handoff_after_interrupted_preparation(local, monkeypatch, cancel, calibrating):
     page, launched = local
     monkeypatch.setattr(page.bus, "paired_browser", page.bus.is_current)
-    args = deploy(page, _profile().document, True)
+    args = deploy(page, _calibration_and_policy(), True)
     args.pop("seconds")
     args.update(stream=STREAM)
     assert page.ask("robot.observe", **args)["ok"]
@@ -221,15 +224,29 @@ def test_no_delayed_handoff_after_interrupted_preparation(local, monkeypatch, ca
     entered, release = threading.Event(), threading.Event()
     folders = []
 
-    def prepare(folder, **kw):
+    def block(folder):
         folders.append(folder)
         entered.set()
         assert release.wait(8)
         if cancel == "failure":
-            raise manage.Refused("model unavailable")
-        return []
+            raise manage.Refused("project unavailable")
 
-    monkeypatch.setattr(manage, "prepare_project", prepare)
+    if calibrating:
+        args["calibration"] = dict(joint="joint1", amplitude=.01, frequency=1, duration=.25)
+        original = manage._check_archive
+
+        def check(store, deployment, folder, **kw):
+            assert kw["profile_only"]
+            block(folder)
+            return original(store, deployment, folder, **kw)
+
+        monkeypatch.setattr(manage, "_check_archive", check)
+    else:
+        def prepare(folder, **kw):
+            block(folder)
+            return []
+
+        monkeypatch.setattr(manage, "prepare_project", prepare)
     page.page.publish(manage.REQUEST, json.dumps(dict(op="start", id=500, **args)))
     try:
         assert entered.wait(3)
@@ -261,7 +278,8 @@ def test_no_delayed_handoff_after_interrupted_preparation(local, monkeypatch, ca
         assert [r["id"] for r in page.replies] == [501]
     else:
         reply, = page.replies
-        expected = {"stale": "Fresh calibrated", "failure": "model unavailable"}.get(cancel, "cancelled")
+        stale = "Fresh joint" if calibrating else "Fresh calibrated"
+        expected = {"stale": stale, "failure": "project unavailable"}.get(cancel, "cancelled")
         assert reply["id"] == 500 and not reply["ok"] and expected in reply["error"]
 
 
@@ -742,6 +760,93 @@ def test_monitor_keeps_joint_origin_without_imu_calibration(local, monkeypatch, 
     observer = page.keeper._monitor
     assert observer.last_joint[1] == {"joint0": .1, "joint1": .3}
     assert observer.last is None and launched == [None]
+
+
+def _calibration_and_policy():
+    doc = _profile().document
+    doc["behaviors"]["hold"] = _first_calibration()["behaviors"]["hold"]
+    return doc
+
+
+@pytest.mark.parametrize("calibrating", [True, False])
+def test_only_policy_start_needs_the_plan_and_models(local, monkeypatch, calibrating):
+    page, launched = local
+    monkeypatch.setattr(page.bus, "paired_browser", lambda conn: page.bus.is_current(conn))
+    monkeypatch.setattr(manage, "converts", lambda: False)  # isolate deployment-time prewarming
+    check, prepare = Mock(), Mock(return_value=[])
+    monkeypatch.setattr(manage, "_check_plan", check)
+    monkeypatch.setattr(manage, "prepare_project", prepare)
+    doc = _calibration_and_policy()
+    files = [*ARM, ("control-plan.json", b"{}"), ("assets/policy.onnx", b"model"),
+             ("config/sim2real.yaml", yaml.safe_dump(doc).encode())]
+    ref = page.deploy(files)
+    check.assert_called_once()  # Admission still checks the complete controller.
+    check.reset_mock()
+    args = dict(project_id=PROJECT["id"], build_id=ref["current_build_id"], stream=STREAM)
+    assert page.ask("robot.observe", **args)["ok"]
+    page.hear("robot.sample")
+
+    def contents(workspace):
+        folder = Path(workspace.name)
+        return {p.relative_to(folder).as_posix() for p in folder.rglob("*") if p.is_file()}
+
+    assert contents(page.keeper._monitor.workspace) == {"config/sim2real.yaml"}
+    check.assert_not_called()
+    args.update(mode="real", device="demo", confirm_motion=True)
+    if calibrating:
+        args["calibration"] = dict(joint="joint1", amplitude=.01, frequency=1, duration=.25)
+    pending = page.ask("start", **args)
+    assert pending.get("code") == "ownership_required", pending
+    review = pending["review"]
+    review.pop("lifecycle")
+    if calibrating:
+        check.assert_not_called()
+    check.reset_mock()
+    assert page.ask("ownership.approve", **review)["ok"]
+    check.assert_not_called()
+    assert launched == [None]
+    if calibrating:
+        from omo import adapter
+        # A second parse during each feedback check can starve the heartbeat
+        # even when the device profile is only a few kilobytes.
+        observer = page.keeper._monitor
+        assert observer.manifest.settings == manage.project_settings(Path(observer.workspace.name) / manage.MANIFEST_PATH)
+        monkeypatch.setattr(adapter, "load_manifest", Mock(side_effect=AssertionError("reloading profile")))
+        monkeypatch.setattr(manage, "project_settings", Mock(side_effect=AssertionError("reloading settings")))
+    result = page.ask("start", **args)
+    assert result["ok"], result
+    actual = contents(page.keeper._run.workspace)
+    if calibrating:
+        assert actual == {"config/sim2real.yaml"}
+        check.assert_not_called()
+        prepare.assert_not_called()
+    else:
+        assert actual == {name for name, _ in files}
+        check.assert_called_once()
+        assert check.call_args.args[-1] == "real"
+        prepare.assert_called_once()
+    page.ask("stop")
+
+
+def test_calibration_rechecks_the_archive_after_observation(local, monkeypatch):
+    page, launched = local
+    monkeypatch.setattr(page.bus, "paired_browser", lambda conn: page.bus.is_current(conn))
+    args = deploy(page, _calibration_and_policy(), True)
+    args.pop("seconds")
+    args["stream"] = STREAM
+    assert page.ask("robot.observe", **args)["ok"]
+    page.hear("robot.sample")
+    store = page.keeper._store
+    with store.transaction():
+        entry, = store.manifest(args["project_id"], args["build_id"])["resources"]
+        archive = store.object_path(entry["sha256"])
+        data = archive.read_bytes()
+        assert b"<mujoco/>" in data
+        archive.write_bytes(data.replace(b"<mujoco/>", b"<edited/>"))
+    reply = page.ask("start", mode="real", device="demo", confirm_motion=True, **args,
+                     calibration=dict(joint="joint1", amplitude=.01, frequency=1, duration=.25))
+    assert not reply["ok"] and "SHA-256" in reply["error"], reply
+    assert page.keeper._monitor and launched == [None]
 
 
 def test_calibration_confirmation_independent_of_policy_readiness(local, monkeypatch):

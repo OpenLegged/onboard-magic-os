@@ -53,7 +53,9 @@ class Monitor:
         self.last = self.last_joint = None
         self.closed = False
         folder = Path(workspace.name)
-        manifest = load_manifest(folder)
+        # Retain the verified profile for both preflight checks on this exact
+        # build. The observer's temporary directory can disappear on exit.
+        self.manifest = manifest = load_manifest(folder)
         self.imu_required = "imu" in manifest.input_roles
         # Existing BotLab clients use driver_stop for the non-damping mode.
         self.stop_mode = "damping" if manifest.lifecycle and manifest.lifecycle.damping else "driver_stop"
