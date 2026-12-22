@@ -370,12 +370,8 @@ class WebSimulation:
         self._trusted_stamp = meta.stamp
         self._reason = None
         immediate = meta.status != ACTIVE or meta.paused
-        if type(text) is RobotState:
-            if self._content_reason(text, self.state) is not None:
-                immediate = True
-        elif isinstance(text, PendingState):
-            if text.content_reason(info.dimensions) is not None:
-                immediate = True
+        if type(text) is RobotState and self._content_reason(text, self.state) is not None:
+            immediate = True
         if immediate:
             self._drop_latest()
             self._deliver_realtime(text, meta)

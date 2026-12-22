@@ -172,7 +172,7 @@ OMO 每次启动控制器时重新确定线程数，切换项目不会沿用上�
 
 网页的观测读取器能访问当前合成场景。需要指定物体、传感器或接触信息的观测直接返回节点的输出。网页保留场景物体的自由关节，回传的机器人坐标按项目模型的 `nq`、`nv` 取值。板上按节点和输出槽接收结果，只进行一次缩放或切片。历史、策略推理和控制决策仍由板端执行。独立的场景效果模块在网页上随物理周期运行。
 
-**网页线协议**　BotLab 页面讲 [OMOB v1](https://github.com/OpenLegged/BotLab/blob/main/dev-docs/omo-binary-wire-spec.md)：状态、指令、回执和传感器是 32 字节小端头加二进制载荷，描述、重置、管理和遥测是单层 JSON，帧上限与网关一致，为 48 MiB。板端用固定 tag 的 botlab-python 的 `botlab.hil.omob` 解码，[网页链路](https://github.com/OpenLegged/onboard-magic-os/blob/main/src/omo/wire/omob.py)只做帧与契约对象之间的映射。传感器各成一帧，板端按（传感器、槽或通道）保留本代次的最新样本，随状态一起交给控制器：相机的 RGB 以 JPEG 传送，板端解码为归一化 float32（需要 `Pillow`，有 PyTurboJPEG 或 OpenCV 时优先使用）；深度以 16 位无符号或 float32 传送，归一化后使用；帧龄和云台角随图像条目传送。状态与坐标在线上是 float32。时钟为 lockstep：网页每收到一条指令走一个控制周期，并先发该状态的传感器、再发状态。OMOB v1 的编解码在 OMO 支持的 Python 3.8 至 3.13 上都能导入；导入不了的板子接不上网页，链接会带着原因断开。OMO 自己的节点（`omo wire sim`、`omo ros relay`）仍讲 JSON 信封，[WireBus](https://github.com/OpenLegged/onboard-magic-os/blob/main/src/omo/wire/bus.py) 按对端开头四字节区分两种线协议；不是帧的字节会断开链接。
+**网页线协议**　BotLab 页面讲 [OMOB v1](https://github.com/OpenLegged/BotLab/blob/main/dev-docs/omo-binary-wire-spec.md)：状态、指令、回执和传感器是 32 字节小端头加二进制载荷，描述、重置、管理和遥测是单层 JSON，帧上限与网关一致，为 48 MiB。板端用固定 tag 的 botlab-python 的 `botlab.hil.omob` 解码，[网页链路](https://github.com/OpenLegged/onboard-magic-os/blob/main/src/omo/wire/omob.py)只做帧与契约对象之间的映射。传感器各成一帧，板端按（传感器、槽或通道）保留本代次的最新样本，随状态一起交给控制器：相机的 RGB 以 JPEG 传送，板端解码为归一化 float32（需要 `Pillow`，有 PyTurboJPEG 或 OpenCV 时优先使用）；深度以 16 位无符号或 float32 传送，归一化后使用；帧龄和云台角随图像条目传送。状态与坐标在线上是 float32。时钟由页面与项目协商（见「时钟与调度」）；每份状态先发传感器、再发状态本身。OMOB v1 的编解码在 OMO 支持的 Python 3.8 至 3.13 上都能导入；导入不了的板子接不上网页，链接会带着原因断开。OMO 自己的节点（`omo wire sim`、`omo ros relay`）仍讲 JSON 信封，[WireBus](https://github.com/OpenLegged/onboard-magic-os/blob/main/src/omo/wire/bus.py) 按对端开头四字节区分两种线协议；不是帧的字节会断开链接。
 
 OMO 节点之间（ROS 2、`omo wire`）沿用 JSON 封装：4 字节长度前缀加 `topic`/`text`/`keep`。相机、帧龄、扫描和具名观测输出采用小端 float32，按槽做 Base64 编码。仿真节点先还原完整样本再发布，各 ROS 订阅方可独立解码收到的帧。跨代引用、缺项、非有限值和维度不符都会报错。通过 WireBus 转发的完整样本在还原引用后也须满足 48 MiB 上限。
 
@@ -199,6 +199,16 @@ tau = kp × (q_des − q) + kd × (dq_des − dq) + tau_ff
 - 例如控制 50 Hz、物理 200 Hz 的项目，每条有效控制指令对应四个 5 ms 物理子步。网页对提前完成的周期限速到约 1 倍，闭环慢时不额外等待、不跳步、不沿用上一条指令。通信超时仍由本机单调时钟判定。
 
 暂停时，只有与待执行指令匹配、带 `paused: true` 的心跳能延长等待下一步状态的时间。普通心跳不能延长该等待，控制回执有独立超时。连接中断或浏览器冻结过久仍会超时。
+
+**网页实时模式**　页面声明支持 `realtime` 并选用它时，物理按墙钟连续推进，不等指令，指令到达后立即生效。页面每个状态周期发一份状态，控制器每个控制周期拿到最新一份，中间的只读固定头，不解码。
+
+- 控制频率取项目的 `control_hz`。状态频率默认等于 `physics_hz`，可在 `config/runtime.yaml` 顶层用 `state_hz` 改，须整除 `physics_hz` 且是 `control_hz` 的整数倍。
+- 控制器超过一个控制周期没算完时，下一次直接用最新状态，跳过的周期数在运行结束时输出（`skipped`）。
+- 页面超过 5 个控制周期没收到新指令时停止运行并报故障。
+- 指令不等回执即可发下一条，未回执的指令最多 16 条。STOP 仍等回执，之后须重置。
+- 状态内容（非有限值、维度、输入有效性）在交给控制器时检查，不合格则运行以故障结束。
+
+页面不支持或选了 `lockstep` 时按同拍运行：每条指令走一个控制周期，适合逐拍对比。
 
 ### 远端回执与会话
 

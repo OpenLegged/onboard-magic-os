@@ -212,7 +212,7 @@ def test_slow_controller_receives_the_latest_state_and_counts_skips(slow, expect
 
 
 @pytest.mark.parametrize("problem", ["inputs", "nonfinite", "dimensions", "actuator"])
-def test_invalid_pending_state_is_delivered_immediately_not_merged(problem):
+def test_an_invalid_state_is_refused_at_its_delivery(problem):
     sim, _bus, _page = make_realtime(state_hz=200)
     codec = omob.load()
     encoder, reader = omob.OmobLink(codec), omob.OmobLink(codec)
@@ -229,12 +229,13 @@ def test_invalid_pending_state_is_delivered_immediately_not_merged(problem):
         "dimensions": {"qpos": (0.0, 0.0)},
         "actuator": {"sim_data": {"ctrl": (0.0, 0.0)}},
     }[problem]
-    # Sequence 5 is off the delivery grid while the service is busy. Invalid
-    # content must still reach the controller at once, never as a later merge.
-    pending = feed_pending(
-        sim, reader, encoder, active_state(5, 0.025, **change),
-    )
-    assert sim.state.sequence == 5 and sim.state.stamp == pytest.approx(0.025)
+    # A state between two control periods is only held, never read: the controller works on the
+    # latest one, and that one is checked whole before it is handed over.
+    for sequence in range(5, 8):
+        feed_pending(sim, reader, encoder, active_state(sequence, sequence / 200, **change))
+        assert sim.state.sequence == 4
+    pending = feed_pending(sim, reader, encoder, active_state(8, 0.04, **change))
+    assert sim.state.sequence == 8
     assert sim.state.inputs[-1].name == transport.UNREADABLE
     assert not sim.state.inputs[-1].valid
     assert pending._samples is None  # released after delivery
