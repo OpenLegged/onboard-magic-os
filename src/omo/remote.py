@@ -72,6 +72,8 @@ class RemoteAdapter:
         self._arrivals = 0  # states received, readable or not
         self._seen = 0  # the ones the host already has
         self._last: RobotState  # the last state the host went by: what the next one must be after
+        # How this bus takes a command's frame, where it takes it as more than text (omo.local).
+        self._encode_command = getattr(bus, "encode_command", None)
         bus.subscribe(INFO, self._on_info, keep=True)
         bus.subscribe(STATE, self._on_state)
         bus.subscribe(RECEIPT, self._on_receipt)
@@ -176,7 +178,8 @@ class RemoteAdapter:
             self._step = None
         self._in_flight = frame
         try:
-            text = transport.encode_frame(frame, telemetry=telemetry)
+            text = (transport.encode_frame(frame, telemetry=telemetry) if self._encode_command is None
+                    else self._encode_command(frame, telemetry))
             self._checkpoint()
             self._sent_at = self._bus.now
             self._bus.publish(COMMAND, text)

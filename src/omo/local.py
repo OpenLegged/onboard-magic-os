@@ -1,8 +1,11 @@
 """Private, per-run link from WebSimulation to an isolated control host.
 
 Only the service writes typed samples. The reverse direction accepts command
-and reset JSON and a reset acknowledgement, never Python objects or management.
-Each end has one reader. The simulation lock serializes service writes.
+and reset JSON, a reset acknowledgement — and a BotLab control as the frames
+the page will read, in BotLab's own binary wire (omo.wire.omob), which the
+service reads back whole and checks before it forwards them — never Python
+objects or management. Each end has one reader. The simulation lock
+serializes service writes.
 """
 
 from __future__ import annotations
@@ -23,17 +26,20 @@ from pathlib import Path
 
 from botlab.hil.protocol import MAX_FRAME_BYTES
 
-from . import contract
+from . import contract, transport
 from ._errors import AdapterError
 from .bus import COMMAND, INFO, RECEIPT, RESET, STATE
 from .manage import Refused
 from .web_sim import WebSimulation
+from .wire import omob
 from .wire.bus import FrameTooLarge
 
 _LENGTH = struct.Struct("!I")
 _TYPES = {contract.AdapterInfo: INFO, contract.RobotState: STATE, contract.Receipt: RECEIPT}
 _CLASSES = {cls.__name__: cls for cls in (*_TYPES, contract.InputStatus, contract.JointSample, contract.ImuSample)}
 _OPERATIONS = {COMMAND: b"C", RESET: b"R"}
+#: A BotLab control on BotLab's wire, as the controller wrote it for the page (omo.wire.omob).
+_BINARY = b"B"
 
 
 @contextmanager
@@ -265,6 +271,9 @@ class LocalSimulation(WebSimulation):
                         return
                     if packet[:1] == b"C":
                         self._command(packet[1:].decode("utf-8"))
+                    elif packet[:1] == _BINARY:
+                        # Read once, checked as it came, forwarded as it came (omo.wire.omob).
+                        self._command(None, command=omob.read_command(packet[1:]))
                     elif packet[:1] == b"R":
                         self._reset(packet[1:].decode("utf-8"))
                     elif packet == b"A" and self._reset_done is not None:
@@ -300,9 +309,22 @@ class HostPort:
     def subscribe(self, topic, callback, *, keep=False):
         self._callbacks[topic] = callback
 
-    def publish(self, topic, text):
+    def encode_command(self, frame, telemetry):
+        """What :meth:`publish` carries for a command: a BotLab control as
+        the page reads it, on BotLab's wire. Anything the wire does not carry
+        as the gate reads it — a stop, joint targets, a buffer that is not a
+        column — goes as JSON, for the service to read as before
+        (:func:`omo.wire.omob.command_frames`)."""
         try:
-            _send(self._socket, _OPERATIONS[topic] + text.encode("utf-8"))
+            return omob.Encoded(omob.command_frames(frame, telemetry))
+        except omob.NotOnTheWire:
+            return transport.encode_frame(frame, telemetry=telemetry)
+
+    def publish(self, topic, text):
+        encoded = isinstance(text, omob.Encoded)
+        body = b"".join(text.frames) if encoded else text.encode("utf-8")
+        try:
+            _send(self._socket, (_BINARY if encoded else _OPERATIONS[topic]) + body)
         except OSError as error:
             raise AdapterError("local HIL service disconnected") from error
 

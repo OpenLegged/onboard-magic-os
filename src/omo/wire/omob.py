@@ -20,13 +20,21 @@ with. The latest sample of every slot is kept for the generation it came in,
 and the state is handed over with them. Nothing on the wire says when a
 state's sensors have all arrived, so the page sends them before the state
 they belong to: a state is complete when it is read.
+
+The service's own link to its controller is not the page's. On it a control
+goes as these frames themselves, written by the controller and read back whole
+by the service (:func:`command_frames`, :func:`read_command`).
 """
 
 from __future__ import annotations
 
 import json
 import math
+import struct
+import sys
 import time
+from array import array as _array
+from dataclasses import replace
 
 import numpy as np
 
@@ -43,7 +51,19 @@ from ..bus import (
     RESET,
     STATE,
 )
-from ..contract import SIMULATION_INPUTS, CommandFrame, InputStatus, Receipt, RobotState
+from ..contract import (
+    _PD_COLUMNS,
+    _PD_INDICES,
+    _PD_KEYS,
+    BOTLAB,
+    CONTROL,
+    SIMULATION_INPUTS,
+    CommandFrame,
+    InputStatus,
+    Receipt,
+    RobotState,
+    check_frame_header,
+)
 
 #: What an OMOB v1 frame begins with: the magic ``0x424F4D4F`` as the little-endian header writes it.
 MAGIC = b"OMOB"
@@ -384,6 +404,8 @@ class OmobLink:
             raise OmoError(str(error)) from error
 
     def _encode(self, topic: str, message, keep: bool) -> list:
+        if isinstance(message, Encoded):  # already on this wire, checked as it came
+            return message.frames
         omob = self._omob
         if topic == COMMAND:
             return self._write_command(message)
@@ -479,3 +501,451 @@ class OmobLink:
             ))
         frames.append(omob.encode_omo_state_frame(document))
         return frames
+
+
+# -- a BotLab control on the local HIL link ------------------------------------
+#
+# The service and its controller are two processes, and a control crosses the
+# link between them once every period. It goes as the frames the page will
+# read — never as JSON for the service to parse and encode again. The
+# controller writes them (:func:`command_frames`); the service reads a frame
+# back whole (:func:`read_command`) and checks it: what it checked is exactly
+# what it forwards (:meth:`Command.send`), with the generation and the stamp
+# rewritten. The numbers are float32 and int32 on the wire, so that is what is
+# checked — as it is what the page always received.
+
+_NOT_A_CONTROL = "[omo] what came on the local link is not a BotLab control's frames"
+_NOT_ON_THIS_WIRE = "[omo] the local link carries a BotLab control whose buffers are columns, and no joint targets"
+_PAD = b"\0" * 4  # a section of 4-byte values leaves at most this much to align the next one
+_ZERO_STAMP = bytes(8)  # the codec writes a telemetry frame without a stamp
+
+
+class NotOnTheWire(ValueError):
+    """What the controller's writer refuses: a frame or a buffer that this
+    wire does not carry as the gate reads it. It goes as JSON instead
+    (:meth:`omo.local.HostPort.encode_command`), where the gate names it."""
+
+
+class Encoded:
+    """A command already on BotLab's wire: the frames that carry it. The
+    controller hands one to the service (:class:`omo.local.HostPort`); the
+    service hands one to the page. A peer on the JSON envelope takes the
+    command as that text instead, from ``as_text``."""
+
+    __slots__ = ("frames", "as_text")
+
+    def __init__(self, frames, as_text=None):
+        self.frames = frames
+        self.as_text = as_text
+
+
+def _align(value: int) -> int:
+    return (value + 7) & ~7
+
+
+def _offsets(layout) -> tuple:
+    """Where each field of a compiled ``Struct`` begins. Its format names one
+    type per field, as the codec's own do."""
+    at, offsets = 0, []
+    for code in layout.format.lstrip("<>=!"):
+        offsets.append(at)
+        at += struct.calcsize("<" + code)
+    return tuple(offsets)
+
+
+class _Codec:
+    """The codec's compiled structs and what a command frame is made of, bound once."""
+
+    def __init__(self, omob):
+        self.header, self.descriptor = omob.HEADER_STRUCT, omob.DESCRIPTOR_STRUCT
+        self.meta, self.fixed, self.counts, self.ref = (omob.COMMON_META_STRUCT, omob.COMMAND_FIXED_STRUCT,
+                                                        omob.COMMAND_COUNTS_STRUCT, omob.STR_REF_STRUCT)
+        self.magic, self.version, self.bytes = omob.OMOB_MAGIC, omob.OMOB_VERSION, omob.OMOB_HEADER_BYTES
+        self.command, self.telemetry = omob.OMO_COMMAND, omob.OMO_TELEMETRY
+        self.write_telemetry = omob.encode_omo_control_frame
+        self.fixed_at = omob.FIXED_META_AT
+        self.fixed_end = omob.FIXED_META_AT + omob.COMMAND_META_BYTES
+        self.strings_at = omob.FIXED_META_AT + self.fixed.size
+        self.counts_at = self.strings_at + 4 * self.ref.size
+        self.null = omob.STRREF_NULL
+        self.control, self.botlab = 1, omob.OMO_COMMAND_MODES[BOTLAB]
+        (self.has_output, self.follows, self.has_expires) = (omob.OMO_COMMAND_HAS_OUTPUT,
+                                                              omob.OMO_COMMAND_TELEMETRY_FOLLOWS,
+                                                              omob.OMO_COMMAND_HAS_EXPIRES_AT)
+        self.allowed = self.has_output | self.follows | self.has_expires
+        self.f32, self.i32 = omob.OMOB_F32LE, omob.OMOB_I32LE
+        header = _offsets(self.header)
+        self.stamp, self.stamp_at = struct.Struct("<" + self.header.format[8]), header[7]
+        self.generation, self.generation_at = struct.Struct("<" + self.header.format[9]), header[8]
+        self.flags, self.flags_at = struct.Struct("<B"), self.fixed_at + _offsets(self.fixed)[2]
+        self.pd_keys = tuple(omob.PD_FIELDS)
+        self.pd_names = tuple(b"substepPd." + field.encode() for field in self.pd_keys)
+        self.pd_fields = {name: index for index, name in enumerate(self.pd_names)}
+        self.values = len(omob.PD_VALUE_FIELDS)  # the fields before this many are float32; the rest int32
+
+
+_bound = None
+
+
+def _layout() -> _Codec:
+    global _bound
+    if _bound is None:
+        frames = load()
+        if frames is None:
+            raise OmoError(f"a BotLab control cannot be written on BotLab's wire: {missing()}")
+        _bound = _Codec(frames.frames)
+    return _bound
+
+
+def _u32(value, what) -> int:
+    if type(value) is not int or not 0 <= value <= 0xFFFFFFFF:
+        raise NotOnTheWire(f"[omo] {what} {value!r} is not a u32")
+    return value
+
+
+def _finite(value):
+    """A finite number as it is, ``None`` for anything else — what the JSON
+    wire writes for a frame's expiry, and so what the page was told."""
+    try:
+        return value if type(value) in (int, float) and math.isfinite(value) else None
+    except OverflowError:  # an integer with more digits than a float has
+        return None
+
+
+# A list of numbers packs straight into the section's bytes where the machine
+# runs the codec's little-endian 4-byte values natively; the rounding is the
+# one the codec's conversion makes.
+_PACK = ({"<f4": "f", "<i4": "i"} if sys.byteorder == "little" and _array("i").itemsize == 4 else {})
+_NOT_A_COLUMN = "[omo] a buffer of a BotLab control is a flat column of numbers"
+
+
+def _payload(values, dtype) -> bytes:
+    """A section's bytes as the codec writes them from a column of the
+    contract's — a list of numbers, as botlab-python hands a step's buffers
+    over. A float past what float32 holds is the infinity the codec writes for
+    it, and what the service then refuses. Anything nested is refused here, as
+    the gate refuses it (:func:`omo.contract.check_output`): the codec would
+    flatten it instead.
+    """
+    whole = dtype == "<i4"
+    try:
+        if _PACK:
+            try:
+                return _array(_PACK[dtype], values).tobytes()
+            except OverflowError:
+                if whole:
+                    raise
+        if whole and not all(type(value) is int for value in values):
+            raise TypeError
+        with np.errstate(over="ignore"):  # a float past float32 casts to its infinity, as the codec writes it
+            array = np.asarray(values, dtype=dtype)
+        if array.ndim == 1 and array.dtype.kind == ("i" if whole else "f"):
+            return array.tobytes()
+    except (TypeError, OverflowError) as error:
+        raise NotOnTheWire(_NOT_A_COLUMN) from error
+    raise NotOnTheWire(_NOT_A_COLUMN)
+
+
+def _wire_output(output) -> bool:
+    """Whether BotLab's wire says of an output all that its gate reads of
+    it: the buffers as botlab-python hands them over, each a column that is
+    written whole. A ``None`` buffer, an unknown key or a column the codec
+    would drop or flatten is not: the JSON wire carries it, where the gate
+    reads it as it is and refuses it as it did.
+    """
+    if output is None:
+        return True
+    if type(output) is not dict or not output.keys() <= {"ctrl", "substepPd"}:
+        return False
+    if "ctrl" in output and type(output["ctrl"]) is not list:
+        return False
+    pd = output.get("substepPd")
+    return "substepPd" not in output or (type(pd) is dict and pd.keys() == _PD_KEYS
+                                         and all(type(column) is list for column in pd.values()))
+
+
+def _listed(value):
+    """Buffers as the contract's own lists, for the JSON wire."""
+    if isinstance(value, np.ndarray):
+        return value.tolist()
+    if isinstance(value, dict):
+        return {name: _listed(item) for name, item in value.items()}
+    return value
+
+
+def command_frames(frame: CommandFrame, telemetry) -> list:
+    """A BotLab control as :meth:`OmobLink._write_command` writes it for the
+    page — the command, then the telemetry it announces — laid out straight
+    from the frame, for the controller to hand the service
+    (:class:`omo.local.HostPort`). Nothing is put into JSON for the service to
+    read back: it reads the frames themselves (:func:`read_command`). Only a
+    BotLab control whose buffers are columns, and no joint targets, goes this
+    way; anything else raises :class:`NotOnTheWire` and is sent as JSON, as
+    before, for the gate to read there.
+    """
+    codec = _layout()
+    if frame.kind != CONTROL or frame.mode != BOTLAB or frame.targets != () or not _wire_output(frame.output):
+        raise NotOnTheWire(_NOT_ON_THIS_WIRE)
+    if telemetry is not None:
+        telemetry = transport.display_order(telemetry)
+    sequence, generation = _u32(frame.sequence, "sequence"), _u32(frame.generation, "generation")
+    strings = []
+    for name in (frame.target_id, frame.session, frame.controller, frame.task):
+        if not isinstance(name, str):
+            raise NotOnTheWire(f"[omo] expected a string, got {type(name).__name__}")
+        strings.append(name.encode("utf-8"))
+    output = frame.output or {}
+    ctrl, pd = output.get("ctrl"), output.get("substepPd")
+    sections = []  # (name, dtype, values)
+    nu = 0
+    if ctrl is not None:
+        payload = _payload(ctrl, "<f4")
+        sections.append((b"ctrl", codec.f32, payload))
+        nu = len(payload) // 4
+    count = 0  # what the codec counts: a target column's values
+    if pd is not None:
+        for index, field in enumerate(codec.pd_keys):
+            value = index < codec.values
+            sections.append((codec.pd_names[index], codec.f32 if value else codec.i32,
+                             _payload(pd[field], "<f4" if value else "<i4")))
+        count = len(pd["target"])
+    strings += [name for name, _, _ in sections]
+    table = b"".join(strings)
+    descriptors_at = _align(codec.fixed_end + len(table))
+    count_at = descriptors_at + codec.descriptor.size * len(sections)
+    at = count_at
+    offsets = []
+    for _, _, values in sections:
+        at = _align(at)
+        offsets.append(at)
+        at += len(values)
+    expires = _finite(frame.expires_at)
+    flags = ((codec.has_output if ctrl is not None or pd is not None else 0)
+             | (codec.follows if telemetry is not None else 0)
+             | (codec.has_expires if expires is not None else 0))
+    written = bytearray(at)
+    codec.header.pack_into(written, 0, codec.magic, codec.version, 0, codec.command, codec.bytes,
+                           sequence, at - codec.bytes, time.time(), generation, count_at - codec.bytes)
+    codec.meta.pack_into(written, codec.bytes, 0, len(sections), codec.fixed_end, len(table), descriptors_at)
+    codec.fixed.pack_into(written, codec.fixed_at, codec.control, codec.botlab, flags,
+                          (ctrl is not None) + 2 * (pd is not None), float(expires) if expires is not None else 0.0, 0)
+    codec.counts.pack_into(written, codec.counts_at, nu, count, 0, 0)
+    written[codec.fixed_end:codec.fixed_end + len(table)] = table
+    cursor = 0
+    for index, raw in enumerate(strings):
+        if index < 4:  # the frame's own names; a section's name is referenced by its descriptor
+            codec.ref.pack_into(written, codec.strings_at + codec.ref.size * index, cursor, len(raw))
+        else:
+            _, dtype, values = sections[index - 4]
+            codec.descriptor.pack_into(written, descriptors_at + codec.descriptor.size * (index - 4), cursor,
+                                       len(raw), dtype, 1, len(values) // 4, 0, 0, 0, offsets[index - 4], len(values))
+        cursor += len(raw)
+    for index, (_, _, values) in enumerate(sections):
+        written[offsets[index]:offsets[index] + len(values)] = values
+    frames = [bytes(written)]
+    if telemetry is not None:
+        # The codec's control frame is its header, then the compact JSON of the document.
+        encoded = json.dumps(telemetry, ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode("utf-8")
+        frames.append(codec.header.pack(codec.magic, codec.version, 0, codec.telemetry, codec.bytes,
+                                        sequence, len(encoded), 0.0, generation, 0) + encoded)
+    return frames
+
+
+def _buffers_problem(ctrl, pd, dimensions) -> str | None:
+    """:func:`omo.contract.check_output` over buffers as the wire carries
+    them — float32 and int32 arrays — with its verdicts, in its order. No
+    column becomes a list: each is read at once."""
+    if ctrl is None and pd is None:
+        return "expected BotLab ctrl and/or substepPd"
+    nu = dimensions["nu"]
+    if ctrl is not None and (ctrl.size != nu or not np.isfinite(ctrl).all()):
+        return f"expected finite ctrl[{nu}]"
+    if pd is None:
+        return None
+    if pd.keys() != _PD_KEYS:
+        return "incomplete substepPd buffers"
+    sizes = {column.size for column in pd.values()}
+    if len(sizes) != 1 or 0 in sizes:
+        return "incomplete substepPd buffers"
+    for name in _PD_COLUMNS:
+        if not np.isfinite(pd[name]).all():
+            return "non-finite substepPd value"
+    if (pd["effortMin"] > pd["effortMax"]).any():
+        return "substepPd effortMin exceeds effortMax"
+    for name, dimension in _PD_INDICES.items():
+        indices = pd[name]
+        if indices.size and (indices.min() < 0 or indices.max() >= dimensions[dimension]):
+            return f"invalid substepPd.{name} index"
+    if len(set(pd["ctrlIndices"].tolist())) != pd["ctrlIndices"].size:
+        return "duplicate substepPd actuator"
+    return None
+
+
+class Command:
+    """A BotLab control the controller wrote on BotLab's wire, as the service
+    read it: what the frames say, and the frames themselves. What
+    :meth:`problem` checks is what :meth:`send` gives the page — the frames as
+    they came, with the generation and the stamp rewritten."""
+
+    __slots__ = ("frame", "telemetry", "_written", "_shown", "_ctrl", "_pd")
+
+    def __init__(self, frame, ctrl, pd, written, shown, telemetry):
+        self.frame, self.telemetry = frame, telemetry
+        self._written, self._shown = written, shown
+        self._ctrl, self._pd = ctrl, pd
+
+    def problem(self, gate, *, now) -> str | None:
+        """:func:`omo.contract.check_frame` on the frame read, the buffers
+        checked as the arrays they are."""
+        reason = check_frame_header(self.frame, gate, now=now)
+        return reason if reason is not None else _buffers_problem(self._ctrl, self._pd, gate.dimensions)
+
+    def send(self, generation: int, *, page_wire: bool = True):
+        """The control for the page, with the generation rewritten as the
+        service counts them: the frames as they came, with the stamp
+        rewritten too — or, for a page on the JSON envelope, the command as
+        that text."""
+        if not page_wire:
+            return self.text(generation)
+        codec = _layout()
+        written = bytearray(self._written)
+        codec.stamp.pack_into(written, codec.stamp_at, time.time())
+        codec.generation.pack_into(written, codec.generation_at, generation)
+        frames = [bytes(written)]
+        if self._shown is not None:
+            shown = self._shown
+            if generation != self.frame.generation:
+                shown = bytearray(shown)
+                codec.generation.pack_into(shown, codec.generation_at, generation)
+            frames.append(bytes(shown))
+        return Encoded(frames, lambda: self.text(generation))
+
+    def text(self, generation: int) -> str:
+        """The command on the JSON wire, for a page that speaks OMO's envelope
+        rather than BotLab's. Its numbers are the float32 the frames carry."""
+        frame = replace(self.frame, generation=generation, output=_listed(self.frame.output))
+        return transport.encode_frame(frame, telemetry=self.telemetry)
+
+
+def read_command(packet) -> Command:
+    """What :func:`command_frames` wrote, read back: the frame it carries, its
+    telemetry, and the bytes themselves. A frame is taken only as exactly what
+    this wire defines for a BotLab control — its header, its tables, every
+    section, nothing behind the last — and every length and offset in it is
+    checked before it is used: the bytes are the controller's, not ours. What
+    is not raises :class:`ValueError` and ends the link as a malformed stream.
+    Telemetry is display data only: what the page cannot show is dropped or
+    reduced to what it can, and the control still goes.
+    """
+    codec = _layout()
+    if type(packet) is not bytes:
+        packet = bytes(packet)
+    end = len(packet)
+    if end < codec.fixed_end:
+        raise ValueError(_NOT_A_CONTROL)
+    (magic, version, flags, kind, header_bytes, sequence, payload, _, generation,
+     meta_size) = codec.header.unpack_from(packet, 0)
+    if (magic != codec.magic or version != codec.version or header_bytes != codec.bytes
+            or kind != codec.command or flags or payload > end - codec.bytes or meta_size > payload):
+        raise ValueError(_NOT_A_CONTROL)
+    meta_flags, count, strings_at, strings_size, descriptors_at = codec.meta.unpack_from(packet, codec.bytes)
+    if (meta_flags or strings_at != codec.fixed_end
+            or descriptors_at != _align(codec.fixed_end + strings_size)
+            or descriptors_at + codec.descriptor.size * count != codec.bytes + meta_size):
+        raise ValueError(_NOT_A_CONTROL)
+    table = packet[strings_at:strings_at + strings_size]
+    if packet[strings_at + strings_size:descriptors_at].strip(b"\0"):
+        raise ValueError(_NOT_A_CONTROL)  # the alignment padding behind the names
+    names, cursor = [], 0
+    for index in range(4):
+        offset, length = codec.ref.unpack_from(packet, codec.strings_at + codec.ref.size * index)
+        if offset == codec.null:
+            names.append(None)
+            if length:
+                raise ValueError(_NOT_A_CONTROL)
+            continue
+        if offset != cursor or length > strings_size - cursor:
+            raise ValueError(_NOT_A_CONTROL)
+        names.append(table[cursor:cursor + length].decode("utf-8"))
+        cursor += length
+    kind, mode, flags, output_kind, expires, substeps = codec.fixed.unpack_from(packet, codec.fixed_at)
+    if (kind != codec.control or mode != codec.botlab or substeps or flags & ~codec.allowed
+            or output_kind > 3 or bool(flags & codec.has_output) != bool(output_kind)):
+        raise ValueError(_NOT_A_CONTROL)
+    has_ctrl, has_pd = bool(output_kind & 1), bool(output_kind & 2)
+    sections = []  # (name, dtype, values, offset)
+    for index in range(count):
+        at = descriptors_at + codec.descriptor.size * index
+        name_at, name_size, dtype, rank, width, d1, d2, d3, offset, byte_length = codec.descriptor.unpack_from(packet, at)
+        if (name_at != cursor or name_size > strings_size - cursor or rank != 1 or d1 or d2 or d3
+                or byte_length != width * 4):
+            raise ValueError(_NOT_A_CONTROL)
+        name = table[cursor:cursor + name_size]
+        cursor += name_size
+        sections.append((name, dtype, width, offset))
+    if cursor != strings_size:
+        raise ValueError(_NOT_A_CONTROL)
+    # Every section lies where this wire lays it: after the one before, aligned, nothing between.
+    frame_end = codec.bytes + payload
+    expected = codec.bytes + meta_size
+    for _, _, width, offset in sections:
+        if offset != _align(expected) or (expected < offset and packet[expected:offset] != _PAD):
+            raise ValueError(_NOT_A_CONTROL)
+        expected = offset + width * 4
+    if expected != frame_end:
+        raise ValueError(_NOT_A_CONTROL)
+    ctrl = pd = None
+    if has_ctrl:
+        if not sections:
+            raise ValueError(_NOT_A_CONTROL)
+        name, dtype, width, offset = sections[0]
+        if name != b"ctrl" or dtype != codec.f32:
+            raise ValueError(_NOT_A_CONTROL)
+        ctrl = np.frombuffer(packet, dtype="<f4", count=width, offset=offset)
+        sections = sections[1:]
+    if has_pd:
+        pd = {}
+    previous = -1
+    for name, dtype, width, offset in sections:
+        index = codec.pd_fields.get(name)
+        value = index is not None and index < codec.values
+        if (index is None or index <= previous or pd is None
+                or dtype != (codec.f32 if value else codec.i32)):
+            raise ValueError(_NOT_A_CONTROL)
+        previous = index
+        pd[codec.pd_keys[index]] = np.frombuffer(packet, dtype="<f4" if value else "<i4", count=width, offset=offset)
+    nu, count, targets, reserved = codec.counts.unpack_from(packet, codec.counts_at)
+    if (targets or reserved or nu != (0 if ctrl is None else ctrl.size)
+            or count != (0 if pd is None or "target" not in pd else pd["target"].size)):
+        raise ValueError(_NOT_A_CONTROL)
+    written, shown, telemetry = packet[:frame_end], None, None
+    if flags & codec.follows:
+        if end - frame_end < codec.bytes:
+            raise ValueError(_NOT_A_CONTROL)
+        header = codec.header.unpack_from(packet, frame_end)
+        if (header[:7] != (codec.magic, codec.version, 0, codec.telemetry, codec.bytes, sequence,
+                           end - frame_end - codec.bytes)
+                or header[8] != generation or header[9]
+                or packet[frame_end + codec.stamp_at:frame_end + codec.stamp_at + codec.stamp.size] != _ZERO_STAMP):
+            raise ValueError(_NOT_A_CONTROL)  # the codec writes a telemetry frame without a stamp
+        try:
+            document, telemetry = transport.display_document(packet[frame_end + codec.bytes:].decode("utf-8"), CONTROL)
+        except UnicodeDecodeError:
+            document, telemetry = {}, None
+        if telemetry == document:
+            shown = packet[frame_end:]
+        elif telemetry is not None:
+            shown = bytes(codec.write_telemetry(codec.telemetry, document=telemetry, seq=sequence, generation=generation))
+        else:
+            # The page cannot show it: the control goes without, as it announces.
+            written = bytearray(written)
+            codec.flags.pack_into(written, codec.flags_at, flags & ~codec.follows)
+    elif frame_end != end:
+        raise ValueError(_NOT_A_CONTROL)
+    expires = expires if flags & codec.has_expires else math.inf
+    output = None if not has_ctrl and not has_pd else {
+        **({"ctrl": ctrl} if has_ctrl else {}), **({"substepPd": pd} if has_pd else {}),
+    }
+    frame = CommandFrame(names[0], generation, names[1], names[2], names[3], sequence, expires,
+                         CONTROL, BOTLAB, (), output)
+    return Command(frame, ctrl, pd, written, shown, telemetry)

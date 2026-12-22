@@ -73,6 +73,12 @@ class WebSimulation:
     def _connected(self):
         return self.page.connected and self._link == self.page.connection
 
+    def _page_wire(self) -> bool:
+        """Whether the page speaks BotLab's wire: then a control the service
+        holds as frames goes to it as frames; a page on OMO's JSON envelope
+        takes it as that text."""
+        return getattr(self.page, "page_wire", False)
+
     def _issue(self):
         """Check readiness under the simulation lock without building a UI report."""
         if not self._connected():
@@ -212,15 +218,23 @@ class WebSimulation:
             )
             self._emit(STATE, self.state)
 
-    def _command(self, text):
+    def _command(self, text, *, command=None):
+        """A frame off the host link: its JSON text, or — on the local HIL
+        link — a BotLab control already on BotLab's wire, read once
+        (:func:`omo.wire.omob.read_command`). Both meet the same gate, in the
+        same order; a control on the wire is forwarded as it came."""
         with self._lock:
             state, info = self.state, self.info
-            frame, telemetry, reusable = transport.decode_relay_command(text)
+            if command is None:
+                frame, telemetry, reusable = transport.decode_relay_command(text)
+            else:
+                frame, telemetry = command.frame, command.telemetry
             if not isinstance(frame, CommandFrame) or state is None or not self._connected():
                 return
             gate = Gate(info.target_id, state.generation, info.modes, {},
                         self._session, self._last.sequence if self._last else -1, info.dimensions)
-            reason = validate(frame, gate, now=state.stamp)
+            reason = (command.problem(gate, now=state.stamp) if command is not None
+                      else validate(frame, gate, now=state.stamp))
             if frame.kind != STOP:
                 reason = reason or self._issue()
                 if self._stop:
@@ -236,11 +250,14 @@ class WebSimulation:
                                  frame.generation, frame.session, frame.kind)
                 self._emit(RECEIPT, denied)
                 return
-            outgoing = replace(frame, generation=frame.generation - self._offset) if self._offset else frame
-            if self._offset or not reusable:
-                text = transport.encode_frame(outgoing, telemetry=telemetry)
-            if reusable:
-                text = transport.RelayCommand(text, outgoing, telemetry)
+            if command is not None:
+                text = command.send(frame.generation - self._offset, page_wire=self._page_wire())
+            else:
+                outgoing = replace(frame, generation=frame.generation - self._offset) if self._offset else frame
+                if self._offset or not reusable:
+                    text = transport.encode_frame(outgoing, telemetry=telemetry)
+                if reusable:
+                    text = transport.RelayCommand(text, outgoing, telemetry)
             self._command_count += 1
             self._pending = frame
             self._sent_at = state.stamp

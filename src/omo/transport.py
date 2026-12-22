@@ -565,28 +565,56 @@ def decode_relay_command(text: str):
 
 _DISPLAY_KEYS = ("calls", "inference_ms", "compute_ms", "receipt_ms", "metrics", "readback")
 _DISPLAY_FIELDS = frozenset(_DISPLAY_KEYS)
+#: What a telemetry may carry beside the display fields, in the order the page is shown them.
+_EXTRA_KEYS = ("claimedKeys", "sceneEvents", "decisions")
 
 
 def _web_command(document, text):
-    frame = frame_from_document(document, text)
-    telemetry = document.get("telemetry")
-    if not isinstance(telemetry, dict) or document.get("kind") != CONTROL:
-        return frame, None
+    return frame_from_document(document, text), display_data(document.get("telemetry"), document.get("kind"))
+
+
+def display_document(text: str, kind) -> tuple[dict, dict | None]:
+    """A telemetry document's JSON text: the object it is (``{}`` when it is
+    not one) and the display data in it, as :func:`display_data` reads it."""
+    document = _object(text)
+    return document, display_data(document, kind)
+
+
+def display_order(telemetry) -> dict:
+    """A telemetry as the page is shown its display data, key by key — the
+    order :func:`display_data` lays out — with nothing read or checked: the
+    service reads it (:mod:`omo.wire.omob`). A telemetry that is already in
+    that order is given back as it is."""
+    if not isinstance(telemetry, dict) or telemetry.keys() == _DISPLAY_FIELDS:
+        return telemetry
+    shown = {name: telemetry.get(name) for name in _DISPLAY_KEYS}
+    shown.update((name, telemetry[name]) for name in _EXTRA_KEYS if name in telemetry)
+    return shown
+
+
+def display_data(telemetry, kind) -> dict | None:
+    """The display data a control may carry, or ``None``: as it is when it is
+    exactly what the page shows, reduced to that when it is more, and nothing
+    when it is not readable. Display data is optional: none of this decides a
+    command. The local HIL link reads a control's telemetry off BotLab's wire
+    with the same rules (:mod:`omo.wire.omob`)."""
+    if not isinstance(telemetry, dict) or kind != CONTROL:
+        return None
     # An invalid display sample must never prevent the next command or stop.
     if (not _count(telemetry.get("calls"))
             or _number(telemetry.get("inference_ms")) is None
             or _number(telemetry.get("compute_ms")) is None
             or (telemetry.get("receipt_ms") is not None and _number(telemetry["receipt_ms"]) is None)):
-        return frame, None
+        return None
     for name in ("metrics", "readback"):
         values = telemetry.get(name)
         if not isinstance(values, dict):
-            return frame, None
+            return None
         for value in values.values():
             if _number(value) is None:
-                return frame, None
+                return None
     if telemetry.keys() == _DISPLAY_FIELDS:
-        return frame, telemetry
+        return telemetry
     display = {k: telemetry.get(k) for k in _DISPLAY_KEYS}
     decisions = telemetry.get("decisions")
     events = telemetry.get("sceneEvents")
@@ -608,7 +636,7 @@ def _web_command(document, text):
         and _number(item["simTime"]) is not None for item in decisions
     ):
         display["decisions"] = decisions
-    return frame, display
+    return display
 
 
 def frame_from_document(document, fallback=None):

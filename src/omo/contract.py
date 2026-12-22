@@ -353,6 +353,20 @@ def check_frame(frame: CommandFrame, gate: Gate, *, now: float | None) -> str | 
     """The final output gate: ``None`` when the adapter may execute the
     frame, else the one reason it may not. Nothing is repaired or clipped
     here; a frame that fails is refused as a whole."""
+    problem = check_frame_header(frame, gate, now=now)
+    if problem is not None or frame.kind == STOP:
+        return problem
+    if frame.mode == BOTLAB:
+        return check_output(frame.output, gate.dimensions)
+    return _check_targets(frame, gate)
+
+
+def check_frame_header(frame: CommandFrame, gate: Gate, *, now: float | None) -> str | None:
+    """The gate over everything of a frame but what it carries: ``None`` when
+    the buffers or the targets may be checked — and for a stop, which carries
+    neither. The BotLab buffers reach the local HIL link as arrays off the
+    wire; :mod:`omo.wire.omob` checks them from here with the verdicts of
+    :func:`check_output`."""
     problem = _malformed(frame)
     if problem is not None:
         return problem
@@ -389,11 +403,10 @@ def check_frame(frame: CommandFrame, gate: Gate, *, now: float | None) -> str | 
             f"mode {frame.mode!r} is not supported; this adapter takes "
             + ", ".join(gate.modes)
         )
-    if frame.mode == BOTLAB:
-        if gate.target_id != "sim" or gate.modes != (BOTLAB,) or gate.dimensions is None:
-            return "BotLab output requires a browser simulation"
-        return check_output(frame.output, gate.dimensions)
-    return _check_targets(frame, gate)
+    if frame.mode == BOTLAB and (gate.target_id != "sim" or gate.modes != (BOTLAB,)
+                                 or gate.dimensions is None):
+        return "BotLab output requires a browser simulation"
+    return None
 
 
 _OUTPUT_KEYS = {"ctrl", "substepPd"}

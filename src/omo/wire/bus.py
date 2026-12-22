@@ -39,7 +39,7 @@ from botlab.hil.protocol import MAX_FRAME_BYTES
 
 from .._errors import OmoError
 from ..bus import INFO, STATE
-from .omob import OmobLink, load, missing, speaks_omob
+from .omob import Encoded, OmobLink, load, missing, speaks_omob
 
 _LENGTH = struct.Struct("!I")
 _decode_json = json.JSONDecoder().decode
@@ -156,6 +156,13 @@ class WireBus:
     @property
     def connected(self) -> bool:
         return self._stream is not None
+
+    @property
+    def page_wire(self) -> bool:
+        """Whether the peer speaks BotLab's wire (OMOB v1), as its first bytes
+        said. A command then goes to it as the frames of that wire, never as
+        the JSON envelope's text."""
+        return self._link is not None
 
     def is_current(self, connection: int) -> bool:
         """Queued work belongs to one live peer, including its gateway lease."""
@@ -296,6 +303,8 @@ class WireBus:
         a state is more than one frame (:mod:`omo.wire.omob`)."""
         link = self._link
         if link is None:
+            if isinstance(text, Encoded):  # a peer that turned out to speak the envelope
+                text = text.as_text()
             return [encode(topic, text, keep=keep)]
         return link.encode(topic, text, keep=keep)
 
