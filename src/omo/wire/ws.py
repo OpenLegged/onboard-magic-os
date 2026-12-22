@@ -24,12 +24,15 @@ import base64
 import binascii
 import hashlib
 import re
+import select
 import selectors
 import socket
 import struct
 import threading
 import time
 import traceback
+
+import numpy as np
 
 __all__ = ["CLOSE", "Closed", "Connection", "PING", "PONG", "Protocol", "Request", "serve"]
 
@@ -112,20 +115,24 @@ class _Refused(Exception):
 # -- frames ---------------------------------------------------------------------
 
 
+def _unmask_in_place(payload: memoryview, key: bytes) -> None:
+    """A client's payload unmasked where it lies in the framer's buffer, a
+    writable view: whole 32-bit words at a time — the key is four bytes, so
+    every word of the payload meets the same four key bytes — and a tail of
+    fewer than four bytes one byte at a time."""
+    size = len(payload)
+    words, tail = divmod(size, 4)
+    if words:
+        body = np.frombuffer(payload, "<u4", words)
+        body ^= np.frombuffer(key, "<u4")[0]
+    for index in range(size - tail, size):
+        payload[index] ^= key[index & 3]
+
+
 def _unmask(payload: bytes, key: bytes) -> bytes:
-    """A client's payload as it wrote it before masking, XORed as integers a
-    MiB at a time, which bounds what a camera frame costs on top of itself."""
-    out = bytearray(len(payload))
-    view = memoryview(out)
-    step = 1 << 20
-    for at in range(0, len(payload), step):
-        piece = payload[at:at + step]
-        size = len(piece)
-        rotated = bytes(key[(at + index) & 3] for index in range(4))
-        repeated = (rotated * (size // 4 + 1))[:size]
-        view[at:at + size] = (
-            int.from_bytes(piece, "big") ^ int.from_bytes(repeated, "big")
-        ).to_bytes(size, "big")
+    """A client's payload as it wrote it before masking."""
+    out = bytearray(payload)
+    _unmask_in_place(memoryview(out), key)
     return bytes(out)
 
 
@@ -172,9 +179,17 @@ def _frame(buffer: bytearray, max_size: int):
     end = at + length
     if len(buffer) < end:
         return None
-    payload = bytes(memoryview(buffer)[at:end])
+    payload = _unmasked(buffer, at, end, key) if length else b""
     del buffer[:end]
-    return fin, opcode, _unmask(payload, key) if length else payload
+    return fin, opcode, payload
+
+
+def _unmasked(buffer: bytearray, at: int, end: int, key: bytes) -> bytes:
+    """The frame's payload out of ``buffer``, unmasked where it lies first: no
+    view of the buffer outlives the call, so the caller may cut the frame off."""
+    payload = memoryview(buffer)[at:end]
+    _unmask_in_place(payload, key)
+    return bytes(payload)
 
 
 def _head(length: int, opcode: int) -> bytes:
@@ -210,13 +225,16 @@ def _close_code(payload: bytes) -> tuple[int | None, str]:
 
 class Framer:
     """Frames in and out of one TCP socket. One reader at a time; the writes
-    are serialized. Reads wait with ``poll`` and take what is ready, so the
-    socket's own timeout stays the writer's alone."""
+    are serialized. The socket never blocks: a read takes what is there and
+    waits with ``poll``; a write that cannot go at once waits to be asked for
+    more. The socket's own timeout is not used, so a reader never waits on a
+    writer's deadline."""
 
     def __init__(self, sock: socket.socket, max_size: int) -> None:
         self.socket = sock
         self.max_size = max_size
         self.buffer = bytearray()  # read, not yet a whole frame
+        sock.setblocking(False)
         self._selector = selectors.PollSelector()
         self._selector.register(sock, selectors.EVENT_READ)
         self._writing = threading.Lock()
@@ -235,16 +253,24 @@ class Framer:
 
     def fill(self, timeout: float | None) -> None:
         """Read what is there into the buffer within ``timeout``; ``TimeoutError``
-        when nothing came. A part that came is kept for the next read."""
-        if not self._selector.select(timeout):
-            raise TimeoutError
-        try:
-            chunk = self.socket.recv(65536)
-        except OSError as error:
-            raise Closed(None, f"the link failed: {error}") from error
-        if not chunk:
-            raise Closed(None, "the peer closed the connection")
-        self.buffer += chunk
+        when nothing came. A part that came is kept for the next read. What is
+        there is taken without a wait first: a reader told the socket is ready
+        pays one read, not a poll for every layer that waited on it."""
+        limit = None if timeout is None else time.monotonic() + timeout
+        while True:
+            try:
+                chunk = self.socket.recv(65536)
+            except BlockingIOError:
+                left = None if limit is None else limit - time.monotonic()
+                if not self._selector.select(left if left is None or left > 0 else 0.0):
+                    raise TimeoutError from None
+            except OSError as error:
+                raise Closed(None, f"the link failed: {error}") from error
+            else:
+                if not chunk:
+                    raise Closed(None, "the peer closed the connection")
+                self.buffer += chunk
+                return
 
     def read(self, timeout: float | None) -> tuple[int, bytes]:
         """The next data message — ``(TEXT or BINARY, payload)``, whole. Ping,
@@ -286,13 +312,36 @@ class Framer:
             raise Protocol(f"a message of {size} bytes is past the {self.max_size} byte limit", TOO_BIG)
 
     def write(self, opcode: int, payload: bytes) -> None:
-        head = _head(len(payload), opcode)
         with self._writing:
+            self._send(_head(len(payload), opcode) + payload)
+
+    def send(self, data: bytes) -> None:
+        """Raw bytes, as the handshake's answer: not a frame."""
+        self._send(data)
+
+    def _send(self, data: bytes) -> None:
+        """Bytes out, whole. A write that cannot go at once waits to be asked
+        for more, for at most ``_WRITE_TIMEOUT`` in all."""
+        limit = None  # set when a write first cannot go at once
+        view = memoryview(data)
+        while view:
             try:
-                self.socket.settimeout(_WRITE_TIMEOUT)
-                self.socket.sendall(head + payload)
+                count = self.socket.send(view)
+            except BlockingIOError:
+                count = 0
             except OSError as error:
                 raise Closed(None, f"the link failed: {error}") from error
+            if count:
+                view = view[count:]
+                continue
+            if limit is None:
+                limit = time.monotonic() + _WRITE_TIMEOUT
+            try:
+                writable = select.select([], [self.socket], [], max(0.0, limit - time.monotonic()))[1]
+            except OSError as error:
+                raise Closed(None, f"the link failed: {error}") from error
+            if not writable:
+                raise Closed(None, "the link failed: timed out") from None
 
 
 # -- one connection -------------------------------------------------------------
@@ -533,8 +582,7 @@ def _handshake(framer: Framer, timeout: float) -> Request:
     if not valid:
         raise _Refused(400, "Bad Request")
     accept = base64.b64encode(hashlib.sha1(key[0].encode("ascii") + GUID).digest()).decode("ascii")
-    framer.socket.settimeout(_WRITE_TIMEOUT)
-    framer.socket.sendall(
+    framer.send(
         "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
         f"Sec-WebSocket-Accept: {accept}\r\n\r\n".encode("ascii")
     )
