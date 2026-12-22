@@ -361,6 +361,14 @@ def test_parameters_are_named_by_the_reset_that_declared_them():
     assert state.parameters == {"speed": 0.5, "gain": 2.0}
 
 
+def test_a_slider_value_survives_the_wire_as_it_was_shown():
+    link, shown = Link(), {"a": 0.85, "b": -0.6, "c": 0.1, "d": 180.0, "e": 1e-7, "f": -0.0}
+    link.answered((RESET, transport.encode_reset(1, project={"plans": [], "fields": [], "parameters": list(shown)})))
+    link.page._parameters = list(shown)
+    (state,) = link.sent((STATE, page_state(parameters=shown)))
+    assert state.parameters == shown
+
+
 def test_a_state_with_parameters_no_reset_declared_is_not_read_as_one():
     # No page sends that: the frame is written for the codec alone.
     state = page_state()

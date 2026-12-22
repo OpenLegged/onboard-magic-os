@@ -117,6 +117,12 @@ def _floats(values):
     return tuple(values.tolist())
 
 
+def _shortest(value) -> float:
+    """The number the page's slider showed. A float32 0.85 widens to 0.8500000238, over a
+    limit of 0.85. Its shortest spelling is the 0.85 that was sent."""
+    return float(str(value))
+
+
 def _float32(values) -> bytes:
     """Values as the float32 bytes a sensor slot is made of."""
     return np.ascontiguousarray(values, dtype="<f4").tobytes()
@@ -331,7 +337,7 @@ class OmobLink:
             if names is None or values is None or len(names) != len(values):
                 bad.append("parameters")
             else:
-                parameters = dict(zip(names, values))
+                parameters = dict(zip(names, map(_shortest, view.parameters)))
         # A state of a generation with no sample yet — a device that restarted — is told without the
         # one before it, and so is a state queued from before a reset: neither may use the other's.
         sensors = self._sensors() if self._generation == view.generation else None
