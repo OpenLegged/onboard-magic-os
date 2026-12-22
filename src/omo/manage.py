@@ -411,8 +411,6 @@ def _runtime_record() -> dict:
     from botlab import __version__ as sdk
     from botlab.inference import controller_inference_info
 
-    from ._kernel import KERNEL_NAME
-
     try:
         inference = controller_inference_info()
     except ValueError as exc:
@@ -426,7 +424,7 @@ def _runtime_record() -> dict:
             continue
     result = {"sdk": sdk, "sdk_revision": plan_contract.SDK_REVISION,
               "python": platform.python_version(), "dependencies": versions, "inference": inference,
-              "kernel": KERNEL_NAME}
+              "kernel": "python"}
     # Read the activated venv once. A later upgrade may change the current link.
     path = Path(sys.prefix).resolve() / "release.json"
     if path.is_file():

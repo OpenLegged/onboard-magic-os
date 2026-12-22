@@ -38,7 +38,7 @@
 
 以下入口共用 Python 3.8+ 和 OMO 的 `runtime` 依赖，包括固定 tag 的 `botlab-python[runtime]`、用于[加密直连](board-channel.md)的 `cryptography>=42`，以及解码网页相机 JPEG 的 `Pillow>=10`。持续集成覆盖标准 CPython 3.8 至 3.13，网页 HIL 的 OMOB v1 线协议也在其中。3.8、3.9 主要面向依赖旧系统 Python 的板卡。新环境建议选用仍在维护、与设备 ROS 和消息包兼容的 Python 版本。
 
-Python 3.8 和 3.9 解析到 `websockets` 13.1 和 MuJoCo 3.2 或 3.3 系列。离线安装还要求目标架构、解释器 ABI 和 glibc 版本对应的二进制包齐全。板端按目标 Python 的头文件重新编译 C++ 扩展，不能直接复制其他 Python 版本的扩展。
+Python 3.8 和 3.9 解析到 `websockets` 13.1 和 MuJoCo 3.2 或 3.3 系列。离线安装还要求目标架构、解释器 ABI 和 glibc 版本对应的二进制包齐全。OMO 本身是纯 Python；板端只在可选的 ROS 收发扩展可用时按目标 Python 的头文件重新编译，不能直接复制其他 Python 版本的扩展。
 
 | 入口 | 用途 | 板内通信 |
 | --- | --- | --- |
@@ -60,9 +60,7 @@ Python 3.8 和 3.9 解析到 `websockets` 13.1 和 MuJoCo 3.2 或 3.3 系列。�
 
 ## 执行内核
 
-**C++ 计算内核 `omo._native` 是 OMO 的必装组件。** 无论是否使用 ROS，运行时都需要加载该内核。缺失或加载失败时会明确报错。部分算子和动态回调仍由 Python 处理，详见[执行计划的边界](architecture.md#执行计划的边界)。
-
-编译内核的机器需要标准 CPython 3.8+（启用 GIL）、与之匹配的开发头文件 `Python.h` 和 C++17 工具链。在 libstdc++ 9、10 上，原生 JSON 编解码器使用 CPython 的浮点转换接口。缺少工具、编译失败或验证失败都会中止构建。
+**OMO 的安装包是纯 Python，不含编译的计算内核。** 控制图、观测填充和网页通信都由 Python 与 botlab-python 的批量执行器完成，安装不需要 C++ 编译器。唯一的 C++ 部分是可选的 ROS 1 和 ROS 2 收发扩展。部分算子和动态回调的边界详见[执行计划的边界](architecture.md#执行计划的边界)。
 
 安装器分别检测 ROS 1 和 ROS 2 的 C++ 开发环境。缺少相应 SDK 或工具时跳过该扩展。开始构建后若编译或导入失败，安装会在切换前中止。独立开发环境可先加载对应 ROS 的 `setup.bash`，再用运行 OMO 的 Python 执行表中的构建命令。
 
@@ -73,24 +71,23 @@ Python 3.8 和 3.9 解析到 `websockets` 13.1 和 MuJoCo 3.2 或 3.3 系列。�
 
 两个版本都需要相应的 [Python 运行时与消息包](real-ros-port.md#板端依赖)。原生扩展只负责话题，服务调用仍由 Python 完成。独立运行 `omo ros sim`、`omo ros host` 或 `omo ros relay` 也使用 Python 收发。已安装的原生扩展加载失败时，配对 HIL 和真机会报告错误。
 
-- **Linux 或 macOS**　请确保 `PATH` 中有 `c++`。板端离线安装使用板卡已有的工具链。
-- **Windows 本机源码安装**　准备 MSVC C++17 编译工具及匹配的 CPython 头文件和导入库（`libs`）。使用与 Python 架构一致的 Visual Studio Developer PowerShell，确认能找到 `cl.exe`。若只从 Windows 电脑向 Linux 板卡安装 OMO，电脑无需 MSVC。
+- **Linux 或 macOS**　构建 ROS 扩展时请确保 `PATH` 中有 `c++`。板端离线安装使用板卡已有的工具链。
+- **Windows 本机源码安装**　OMO 无需编译。需要自行构建 ROS 扩展时，准备 MSVC C++17 编译工具及匹配的 CPython 头文件和导入库（`libs`）。
 
-| 安装方式 | 在哪里构建内核 |
+| 安装方式 | 构建什么 |
 | --- | --- |
-| 两步安装或手动安装跨平台离线包 | 电脑打包源码，板卡上的 `install_release.py` 在切换版本前离线编译并验证内核。失败时保留原版本 |
-| 本机用 pip 安装源码或用 `uv sync` 创建开发环境 | 在本机编译并验证内核 |
-| 安装匹配的平台 wheel | `uv build --wheel` 已在构建机编译并验证内核。选择与目标系统、架构和 CPython ABI 匹配的 wheel，无需在安装机重新编译计算内核 |
+| 两步安装或手动安装跨平台离线包 | 无需编译 OMO。板卡上的 `install_release.py` 在切换版本前，仅在 ROS 环境可用时离线编译并验证 ROS 收发扩展。失败时保留原版本 |
+| 本机用 pip 安装源码或用 `uv sync` 创建开发环境 | 不编译任何内容 |
+| 安装 wheel | `uv build --wheel` 生成 `py3-none-any` wheel，可在任意平台安装 |
 
-以下第一条命令加载计算内核并打印二进制文件的路径，后两条检查系统能否找到 ROS 1 和 ROS 2 收发扩展。运行记录的 `runtime.kernel` 仅标记计算内核，ROS 扩展的实际加载还需要匹配的 ROS 环境和消息类型库。
+以下两条命令检查系统能否找到 ROS 1 和 ROS 2 收发扩展。运行记录的 `runtime.kernel` 固定为 `python`，ROS 扩展的实际加载还需要匹配的 ROS 环境和消息类型库。
 
 ```bash
-~/.omo/runtime/current/bin/python -I -c 'from omo._kernel import native; print(native.__file__)'
 ~/.omo/runtime/current/bin/python -I -c 'from importlib.util import find_spec; print("ROS 1 C++" if find_spec("omo._ros1_native") else "ROS 1 Python")'
 ~/.omo/runtime/current/bin/python -I -c 'from importlib.util import find_spec; print("ROS 2 C++" if find_spec("omo._ros_native") else "ROS 2 Python")'
 ```
 
-安装器将扩展摘要记入该版本的 `release.json`。重复安装时只复用验证通过且含计算内核的环境。已激活的版本目录受完整性校验保护，请通过安装新版本更新内核。
+安装器将 ROS 扩展摘要记入该版本的 `release.json`。重复安装时只复用验证通过的环境。已激活的版本目录受完整性校验保护，请通过安装新版本更新。
 
 ## 在电脑上调试（进阶）
 
@@ -107,7 +104,7 @@ python3 -m venv ~/omo-hil-venv
 
 安装时 pip 会按 `pyproject.toml` 中固定的 Git tag 获取 botlab-python，请先安装 Git。板端的控制器入口为 `omo serve`。
 
-pip 安装源码时会自动构建内核。在仓库中开发时，执行 `uv sync --locked --extra dev`。修改 C++ 源文件后，可用 `uv run --no-sync python -m omo._build_native` 在开发环境中重建内核，随后重启程序。
+pip 安装源码不需要编译。在仓库中开发时，执行 `uv sync --locked --extra dev`。
 
 安装成功后先执行 `source ~/omo-hil-venv/bin/activate`。可用 `omo sim` 做原生对照，或用 `omo serve` 调试本机控制器服务。网页连接板卡请使用[两步安装指南](omo-assistant.md)。
 
@@ -137,7 +134,7 @@ git clone --branch main --single-branch https://github.com/OpenLegged/onboard-ma
 cd onboard-magic-os
 ```
 
-**仅在准备跨平台离线包时**给构建命令加上 `OMO_BOARD_BUNDLE=1`。生成的 `py3-none-any.whl` 是提供给 `install_release.py` 的中间包，包含内核源码。单独用 pip 安装这个文件会缺少内核，无法运行 OMO。板卡需提前具备[编译环境](#执行内核)。
+跨平台离线包使用同一个 `py3-none-any.whl`，直接交给 `install_release.py`，无需额外的构建开关。
 
 构建电脑需要 Python 3.8+、pip、uv 和 git。以下命令使用新的目录，并假设目标为 Linux aarch64、CPython 3.10.18、glibc 2.31。请按板端实际补丁版本、ABI 和 glibc 调整，如 `--python-version 3.8.20 --abi cp38`。电脑本机验证可以省略全部 `--python-version`、`--abi`、`--implementation` 和 `--platform` 参数。
 
@@ -267,7 +264,7 @@ systemd 用户服务绑定具体发行目录。`install_release.py` 校验并恢
 ### 手动安装的发行包
 
 1. 先停止并核对会话结果。记下项目 ID、构建 ID、运行配置、项目内的 `config/sim2real.yaml` 与标定版本，备份原配置和服务文件。安装器只管理程序和依赖。项目记录保留在服务的 `--root`，默认是 `~/botlab`。
-2. 在相同安装根目录运行新版安装命令。解释器 ABI、wheel 和依赖摘要相同且计算内核通过验证时，安装器复用已有目录。缺少内核和构建脚本 `omo/_build_native.py` 的旧 wheel 无法重新安装，无内核的环境也无法复用。请使用新版离线包。安装失败保留当前环境。发行记录及依赖摘要分别位于 `current/release.json` 和 `current/dependencies.sha256`。
+2. 在相同安装根目录运行新版安装命令。解释器 ABI、wheel 和依赖摘要相同且验证通过时，安装器复用已有目录。安装失败保留当前环境。发行记录及依赖摘要分别位于 `current/release.json` 和 `current/dependencies.sha256`。
 3. 新进程从 `current/bin` 启动。已在运行的进程仍使用原版本，需在停止并确认后重启。服务文件若指向固定解释器路径，需核对该路径并按新环境更新，保留原服务和配置备份。
 4. 若新版本不符合预期，停止新进程并执行 `python3 install_release.py --root ~/.omo/runtime rollback`。命令会先按原发行记录重新验证上个环境。显式回退仍可恢复已安装的旧版纯 Python 环境。恢复匹配的项目版本及其内嵌标定，再用 `~/.omo/runtime/current/bin/omo --version` 核对并重启。首次从独立旧 SDK 迁移时，旧环境仍在原路径，可切回原服务配置。回退不重新下发任何控制请求。
 
@@ -282,7 +279,7 @@ systemd 用户服务绑定具体发行目录。`install_release.py` 校验并恢
 
 ### 本机离线迁移验收
 
-使用独立开发环境及可信的本机 wheel。`OMO_TEST_PREVIOUS` 需选用包含 `omo/_build_native.py` 的旧版 OMO 离线包。以下四个路径由测试人员提供，依赖目录要同时覆盖新旧包和当前 Python ABI。
+使用独立开发环境及可信的本机 wheel。`OMO_TEST_PREVIOUS` 需选用旧版 OMO 离线包。以下四个路径由测试人员提供，依赖目录要同时覆盖新旧包和当前 Python ABI。
 
 ```bash
 export OMO_TEST_LEGACY=/path/to/botlab_python-0.4.1-py3-none-any.whl

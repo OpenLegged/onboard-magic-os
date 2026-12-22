@@ -16,7 +16,6 @@ from typing import TYPE_CHECKING
 from botlab.compat import zip
 
 from ._errors import AdapterError
-from ._kernel import native
 from .contract import ACTIVE, IDLE, MUJOCO_CTRL, SIM_DATA_SHAPES, RobotState
 from .hil_subscription import HilSubscription
 
@@ -31,10 +30,6 @@ def _unit_quaternion(values):
 
 
 def _finite_coordinates(values):
-    if native is not None:
-        result = native.finite_coordinates(values)
-        if result is not NotImplemented:
-            return result
     return all(map(math.isfinite, values))
 
 
@@ -102,7 +97,7 @@ class Observations:
                     self.sim_fields.add("xpos")
         self._free_roots = free_roots
         self._measurement_bindings = None
-        self._readers = self._batch = ()
+        self._readers = ()
         if web:
             self._prepare_readers(measured=False)
         else:
@@ -110,8 +105,6 @@ class Observations:
             self._joint_entries = tuple(layout.actuation.values())
 
     def _prepare_readers(self, *, measured):
-        if native is None:
-            return
         from ._prepared import prepare_reader
 
         self._readers = tuple(
@@ -119,8 +112,6 @@ class Observations:
             prepare_reader(b, self.model, self._free_roots, measured=measured)
             for b in self.bindings
         )
-        self._batch = (tuple(r.batch for r in self._readers)
-                       if all(hasattr(r, "batch") for r in self._readers) else ())
 
     def validate_controls(self, controls, *, simulation):
         if not simulation:
@@ -270,15 +261,6 @@ class Observations:
         import numpy as np
 
         samples = context.get("samples", {})
-        if self._batch and self._readers and not samples and native is not None and (self.web or not simulation):
-            data = context["data"]
-            imu = state.imu
-            if native.fill_observations(
-                self._batch, self.bindings, data.qpos, data.qvel, context["last_action"], np.ndarray,
-                (*imu.orientation, *imu.angular_velocity) if imu is not None else None,
-            ):
-                return
-
         from botlab.observations import (
             fill_observation,
             projected_gravity_from_quaternion,

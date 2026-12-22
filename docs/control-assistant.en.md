@@ -29,9 +29,8 @@ generic middleware, then drive the robot simulation in the page via `botlab cont
 ## 1. Check the local environment
 
 This workflow connects the computer's CLI to the browser simulation. It requires no board services
-or local project files. The source installation builds the required OMO C++ kernel.
-Use a computer with internet access, standard CPython 3.8+ with the GIL enabled, matching
-development headers and a C++17 toolchain. On macOS and Linux, make sure `c++` is on `PATH`.
+or local project files. OMO is pure Python, so the source installation compiles nothing.
+Use a computer with internet access and standard CPython 3.8+.
 Start in an empty folder and open every subsequent terminal in that folder.
 
 If this guide already created a `.venv` there, check the platform-specific `botlab control --help`

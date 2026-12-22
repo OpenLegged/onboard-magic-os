@@ -101,10 +101,9 @@ def prepare(folder: Path, tags: list[str], revision: str | None = None) -> None:
         for name in ("install_release.py", "board_services.py"):
             (folder / name).write_bytes(source.read(f"onboard-magic-os-{ref}/scripts/{name}"))
     pip = [sys.executable, "-m", "pip", "--disable-pip-version-check", "--no-input"]
-    # The board can have a different CPU and Python ABI. install_release.py
-    # builds its required kernel after transferring the portable sources.
-    subprocess.run([*pip, "wheel", "--no-deps", "--wheel-dir", folder, archive],
-                   check=True, env={**os.environ, "OMO_BOARD_BUNDLE": "1"})
+    # The wheel is pure Python. install_release.py builds the optional ROS
+    # extensions on the board after transferring the portable sources.
+    subprocess.run([*pip, "wheel", "--no-deps", "--wheel-dir", folder, archive], check=True)
     wheel = single(folder, "onboard_magic_os-*.whl")
     wheels = folder / "wheels"
     wheels.mkdir()

@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import runpy
-import sysconfig
 import zipfile
 from pathlib import Path
 
@@ -22,14 +21,11 @@ def _wheel(tmp_path: Path, *, missing_doc: bool = False, missing_omo: bool = Fal
         "omo/acceleration/prepare.py", "omo/acceleration/compilers.py", "omo/acceleration/bpu.py",
         "omo/acceleration/rknn.py", "omo/gateway.py", "omo/board_channel.py", "omo/network.py",
         "omo/__init__.py", "omo/_cli.py", "omo/__main__.py",
-        "omo/_version.py", "omo/_pin.py", "omo/_plan_kernel.py", "omo/_prepared.py",
+        "omo/_version.py", "omo/_pin.py", "omo/_prepared.py",
         "omo/host.py", "omo/local.py", "omo/manage.py", "omo/ros/serve.py", "omo/web_sim.py",
         "omo/hil/__init__.py", "omo/hil/agent.py", "omo/hil/gateway.py", "omo/hil/store.py",
         "omo/sim/limits.py",
-        "omo/_kernel.py", "omo/_build_native.py", "omo/native/module.cpp", "omo/native/graph.cpp",
-        "omo/native/clip.cpp", "omo/native/stateful.cpp",
-        "omo/native/math.cpp", "omo/native/columns.cpp", "omo/native/wire.cpp", "omo/native/observations.cpp",
-        "omo/native/joints.cpp", "omo/native/joint_state.cpp", "omo/_build_ros.py",
+        "omo/_build_ros.py",
         "omo/_clock.py",
         "omo/native/python_compat.hpp", "omo/native/joint_command.hpp", "omo/native/ros_joint_command.hpp",
         "omo/native/ros.cpp", "omo/native/ros_fields.hpp", "omo/ros/native.py",
@@ -97,10 +93,9 @@ def test_gate_rejects_the_standalone_model_service(tmp_path, module):
 
 
 @pytest.mark.parametrize("name", [
-    "omo/_pin.py", "omo/_plan_kernel.py", "omo/_prepared.py",
+    "omo/_pin.py", "omo/_prepared.py",
     "omo/hil/agent.py", "omo/hil/gateway.py", "omo/hil/store.py", "omo/sim/limits.py",
-    "omo/native/graph.cpp", "omo/native/clip.cpp", "omo/native/stateful.cpp",
-    "omo/native/joints.cpp", "omo/native/joint_state.cpp", "omo/_build_ros.py",
+    "omo/_build_ros.py",
     "omo/_clock.py",
     "omo/native/python_compat.hpp", "omo/native/joint_command.hpp", "omo/native/ros_joint_command.hpp",
     "omo/native/ros.cpp", "omo/native/ros_fields.hpp", "omo/ros/native.py",
@@ -114,7 +109,7 @@ def test_gate_rejects_the_standalone_model_service(tmp_path, module):
     "omo/native/ros_mapped_feedback.hpp", "omo/native/ros_output_plan.hpp",
     "omo/real/mapped_inputs.py", "omo/real/mapped_outputs.py",
 ])
-def test_gate_requires_the_plan_kernel_and_its_native_sources(tmp_path, name):
+def test_gate_requires_the_ros_native_sources(tmp_path, name):
     with pytest.raises(ValueError, match=name):
         VERIFY["verify_archive"](_wheel(tmp_path, omit=name))
 
@@ -191,19 +186,12 @@ def test_core_wheel_rejects_bundled_wasm(tmp_path, name):
 
 
 def test_core_wheel_without_wasm_passes(tmp_path):
-    assert VERIFY["verify_archive"](_wheel(tmp_path)) is True
+    assert VERIFY["verify_archive"](_wheel(tmp_path)) is None
 
 
-def test_platform_wheel_must_ship_only_the_matching_kernel(tmp_path):
+def test_wheel_must_be_portable(tmp_path):
     wheel = _wheel(tmp_path).rename(tmp_path / "candidate-1-cp313-cp313-linux_x86_64.whl")
-    with pytest.raises(ValueError, match="matching omo._native"):
-        VERIFY["verify_archive"](wheel)
-    with zipfile.ZipFile(wheel, "a") as archive:
-        archive.writestr("omo/_native" + sysconfig.get_config_var("EXT_SUFFIX"), b"binary")
-    assert VERIFY["verify_archive"](wheel) is False
-    with zipfile.ZipFile(wheel, "a") as archive:
-        archive.writestr("omo/_ros_native.so", b"unrelated")
-    with pytest.raises(ValueError, match="matching omo._native"):
+    with pytest.raises(ValueError, match="must be portable"):
         VERIFY["verify_archive"](wheel)
 
 

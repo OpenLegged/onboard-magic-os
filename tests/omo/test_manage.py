@@ -347,7 +347,7 @@ def test_status_says_what_the_device_is_and_that_nothing_is_deployed(managed):
     assert reply["root"].endswith("serve")
     assert reply["runtime"]["python"] == reply["python"]
     assert reply["runtime"]["sdk"]
-    assert reply["runtime"]["kernel"] == "cpp"
+    assert reply["runtime"]["kernel"] == "python"
 
 
 def test_a_project_is_deployed_in_chunks_known_by_its_digest_and_only_once(managed):

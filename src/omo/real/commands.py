@@ -9,7 +9,6 @@ from __future__ import annotations
 import re
 
 from .._errors import AdapterError
-from .._kernel import native
 from ..adapter import CALIBRATION_SCHEMA, Manifest
 from ..adapter.manifest import COMMAND_FIELDS
 from ..contract import CONTROL, EFFORT, POSITION_PD, TARGET_TYPES, CommandFrame, Effort, _malformed
@@ -216,8 +215,7 @@ class CommandEncoder:
             self._binding = (target_id, mode)
             return
         paths = ("name", "items") if "items" in self._source else ("name",)
-        if (getattr(native, "joint_command", None) is not None
-                and all(type(name) is str and name.strip() for name in by_name)
+        if (all(type(name) is str and name.strip() for name in by_name)
                 and all(type(self._source.get(k)) is str and self._source[k] for k in paths)):
             # Split dotted paths once. The native loop reads the current vendor
             # order, then writes final item dictionaries or parallel arrays.
@@ -279,10 +277,6 @@ class CommandEncoder:
                 self.prepare(frame.target_id, frame.mode)
             targets = dict(frame.targets)
             complete = len(targets) == len(frame.targets) and targets.keys() == self._canonical
-            if self._plan is not None and complete:
-                result = native.joint_command(self._plan, self._by_name, targets, joint_state)
-                if result is not NotImplemented:
-                    return _header(self._fields, self._source, joint_state, stamp, sequence, result=result)
             # Portable path also supplies the exact diagnostic for rejected input.
             names = tuple(_names(self._source, joint_state))
             if names != self._names:

@@ -14,7 +14,6 @@ from operator import attrgetter, itemgetter
 from botlab.compat import zip
 
 from .._errors import AuthorityError
-from .._kernel import native
 from ..contract import (
     CONTROL,
     EFFORT,
@@ -40,9 +39,7 @@ def _unpack(layout, payload, integers=0):
     except (struct.error, TypeError, BufferError) as exc:
         raise AuthorityError(f"invalid policy payload, expected {layout.size} bytes") from exc
     # Struct.unpack yields plain floats after the two unsigned reply counters.
-    finite = (native.finite_coordinates(values[integers:]) if native is not None
-              else all(map(math.isfinite, values)))
-    if not finite:
+    if not all(map(math.isfinite, values[integers:])):
         raise AuthorityError("non-finite policy payload")
     return values
 

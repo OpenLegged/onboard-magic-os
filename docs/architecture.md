@@ -117,14 +117,12 @@ flowchart TB
 
 [CompiledProject](https://github.com/OpenLegged/onboard-magic-os/blob/main/src/omo/botlab_project.py) 加载项目模型并解析布局。OMO 与 BotLab 原生运行时复用 [`compute_control`](https://github.com/OpenLegged/botlab-python/blob/main/src/botlab/_runtime/_host_runtime.py)。网页 HIL 支持控制图和只依赖观测快照的 `Controller.step`。真机和 `omo sim` 需要能静态解析的关节输出。网页可执行的项目仍需核对[关节后端要求](hil.md#网页-hil-与离线仿真)。
 
-Python 负责项目加载、依赖排序、会话与资源管理。所有 OMO 安装都需要 [C++17 计算内核](https://github.com/OpenLegged/onboard-magic-os/blob/main/src/omo/native/module.cpp) `omo._native`，包括无 ROS 的本机仿真。内核缺失或加载失败时，运行时会报错。[ROS 1 收发扩展](https://github.com/OpenLegged/onboard-magic-os/blob/main/src/omo/native/ros1.cpp)和 [ROS 2 收发扩展](https://github.com/OpenLegged/onboard-magic-os/blob/main/src/omo/native/ros.cpp) `omo._ros_native` 仍为可选组件。两者都在使用它们的进程内加载，运行时无需编译。核对方法见[执行内核](install-release.md#执行内核)。
+Python 负责项目加载、依赖排序、会话与资源管理，也执行控制图、观测填充和网页通信的编解码。OMO 的安装包是纯 Python，没有编译的计算内核；[ROS 1 收发扩展](https://github.com/OpenLegged/onboard-magic-os/blob/main/src/omo/native/ros1.cpp)和 [ROS 2 收发扩展](https://github.com/OpenLegged/onboard-magic-os/blob/main/src/omo/native/ros.cpp) `omo._ros_native` 是唯一的 C++ 部分，且为可选组件。两者都在使用它们的进程内加载，运行时无需编译。核对方法见[执行内核](install-release.md#执行内核)。
 
 - **真机消息映射**　ROS 1 从 `genpy` 生成的消息类[动态读取字段布局](https://github.com/OpenLegged/onboard-magic-os/blob/main/src/omo/ros/ros1_fields.py)，ROS 2 通过[类型内省](https://github.com/OpenLegged/onboard-magic-os/blob/main/src/omo/native/ros_fields.hpp)取得字段描述。两者使用同一套 YAML 映射规则。[关节反馈](https://github.com/OpenLegged/onboard-magic-os/blob/main/src/omo/native/joint_state.cpp)按项目顺序还原单位、方向和零偏。[指令组装](https://github.com/OpenLegged/onboard-magic-os/blob/main/src/omo/native/joints.cpp)按设备顺序写入逐关节记录或并列数组。
 - **真机周期发送**　两个原生扩展共用 C++ [反馈缓存](https://github.com/OpenLegged/onboard-magic-os/blob/main/src/omo/native/ros_feedback.hpp)、[周期调度](https://github.com/OpenLegged/onboard-magic-os/blob/main/src/omo/native/ros_stream.hpp)和[首发确认](https://github.com/OpenLegged/onboard-magic-os/blob/main/src/omo/real/stream.py)。只读采集、关节标定和策略运行共用接收端，按物理话题独立计时。采集不创建指令发布者。标定和策略把校验过的目标交给发送线程，按板端单调时钟调度并更新映射的序号和时间戳。需要逐次重算限矩的异步策略仍由 Python 调度。ROS 1 在后台核对 Master 的注册信息，检测有时间窗口，详见[真机输出的时钟与超时](real-ros-port.md#真机输出的时钟与超时)。
-- **控制图**　[算子描述](https://github.com/OpenLegged/botlab-python/blob/main/src/botlab/_runtime/_plan_description.py)标识内置处理器、参数和运行前提。[C++ 执行计划](https://github.com/OpenLegged/onboard-magic-os/blob/main/src/omo/native/graph.cpp)在图编译时一次性解析指令、连线和输入输出槽位。每个控制周期调用一次计划，直接执行可识别的静态算子。模型节点沿用原处理器、ONNX Runtime 会话、控制分频和推理统计。
-- **观测**　项目准备阶段解析[观测绑定](https://github.com/OpenLegged/onboard-magic-os/blob/main/src/omo/_prepared.py)和静态变换。常用浮动基座观测、关节量和上一拍动作由 [C++ 批量填充](https://github.com/OpenLegged/onboard-magic-os/blob/main/src/omo/native/observations.cpp)，整组完成后才交换输出。每个观测有两个备用数组，有外部引用的快照不会被覆盖。遇到独立传感器样本、动态回调、配置改变或没有空闲数组时，沿用逐项读取逻辑。网页传来的传感器样本始终优先。
-- **数值算子**　[原生算子](https://github.com/OpenLegged/onboard-magic-os/blob/main/src/omo/native/math.cpp)直接读写连续数组，处理仿射变换、向量算术、拼接和项目已有的位置 PD 节点。计算图可直接执行标量仿射与连续列的最近帧采样。遇到特殊数值、别名、非常规布局或追踪请求，保留原处理器的语义和诊断。网页仍负责按子步执行项目输出。
-- **网页通信**　[传输处理](https://github.com/OpenLegged/onboard-magic-os/blob/main/src/omo/native/wire.cpp)直接读取单个完整的网页状态或回执帧。分片、粘包、额外字段和特殊转义交给通用解码器。[数值列处理](https://github.com/OpenLegged/onboard-magic-os/blob/main/src/omo/native/columns.cpp)一次校验位置 PD 的五列数值和三列索引，无法确认有效时使用原校验器给出具体原因。两条路径都经过同一套会话、序号、时钟和输出校验。
+- **控制图**　[算子描述](https://github.com/OpenLegged/botlab-python/blob/main/src/botlab/_runtime/_plan_description.py)标识内置处理器、参数和运行前提。控制图由 botlab-python 的执行器运行：编译时把同一依赖层级的同类小节点（motion 采样、模式选择、条件选择、空间数学、仿射、向量算术、比较、纯观测）合并成批量 NumPy 计算，输出共用一块连续数组，结果与逐节点执行按位一致。模型节点沿用原处理器、ONNX Runtime 会话、控制分频和推理统计。
+- **观测**　项目准备阶段解析[观测绑定](https://github.com/OpenLegged/onboard-magic-os/blob/main/src/omo/_prepared.py)和静态变换。常用浮动基座观测、关节量和上一拍动作由预先绑定的读取函数填充，静态输入未变时跳过校验。遇到独立传感器样本、动态回调或配置改变时，沿用逐项读取逻辑。网页传来的传感器样本始终优先。
 
 网页显示的通信与调度耗时是估算值，包含网络、编解码、板内传输和调度。单独测量编解码无法反映整个环节的耗时。
 
@@ -132,9 +130,9 @@ Python 负责项目加载、依赖排序、会话与资源管理。所有 OMO �
 
 - 观测输出是按帧提供的数组。读取方可以保留快照，若需要原地改变数组尺寸，应先复制。执行器持有备用数组的引用，弱引用的存活时间也可能比单帧更长。
 - 编译结果保留处理器和参数的引用，每次执行取实际槽位和当前数组视图。历史、动作与 PD 目标仍属于各自的处理器，重置、动态回调和后续步骤共享同一份状态。计划参与 Python 循环引用回收。
-- 替换处理器方法、改变受检查的配置、遇到未覆盖的算子或不支持的数组布局时，仅该节点调用当前的 `compute`，随后从下一条指令继续。已完成的历史更新、推理和回调不会重放。要求逐节点追踪时，整帧调用原处理器并记录输入输出。这些逐项处理和追踪功能仍需安装计算内核。
+- 替换处理器方法或改变受检查的配置时，批量执行回到按原调度顺序逐节点调用当前的 `compute`，已完成的历史更新、推理和回调不会重放。要求逐节点追踪时，整帧调用原处理器并记录输入输出。
 - 自定义行为应使用项目回调或替换方法对象。原地改写内置函数的 `__code__` 会保留对象身份，执行计划无法识别这种热补丁。
-- 开发时可在成功步进后查看 `executor._plan.stats`。其中 `steps` 是编译节点数，`native` 是本拍由 C++ 处理的节点数，含已由观测层填好的输入槽位。`model` 统计交给现有模型处理器的节点次数，真实推理调用数另由项目记录。`fallback` 统计其余调用原处理器的节点。三个计数相加等于 `steps`，只保留最近成功的一拍。
+- 开发时可读取执行器的 `program_size`，得到编译节点数和每拍实际调用次数。
 
 ### 板端调度
 

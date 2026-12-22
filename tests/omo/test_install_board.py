@@ -108,7 +108,6 @@ def test_download_and_stage_same_revision(monkeypatch, tmp_path, device, revisio
                 assert str(args[-1]).endswith("botlab-python.zip")
                 (folder / "botlab_python-0.4.1-py3-none-any.whl").write_bytes(b"botlab")
             else:
-                assert kw["env"]["OMO_BOARD_BUNDLE"] == "1"
                 _omo_wheel(folder / "onboard_magic_os-0.1-py3-none-any.whl")
         elif "download" in args:
             folder = Path(args[args.index("--dest") + 1])

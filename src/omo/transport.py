@@ -25,7 +25,6 @@ from dataclasses import asdict
 from botlab.compat import cache
 
 from ._errors import AdapterError
-from ._kernel import native
 from .contract import (
     _OUTPUT_KEYS,
     ACTIVE,
@@ -778,21 +777,11 @@ _decode = json.JSONDecoder(parse_constant=_reject).decode
 
 
 def _dump(value):
-    if native is not None:
-        encoded = native.encode_json(value)
-        if encoded is not NotImplemented:
-            return encoded
     return _encode(value)
 
 
 def _object(text, *, object_pairs_hook=None) -> dict:
     """The JSON object in ``text``; ``{}`` when the text is not one."""
-    if native is not None:
-        # Native decoding only succeeds for objects with unique keys at
-        # every level. A duplicate must visit the relay's pairs hook below.
-        value = native.decode_json(text)
-        if value is not NotImplemented:
-            return value if isinstance(value, dict) else {}
     try:
         if object_pairs_hook is None and isinstance(text, str):
             value = _decode(text)

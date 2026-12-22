@@ -2,7 +2,6 @@
 
 from itertools import combinations
 from types import SimpleNamespace
-from unittest.mock import patch
 
 import pytest
 
@@ -17,7 +16,6 @@ from omo.real.ros_port import require_output
 from omo.real.sine import calibration_gains
 from tests.omo.conftest import EXAMPLE, control
 from tests.omo.test_mapped_outputs import FRAME, STAMP, STATE, _encode
-from tests.omo.test_native_commands import encoders
 from tests.omo.test_ros_port import _profile
 
 VALUES = {"position": [-.25, .2], "velocity": [.5, .5], "kp": [20., 10.],
@@ -34,7 +32,7 @@ def doc():
 
 @pytest.mark.parametrize("columns", SUBSETS)
 @pytest.mark.parametrize("named", [True, False])
-def test_python_and_cpp_select_exact_columns(doc, columns, named, monkeypatch):
+def test_exact_columns_are_selected(doc, columns, named):
     fields = {key: "cmd." + key for key in columns}
     expected = {key: VALUES[key] for key in columns}
     frame = FRAME
@@ -49,12 +47,9 @@ def test_python_and_cpp_select_exact_columns(doc, columns, named, monkeypatch):
     assert profile.controller_modes == (frame.mode,)
     assert set(describe(profile)["command_fields"]) == set(columns)
     args = dict(joint_state=STATE, stamp=STAMP, sequence=1)
-    portable, actual = encoders(profile, frame, monkeypatch)
-    assert portable(frame, **args) == {"cmd": expected}
-    if hasattr(commands.native, "joint_command"):
-        assert actual._plan is not None
-        with patch.object(commands, "_names", side_effect=AssertionError("unexpected fallback")):
-            assert actual(frame, **args) == {"cmd": expected}
+    encoder = commands.CommandEncoder(profile)
+    encoder.prepare(frame.target_id, frame.mode)
+    assert encoder(frame, **args) == {"cmd": expected}
 
 
 def test_fixed_order_position_only_live_preflight_and_frame_type():

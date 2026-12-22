@@ -48,11 +48,7 @@ def test_command_roundtrip_requires_complete_named_targets_and_keeps_binary64(mo
     assert wire.unpack_reply(payload, SESSION) == (frame, STATS)
 
 
-@pytest.mark.parametrize("python_only", [False, True])
-def test_order_changes_are_byte_identical_and_later_steps_leave_snapshots_intact(monkeypatch, python_only):
-    if python_only:
-        monkeypatch.setattr("omo.real.step_wire.native", None)
-        monkeypatch.setattr("omo.contract.native", None)
+def test_order_changes_are_byte_identical_and_later_steps_leave_snapshots_intact():
     wire = StepWire(NAMES, ROLES, POSITION_PD)
     frame = control(sequence=2**53 + 3, target_id="bench", generation=5, session="token")
     req = wire.pack_request(21., STATE, STAMPS, .002)

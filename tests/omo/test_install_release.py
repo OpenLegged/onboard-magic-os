@@ -2,10 +2,7 @@
 from __future__ import annotations
 
 import argparse
-import base64
-import hashlib
 import json
-import shutil
 import subprocess
 import sys
 import zipfile
@@ -13,7 +10,6 @@ from pathlib import Path
 
 import pytest
 
-from omo import _native
 from omo._pin import REQUIREMENT
 from scripts import install_release as installer
 
@@ -77,44 +73,18 @@ def run_build(root: Path):
     ], capture_output=True, text=True)
 
 
-def test_offline_build_requires_the_kernel_and_keeps_ros_optional(tmp_path):
+def test_offline_build_keeps_ros_optional_and_builds_no_kernel(tmp_path):
     package = tmp_path / "omo"
     package.mkdir()
     (package / "__init__.py").touch()
+    result = run_build(tmp_path)
+    assert result.returncode == 0, result.stderr
+    assert result.stdout == ""
     for name in ("_build_ros", "_build_ros1"):
         (package / f"{name}.py").write_text("def build(*, optional): assert optional; return __name__\n")
-    build = package / "_build_native.py"
-    result = run_build(tmp_path)
-    assert result.returncode and "offline builder" in result.stderr
-    build.write_text("def build(): raise RuntimeError('no compiler')\n")
-    result = run_build(tmp_path)
-    assert result.returncode and "no compiler" in result.stderr
-    build.write_text("def build(): return None\n")
-    result = run_build(tmp_path)
-    assert result.returncode and "Missing required OMO C++ kernel" in result.stderr
-    build.write_text("def build(): return 'compiled kernel'\n")
     result = run_build(tmp_path)
     assert result.returncode == 0, result.stderr
-    assert result.stdout.splitlines() == ["Built compiled kernel", "Built omo._build_ros", "Built omo._build_ros1"]
-
-
-def test_offline_install_preserves_a_platform_wheels_recorded_kernel(tmp_path):
-    package = tmp_path / "omo"
-    package.mkdir()
-    (package / "__init__.py").touch()
-    (package / "_build_native.py").write_text("raise AssertionError('must not rebuild')\n")
-    kernel = Path(shutil.copy2(_native.__file__, package))
-    dist = tmp_path / "onboard_magic_os-1.0.dist-info"
-    dist.mkdir()
-    (dist / "METADATA").write_text("Name: onboard-magic-os\nVersion: 1.0\n")
-    record = dist / "RECORD"
-    record.write_text(f"omo/{kernel.name},,\n")
-    result = run_build(tmp_path)
-    assert result.returncode and "RECORD" in result.stderr
-    digest = base64.urlsafe_b64encode(hashlib.sha256(kernel.read_bytes()).digest()).rstrip(b"=").decode()
-    record.write_text(f"omo/{kernel.name},sha256={digest},{kernel.stat().st_size}\n")
-    result = run_build(tmp_path)
-    assert result.returncode == 0, result.stderr
+    assert result.stdout.splitlines() == ["Built omo._build_ros", "Built omo._build_ros1"]
 
 
 def test_pinned_release_uses_the_controller_gateway_alongside_the_sdk_agent(tmp_path):
@@ -126,8 +96,6 @@ def test_pinned_release_uses_the_controller_gateway_alongside_the_sdk_agent(tmp_
         (tmp_path / f"{name}.py").touch()
     for root in (package, sdk):
         (root / "__init__.py").write_text("__version__ = '1.0'")
-    shutil.copy2(_native.__file__, package)
-    (package / "_kernel.py").write_text("from . import _native as native")
     (package / "gateway.py").write_text("def serve_controller(): pass")
     (package / "_pin.py").write_text(
         f"REQUIREMENT = {REQUIREMENT!r}\nBOTLAB_VERSION = '1.0'\n"
@@ -143,7 +111,7 @@ def test_pinned_release_uses_the_controller_gateway_alongside_the_sdk_agent(tmp_
         f"Name: onboard-magic-os\nVersion: 1.0\nRequires-Dist: {REQUIREMENT}\n"
     )
     (dist / "entry_points.txt").write_text("[console_scripts]\nomo = omo._cli:main\n")
-    (dist / "RECORD").write_text("omo/_pin.py,,\nomo/gateway.py,,\nomo/_plan_kernel.py,,\n")
+    (dist / "RECORD").write_text("omo/_pin.py,,\nomo/gateway.py,,\n")
     bp = tmp_path / "botlab_python-1.0.dist-info"
     bp.mkdir()
     (bp / "METADATA").write_text("Name: botlab-python\nVersion: 1.0\n")

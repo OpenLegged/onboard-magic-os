@@ -38,7 +38,6 @@ from json.encoder import encode_basestring_ascii as _quote
 from botlab.hil.protocol import MAX_FRAME_BYTES
 
 from .._errors import OmoError
-from .._kernel import native
 from ..bus import INFO, STATE
 from .omob import OmobLink, load, missing, speaks_omob
 
@@ -384,11 +383,6 @@ class WireBus:
             self._lost("the peer closed the connection")
             return False
         link = self._link
-        if link is None and native is not None and not self._buffer and len(chunk) - _LENGTH.size <= MAX_FRAME:
-            frame = native.decode_envelope(chunk)
-            if frame is not NotImplemented:
-                self._frames.append((*frame, False))
-                return True
         self._buffer += chunk
         try:
             if link is None and speaks_omob(self._buffer):
