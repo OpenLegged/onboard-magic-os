@@ -76,6 +76,7 @@ def _sim(project):
 @pytest.mark.parametrize("mode", ["raw", "pd"])
 def test_group_hil_uses_one_snapshot_and_scoped_actions(tmp_path, mode):
     with closing(CompiledProject(_pair(tmp_path, mode, mode))) as project:
+        assert not project.has_unsent_scene_events
         sim = _sim(project)
         sub = project.web_subscription()
         assert transport.decode_web_reset(transport.encode_reset(1, project=sub)) == (1, sub)
@@ -95,6 +96,7 @@ def test_group_hil_uses_one_snapshot_and_scoped_actions(tmp_path, mode):
         with pytest.raises(ProjectNotSupported, match="require simulation"):
             project.compute(sample, simulation=False)
         result = project.compute(sample, simulation=True)
+        assert project.has_unsent_scene_events
         frame = project.output.frame(sample, result, session="pair", sequence=0, validity_s=0.02)
         if mode == "pd":
             assert frame.mode == BOTLAB and frame.output["substepPd"]["ctrlIndices"] == [1, 0]
@@ -112,6 +114,7 @@ def test_group_hil_uses_one_snapshot_and_scoped_actions(tmp_path, mode):
             "sceneEvents": [{"tick": 1, "frame": 0, "x": 2.}],
         }
         assert "sceneEvents" not in project.telemetry()
+        assert not project.has_unsent_scene_events
         # Each controller sees only its own last action. The shared async
         # computation emits one event, even with two independent consumers.
         project.compute(replace(sample, parameters={"bias": 0.}), simulation=True)
@@ -119,11 +122,15 @@ def test_group_hil_uses_one_snapshot_and_scoped_actions(tmp_path, mode):
         assert project.action["second"].tolist() == [14.5]
         assert project.telemetry()["sceneEvents"] == [{"tick": 2, "frame": 1, "x": 2.}]
         project.reset(reset_physics=False)
+        assert not project._events_sent
+        assert not project.has_unsent_scene_events
         assert "sceneEvents" not in project.telemetry()
         assert project.action is None
         project.compute(sample, simulation=True)
         assert project.action["second"].tolist() == [7.5]
+        assert project.has_unsent_scene_events
         assert project.telemetry()["sceneEvents"] == [{"tick": 1, "frame": 0, "x": 2.}]
+        assert not project.has_unsent_scene_events
 
 
 def test_group_local_and_hil_match_on_the_same_inputs(tmp_path):

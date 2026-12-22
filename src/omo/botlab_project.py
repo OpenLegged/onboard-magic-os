@@ -81,6 +81,7 @@ class CompiledProject:
             raise
         self._measurement_plan = ExitStack()
         self._result = None
+        self._events_sent = False
         self._step_index = 0
         self._last_action = None
 
@@ -149,7 +150,7 @@ class CompiledProject:
     def has_unsent_scene_events(self) -> bool:
         """Whether the latest computed step carries scene events not yet sent."""
         return (self._result is not None and bool(self._result.scene_events)
-                and not getattr(self, "_events_sent", True))
+                and not self._events_sent)
 
     def snapshot_fields(self):
         """Extra arrays selected by the simulation project's own queries."""
@@ -365,6 +366,7 @@ class CompiledProject:
         if self._gravity_guard:
             self._gravity_guard.reset()
         self._result = None
+        self._events_sent = False
         self._step_index = 0
         self._last_action = None
 
