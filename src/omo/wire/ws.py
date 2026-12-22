@@ -337,8 +337,10 @@ class Framer:
             if limit is None:
                 limit = time.monotonic() + _WRITE_TIMEOUT
             try:
-                writable = select.select([], [self.socket], [], max(0.0, limit - time.monotonic()))[1]
-            except OSError as error:
+                waiter = select.poll()  # any descriptor number, which select() does not take
+                waiter.register(self.socket, select.POLLOUT)
+                writable = waiter.poll(max(0.0, limit - time.monotonic()) * 1000)
+            except (OSError, ValueError) as error:  # ValueError: closed under this writer
                 raise Closed(None, f"the link failed: {error}") from error
             if not writable:
                 raise Closed(None, "the link failed: timed out") from None

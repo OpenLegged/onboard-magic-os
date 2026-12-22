@@ -373,3 +373,25 @@ def test_a_frame_s_payload_stays_whole_once_the_next_one_is_read_into_the_same_b
     finally:
         ours.close()
         theirs.close()
+
+
+def test_a_write_that_waits_on_a_socket_closed_meanwhile_ends_the_link():
+    """The peer reads nothing, so the write waits; the socket goes from under it."""
+    ours, theirs = socket.socketpair()
+    with ours, theirs:
+        framer = ws.Framer(ours, 1 << 26)
+        real = framer.socket
+
+        class Gone:
+            """The socket as the writer finds it once another thread closed it before the wait."""
+            def send(self, data):
+                raise BlockingIOError
+
+            def fileno(self):
+                return -1
+
+        framer.socket = Gone()
+        with pytest.raises(ws.Closed):
+            framer.write(ws.PING, b"x")
+        framer.socket = real
+        framer.release()
