@@ -128,8 +128,6 @@ def _pack(value):
 def _unpack(packet, resolve_sensors=None):
     value = _SampleReader(io.BytesIO(packet)).load()
     if type(value) is tuple:
-        if len(value) == 13:  # snapshots written before realtime metadata
-            value = value + (None, None)
         if len(value) != 15:
             raise ValueError("invalid simulation snapshot")
         if resolve_sensors is not None and value[11]:

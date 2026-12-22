@@ -170,8 +170,7 @@ class CompiledProject:
             raise AdapterError("the backend control period or physics timestep differs from the project")
         web = info is not None and info.web_hil
         if info is not None and info.offers_realtime:
-            # Validate the optional state rate now, before a run opens.
-            self.state_rate_hz
+            _ = self.state_rate_hz  # refuse a bad state_hz now, before a run opens
         if web:
             # Static policies can use just the project robots. A callback can read
             # scene_qpos / scene_qvel, so a shorter subscription would corrupt its view.

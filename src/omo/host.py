@@ -14,10 +14,11 @@ from __future__ import annotations
 import itertools
 import math
 import secrets
+import time
 from dataclasses import dataclass
 
 from ._errors import AdapterError, HostError
-from .botlab_project import CompiledProject, ProjectNotSupported
+from .botlab_project import TELEMETRY_MIN_INTERVAL_S, CompiledProject, ProjectNotSupported
 from .contract import (
     ACTIVE,
     IDLE,
@@ -64,6 +65,18 @@ class RunSummary:
     timings: TimingReport | None = None
     stop_confirmed: bool | None = None
     released: bool = False
+    #: Control periods skipped in realtime while the controller was busy.
+    skipped: int = 0
+    #: Whether this run used the realtime clock.
+    realtime: bool = False
+
+    @property
+    def skipped_states(self) -> int:
+        return self.skipped
+
+    @property
+    def skipped_steps(self) -> int:
+        return self.skipped
 
 
 class ControlHost:
@@ -88,8 +101,11 @@ class ControlHost:
     ):
         self._project = CompiledProject(project)
         try:
+            info = getattr(adapter, "info", None) if getattr(adapter, "remote", False) else None
+            realtime = info is not None and info.web_hil and info.offers_realtime
             if validity_s is None:
-                validity_s = 2.0 / self._project.control_hz
+                validity_s = (self._project.command_timeout_s if realtime
+                              else 2.0 / self._project.control_hz)
             self._validity = float(validity_s)
             if not math.isfinite(self._validity) or not self._validity > 0:
                 raise HostError(f"validity_s must be positive, not {validity_s!r}")
@@ -107,6 +123,8 @@ class ControlHost:
                     limit_pd_target_to_joint_range=self._project.limit_pd_target_to_joint_range,
                 )
             )
+            self._realtime = False
+            self._web_hil = False
             self._reason = self._readiness()
             self._state = NOT_READY if self._reason else STANDBY
             self._session: str | None = None
@@ -116,8 +134,10 @@ class ControlHost:
             self.steps = 0
             self.accepted = 0
             self.rejected = 0
+            self._skipped = 0
             self._began: float | None = None  # the adapter's clock when the run began
             self._timings: Timings | None = None  # the run's, on this host's clock
+            self._last_telemetry_at: float | None = None
             if self._state == STANDBY:
                 self._reset_all()
         except BaseException:
@@ -152,6 +172,11 @@ class ControlHost:
     def validity_s(self) -> float:
         return self._validity
 
+    @property
+    def skipped(self) -> int:
+        """Control periods skipped in the current run in realtime."""
+        return self._skipped
+
     # -- lifecycle ----------------------------------------------------------
 
     def start(self, *, record_timings: bool = True) -> str:
@@ -170,6 +195,8 @@ class ControlHost:
         self._sequence = 0
         self._began = self.adapter.time
         self._advanced = 0
+        self._skipped = 0
+        self._last_telemetry_at = None
         self._timings = Timings(1 / self._project.control_hz, history=record_timings and not self._web_hil)
         self._state = RUNNING
         return self._session
@@ -186,7 +213,7 @@ class ControlHost:
         if self._web_hil:
             if state.status not in (IDLE, ACTIVE):
                 return self._fault(*started, f"the adapter {state.status}: {state.reason}")
-            if state.sequence != self._sequence:
+            if not self._realtime and state.sequence != self._sequence:
                 return self._fault(*started, "simulation state does not match the last control")
         invalid = [item.name for item in state.inputs if not item.valid]
         if invalid:
@@ -215,8 +242,8 @@ class ControlHost:
         self._timings.computed()
         self._sequence = frame.sequence
         if self._web_hil:
-            telemetry = {**self._project.telemetry(), **self._timings.latest_ms()}
-            telemetry["receipt_ms"] = adapter.receipt_ms
+            telemetry = (self._realtime_telemetry() if self._realtime
+                         else self._web_hil_telemetry())
             receipt = adapter.command(frame, telemetry=telemetry)
         else:
             receipt = adapter.command(frame)
@@ -240,6 +267,8 @@ class ControlHost:
                 *started, f"the adapter {period.status}: {period.reason}",
                 sequence=frame.sequence, receipt=receipt, period=period,
             )
+        if self._realtime:
+            self._count_skipped(state.stamp, period.stamp)
         self._advanced += 1
         ended = None
         if result.completed:
@@ -312,12 +341,14 @@ class ControlHost:
     def _summary(self, reason: str | None) -> RunSummary:
         final = self.adapter.state()
         began = final.stamp if self._began is None else self._began
-        elapsed = self._advanced / self._project.control_hz if self._web_hil else final.stamp - began
+        elapsed = (self._advanced / self._project.control_hz
+                   if self._web_hil and not self._realtime else final.stamp - began)
         return RunSummary(
             elapsed, self.steps, self.accepted, self.rejected,
             self._state, reason, {item.name: item.position for item in final.joints},
             None if self._timings is None else self._timings.report(),
             self.stop_confirmed, self.released,
+            self._skipped, self._realtime,
         )
 
     def close(self) -> None:
@@ -337,11 +368,45 @@ class ControlHost:
 
     # -- internals ----------------------------------------------------------
 
+    def _web_hil_telemetry(self) -> dict:
+        telemetry = {**self._project.telemetry(), **self._timings.latest_ms()}
+        telemetry["receipt_ms"] = self.adapter.receipt_ms
+        return telemetry
+
+    def _realtime_telemetry(self) -> dict | None:
+        """Telemetry at most 10 Hz, except when the step carries scene events."""
+        now = time.monotonic()
+        if (not self._project.has_unsent_scene_events
+                and self._last_telemetry_at is not None
+                and now - self._last_telemetry_at < TELEMETRY_MIN_INTERVAL_S):
+            return None
+        telemetry = self._web_hil_telemetry()
+        self._last_telemetry_at = now
+        return telemetry
+
+    def _grid(self, stamp: float) -> int:
+        """The control-period grid point ``t0 + k*T`` a stamp belongs to."""
+        origin = self._began
+        if origin is None:
+            return 0
+        ratio = (stamp - origin) * self._project.control_hz
+        nearest = round(ratio)
+        if math.isclose(ratio, nearest, rel_tol=1e-6, abs_tol=1e-9):
+            return int(nearest)
+        return math.floor(ratio)
+
+    def _count_skipped(self, before: float, after: float) -> None:
+        """Count control grid points the page advanced past while we computed."""
+        skipped = self._grid(after) - self._grid(before) - 1
+        if skipped > 0:
+            self._skipped += skipped
+
     def _readiness(self) -> str | None:
+        info = self.adapter.info if self.adapter.remote else None
+        self._web_hil = info is not None and info.web_hil
+        self._realtime = self._web_hil and info.offers_realtime
         try:
-            info = self.adapter.info if self.adapter.remote else None
             self._project.prepare(info)
-            self._web_hil = info is not None and info.web_hil
             # Compiling a large project can outlive the page's idle sample.
             # In HIL only the fresh, subscribed generation is an input.
             if self.adapter.remote and not self._web_hil:
@@ -352,7 +417,7 @@ class ControlHost:
 
     def _reset_web_scene(self, reason=None, spec=None):
         """Discard any pre-reset output and resume at the new page sample."""
-        subscription = self._project.web_subscription()
+        subscription = self._project.web_subscription(realtime=self._realtime)
         if spec is not None:
             subscription["motionReset"] = spec
         generation = self.adapter.reset(project=subscription)

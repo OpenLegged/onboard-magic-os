@@ -20,7 +20,6 @@ from .contract import (
     IDLE,
     SIMULATION_INPUTS,
     STOP,
-    STOPPED,
     CommandFrame,
     Gate,
     InputStatus,
@@ -298,10 +297,6 @@ class WebSimulation:
 
     @staticmethod
     def _state_meta(value):
-        if type(value) is PendingState:
-            return _Meta(value.target_id, value.generation, value.sequence, value.stamp,
-                         value.status, value.paused, value.reason, value.session,
-                         value.last_applied_command_seq, 0)
         return _Meta(value.target_id, value.generation, value.sequence, value.stamp,
                      value.status, value.paused, value.reason, value.session,
                      value.last_applied_command_seq, 0)
@@ -471,7 +466,10 @@ class WebSimulation:
         if meta.grid >= self._due_k:
             self._skipped += meta.grid - self._due_k
             self._due_k = meta.grid + 1
-        self._busy = True
+        # The controller answers a new sample with a command, and only that. A pause or a
+        # heartbeat repeats the last sample: waiting for its answer would never end.
+        if previous is None or (previous.sequence, previous.stamp) != (state.sequence, state.stamp):
+            self._busy = True
         self._publish_state()
 
     def _deliver_if_due(self):
