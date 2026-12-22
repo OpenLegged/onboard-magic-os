@@ -261,8 +261,8 @@ class Framer:
             try:
                 chunk = self.socket.recv(65536)
             except BlockingIOError:
-                left = None if limit is None else limit - time.monotonic()
-                if not self._selector.select(left if left is None or left > 0 else 0.0):
+                left = None if limit is None else max(0.0, limit - time.monotonic())
+                if not self._selector.select(left):
                     raise TimeoutError from None
             except OSError as error:
                 raise Closed(None, f"the link failed: {error}") from error
