@@ -6,11 +6,12 @@ Only the adapter advances physics.
 
 from __future__ import annotations
 
-import ctypes
 import math
 from collections.abc import Mapping
 from contextlib import ExitStack
 from typing import TYPE_CHECKING
+
+import numpy as np
 
 from ._errors import AdapterError, OmoError
 from .gravity_guard import load_gravity_guard, policy_gravity
@@ -33,8 +34,13 @@ def _finite_values(values):
             and type(value) in (int, float) and math.isfinite(value)}
 
 
+_FLOAT32 = np.zeros(1, np.float32)
+
+
 def _float32(value) -> float:
-    return ctypes.c_float(value).value
+    """``value`` as a float32 holds it, as a Python float."""
+    _FLOAT32[0] = value
+    return float(_FLOAT32[0])
 
 
 def _page_plays_the_scene(event) -> None:
@@ -68,6 +74,9 @@ class CompiledProject:
             )
         self._gravity_guard = load_gravity_guard(directory)
         self._run = open_headless(directory)
+        from botlab._control import ControllerInput
+
+        self._input = ControllerInput  # the step's input, made without importing again
         try:
             self._run.session.register_scene_event_receiver(_page_plays_the_scene)
             # The preset checks and the torque-speed limiter are OMO's, not the
@@ -82,6 +91,15 @@ class CompiledProject:
         self._result = None
         self._step_index = 0
         self._last_action = None
+        # What a step reads without looking it up again: the period, the declared parameters
+        # (their names and limits) and the callbacks ``ControllerInput`` takes.
+        self._period = 1.0 / self.control_hz
+        declared = self._run.manifest["parameters"]
+        self._declared = declared
+        self._limits = {name: tuple(limit for limit in (spec.get("min"), spec.get("max")) if limit is not None)
+                        for name, spec in declared.items()}
+        self._state = self._simulation = self._resetter = None
+        self._deviations = 0
 
     @property
     def name(self) -> str:
@@ -230,65 +248,27 @@ class CompiledProject:
         Parameters persist like BotLab's sliders. Set a mapped command to
         None to release its override. The caller owns time and physics.
         """
-        from botlab import ControllerInput
-
         session = self._run.session
         if session.has_controller_group and not simulation:
             raise ProjectNotSupported("multi-robot controllers require simulation")
         if session.completed:
             raise ProjectNotSupported("the run is completed; reset before computing again")
-        period = 1.0 / self.control_hz
+        period = self._period
         if dt is None:
             dt = period
         if not math.isfinite(dt) or not math.isclose(dt, period, rel_tol=1e-6):
             raise ProjectNotSupported(f"the compiled graph requires a step of {period:g} s")
+        run = self._run
         for name, value in (parameters or {}).items():
-            self._run.set_parameter(name, value)
+            run.set_parameter(name, value)
         for name, value in (commands or {}).items():
             if value is None:
-                self._run.clear_command(name)
+                run.clear_command(name)
             else:
-                self._run.set_command(name, value)
-
-        guard = self._gravity_guard
-        deviations = 0
-
-        def fill(last_action, read_parameter):
-            nonlocal deviations
-            data = self.observations.fill(state, last_action, read_parameter, simulation=simulation)
-            if guard:
-                deviations = guard.check(policy_gravity(self.observations, state, simulation=simulation))
-            return data
-
-        def reset_scene(reason, spec):
-            nonlocal state
-            state = reset(reason, spec)
-            check_parameters()
-            if guard:
-                guard.reset(round(state.stamp / period))
-            return state.stamp
-
-        def check_parameters():
-            declared = self._run.manifest["parameters"]
-            if self.observations.web and declared and state.parameters is None:
-                raise AdapterError("missing declared browser parameters")
-            if state.parameters is not None:
-                if not simulation:
-                    raise AdapterError("browser parameters require a simulation state")
-                if not isinstance(state.parameters, Mapping) or state.parameters.keys() != declared.keys():
-                    raise AdapterError("browser parameters must match the project's declarations")
-
-        def slider_values():
-            """What the page sent, with a limit that float32 rounded outwards (pi/2) put back."""
-            values = dict(state.parameters)
-            for name, value in values.items():
-                declared = self._run.manifest["parameters"][name]
-                for limit in (declared.get("min"), declared.get("max")):
-                    if limit is not None and value != limit and _float32(value) == _float32(limit):
-                        values[name] = limit
-            return values
-
-        check_parameters()
+                run.set_command(name, value)
+        # What the step's callbacks read: no closure is made per step.
+        self._state, self._simulation, self._resetter = state, simulation, reset
+        self._check_parameters()
         if state.controls is not None:
             self.observations.validate_controls(state.controls, simulation=simulation)
         if self._step_index == 0:
@@ -296,19 +276,59 @@ class CompiledProject:
             self._measurement_plan.close()
             if not simulation and not self.observations.web:
                 self._prepare_measurements(state)
-        step = session.compute_control(ControllerInput(
-            index=self._step_index, last_action=self._last_action, fill_observations=fill,
-            reset=reset_scene if reset is not None else None,
-            parameters=slider_values() if state.parameters else state.parameters,
+        step = session.compute_control(self._input(
+            index=self._step_index, last_action=self._last_action, fill_observations=self._fill,
+            reset=self._reset_scene if reset is not None else None,
+            parameters=self._slider_values() if state.parameters else state.parameters,
             commands=state.controls,
         ))
+        guard = self._gravity_guard
         if guard:
-            guard.commit(deviations)
+            guard.commit(self._deviations)
         self._step_index += 1
         self._result = step
         self._events_sent = False
         self._last_action = step.action
         return step
+
+    def _fill(self, last_action, read_parameter):
+        """``ControllerInput.fill_observations``: the observations of this step's state."""
+        state, simulation = self._state, self._simulation
+        data = self.observations.fill(state, last_action, read_parameter, simulation=simulation)
+        guard = self._gravity_guard
+        if guard:
+            self._deviations = guard.check(policy_gravity(self.observations, state, simulation=simulation))
+        return data
+
+    def _reset_scene(self, reason, spec):
+        """``ControllerInput.reset``: the scene resets and the step goes on from the new state."""
+        reset = self._resetter
+        self._state = state = reset(reason, spec)
+        self._check_parameters()
+        guard = self._gravity_guard
+        if guard:
+            guard.reset(round(state.stamp / self._period))
+        return state.stamp
+
+    def _check_parameters(self):
+        state, declared = self._state, self._declared
+        if self.observations.web and declared and state.parameters is None:
+            raise AdapterError("missing declared browser parameters")
+        parameters = state.parameters
+        if parameters is not None:
+            if not self._simulation:
+                raise AdapterError("browser parameters require a simulation state")
+            if not isinstance(parameters, Mapping) or parameters.keys() != declared.keys():
+                raise AdapterError("browser parameters must match the project's declarations")
+
+    def _slider_values(self):
+        """What the page sent, with a limit that float32 rounded outwards (pi/2) put back."""
+        values = dict(self._state.parameters)
+        for name, value in values.items():
+            for limit in self._limits.get(name, ()):
+                if value != limit and _float32(value) == _float32(limit):
+                    values[name] = limit
+        return values
 
     def reset(self, *, reset_physics=True) -> None:
         """Reset the plan. A remote simulator owns its own physics reset."""
