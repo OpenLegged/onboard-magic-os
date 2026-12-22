@@ -38,7 +38,10 @@ _OPERATIONS = {COMMAND: b"C", RESET: b"R"}
 
 @contextmanager
 def hil_cpus():
-    """Keep a local HIL session on the faster cluster of asymmetric Linux boards.
+    """Keep the service and its controllers on the small cores of asymmetric Linux boards.
+
+    Models run on the NPU, so the big cores stay free for the robot's other software.
+    Start the service under ``taskset`` to choose the cores yourself.
 
     Only narrow the launching thread's allowed set. New gateway threads and the
     host inherit that set. Never change priorities, other services or governors.
@@ -51,12 +54,12 @@ def hil_cpus():
                 n: int(Path(f"/sys/devices/system/cpu/cpu{n}/cpu_capacity").read_text())
                 for n in allowed
             }
-            peak = max(capacity.values())
-            # Allow a near-equal performance cluster, leave homogeneous or
-            # very small CPU sets alone. Missing topology means no preference.
-            fast = {n for n, value in capacity.items() if value * 4 >= peak * 3}
-            if min(capacity.values()) > 0 and 2 <= len(fast) < len(allowed):
-                os.sched_setaffinity(0, fast)
+            least = min(capacity.values())
+            # Allow a near-equal small cluster, leave homogeneous or very small
+            # CPU sets alone. Missing topology means no preference.
+            small = {n for n, value in capacity.items() if value * 3 <= least * 4}
+            if least > 0 and 2 <= len(small) < len(allowed):
+                os.sched_setaffinity(0, small)
                 previous = allowed
         except (AttributeError, OSError, ValueError):
             pass

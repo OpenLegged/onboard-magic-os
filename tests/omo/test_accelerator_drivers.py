@@ -61,6 +61,45 @@ def test_rknn_runtime_order_mixed_layouts_and_roundtrip(lite, tmp_path):
         backend.infer(handle, {})
 
 
+def test_rknn_repeats_inference_although_the_vendor_rewrites_the_format_list(lite, tmp_path):
+    backend = rknn.create_backend()
+    handle, _, _ = backend.load(tmp_path / "policy.rknn")
+    formats = []
+
+    def inference(inputs, data_format):
+        formats.append(list(data_format))
+        data_format[:] = [3] * len(data_format)
+        return [inputs[0]]
+
+    lite.inference.side_effect = inference
+    data = np.zeros([1, 2, 3, 4], np.float32)
+    for _ in range(2):
+        backend.infer(handle, {"state": data, "image": data})
+    assert formats == [["nhwc", "nchw"]] * 2
+
+
+def test_rknn_prefers_the_installed_runtime_only_while_loading(lite, tmp_path, monkeypatch):
+    import ctypes
+
+    from omo.acceleration import auto
+
+    opened = []
+
+    class Library:
+        def __init__(self, name, *args, **kwargs):
+            opened.append(name)
+
+    monkeypatch.setattr(ctypes, "CDLL", Library)
+    monkeypatch.setattr(auto, "npu_home", lambda: tmp_path)
+    library = tmp_path / "lib" / "librknnrt.so"
+    lite.load_rknn.side_effect = lambda path: ctypes.CDLL("/usr/lib/librknnrt.so") and 0
+    rknn.create_backend().load(tmp_path / "policy.rknn")
+    library.parent.mkdir()
+    library.touch()
+    rknn.create_backend().load(tmp_path / "policy.rknn")
+    assert opened == ["/usr/lib/librknnrt.so", str(library)] and ctypes.CDLL is Library
+
+
 @pytest.mark.parametrize("failure", ["load", "init", "missing", "duplicate", "dynamic", "layout"])
 def test_rknn_releases_on_load_failure(lite, tmp_path, failure):
     if failure == "load":

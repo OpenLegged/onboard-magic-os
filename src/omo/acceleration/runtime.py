@@ -55,29 +55,45 @@ class Selection:
     options: dict
 
 
+def _selection(folder: Path) -> Selection:
+    spec, fingerprint = _manifest(folder)
+    record = json.loads((folder / "verified.json").read_bytes())
+    if (not isinstance(record, dict) or record.get("passed") is not True
+            or record.get("manifest_sha256") != fingerprint
+            or not isinstance(record.get("options"), dict)):
+        raise ValueError("Verification missing, stale or failed. Run omo accelerate verify")
+    return Selection(folder, spec, record["options"])
+
+
+def verified(folder: Path) -> bool:
+    try:
+        _selection(folder)
+    except (OSError, ValueError):
+        return False
+    return True
+
+
 def selected() -> dict[str, Selection]:
-    """Only the operator can opt in. No directory scanning, probing or format heuristics."""
+    """The operator's explicit artifacts, otherwise the ones made for this board's NPU or BPU."""
     value = os.environ.get("OMO_ACCELERATORS")
-    if not value:
-        return {}
+    if value is None:
+        from .auto import cached
+
+        folders = cached()
+    else:
+        folders = [Path(item) for item in value.split(os.pathsep)] if value else []
     result = {}
-    for item in value.split(os.pathsep):
-        folder = Path(item)
+    for folder in folders:
         if not folder.is_absolute():
             raise ValueError("OMO_ACCELERATORS requires absolute artifact directories")
         try:
-            spec, fingerprint = _manifest(folder)
-            record = json.loads((folder / "verified.json").read_bytes())
-            if (not isinstance(record, dict) or record.get("passed") is not True
-                    or record.get("manifest_sha256") != fingerprint
-                    or not isinstance(record.get("options"), dict)):
-                raise ValueError("Verification missing, stale or failed. Run omo accelerate verify")
+            choice = _selection(folder)
         except (OSError, ValueError) as exc:
             raise ValueError(f"Cannot use accelerator {folder}: {exc}") from exc
-        key = spec["onnx_sha256"]
+        key = choice.spec["onnx_sha256"]
         if key in result:
             raise ValueError(f"Multiple accelerators selected for the same ONNX model: {key}")
-        result[key] = Selection(folder, spec, record["options"])
+        result[key] = choice
     return result
 
 

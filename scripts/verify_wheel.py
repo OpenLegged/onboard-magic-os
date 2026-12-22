@@ -152,7 +152,7 @@ def verify_archive(wheel: Path) -> None:
         required = {f"omo/docs/{name}" for name in DOCS}
         required.update({
             "omo/acceleration/__init__.py", "omo/acceleration/cli.py", "omo/acceleration/runtime.py",
-            "omo/acceleration/prepare.py", "omo/acceleration/compilers.py", "omo/acceleration/bpu.py",
+            "omo/acceleration/auto.py", "omo/acceleration/prepare.py", "omo/acceleration/compilers.py", "omo/acceleration/bpu.py",
             "omo/acceleration/rknn.py", "omo/gateway.py", "omo/board_channel.py", "omo/network.py",
             "omo/__init__.py", "omo/_cli.py", "omo/__main__.py",
             "omo/_version.py", "omo/_pin.py", "omo/_prepared.py",

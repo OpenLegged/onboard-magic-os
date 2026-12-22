@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import ctypes
+import sys
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -45,6 +48,33 @@ def _ports(runtime, count, *, output):
     return ports, nhwc
 
 
+@contextmanager
+def _installed_runtime():
+    """RKNNLite only looks in /usr/lib, where board images often keep an old librknnrt.
+    Use the matching one the installer placed under ~/.omo/npu, without touching the system."""
+    from .auto import npu_home
+
+    packages, library = npu_home() / "runtime", npu_home() / "lib" / "librknnrt.so"
+    if packages.is_dir() and str(packages) not in sys.path:
+        sys.path.append(str(packages))
+    if not library.is_file():
+        yield
+        return
+    original = ctypes.CDLL
+
+    class Library(original):
+        def __init__(self, name, *args, **kwargs):
+            if str(name).endswith("librknnrt.so"):
+                name = str(library)
+            super().__init__(name, *args, **kwargs)
+
+    ctypes.CDLL = Library
+    try:
+        yield
+    finally:
+        ctypes.CDLL = original
+
+
 class RknnBackend:
     def __init__(self, *, core_mask: int = 0, data_format: str = "nchw"):
         if type(core_mask) is not int or not 0 <= core_mask <= 7:
@@ -61,6 +91,10 @@ class RknnBackend:
         }
 
     def load(self, path: Path):
+        with _installed_runtime():
+            return self._load(path)
+
+    def _load(self, path: Path):
         try:
             from rknnlite.api import RKNNLite
         except (ImportError, OSError) as exc:
@@ -101,7 +135,8 @@ class RknnBackend:
                 value = value.transpose(0, 2, 3, 1)
             ordered.append(np.ascontiguousarray(value))
 
-        raw = handle.runtime.inference(inputs=ordered, data_format=handle.formats)
+        # RKNNLite rewrites this list in place. Reusing it fails every call after the first.
+        raw = handle.runtime.inference(inputs=ordered, data_format=list(handle.formats))
         if raw is None or len(raw) != len(handle.outputs):
             raise RuntimeError("RKNN inference returned an unexpected output count")
         result = {}

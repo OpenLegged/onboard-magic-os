@@ -57,6 +57,7 @@ from botlab.hil.protocol import HilError
 from . import __version__, authority, plan_contract
 from . import _clock as time
 from ._errors import AuthorityError, OmoError
+from .acceleration.auto import converts, prepare_project
 from .adapter.manifest import DEFAULT_ORT_THREADS, MANIFEST_PATH, project_settings
 from .bus import MANAGE_EVENT, MANAGE_REPLY, MANAGE_REQUEST
 from .hil.store import (
@@ -733,8 +734,21 @@ class Keeper:
         with self._store.transaction():
             _controller(self._store.manifest(project, build))
             self._store.select(project, build)
-            return {"loaded": {"project_id": project, "build_id": build},
-                    "project": self._store.summary(project)}
+            loaded = {"loaded": {"project_id": project, "build_id": build},
+                      "project": self._store.summary(project)}
+        if converts():
+            threading.Thread(target=self._accelerate, args=(project, build), daemon=True).start()
+        return loaded
+
+    def _accelerate(self, project: str, build: str) -> None:
+        """Convert a deployed project's models for the NPU ahead of its first run."""
+        workspace = _Workspace(prefix="accelerate-", dir=self._runs)
+        with workspace as folder:
+            try:
+                self._unpack(project, build, workspace)
+            except (OmoError, HilError):
+                return  # Removed or replaced meanwhile. A start checks and reports it itself.
+            prepare_project(Path(folder))
 
     def _remove(self, request: dict) -> dict:
         project, build = _build(request)
@@ -900,6 +914,8 @@ class Keeper:
                 if self._device:
                     self._paired()
                 require_approved(self._store.root, project, lifecycle)
+            # Before any control authority is taken: a model may still be converting.
+            acceleration = prepare_project(Path(workspace.name), wait=not physical)
             if physical:
                 self._physical(request, project, build)
             self._close_monitor()
@@ -920,6 +936,8 @@ class Keeper:
                 run = self._launch(deployed, workspace, seconds, timeout, number, physical,
                                    ort_threads=settings.ort_threads)
                 run.connection = self._connection
+                for line in acceleration:
+                    run.feed(line)
                 if seat is not None:
                     run.handoff, run.device_lock = seat, lock
                     run.record["lifecycle"] = seat.summary()

@@ -253,10 +253,10 @@ def test_partial_frame_does_not_lose_its_progress_timeout(partial):
 
 
 @pytest.mark.parametrize("capacities, expected", [
-    ([440, 440, 1024, 1000], [{5, 6}, {3, 4, 5, 6}]),
+    ([440, 440, 1024, 1000], [{3, 4}, {3, 4, 5, 6}]),
     ([1024, 1024, 1024, 1024], []),
     ([1024, 0, 440, 1024], []),
-    ([440, 440, 440, 1024], []),
+    ([440, 1024, 1024, 1024], []),
     ([440, 440, 1024, None], []),
 ])
 def test_cpu_preference_respects_allowed_set_and_restores_on_exit(monkeypatch, capacities, expected):

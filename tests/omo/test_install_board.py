@@ -222,3 +222,46 @@ def test_invalid_direct_token_before_network(monkeypatch, token):
     monkeypatch.setattr(subprocess, "check_output", lambda *a, **k: pytest.fail("unexpected SSH"))
     with pytest.raises(ValueError, match="direct token"):
         board.install("user@host", token=token)
+
+
+@pytest.mark.parametrize("change, expected", [
+    ({}, "rknn 2.5.0 python 3.10"),
+    ({"rknpu": False}, ""),
+    ({"machine": "x86_64"}, ""),
+    ({"python": [3, 13]}, ""),
+])
+def test_npu_tools_only_go_to_supported_rockchip_boards(change, expected):
+    machine = {"rknpu": True, "machine": "aarch64", "python": [3, 10], **change}
+    assert board.npu_version(machine) == expected
+
+
+def test_npu_tools_replace_the_old_ones_and_clear_remembered_failures(monkeypatch, tmp_path):
+    import io
+
+    home = tmp_path / "home"
+    (home / ".omo/npu/old").mkdir(parents=True)
+    failed = home / ".omo/accelerators/rk3588/abc.failed"
+    failed.parent.mkdir(parents=True)
+    failed.touch()
+    monkeypatch.setenv("HOME", str(home))
+    installed = []
+
+    def pip(command, check):
+        target = command[command.index("--target") + 1]
+        target.mkdir()
+        (target / "module.py").touch()
+        installed.append(target.name)
+
+    monkeypatch.setattr(subprocess, "run", pip)
+    monkeypatch.setattr(board, "urlopen", lambda *a, **k: io.BytesIO(b"library"))
+    # Runs the remote script locally: the "ssh" prefix is a shell that evaluates its last argument.
+    ssh = [sys.executable, "-c", "import subprocess, sys; sys.exit(subprocess.call(sys.argv[1], shell=True))"]
+    with pytest.raises(ValueError, match="librknnrt"):
+        board.install_npu(ssh, tmp_path / "bad", [], "v1")
+    assert (home / ".omo/npu/old").is_dir() and failed.exists()
+    monkeypatch.setattr(board, "RKNN_RUNTIME_SHA256", hashlib.sha256(b"library").hexdigest())
+    board.install_npu(ssh, tmp_path / "npu", [], "v1")
+    npu = home / ".omo/npu"
+    assert sorted(path.name for path in npu.iterdir()) == ["compiler", "lib", "runtime", "version"]
+    assert (npu / "lib/librknnrt.so").read_bytes() == b"library" and not failed.exists()
+    assert installed == ["compiler", "runtime"] * 2
