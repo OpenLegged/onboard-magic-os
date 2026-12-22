@@ -12,13 +12,76 @@ from typing import Any
 from botlab.compat import zip
 
 
+# rknn_input and rknn_output of the vendor's rknn_api.h. Zero is float32 for `type`.
+class _Input(ctypes.Structure):
+    _fields_ = [("index", ctypes.c_uint32), ("buf", ctypes.c_void_p), ("size", ctypes.c_uint32),
+                ("pass_through", ctypes.c_uint8), ("type", ctypes.c_int), ("fmt", ctypes.c_int)]
+
+
+class _Output(ctypes.Structure):
+    _fields_ = [("want_float", ctypes.c_uint8), ("is_prealloc", ctypes.c_uint8),
+                ("index", ctypes.c_uint32), ("buf", ctypes.c_void_p), ("size", ctypes.c_uint32)]
+
+
+class _Calls:
+    """One inference through librknnrt itself, on buffers that live as long as the model.
+
+    RKNNLite.inference() describes and converts every tensor again on each call. For a small
+    policy that costs more than the NPU run, on a core the controller also needs."""
+
+    def __init__(self, runtime, inputs, outputs, formats, nhwc_outputs):
+        import numpy as np
+
+        library, context = getattr(runtime, "lib", None), getattr(runtime, "context", None)
+        path = getattr(library, "_name", None)
+        if not isinstance(path, str) or type(context) is not int or not context:
+            raise RuntimeError("RKNN runtime does not expose its library and context")
+        # A separate object, so these signatures do not reach the vendor package's own calls.
+        self._lib = ctypes.CDLL(path)
+        size, pointer = ctypes.c_uint32, ctypes.c_void_p
+        for name, args in (("inputs_set", (size, pointer)), ("run", (pointer,)),
+                           ("outputs_get", (size, pointer, pointer)), ("outputs_release", (size, pointer))):
+            call = getattr(self._lib, "rknn_" + name)
+            call.argtypes, call.restype = (ctypes.c_uint64, *args), ctypes.c_int
+        self._context = context
+
+        def buffers(ports, nhwc):
+            views, native = [], []
+            for port, last in zip(ports, nhwc, strict=True):
+                shape = port["shape"]
+                last = last and len(shape) == 4
+                buffer = np.zeros([shape[i] for i in (0, 2, 3, 1)] if last else shape, np.float32)
+                native.append(buffer)
+                views.append(buffer.transpose(0, 3, 1, 2) if last else buffer)
+            return views, native
+
+        self.inputs, self._sources = buffers(inputs, [fmt == "nhwc" for fmt in formats])
+        self.outputs, self._targets = buffers(outputs, nhwc_outputs)
+        self._in = (_Input * len(inputs))(*(
+            _Input(i, buffer.ctypes.data, buffer.nbytes, 0, 0, int(fmt == "nhwc"))
+            for i, (buffer, fmt) in enumerate(zip(self._sources, formats, strict=True))))
+        self._out = (_Output * len(outputs))(*(
+            _Output(1, 1, i, buffer.ctypes.data, buffer.nbytes)
+            for i, buffer in enumerate(self._targets)))
+
+    def _check(self, name, *args):
+        status = getattr(self._lib, "rknn_" + name)(self._context, *args)
+        if status != 0:
+            raise RuntimeError(f"RKNN {name} failed with code {status}")
+
+    def run(self):
+        self._check("inputs_set", len(self._in), self._in)
+        self._check("run", None)
+        self._check("outputs_get", len(self._out), self._out, None)
+        self._check("outputs_release", len(self._out), self._out)
+
+
 @dataclass
 class _Handle:
     runtime: Any
     inputs: list[dict]
     outputs: list[dict]
-    formats: list[str]
-    nhwc_outputs: list[bool]
+    calls: _Calls
 
 
 def _ports(runtime, count, *, output):
@@ -115,7 +178,8 @@ class RknnBackend:
             inputs, nhwc_inputs = _ports(rt, n_in, output=False)
             outputs, nhwc_outputs = _ports(rt, n_out, output=True)
             formats = ["nhwc" if native else self.data_format for native in nhwc_inputs]
-            return _Handle(runtime, inputs, outputs, formats, nhwc_outputs), inputs, outputs
+            calls = _Calls(rt, inputs, outputs, formats, nhwc_outputs)
+            return _Handle(runtime, inputs, outputs, calls), inputs, outputs
         except BaseException:
             runtime.release()
             raise
@@ -125,30 +189,16 @@ class RknnBackend:
 
         if handle.runtime is None:
             raise RuntimeError("RKNN model is closed")
-        ordered = []
-        for port, fmt in zip(handle.inputs, handle.formats, strict=True):
+        for port, target in zip(handle.inputs, handle.calls.inputs, strict=True):
             name = port["name"]
             value = np.asarray(inputs[name], dtype=np.float32)
-            if value.shape != tuple(port["shape"]):
+            # Checked first, because copying would broadcast a smaller array without an error.
+            if value.shape != target.shape:
                 raise ValueError(f"Unexpected RKNN input shape for {name!r}: {value.shape}")
-            if value.ndim == 4 and fmt == "nhwc":
-                value = value.transpose(0, 2, 3, 1)
-            ordered.append(np.ascontiguousarray(value))
-
-        # RKNNLite rewrites this list in place. Reusing it fails every call after the first.
-        raw = handle.runtime.inference(inputs=ordered, data_format=list(handle.formats))
-        if raw is None or len(raw) != len(handle.outputs):
-            raise RuntimeError("RKNN inference returned an unexpected output count")
-        result = {}
-        for port, array, nhwc in zip(handle.outputs, raw, handle.nhwc_outputs, strict=True):
-            name = port["name"]
-            value = np.asarray(array)
-            if nhwc and value.ndim == 4:
-                value = value.transpose(0, 3, 1, 2)
-            if value.shape != tuple(port["shape"]) or value.dtype.kind != "f":
-                raise RuntimeError(f"Unexpected RKNN output {name!r}: {value.shape}, {value.dtype}")
-            result[name] = np.ascontiguousarray(value, dtype=np.float32)
-        return result
+            np.copyto(target, value)
+        handle.calls.run()
+        return {port["name"]: np.array(value, order="C")
+                for port, value in zip(handle.outputs, handle.calls.outputs, strict=True)}
 
     def close(self, handle: _Handle) -> None:
         if handle.runtime is not None:
