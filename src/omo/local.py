@@ -120,14 +120,17 @@ def _pack(value):
             and not value.joints and value.imu is None and value.inputs is contract.SIMULATION_INPUTS):
         value = (value.generation, value.sequence, value.stamp, value.status, value.reason,
                  value.qpos, value.qvel, value.session, value.sim_data, value.controls,
-                 value.parameters, value.sensors, value.paused)
+                 value.parameters, value.sensors, value.paused, value.measurements,
+                 value.last_applied_command_seq)
     return pickle.dumps(value, protocol=5)
 
 
 def _unpack(packet, resolve_sensors=None):
     value = _SampleReader(io.BytesIO(packet)).load()
     if type(value) is tuple:
-        if len(value) != 13:
+        if len(value) == 13:  # snapshots written before realtime metadata
+            value = value + (None, None)
+        if len(value) != 15:
             raise ValueError("invalid simulation snapshot")
         if resolve_sensors is not None and value[11]:
             value = value[:11] + (resolve_sensors(value[11]),) + value[12:]
@@ -311,6 +314,7 @@ class LocalSimulation(WebSimulation):
 
     def _release_state_images(self):
         with self._lock:
+            self._drop_latest()
             old, self._state_images = self._state_images, set()
             if self._pool is not None:
                 self._pool.clear_descriptors()
@@ -343,43 +347,55 @@ class LocalSimulation(WebSimulation):
         super()._clear(reason)
 
     def _observe(self, text):
-        pool = self._pool
         with self._lock:
-            incoming = (pool.descriptors_for(text.sensors) if (
-                pool is not None and type(text) is contract.RobotState) else ())
             try:
                 super()._observe(text)
             finally:
-                if pool is not None:
-                    self._sync_state_images(pool, incoming)
+                if self._pool is not None:
                     self._flush_closed()
 
-    def _sync_state_images(self, pool, incoming):
-        state = self.state
-        new = pool.descriptors_for(state.sensors) if state is not None and state.sensors else []
-        old = self._state_images
-        same = bool(new) and new is incoming
-        if not same:
-            new_set, incoming_set = set(new), set(incoming)
-            transferred = bool(new_set) and incoming_set == new_set
+    def _state_installed(self, old, new, owned):
+        pool = self._pool
+        if pool is None:
+            return
+        old_images = self._state_images
+        new_images = set(pool.descriptors_for(new.sensors)) if new.sensors else set()
+        if owned is not None:
+            owned_images = set(pool.descriptors_for(owned.sensors)) if owned.sensors else set()
+            if new_images != owned_images:
+                acquired = []
+                try:
+                    for image in new_images:
+                        pool.retain_service(image)
+                        acquired.append(image)
+                except BaseException:
+                    for image in acquired:
+                        pool.release_service(image)
+                    raise
+                for image in owned_images:
+                    pool.release_service(image)
+        elif old is not None and new.sensors is old.sensors:
+            return  # A synthetic state sharing the old sample keeps its references.
         else:
-            new_set, transferred = set(new), True
-        acquired = []
-        try:
-            if not transferred:
-                for image in new:
+            acquired = []
+            try:
+                for image in new_images:
                     pool.retain_service(image)
                     acquired.append(image)
-        except BaseException:
-            for image in acquired:
-                pool.release_service(image)
-            raise
-        for image in old:
+            except BaseException:
+                for image in acquired:
+                    pool.release_service(image)
+                raise
+        for image in old_images:
             pool.release_service(image)
-        if not transferred:
-            for image in incoming:
-                pool.release_service(image)
-        self._state_images = new_set
+        self._state_images = new_images
+
+    def _release_robot_state(self, state):
+        pool = self._pool
+        if pool is None or state is None or not state.sensors:
+            return
+        for image in set(pool.descriptors_for(state.sensors)):
+            pool.release_service(image)
 
     @contextmanager
     def attach(self, connection):
@@ -615,7 +631,7 @@ class HostPort:
             self._pending.append(packet)
 
     def _read_slot(self, image):
-        group_id, index = image.slot >> 2, image.slot & 3
+        group_id, index = divmod(image.slot, SLOTS_PER_CHANNEL)
         entry = self._groups.get(group_id)
         if entry is None:
             self._install_group(group_id)
@@ -636,7 +652,7 @@ class HostPort:
             state.status, state.joints, state.inputs, state.imu, state.reason,
             state.qpos, state.qvel, state.session, state.sim_data,
             state.controls, state.parameters, sensors, state.paused,
-            state.measurements,
+            state.measurements, state.last_applied_command_seq,
         )
 
     def _materialize_sensors(self, state_sensors):

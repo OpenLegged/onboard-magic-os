@@ -12,8 +12,11 @@ import numpy as np
 
 from ._errors import OmoError
 
-#: Latest sample, state in flight, controller reading, and next frame decoded.
-SLOTS_PER_CHANNEL = 4
+#: One slot for each live role plus one free for writing the next image:
+#: the latest sample kept by the page link, the latest pending state awaiting
+#: delivery, the delivered state held by the service, the image the controller
+#: is reading until it acknowledges, and the free slot a new frame is written to.
+SLOTS_PER_CHANNEL = 5
 _ALIGN = 4
 _MFD_FLAGS = 1 | 2  # MFD_CLOEXEC | MFD_ALLOW_SEALING
 _F_ADD_SEALS, _F_SEAL_SHRINK = 1033, 2  # linux/fcntl.h; Python names them from 3.9
@@ -204,7 +207,7 @@ class SharedImagePool:
                         slot.acked = raw
                         if raw == slot.sends:
                             break
-                index = (index + 1) & 3
+                index = (index + 1) % SLOTS_PER_CHANNEL
             else:
                 raise SharedImageError("no free shared image slot")
             target = group.views[index]
@@ -222,7 +225,7 @@ class SharedImagePool:
             group.next_seq = seq
             slot.seq, slot.service = seq, 1
             group.services += 1
-            group.cursor = (index + 1) & 3
+            group.cursor = (index + 1) % SLOTS_PER_CHANNEL
             result = SharedImage(group.id * SLOTS_PER_CHANNEL + index, seq, nbytes)
             if old is not None:
                 old_group, old_slot = old
@@ -240,13 +243,14 @@ class SharedImagePool:
                 or seq <= 0 or seq > _MAX_U64
                 or nbytes <= 0 or nbytes > MAX_SLOT_BYTES or nbytes % _ALIGN):
             checked_image(image)
-        group = self._groups.get(slot_id >> 2)
-        slot = group.slots[slot_id & 3] if group is not None else None
+        group_id, index = divmod(slot_id, SLOTS_PER_CHANNEL)
+        group = self._groups.get(group_id)
+        slot = group.slots[index] if group is not None else None
         if slot is None or nbytes != group.size or slot.seq != seq or slot.bad:
             raise SharedImageError("stale shared image slot")
         if not slot.service:
             try:
-                pending = self._pending(group, slot_id & 3, slot)
+                pending = self._pending(group, index, slot)
             except SharedImageError as error:
                 raise SharedImageError("stale shared image slot") from error
             if not pending:

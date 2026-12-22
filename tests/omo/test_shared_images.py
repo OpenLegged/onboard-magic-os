@@ -174,7 +174,7 @@ def test_small_images_use_shared_slots_and_match_the_byte_path():
             assert _slot_bytes(pool, value) == old
             pool.release_service(value)
         assert len(pool) == 0
-        assert SLOTS_PER_CHANNEL == 4
+        assert SLOTS_PER_CHANNEL == 5
     finally:
         pool.close()
 
@@ -773,24 +773,24 @@ def test_tampered_acknowledgements_never_overwrite_or_crash_the_service():
 def test_untrusted_descriptors_groups_requests_and_closed_are_validated():
     for bad in (
         None,
-        SimpleNamespace(slot=4, seq=1, nbytes=4),
+        SimpleNamespace(slot=SLOTS_PER_CHANNEL, seq=1, nbytes=4),
         SharedImage(0, 1, 4),
         SharedImage(1, 1, 4),
-        SharedImage(4, 0, 4),
-        SharedImage(4, -1, 4),
+        SharedImage(SLOTS_PER_CHANNEL, 0, 4),
+        SharedImage(SLOTS_PER_CHANNEL, -1, 4),
         SharedImage(True, 1, 4),
-        SharedImage(4, True, 4),
-        SharedImage(4, 1, 0),
-        SharedImage(4, 1, 3),
-        SharedImage(4, 1, True),
-        SharedImage(4, 1, MAX_SLOT_BYTES + 4),
-        SharedImage(4, 0xFFFFFFFFFFFFFFFF + 1, 4),
-        SharedImage(4, 1, 0xFFFFFFFFFFFFFFFF + 1),
+        SharedImage(SLOTS_PER_CHANNEL, True, 4),
+        SharedImage(SLOTS_PER_CHANNEL, 1, 0),
+        SharedImage(SLOTS_PER_CHANNEL, 1, 3),
+        SharedImage(SLOTS_PER_CHANNEL, 1, True),
+        SharedImage(SLOTS_PER_CHANNEL, 1, MAX_SLOT_BYTES + 4),
+        SharedImage(SLOTS_PER_CHANNEL, 0xFFFFFFFFFFFFFFFF + 1, 4),
+        SharedImage(SLOTS_PER_CHANNEL, 1, 0xFFFFFFFFFFFFFFFF + 1),
         SharedImage(0xFFFFFFFFFFFFFFFF + 1, 1, 4),
     ):
         with pytest.raises(ValueError):
             checked_image(bad)
-    assert checked_image(SharedImage(4, 1, 8)) == SharedImage(4, 1, 8)
+    assert checked_image(SharedImage(SLOTS_PER_CHANNEL, 1, 8)) == SharedImage(SLOTS_PER_CHANNEL, 1, 8)
 
     good_group = encode_group(1, 8, 0)
     assert decode_group(good_group) == (1, 8, 0)
@@ -897,7 +897,7 @@ def test_the_controller_cannot_shrink_the_shared_file_under_the_service():
     pool = SharedImagePool()
     try:
         image = pool.write_array("cam", np.ones(64, dtype=np.float32))
-        _, _, _, [fd] = pool.group_fds(image.slot >> 2)
+        _, _, _, [fd] = pool.group_fds(image.slot // SLOTS_PER_CHANNEL)
         try:
             with pytest.raises(PermissionError):
                 os.ftruncate(fd, 0)
@@ -1078,7 +1078,7 @@ def test_controller_requests_a_group_once_and_refuses_wrong_group_or_missing_fds
     baseline = _open_fds()
     parent, child = socket.socketpair()
     fd = _memfd_create("omo-group")
-    state = replace(INITIAL, sensors={"cam": (SharedImage(4, 1, 8),)})
+    state = replace(INITIAL, sensors={"cam": (SharedImage(SLOTS_PER_CHANNEL, 1, 8),)})
     with parent, child:
         try:
             os.ftruncate(fd, HEADER_BYTES + 8 * SLOTS_PER_CHANNEL)
@@ -1138,8 +1138,8 @@ def test_duplicate_descriptors_must_agree_and_group_slots_are_bounds_checked():
     parent, child = socket.socketpair()
     fd = _memfd_create("omo-size")
     state = replace(INITIAL, sensors={
-        "a": (SharedImage(4, 1, 8),),
-        "b": (SharedImage(4, 2, 8),),
+        "a": (SharedImage(SLOTS_PER_CHANNEL, 1, 8),),
+        "b": (SharedImage(SLOTS_PER_CHANNEL, 2, 8),),
     })
     with parent, child:
         try:

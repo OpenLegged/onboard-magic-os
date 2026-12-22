@@ -6,18 +6,21 @@ cross this boundary. Neither transport needs a hardware profile.
 
 from __future__ import annotations
 
+import math
 import threading
 import time
-from dataclasses import replace
+from dataclasses import dataclass, replace
 
 from . import transport
 from ._errors import AdapterError
 from .bus import COMMAND, DETACH, INFO, RECEIPT, RESET, STATE
 from .contract import (
+    ACTIVE,
     FAULT,
     IDLE,
     SIMULATION_INPUTS,
     STOP,
+    STOPPED,
     CommandFrame,
     Gate,
     InputStatus,
@@ -27,9 +30,27 @@ from .contract import (
 from .contract import check_frame as validate
 from .manage import Refused
 from .wire.bus import FrameTooLarge
+from .wire.omob import PendingState
 
 #: Most controls that may wait for their receipts at once in realtime.
 MAX_UNANSWERED_COMMANDS = 16
+
+
+@dataclass(frozen=True)
+class _Meta:
+    """The fixed fields of the latest state seen this round, kept after its
+    frame and images are released so the next state can be checked against it."""
+
+    target_id: str
+    generation: int  # as the page counts it, before offset translation
+    sequence: int
+    stamp: float
+    status: str
+    paused: bool
+    reason: str | None
+    session: str | None
+    last_applied: int | None
+    grid: int  # index on the round's t0 + k*T grid
 
 
 class WebSimulation:
@@ -41,6 +62,7 @@ class WebSimulation:
         self._epoch = 0
         self._offset = 0
         self._command_count = 0  # Survives resets within a page connection.
+        self._latest = None
         self._clear("waiting for a simulation model")
         page.subscribe(INFO, self._describe)
         page.subscribe(STATE, self._observe)
@@ -66,6 +88,7 @@ class WebSimulation:
             setter(enabled)
 
     def _clear(self, reason):
+        self._drop_latest()
         self.info = self.state = self._pending = None
         self._session = None
         self._stop = None
@@ -78,14 +101,16 @@ class WebSimulation:
         self._clock = None
         self._pending_clock = None
         self._pending_reset = False
-        self._latest = None  # latest state read at its fixed meta this round
-        self._last_fast = None  # the previous one, for sequence and clock checks
+        self._pending_generation = None
+        self._latest = None  # latest state read at its fixed meta, waiting for delivery
+        self._meta = None  # fixed fields of the latest state seen this round
         self._trusted_stamp = None
         self._origin = None  # the initial state's stamp
         self._due_k = 0  # grid index of the next state to deliver
         self._skipped = 0
         self._busy = False
-        self._last_applied = None
+        self._max_applied = None
+        self._max_sent = None
         self._unanswered = {}
         self._set_page_realtime(False)
 
@@ -94,12 +119,54 @@ class WebSimulation:
         """Control periods skipped because the controller was slow in realtime."""
         return self._skipped
 
+    # Shared-image ownership hooks, overridden by LocalSimulation. A state
+    # decoded from OMOB owns references to its images until it is installed or
+    # dropped. `_state_installed` transfers the references of ``owned`` (a
+    # newly decoded state) into the installed state; `_release_robot_state`
+    # drops a state that will never be installed.
+    def _state_installed(self, old, new, owned):
+        pass
+
+    def _install_state(self, state, *, owned=None):
+        old = self.state
+        if old is state:
+            if owned is not None and owned is not state:
+                self._release_robot_state(owned)
+            return
+        self.state = state
+        self._state_installed(old, state, owned)
+
+    def _release_robot_state(self, state):
+        pass
+
+    def _discard_incoming(self, value) -> None:
+        if isinstance(value, PendingState):
+            value.release()
+        elif isinstance(value, RobotState) and value is not self.state:
+            self._release_robot_state(value)
+
+    def _drop_latest(self) -> None:
+        value, self._latest = self._latest, None
+        if value is None:
+            return
+        if isinstance(value, PendingState):
+            value.release()
+        elif isinstance(value, RobotState) and value is not self.state:
+            self._release_robot_state(value)
+
+    def _release_latest(self) -> None:
+        with self._lock:
+            self._drop_latest()
+
     def _forget_disconnected_clock(self) -> None:
         if (self._clock is not None or self._pending_reset) and (
                 not self.page.connected or self._link != self.page.connection):
+            self._drop_latest()
+            self._meta = None
             self._clock = None
             self._pending_clock = None
             self._pending_reset = False
+            self._pending_generation = None
             self._set_page_realtime(False)
 
     def _detach(self, _):
@@ -179,14 +246,32 @@ class WebSimulation:
 
     def _observe(self, text):
         """A state off the page link: its JSON text, or — on BotLab's wire —
-        the state itself, with the sensors read for it."""
+        the state itself (or a lazily read PendingState in realtime)."""
         with self._lock:
             info = self.info
             if info is None or not self._connected():
                 return
-            self._maybe_start_pending_round(text)
+            if self._pending_reset and type(text) not in (RobotState, PendingState):
+                if isinstance(text, str):
+                    try:
+                        text = transport.decode_state(text)
+                    except (AdapterError, ValueError):
+                        pass
+                else:
+                    return
+            if self._pending_reset:
+                self._maybe_start_pending_round(text)
+            if self._pending_reset:
+                # A state queued before the reset took effect belongs to the
+                # old generation; never let it start or fault the new round.
+                self._discard_incoming(text)
+                return
             if self._clock is None:
-                if not isinstance(text, (str, RobotState)):
+                if isinstance(text, PendingState):
+                    decoded = text.decode()
+                    text.release()
+                    text = decoded
+                elif not isinstance(text, (str, RobotState)):
                     # A realtime link closed before its round took effect: read it whole.
                     text = text.decode()
                 self._observe_lockstep(text)
@@ -195,34 +280,213 @@ class WebSimulation:
 
     def _maybe_start_pending_round(self, text) -> None:
         """A page that follows a reset with a state and no new description."""
-        if not self._pending_reset or not isinstance(self._pending_clock, dict):
+        if not self._pending_reset or type(text) not in (RobotState, PendingState):
             return
-        if getattr(self, "_state", None) is None and self.state is None:
+        if text.status != IDLE or text.sequence != 0 or text.session is not None:
             return
-        if getattr(text, "status", None) != IDLE or getattr(text, "sequence", None) != 0:
-            return
-        if getattr(text, "session", None) is not None:
-            return
-        previous = self._last_fast if self._last_fast is not None else self.state
-        if previous is None:
-            previous_generation = None
-        else:
-            previous_generation = previous.generation
-            if previous is not self._last_fast and self._offset:
-                previous_generation -= self._offset
-        if previous_generation is not None and text.generation == previous_generation:
+        if self._pending_generation is not None and text.generation <= self._pending_generation:
             return
         info, clock = self.info, self._pending_clock
+        if info is None:
+            return
         self._clear(None)
         self.info = info
-        if clock.get("mode") == "realtime" and info.offers_realtime:
+        if (isinstance(clock, dict) and clock.get("mode") == "realtime"
+                and info.offers_realtime):
             self._clock = dict(clock)
             self._set_page_realtime(True)
+
+    @staticmethod
+    def _state_meta(value):
+        if type(value) is PendingState:
+            return _Meta(value.target_id, value.generation, value.sequence, value.stamp,
+                         value.status, value.paused, value.reason, value.session,
+                         value.last_applied_command_seq, 0)
+        return _Meta(value.target_id, value.generation, value.sequence, value.stamp,
+                     value.status, value.paused, value.reason, value.session,
+                     value.last_applied_command_seq, 0)
+
+    def _grid(self, stamp: float) -> int:
+        """The control-period grid point ``t0 + k*T`` a state stamp belongs to."""
+        if self._origin is None:
+            return 0
+        period = self.info.control_period
+        ratio = (stamp - self._origin) / period
+        nearest = round(ratio)
+        if math.isclose(ratio, nearest, rel_tol=1e-6, abs_tol=1e-9):
+            return int(nearest)
+        return math.floor(ratio)
+
+    def _observe_realtime(self, text):
+        info = self.info
+        if type(text) is str:
+            try:
+                text = transport.decode_state(text)
+            except (AdapterError, ValueError):
+                return
+        if type(text) not in (RobotState, PendingState):
+            return
+        meta = self._state_meta(text)
+        if meta.target_id != info.target_id:
+            self._discard_incoming(text)
+            return
+        if self._meta is None:
+            if meta.status != IDLE or meta.sequence != 0 or meta.session is not None:
+                self._reason = "expected an idle initial simulation state"
+                self._discard_incoming(text)
+                return
+            self._offset = max(0, self._epoch + 1 - meta.generation)
+            self._origin = meta.stamp
+            grid = 0
+        else:
+            previous = self._meta
+            problem = self._realtime_meta_problem(previous, meta)
+            if problem is not None:
+                self._fail_realtime(problem, text)
+                return
+            if meta.sequence == previous.sequence and meta.stamp == previous.stamp:
+                grid = previous.grid
+            else:
+                grid = self._grid(meta.stamp)
+        meta = replace(meta, grid=grid)
+        if meta.last_applied is not None:
+            if self._max_sent is None or meta.last_applied > self._max_sent:
+                self._fail_realtime("simulation applied a command that was not sent", text)
+                return
+            if self._max_applied is not None and meta.last_applied < self._max_applied:
+                self._fail_realtime(
+                    "simulation last applied command sequence went backwards", text)
+                return
+        if self._meta is not None:
+            previous = self._meta
+            if meta.generation != previous.generation:
+                self._fail_realtime("unexpected generation change without a reset", text)
+                return
+            if ((previous.session is not None and meta.session != previous.session)
+                    or (meta.session is not None and self._session is not None
+                        and meta.session != self._session)):
+                self._fail_realtime("state belongs to another session", text)
+                return
+        if meta.last_applied is not None and (
+                self._max_applied is None or meta.last_applied > self._max_applied):
+            self._max_applied = meta.last_applied
+        self._meta = meta
+        self._seen = time.monotonic()
+        self._trusted_stamp = meta.stamp
+        self._reason = None
+        immediate = meta.status != ACTIVE or meta.paused
+        if type(text) is RobotState and self._content_reason(text, self.state) is not None:
+            immediate = True
+        if immediate:
+            self._drop_latest()
+            self._deliver_realtime(text, meta)
+            return
+        self._drop_latest()
+        self._latest = text
+        self._deliver_if_due()
+
+    def _realtime_meta_problem(self, previous, meta):
+        if meta.generation != previous.generation:
+            return "unexpected generation change without a reset"
+        if previous.session is not None and meta.session != previous.session:
+            return "state belongs to another session"
+        if meta.sequence == previous.sequence and meta.stamp == previous.stamp:
+            return None  # a heartbeat or a status transition at the same sample
+        if meta.sequence != previous.sequence + 1:
+            return "simulation state sequence did not advance by one"
+        clock = self._clock or {}
+        rate = clock.get("state_rate_hz")
+        if not isinstance(rate, (int, float)) or isinstance(rate, bool) or not rate > 0:
+            return "the realtime state rate is not positive"
+        period = 1.0 / rate
+        if not math.isclose(meta.stamp - previous.stamp, period, rel_tol=1e-6):
+            return "simulation did not advance one period for the control"
+        return None
+
+    def _fail_realtime(self, reason, incoming=None):
+        if incoming is not None:
+            self._discard_incoming(incoming)
+        self._drop_latest()
+        self._reason = reason
+        previous = self.state
+        if previous is None:
+            return
+        self._install_state(
+            replace(previous, inputs=(InputStatus(transport.UNREADABLE, False),)),
+            owned=None,
+        )
+        self._publish_state()
+
+    def _content_reason(self, state, previous):
+        reason = None
+        complete = state.inputs is SIMULATION_INPUTS
+        if not complete:
+            names = [item.name for item in state.inputs]
+            complete = ("simulation" in names and len(set(names)) == len(names)
+                        and all(item.valid for item in state.inputs))
+        if (state.joints or state.imu is not None or not complete
+                or state.qpos is None or state.qvel is None):
+            reason = "incomplete simulation sample"
+        elif len(state.qpos) > self.info.dimensions["nq"] or len(state.qvel) > self.info.dimensions["nv"]:
+            reason = "simulation coordinates exceed scene dimensions"
+        elif state.sim_data and any(
+                len(state.sim_data[name]) != self.info.dimensions["nu"]
+                for name in ("ctrl", "actuator_force", "actuator_length", "actuator_velocity")
+                if name in state.sim_data):
+            reason = "simulation actuator buffers do not match the adapter"
+        elif (previous is not None and state.sequence == previous.sequence
+              and state.stamp == previous.stamp and state.status == ACTIVE and not state.paused
+              and previous.status == ACTIVE and not previous.paused
+              and (state.qpos, state.qvel, state.joints, state.imu, state.sim_data, state.sensors)
+              != (previous.qpos, previous.qvel, previous.joints, previous.imu,
+                  previous.sim_data, previous.sensors)):
+            reason = "simulation sample changed without a step"
+        return reason
+
+    def _deliver_realtime(self, value, meta):
+        if isinstance(value, PendingState):
+            try:
+                state = value.decode()
+            except (AdapterError, ValueError) as error:
+                value.release()
+                self._fail_realtime(str(error), None)
+                return
+            value.release()
+            source = state
+        else:
+            state = value
+            source = state
+        previous = self.state
+        reason = self._content_reason(state, previous)
+        if reason is not None:
+            state = replace(state, inputs=(*state.inputs, InputStatus(transport.UNREADABLE, False)))
+        generation = meta.generation + self._offset
+        self._epoch = generation
+        if state.generation != generation:
+            state = replace(state, generation=generation)
+        self._reason = reason
+        self._install_state(state, owned=source)
+        if self._origin is None:
+            self._origin = meta.stamp
+        if meta.grid >= self._due_k:
+            self._skipped += meta.grid - self._due_k
+            self._due_k = meta.grid + 1
+        self._busy = True
+        self._publish_state()
+
+    def _deliver_if_due(self):
+        if self._clock is None or self._busy or self._latest is None or self._meta is None:
+            return
+        if self._meta.grid < self._due_k:
+            return
+        value, self._latest = self._latest, None
+        self._deliver_realtime(value, self._meta)
 
     def _observe_lockstep(self, text):
         with self._lock:
             info = self.info
             if info is None or not self._connected():
+                self._discard_incoming(text)
                 return
             previous = self.state
             base = previous
@@ -230,26 +494,34 @@ class WebSimulation:
                 base = replace(previous, generation=previous.generation - self._offset)
             state = text if isinstance(text, RobotState) else transport.decode_state(text, previous=base)
             if state.target_id != info.target_id:
+                self._discard_incoming(state)
                 return
             if previous is None:
                 if state.session is not None or state.status != IDLE or state.sequence != 0:
                     self._reason = "expected an idle initial simulation state"
+                    self._discard_incoming(state)
                     return
                 # A fresh browser may start counting again from generation 1.
                 self._offset = max(0, self._epoch + 1 - state.generation)
             elif (state.generation + self._offset != previous.generation
                   or (state.session != self._session and state.session is not None)
                   or (previous.session is not None and state.session is None)):
+                self._discard_incoming(state)
                 return
             elif ((state.sequence, state.stamp) != (previous.sequence, previous.stamp)
                   and not info.matches_step(previous, state, self._last)):
                 # Report the fault without advancing the trusted clock used for STOP.
+                self._discard_incoming(state)
                 self._reason = state.reason or "simulation did not advance one period for the control"
-                self.state = replace(previous, inputs=(InputStatus(transport.UNREADABLE, False),))
+                self._install_state(
+                    replace(previous, inputs=(InputStatus(transport.UNREADABLE, False),)),
+                    owned=None,
+                )
                 self._publish_state()
                 return
             # An invalid input must reach a running host, never masquerade as
             # the previous good sample. Block new starts until it is valid.
+            source = state
             self._reason = None
             complete = state.inputs is SIMULATION_INPUTS
             if not complete:
@@ -279,7 +551,8 @@ class WebSimulation:
                 state = replace(state, inputs=(*state.inputs, InputStatus(transport.UNREADABLE, False)))
             generation = state.generation + self._offset
             self._epoch = generation
-            self.state = replace(state, generation=generation) if self._offset else state
+            final = replace(state, generation=generation) if self._offset else state
+            self._install_state(final, owned=source)
             self._seen = time.monotonic()
             # Resolve references here, ahead of any lossy ROS publication. A state that came as
             # text can go on as it came when nothing in it was resolved.
@@ -294,11 +567,11 @@ class WebSimulation:
             # Replace the cached sample with a fault, keeping the clock for STOP.
             state = self.state
             self._reason = f"simulation state too large: {error}"
-            self.state = RobotState(
+            self._install_state(RobotState(
                 state.target_id, state.generation, state.sequence, state.stamp, FAULT,
                 (), (InputStatus(transport.UNREADABLE, False),),
                 reason=self._reason, session=state.session,
-            )
+            ), owned=None)
             self._emit(STATE, self.state)
 
     def _command(self, text, *, command=None):
@@ -308,20 +581,29 @@ class WebSimulation:
         same order; a control on the wire is forwarded as it came."""
         with self._lock:
             state, info = self.state, self.info
+            realtime = self._clock is not None
             if command is None:
                 frame, telemetry, reusable = transport.decode_relay_command(text)
             else:
                 frame, telemetry = command.frame, command.telemetry
             if not isinstance(frame, CommandFrame) or state is None or not self._connected():
                 return
+            last_sequence = self._last.sequence if self._last else (0 if realtime else -1)
+            now = (self._trusted_stamp if self._trusted_stamp is not None else state.stamp
+                   ) if realtime else state.stamp
             gate = Gate(info.target_id, state.generation, info.modes, {},
-                        self._session, self._last.sequence if self._last else -1, info.dimensions)
-            reason = (command.problem(gate, now=state.stamp) if command is not None
-                      else validate(frame, gate, now=state.stamp))
+                        self._session, last_sequence, info.dimensions)
+            reason = (command.problem(gate, now=now) if command is not None
+                      else validate(frame, gate, now=now))
             if frame.kind != STOP:
                 reason = reason or self._issue()
                 if self._stop:
                     reason = reason or "reset required after stop"
+                elif realtime:
+                    if len(self._unanswered) >= MAX_UNANSWERED_COMMANDS:
+                        reason = reason or "too many unanswered commands"
+                    elif frame.sequence != last_sequence + 1:
+                        reason = reason or "expected the next simulation control"
                 elif self._pending:
                     reason = reason or "previous command still pending"
                 elif frame.sequence != state.sequence + 1:
@@ -329,7 +611,7 @@ class WebSimulation:
             elif self._stop and frame != self._stop:
                 reason = reason or "another stop is already bound to this generation"
             if reason:
-                denied = Receipt(False, frame.sequence, reason, state.stamp, frame.target_id,
+                denied = Receipt(False, frame.sequence, reason, now, frame.target_id,
                                  frame.generation, frame.session, frame.kind)
                 self._emit(RECEIPT, denied)
                 return
@@ -342,23 +624,52 @@ class WebSimulation:
                 if reusable:
                     text = transport.RelayCommand(text, outgoing, telemetry)
             self._command_count += 1
-            self._pending = frame
-            self._sent_at = state.stamp
-            self._session = frame.session
-            if frame.kind == STOP:
-                self._stop = frame
-            else:
+            if realtime and frame.kind != STOP:
+                self._session = frame.session
                 self._last = frame
+                self._max_sent = (frame.sequence if self._max_sent is None
+                                  else max(self._max_sent, frame.sequence))
+                self._unanswered[(frame.session, frame.generation, frame.sequence)] = frame
+            else:
+                self._pending = frame
+                self._sent_at = state.stamp if not realtime else now
+                self._session = frame.session
+                if frame.kind == STOP:
+                    self._stop = frame
+                else:
+                    self._last = frame
             self.page.publish(COMMAND, text, expected_connection=self._link)
+            if realtime and frame.kind != STOP:
+                self._busy = False
+                self._deliver_if_due()
 
     def _receipt(self, text):
         with self._lock:
             response = text if isinstance(text, Receipt) else transport.decode_receipt(text)
             if (response is None or response.generation is None
-                    or self._pending is None or not self._connected()):
+                    or not self._connected()):
                 return
             if self._offset:
                 response = replace(response, generation=response.generation + self._offset)
+            if self._clock is not None:
+                pending = self._pending
+                if pending is not None and response.answers(pending) and (
+                        response.stamp >= self._sent_at
+                        and (pending.kind == STOP or response.stamp == self._sent_at)):
+                    if pending.kind == STOP:
+                        self._confirmed = response.accepted
+                    self._pending = None
+                    self._emit(RECEIPT, response)
+                    return
+                key = (response.session, response.generation, response.sequence)
+                frame = self._unanswered.get(key)
+                if frame is None or not response.answers(frame):
+                    return
+                del self._unanswered[key]
+                self._emit(RECEIPT, response)
+                return
+            if self._pending is None:
+                return
             if (response.answers(self._pending) and response.stamp >= self._sent_at
                     and (self._pending.kind == STOP or response.stamp == self._sent_at)):
                 if self._pending.kind == STOP:
@@ -374,5 +685,10 @@ class WebSimulation:
             requested, project = request
             if (self._connected() and self.state is not None and requested == self.state.generation
                     and (not self._stop or self._confirmed)):
+                clock = project.get("clock") if isinstance(project, dict) else None
+                self._pending_reset = True
+                self._pending_clock = dict(clock) if isinstance(clock, dict) else None
+                self._pending_generation = self.state.generation - self._offset
+                self._drop_latest()
                 self.page.publish(RESET, transport.encode_reset(requested - self._offset, project=project),
                                   expected_connection=self._link)
