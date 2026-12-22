@@ -65,10 +65,21 @@ _VECTORS = (("orientation", 4), ("angular_velocity", 3), ("linear_acceleration",
 
 def encode_info(info: AdapterInfo) -> str:
     if info.protocol == WEB_PROTOCOL:
-        return _dump({
+        document = {
             "target_id": info.target_id, "protocol": info.protocol, "modes": list(info.modes),
             "control_period": info.control_period, "timestep": info.timestep, "dimensions": info.dimensions,
-        })
+        }
+        if info.wire is not None:
+            document["wire"] = info.wire
+        if info.protocol_minor is not None:
+            document["protocol_minor"] = info.protocol_minor
+        if info.clock_modes is not None:
+            document["clock_modes"] = list(info.clock_modes)
+        if info.default_clock_mode is not None:
+            document["default_clock_mode"] = info.default_clock_mode
+        if info.max_step_substeps is not None:
+            document["max_step_substeps"] = info.max_step_substeps
+        return _dump(document)
     return _dump(
         {
             "target_id": info.target_id,
@@ -123,6 +134,8 @@ def encode_state(state: RobotState) -> str:
             **({"sensors": {name: [base64.b64encode(raw).decode("ascii") for raw in slots]
                             for name, slots in state.sensors.items()}} if state.sensors is not None else {}),
             **({"session": state.session} if state.session is not None or state.qpos is not None else {}),
+            **({"last_applied_command_seq": state.last_applied_command_seq}
+               if state.last_applied_command_seq is not None else {}),
         }
     )
 
@@ -240,7 +253,15 @@ def decode_info(text: str) -> AdapterInfo:
         if (not isinstance(dimensions, dict) or dimensions.keys() != {"nq", "nv", "nu"}
                 or not all(map(_count, dimensions.values()))):
             raise AdapterError("invalid simulation dimensions")
-        return AdapterInfo.browser(**dimensions, control_period=period, timestep=step)
+        clock_modes = document.get("clock_modes")
+        return AdapterInfo.browser(
+            **dimensions, control_period=period, timestep=step,
+            wire=document.get("wire"),
+            protocol_minor=document.get("protocol_minor"),
+            clock_modes=None if clock_modes is None else tuple(clock_modes),
+            default_clock_mode=document.get("default_clock_mode"),
+            max_step_substeps=document.get("max_step_substeps"),
+        )
     joints = document.get("joints")
     actuation = document.get("actuation")
     problem = None
@@ -381,6 +402,15 @@ def decode_state(text: str, *, previous: RobotState | None = None) -> RobotState
     session = document.get("session")
     if session is not None and not _text(session):
         session, bad = None, True
+    last_applied = None
+    if "last_applied_command_seq" in document:
+        value = document["last_applied_command_seq"]
+        if value is None:
+            pass
+        elif _count(value):
+            last_applied = value
+        else:
+            bad = True
     qpos = qvel = None
     if "qpos" in document or "qvel" in document:
         qpos = _float_column(document.get("qpos"))
@@ -441,7 +471,7 @@ def decode_state(text: str, *, previous: RobotState | None = None) -> RobotState
     return RobotState(
         target_id, counts[0], counts[1], float(stamp), status,
         tuple(joints), inputs, imu, reason, qpos, qvel, session, sim_data, controls,
-        parameters, sensors, paused,
+        parameters, sensors, paused, None, last_applied,
     )
 
 
@@ -674,11 +704,15 @@ def decode_web_reset(text: str) -> tuple[int, dict | None] | None:
             return None
         seen = set()
         for node in nodes:
-            if (not isinstance(node, dict) or node.keys() != {"id", "type", "dims", "data"}
+            if (not isinstance(node, dict)
+                    or not {"id", "type", "dims", "data"} <= node.keys()
+                    or node.keys() - {"id", "type", "dims", "data", "rate_hz"}
                     or not _text(node["id"]) or node["id"] in seen or not isinstance(node["data"], dict)
                     or node["type"] not in SCENE_NODES
                     or not isinstance(node["dims"], list) or not node["dims"]
-                    or any(not _count(n) or not n for n in node["dims"])):
+                    or any(not _count(n) or not n for n in node["dims"])
+                    or ("rate_hz" in node and (
+                        _number(node["rate_hz"]) is None or node["rate_hz"] <= 0))):
                 return None
             seen.add(node["id"])
     fields, plans = project["fields"], project["plans"]

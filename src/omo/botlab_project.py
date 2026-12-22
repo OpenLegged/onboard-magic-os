@@ -19,9 +19,17 @@ from .hil_subscription import simulation_fields
 from .observations import Observations
 from .output import BrowserOutput, OutputLayout
 from .sim import limits as simulation_limits
+from .torque_speed import runtime_with_field
 
 if TYPE_CHECKING:
     from botlab import ControllerOutput
+
+#: A realtime command stays executable for this many control periods. Five
+#: periods cover one computation and its delivery with headroom, while a
+#: command the page has not acknowledged cannot keep driving it long after.
+COMMAND_TIMEOUT_PERIODS = 5
+#: Telemetry without pending scene events is sent at most this often (10 Hz).
+TELEMETRY_MIN_INTERVAL_S = 0.1
 
 
 class ProjectNotSupported(OmoError):
@@ -72,6 +80,8 @@ class CompiledProject:
                 "the OMO controller needs Numba on this machine: install it with "
                 "pip install 'botlab-python[fast]' (or pip install numba) and restart"
             )
+
+        self._directory = directory
         self._gravity_guard = load_gravity_guard(directory)
         self._run = open_headless(directory)
         from botlab._control import ControllerInput
@@ -89,6 +99,7 @@ class CompiledProject:
             raise
         self._measurement_plan = ExitStack()
         self._result = None
+        self._events_sent = False
         self._step_index = 0
         self._last_action = None
         # What a step reads without looking it up again: the period, the declared parameters
@@ -139,6 +150,35 @@ class CompiledProject:
     def completed(self) -> bool:
         return self._run.session.completed
 
+    @property
+    def state_rate_hz(self) -> int:
+        """How often the page publishes states in realtime. ``state_hz`` in
+        ``config/runtime.yaml`` when set, otherwise the physics rate; it must
+        divide ``physics_hz`` and be an integer multiple of ``control_hz``."""
+        legal = list(range(self.control_hz, self.physics_hz + 1, self.control_hz))
+        legal = [hz for hz in legal if self.physics_hz % hz == 0]
+        runtime = runtime_with_field(self._directory, "state_hz")
+        if not runtime:
+            return self.physics_hz
+        value = runtime["state_hz"]
+        if type(value) is not int or value not in legal:
+            choices = ", ".join(str(hz) for hz in legal)
+            raise AdapterError(
+                f"config/runtime.yaml state_hz: {value!r} is invalid; "
+                f"expected one of {choices}")
+        return value
+
+    @property
+    def command_timeout_s(self) -> float:
+        """How long a realtime command stays valid after its state."""
+        return COMMAND_TIMEOUT_PERIODS / self.control_hz
+
+    @property
+    def has_unsent_scene_events(self) -> bool:
+        """Whether the latest computed step carries scene events not yet sent."""
+        return (self._result is not None and bool(self._result.scene_events)
+                and not self._events_sent)
+
     def snapshot_fields(self):
         """Extra arrays selected by the simulation project's own queries."""
         session = self._run.session
@@ -156,6 +196,8 @@ class CompiledProject:
         ):
             raise AdapterError("the backend control period or physics timestep differs from the project")
         web = info is not None and info.web_hil
+        if info is not None and info.offers_realtime:
+            _ = self.state_rate_hz  # refuse a bad state_hz now, before a run opens
         if web:
             # Static policies can use just the project robots. A callback can read
             # scene_qpos / scene_qvel, so a shorter subscription would corrupt its view.
@@ -203,7 +245,7 @@ class CompiledProject:
             result["claimedKeys"] = step.claimed_keys
         return result
 
-    def web_subscription(self):
+    def web_subscription(self, *, realtime: bool = False):
         """Tell the page which user inputs and simulation samples this project reads."""
         session = self._run.session
         plans = [
@@ -219,9 +261,22 @@ class CompiledProject:
             ]}
             for plan in session.command_plans()
         ]
-        return self.observations.subscription.describe(
+        subscription = self.observations.subscription.describe(
             plans, self._run.manifest["parameters"],
         )
+        if not realtime:
+            return subscription
+        subscription = dict(subscription)
+        subscription["clock"] = {
+            "mode": "realtime",
+            "state_rate_hz": self.state_rate_hz,
+            "command_timeout_s": self.command_timeout_s,
+        }
+        if "sensors" in subscription:
+            subscription["sensors"] = [
+                {**node, "rate_hz": self.control_hz} for node in subscription["sensors"]
+            ]
+        return subscription
 
     @property
     def action(self):
@@ -340,6 +395,7 @@ class CompiledProject:
         if self._gravity_guard:
             self._gravity_guard.reset()
         self._result = None
+        self._events_sent = False
         self._step_index = 0
         self._last_action = None
         if hasattr(self, "output") and hasattr(self.output, "reset"):

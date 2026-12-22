@@ -96,6 +96,8 @@ def _print_summary(summary) -> None:
         f"{summary.accepted} commands accepted, {summary.rejected} refused"
     )
     print(f"host: {summary.state}" + (f" — {summary.reason}" if summary.reason else ""))
+    if getattr(summary, "realtime", False):
+        print(f"skipped: {getattr(summary, 'skipped', 0)} control periods")
     if summary.joints:
         print("joints: " + " ".join(f"{name}={value:+.6f}" for name, value in summary.joints.items()))
     print("omo-result: " + json.dumps({
@@ -154,7 +156,10 @@ def _run_remote(host, seconds: float, *, terminate: bool = False) -> int:
     from .host import STANDBY
 
     main = threading.current_thread() is threading.main_thread()
-    deferred = lambda *_: host.adapter.request_interrupt()
+
+    def deferred(*_):
+        host.adapter.request_interrupt()
+
     previous = signal.signal(signal.SIGINT, deferred) if main else None
     previous_term = signal.signal(signal.SIGTERM, deferred) if terminate and main else None
     try:
