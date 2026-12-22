@@ -489,8 +489,6 @@ def _host_environment(*, ort_threads: int | None = None) -> dict[str, str]:
         # A board override wins. Only the controller child sees the project setting.
         env.setdefault("OMO_ORT_THREADS", str(ort_threads))
     env["PYTHONUNBUFFERED"] = "1"
-    if not control_loop.ready():
-        env["BOTLAB_COMPILED_LOOP"] = "0"
     return env
 
 
@@ -978,6 +976,7 @@ class Keeper:
             # The page waits 120 s for a start, so both share one limit.
             if not physical:
                 control_loop.wait(TIMEOUT + start_at - time.monotonic())
+            control_loop.require()
             acceleration = prepare_project(Path(workspace.name), wait=not physical,
                                            timeout=TIMEOUT + start_at - time.monotonic())
             if physical:

@@ -72,8 +72,11 @@ def test_only_user_selected_sha_uses_hardware_and_others_use_ort(board, toolkit,
     ordinary = pool.get("actor", str(OTHER))
     assert pool.get("camera", str(MODEL)) is fast
     inputs = {"obs": np.array([[0.2]], dtype=np.float32)}
-    np.testing.assert_array_equal(fast.run(["action"], inputs)[0], inputs["obs"])
-    np.testing.assert_array_equal(ordinary.run(None, inputs)[0], -inputs["obs"])
+    for session, expected in ((fast, inputs["obs"]), (ordinary, -inputs["obs"])):
+        bound = session.bind({"obs": (1, 1)})
+        bound.inputs["obs"][...] = inputs["obs"]
+        bound.run()
+        np.testing.assert_array_equal(bound.outputs["action"], expected)
     info = pool.session_info()
     assert info["camera"]["backend"] == "rknn"
     assert info["actor"]["providers"] == ["CPUExecutionProvider"]
@@ -161,7 +164,7 @@ def test_calibration_change_cannot_reuse_int8_build(board, toolkit):
         prepare(MODEL, folder.with_name("other"), backend="rknn", quant="int8", calibration=samples)
 
 
-def test_accelerator_plugin_uses_named_ports_and_frees_handle_on_contract_error(monkeypatch):
+def test_accelerator_plugin_binds_named_buffers_and_frees_handle_on_contract_error(monkeypatch):
     backend = Mock()
     backend.describe.return_value = {"backend": "test", "formats": [".test"]}
     load = Mock(return_value=lambda: backend)
@@ -172,16 +175,39 @@ def test_accelerator_plugin_uses_named_ports_and_frees_handle_on_contract_error(
     with pytest.raises(ValueError, match="output names"):
         runtime.AcceleratorSession(spec, Path("model.test"), {})
     backend.close.assert_called_once_with(1)
+    # A plugin without bind() is refused when it loads: there is no per-call path left.
+    del backend.bind
+    with pytest.raises(ValueError, match="missing bind"):
+        runtime.AcceleratorSession(spec, Path("model.test"), {})
+    backend.bind = Mock()
     backend.load.return_value = (2, ports[::-1], ports[::-1])
-    backend.infer.side_effect = lambda handle, inputs: inputs
+    bound = SimpleNamespace(**{
+        "inputs": {key: np.zeros(1, np.float32) for key in ("a", "b")},
+        "outputs": {key: np.zeros(1, np.float32) for key in ("a", "b")}, "run": Mock()})
+    backend.bind.return_value = bound
     session = runtime.AcceleratorSession(spec, Path("model.test"), {})
-    inputs = dict(a=np.ones(1, np.float32), b=np.zeros(1, np.float32))
     assert [x.name for x in session.get_inputs()] == ["a", "b"]
-    assert session.run(["b"], inputs)[0].item() == 0
-    assert session.run(None, inputs)[0].item() == 1
-    with pytest.raises(ValueError, match="input names"):
-        session.run(None, {})
+    assert [x.name for x in session.get_outputs()] == ["a", "b"]
+    # The bound buffers must be the ONNX ports: by name, float32 and shape.
+    whole = {"inputs": dict(bound.inputs), "outputs": dict(bound.outputs), "run": bound.run}
+    for broken in ({"inputs": {**bound.inputs, "c": np.zeros(1, np.float32)}},
+                   {"outputs": {key: value for key, value in bound.outputs.items() if key == "b"}},
+                   {"outputs": {**bound.outputs, "b": np.zeros((2, 1), np.float32)}},
+                   {"outputs": {**bound.outputs, "a": np.zeros(1, np.float64)}}):
+        backend.bind.return_value = SimpleNamespace(**{**whole, **broken})
+        with pytest.raises(ValueError, match="differ from the ONNX model|expected float32"):
+            session.bind({"a": (1,), "b": (1,)})
+    backend.bind.return_value = SimpleNamespace(**whole)
+    got = session.bind({"a": (1,), "b": (1,)})
+    backend.bind.assert_called_with(2)
+    got.inputs["a"][:] = 1.0
+    got.run()
+    bound.run.assert_called_once_with()
+    assert got.outputs["a"].item() == 0.0
     session.close()
+    backend.close.assert_called_with(2)
+    with pytest.raises(RuntimeError, match="closed"):
+        session.bind({"a": (1,), "b": (1,)})
 
 
 def test_cpu_tuning_is_separate_and_opt_in(monkeypatch):
@@ -195,7 +221,10 @@ def test_cpu_tuning_is_separate_and_opt_in(monkeypatch):
     session = pool.get("cpu", str(MODEL))
     assert session.get_session_options().inter_op_num_threads == 1
     inputs = {"obs": np.ones((1, 1), np.float32)}
-    np.testing.assert_array_equal(session.run(None, inputs)[0], inputs["obs"])
+    bound = session.bind({"obs": (1, 1)})
+    bound.inputs["obs"][...] = inputs["obs"]
+    bound.run()
+    np.testing.assert_array_equal(bound.outputs["action"], inputs["obs"])
     pool.clear()
 
 def test_installed_gpu_is_not_an_opt_in():

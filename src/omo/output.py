@@ -5,6 +5,7 @@ from __future__ import annotations
 import math
 from dataclasses import replace
 
+import numpy as np
 from botlab.compat import zip
 
 from ._errors import AdapterError
@@ -22,8 +23,15 @@ from .contract import (
     PositionPd,
     RobotState,
     check_frame,
-    check_output,
 )
+
+#: The columns of a step's substep-PD payload (``ControllerOutput.substep_pd``): the values
+#: ``check_output`` reads as "effortMin" and its peers, and where each index column may point.
+PD_COLUMNS = ("target", "kps", "kds", "effort_min", "effort_max")
+PD_INDICES = {"ctrl_indices": "nu", "qpos_indices": "nq", "qvel_indices": "nv"}
+PD_KEYS = {*PD_COLUMNS, *PD_INDICES}
+#: The index columns in the order ``pd_check`` reports them, by the name the wire carries.
+PD_INDEX_NAMES = ("ctrlIndices", "qposIndices", "qvelIndices")
 
 
 def _index_key(values):
@@ -34,23 +42,91 @@ def _index_key(values):
 
 
 class BrowserOutput:
-    """The web scene can include passive coordinates after the project robots."""
+    """The web scene can include passive coordinates after the project robots.
+
+    Every step's action is checked in compiled code before anything is turned into the lists the
+    wire carries: the control vector's values, and a substep-PD payload's five columns (finite,
+    effortMin never above effortMax) and three index columns (in range, no actuator twice) in one
+    call, whatever the plan does to its index arrays between steps.
+    """
 
     mode = BOTLAB
 
     def __init__(self, model, info):
+        # Here, not at import: botlab-python's runtime loads MuJoCo, and a process that only
+        # handles frames (never a controller) must not pull that in.
+        from botlab._runtime._checks import (
+            PD_BOUNDS,
+            PD_CTRL_INDEX,
+            PD_DUPLICATE,
+            PD_NONFINITE,
+            PD_QPOS_INDEX,
+            PD_QVEL_INDEX,
+            nonfinite,
+            pd_check,
+        )
+
         dims = info.dimensions
         if dims["nu"] != model.nu or dims["nq"] < model.nq or dims["nv"] < model.nv:
             raise AdapterError("the simulation dimensions do not match the project")
         self.dimensions = {"nq": model.nq, "nv": model.nv, "nu": model.nu}
+        self._nu = model.nu
+        self._nonfinite, self._nonfinite64, self._pd_check = nonfinite(), nonfinite(np.float64), pd_check()
+        #: What ``pd_check`` answers, by code: the message's column or kind.
+        self._codes = {PD_NONFINITE: "value", PD_BOUNDS: "bounds", PD_DUPLICATE: "duplicate",
+                       PD_CTRL_INDEX: PD_INDEX_NAMES[0], PD_QPOS_INDEX: PD_INDEX_NAMES[1],
+                       PD_QVEL_INDEX: PD_INDEX_NAMES[2]}
+
+    def check(self, result):
+        """Refuse a step whose action is not whole and finite, naming the column and place."""
+        control, pd = result.control, result.substep_pd
+        nu = self._nu
+        if control is not None and type(control) is not np.ndarray:
+            control = np.asarray(control, dtype=np.float64)  # a custom controller's list
+        if control is not None:
+            if control.size != nu:
+                raise AdapterError(f"expected finite ctrl[{nu}]")
+            bad = (self._nonfinite64 if control.dtype == np.float64 else self._nonfinite)(control)
+            if bad >= 0:
+                raise AdapterError(f"expected finite ctrl[{nu}]: value {bad} is not finite")
+        if pd is None or not len(pd["target"]):
+            if control is None:
+                raise AdapterError(f"expected finite ctrl[{nu}]")
+            return
+        width = len(pd["target"])
+        if pd.keys() != PD_KEYS or any(len(column) != width for column in pd.values()):
+            raise AdapterError("incomplete substepPd buffers")  # a group's PD covers its own joints
+        # The five value columns as one float64 (5, width) frame: the frame botlab-python
+        # filled for a single plan, or stacked for a composed one.
+        columns = [pd[key] for key in PD_COLUMNS]
+        frame = columns[0].base
+        if (frame is None or frame.ndim != 2 or frame.dtype != np.float64 or frame.shape[0] != len(PD_COLUMNS)
+                or any(column.base is not frame for column in columns)):
+            frame = np.stack([np.asarray(column, dtype=np.float64) for column in columns])
+        indices = [pd[key] if type(pd[key]) is np.ndarray and pd[key].dtype == np.int64 else
+                   np.asarray(pd[key], dtype=np.int64) for key in PD_INDICES]
+        dimensions = self.dimensions
+        problem = self._pd_check(frame, *indices, nu, dimensions["nq"], dimensions["nv"])
+        if problem:
+            raise AdapterError(self._problem(problem))
+
+    def _problem(self, problem):
+        code, column, index = problem >> 56, (problem >> 48) & 0xFF, problem & 0xFFFFFFFFFFFF
+        kind = self._codes[code]
+        if kind == "value":
+            return f"non-finite substepPd value in {PD_COLUMNS[column]} at index {index}"
+        if kind == "bounds":
+            return f"substepPd effortMin exceeds effortMax at index {index}"
+        if kind == "duplicate":
+            return f"duplicate substepPd actuator at index {index}"
+        return f"invalid substepPd.{kind} index at {index}"
 
     def frame(self, state, result, *, session, sequence, validity_s,
               controller="omo", task="run") -> CommandFrame:
         if not math.isfinite(validity_s) or validity_s <= 0:
             raise AdapterError("command validity must be positive and finite")
+        self.check(result)
         output = result.action_buffers()
-        if problem := check_output(output, self.dimensions):
-            raise AdapterError(problem)
         return CommandFrame(
             state.target_id, state.generation, session, controller, task, sequence,
             state.stamp + validity_s, CONTROL, BOTLAB, output=output,

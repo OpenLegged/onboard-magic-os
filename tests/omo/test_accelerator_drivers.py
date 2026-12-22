@@ -89,27 +89,50 @@ def test_rknn_runtime_order_mixed_layouts_and_roundtrip(lite, tmp_path):
     assert outputs == [{"name": "out", "dtype": "float32", "shape": shape}]
     image = np.arange(24, dtype=np.float32).reshape(shape)
     state = image[..., ::-1]
-    result = backend.infer(handle, {"state": state, "image": image})
+    bound = backend.bind(handle)
+    assert list(bound.inputs) == ["image", "state"] and list(bound.outputs) == ["out"]
+    bound.inputs["image"][...] = image
+    bound.inputs["state"][...] = state
+    bound.run()
     first, second = lite.native.arrays
     assert lite.native.formats == [[1, 0]] and lite.native.released == 1  # NHWC, NCHW
     np.testing.assert_array_equal(first, image.transpose(0, 2, 3, 1).ravel())
     np.testing.assert_array_equal(second, state.ravel())
-    np.testing.assert_array_equal(result["out"], image)
-    assert result["out"].flags.c_contiguous and result["out"].dtype == np.float32
+    result = bound.outputs["out"]
+    np.testing.assert_array_equal(result, image)
+    # The controller's layout (NCHW) over the native NHWC buffer, float32.
+    assert result.shape == tuple(shape) and result.dtype == np.float32
     backend.close(handle)
     backend.close(handle)
     lite.release.assert_called_once_with()
     with pytest.raises(RuntimeError, match="closed"):
-        backend.infer(handle, {})
+        backend.bind(handle)
+    # A binding that outlives its model must not reach the vendor library with a freed context.
+    with pytest.raises(RuntimeError, match="RKNN model is closed"):
+        bound.run()
+    assert lite.native.released == 1
 
 
-def test_rknn_results_survive_the_next_inference(lite, tmp_path):
+def test_rknn_bindings_keep_their_own_buffers(lite, tmp_path):
+    """A session is shared by resource id: two nodes feeding one model different constants each
+    bind buffers of their own, and one's run leaves the other's inputs and outputs alone."""
     backend = rknn.create_backend()
     handle, _, _ = backend.load(tmp_path / "policy.rknn")
     data = np.ones([1, 2, 3, 4], np.float32)
-    first, second = (backend.infer(handle, {"state": data, "image": data * k})["out"] for k in (1, 2))
-    np.testing.assert_array_equal(first, data)
-    np.testing.assert_array_equal(second, data * 2)
+    first, second = backend.bind(handle), backend.bind(handle)
+    assert first is not second
+    assert all(a is not b for a, b in zip(first.inputs.values(), second.inputs.values(), strict=True))
+    assert all(a is not b for a, b in zip(first.outputs.values(), second.outputs.values(), strict=True))
+    for _ in range(3):
+        for bound, factor in ((first, 1), (second, 2)):
+            bound.inputs["state"][...] = data * factor
+            bound.inputs["image"][...] = data * factor
+            bound.run()
+            assert lite.native.arrays[1].tolist() == (data * factor).ravel().tolist()
+            np.testing.assert_array_equal(bound.outputs["out"], data * factor)
+    np.testing.assert_array_equal(first.outputs["out"], data)
+    np.testing.assert_array_equal(second.outputs["out"], data * 2)
+    assert lite.native.released == 6
 
 
 @pytest.mark.parametrize("step", ["inputs_set", "run", "outputs_get", "outputs_release"])
@@ -118,8 +141,11 @@ def test_rknn_reports_the_vendor_call_that_failed(lite, tmp_path, step):
     handle, _, _ = backend.load(tmp_path / "policy.rknn")
     lite.native.fail = step
     data = np.ones([1, 2, 3, 4], np.float32)
+    bound = backend.bind(handle)
+    bound.inputs["state"][...] = data
+    bound.inputs["image"][...] = data
     with pytest.raises(RuntimeError, match=f"RKNN {step} failed with code -1"):
-        backend.infer(handle, {"state": data, "image": data})
+        bound.run()
 
 
 def test_rknn_prefers_the_installed_runtime_only_while_loading(lite, tmp_path, monkeypatch):
@@ -167,14 +193,19 @@ def test_rknn_releases_on_load_failure(lite, tmp_path, failure):
     lite.release.assert_called_once_with()
 
 
-def test_rknn_rejects_wrong_layout(lite, tmp_path):
+def test_rknn_bound_inputs_carry_the_port_shapes(lite, tmp_path):
     backend = rknn.create_backend()
     handle, _, _ = backend.load(tmp_path / "policy.rknn")
+    bound = backend.bind(handle)
+    assert bound.inputs["image"].shape == bound.inputs["state"].shape == (1, 2, 3, 4)
     data = np.ones((1, 2, 3, 4), dtype=np.float32)
-    with pytest.raises(ValueError, match="input shape"):
-        backend.infer(handle, {"image": data.reshape(1, 3, 4, 2)})
-    with pytest.raises(ValueError, match="input shape"):
-        backend.infer(handle, {"image": data[:, :1], "state": data})
+    # A bound buffer keeps its port's shape: a write that does not fit is refused before the
+    # vendor library, where the per-call path used to check the feed.
+    with pytest.raises(ValueError):
+        bound.inputs["image"][...] = data.reshape(1, 3, 4, 2)
+    with pytest.raises(ValueError):
+        bound.inputs["image"][...] = data[..., ::2]
+    np.testing.assert_array_equal(bound.inputs["image"], np.zeros((1, 2, 3, 4), np.float32))
     lite.inference.assert_not_called()
     backend.close(handle)
 
@@ -208,15 +239,37 @@ def test_bpu_named_ports_and_per_model_scheduling(hbm, tmp_path, fmt):
     values = np.array([[1.0, -2.0, 0.5, 0.0]], dtype=np.float32)
     raw = {"hidden": values, "actions": values[:, :2] * 2}
     hbm.run.return_value = {"policy": raw} if fmt == ".hbm" else raw
-    result = backend.infer(handle, {"obs": values})
+    bound = backend.bind(handle)
+    assert list(bound.inputs) == ["obs"] and list(bound.outputs) == ["actions", "hidden"]
+    bound.inputs["obs"][...] = values
+    bound.run()
     np.testing.assert_array_equal(hbm.run.call_args.args[0]["policy"]["obs"], values)
-    np.testing.assert_array_equal(result["actions"], [[2, -4]])
-    np.testing.assert_array_equal(result["hidden"], values)
+    np.testing.assert_array_equal(bound.outputs["actions"], [[2, -4]])
+    np.testing.assert_array_equal(bound.outputs["hidden"], values)
     backend.close(handle)
     backend.close(handle)
     hbm.release.assert_called_once_with()
     with pytest.raises(RuntimeError, match="closed"):
-        backend.infer(handle, {})
+        backend.bind(handle)
+    with pytest.raises(RuntimeError, match="BPU model is closed"):
+        bound.run()
+    assert hbm.run.call_count == 1
+
+
+def test_bpu_bindings_keep_their_own_buffers(hbm, tmp_path):
+    backend = bpu.create_backend()
+    handle, _, _ = backend.load(tmp_path / "policy.bin")
+    first, second = backend.bind(handle), backend.bind(handle)
+    hbm.run.side_effect = lambda feeds: {"policy": {
+        "actions": feeds["policy"]["obs"][:, :2], "hidden": feeds["policy"]["obs"]}}
+    assert first.inputs["obs"] is not second.inputs["obs"]
+    assert first.outputs["actions"] is not second.outputs["actions"]
+    for _ in range(3):
+        for bound, factor in ((first, 1.0), (second, 3.0)):
+            bound.inputs["obs"][...] = np.full((1, 4), factor, np.float32)
+            bound.run()
+            np.testing.assert_array_equal(bound.outputs["actions"], [[factor, factor]])
+            np.testing.assert_array_equal(bound.outputs["hidden"], np.full((1, 4), factor))
 
 
 @pytest.mark.parametrize("failure", ["multiple", "dtype", "dynamic", "scheduling"])
@@ -238,13 +291,16 @@ def test_bpu_checks_actual_tensor_names_shapes_and_types(hbm, tmp_path):
     backend = bpu.create_backend()
     handle, _, _ = backend.load(tmp_path / "policy.hbm")
     data = np.ones((1, 4), dtype=np.float32)
-    with pytest.raises(ValueError, match="input shape"):
-        backend.infer(handle, {"obs": data.T})
+    bound = backend.bind(handle)
+    assert bound.inputs["obs"].shape == (1, 4)
+    # The bound input keeps its port's shape: a (4, 1) write is refused before the runtime.
+    with pytest.raises(ValueError):
+        bound.inputs["obs"][...] = data.T
     hbm.run.assert_not_called()
     for invalid in ({"other": data}, {"actions": data.T[:2]}, {"actions": data[:, :2].astype(np.int8)}):
         hbm.run.return_value = {"hidden": data, **invalid}
         with pytest.raises(RuntimeError, match="BPU"):
-            backend.infer(handle, {"obs": data})
+            bound.run()
     backend.close(handle)
 
 
