@@ -8,6 +8,7 @@ measurements. Check the distinction before the first inference.
 from __future__ import annotations
 
 import math
+import operator
 from collections.abc import Mapping
 from dataclasses import dataclass
 from types import MappingProxyType, SimpleNamespace
@@ -23,6 +24,35 @@ if TYPE_CHECKING:
     from numpy import ndarray
 
 _IMU = {"obs-base-ang-vel", "obs-projected-gravity", "obs-imu"}
+_same_object = operator.is_
+
+# numpy and botlab-python's reader are imported on first use, once: importing this module
+# stays light, and a step does not pay for an import statement per call. (The wire's tuples
+# stay in Python: turning a tuple of floats into an array costs, per value, about what
+# checking it in Python does — measured on an i7-13790F, Python 3.10, numpy 2.2: 187 values
+# take 1.5 us in Python against 2.6 us through numpy.)
+_numpy = None
+_sdk = None
+
+
+def _arrays():
+    global _numpy
+    if _numpy is None:
+        import numpy
+        _numpy = numpy
+    return _numpy
+
+
+def _reader():
+    global _sdk
+    if _sdk is None:
+        from botlab.observations import (
+            fill_observation,
+            projected_gravity_from_quaternion,
+            transform_vector,
+        )
+        _sdk = fill_observation, projected_gravity_from_quaternion, transform_vector
+    return _sdk
 
 
 def _unit_quaternion(values):
@@ -96,8 +126,12 @@ class Observations:
                 if kind == "obs-base-height":
                     self.sim_fields.add("xpos")
         self._free_roots = free_roots
+        # What every simulation field of this model counts: read from the model once.
+        self._sizes = {name: getattr(model, dimension) * width
+                       for name, (dimension, width) in SIM_DATA_SHAPES.items()}
         self._measurement_bindings = None
         self._readers = ()
+        self._plan = None
         if web:
             self._prepare_readers(measured=False)
         else:
@@ -112,6 +146,7 @@ class Observations:
             prepare_reader(b, self.model, self._free_roots, measured=measured)
             for b in self.bindings
         )
+        self._plan = None
 
     def validate_controls(self, controls, *, simulation):
         if not simulation:
@@ -160,12 +195,11 @@ class Observations:
             if missing := self.sim_fields.difference(fields):
                 raise AdapterError("missing simulation fields: " + ", ".join(f"sim_data.{k}" for k in sorted(missing)))
             for name, values in fields.items():
-                if name not in SIM_DATA_SHAPES:
+                size = self._sizes.get(name)
+                if size is None:
                     raise AdapterError(f"unknown simulation field sim_data.{name}")
-                dimension, width = SIM_DATA_SHAPES[name]
-                size = getattr(self.model, dimension) * width
                 if (not isinstance(values, tuple) or len(values) != size
-                        or not all(map(math.isfinite, values))):
+                        or not _finite_coordinates(values)):
                     raise AdapterError(f"simulation requires finite sim_data.{name}[{size}]")
             if any(not _unit_quaternion(state.qpos[i:i + 4]) for i in self._quaternions):
                 raise AdapterError("invalid floating base or ball-joint quaternion")
@@ -220,7 +254,7 @@ class Observations:
         return {b["nodeId"]: b["processor"].output_buffers[0].tolist() for b in self.bindings}
 
     def fill(self, state, last_action, parameters, *, simulation):
-        import numpy as np
+        np = _arrays()
 
         samples = self.validate(state, simulation=simulation)
         if state.status not in (IDLE, ACTIVE):
@@ -258,36 +292,50 @@ class Observations:
             self._browser_input = False
 
     def _fill_bindings(self, state, context, simulation):
-        import numpy as np
-
+        """Fill every binding, each by the first reader that takes it: the page's own sample,
+        then the reader prepared for it (:mod:`omo._prepared`), then botlab-python's. Which
+        sample a binding can take, and which prepared reader belongs to it, is settled when
+        bindings or readers change instead of looked up for every binding on every step."""
         samples = context.get("samples", {})
-        from botlab.observations import (
-            fill_observation,
-            projected_gravity_from_quaternion,
-            transform_vector,
-        )
-
-        for index, binding in enumerate(self.bindings):
-            source = self.subscription.sources.get(binding["nodeId"])
+        bindings = self.bindings
+        readers = self._readers if self.web else ()
+        plan = self._plan
+        if (plan is None or plan[0] is not bindings or plan[1] is not readers
+                or len(plan[2]) != len(bindings)
+                or not all(map(_same_object, bindings, plan[3]))):
+            # A replacement or edited binding list (a reset), or readers prepared again,
+            # gets a new plan.
+            sources = self.subscription.sources
+            count = len(readers)
+            sequence = tuple(bindings)
+            entries = tuple(
+                (binding, sources.get(binding["nodeId"]), readers[index] if index < count else None)
+                for index, binding in enumerate(sequence)
+            )
+            plan = self._plan = bindings, readers, entries, sequence
+        data, last_action = context["data"], context["last_action"]
+        for binding, source, reader in plan[2]:
             if source in samples:
                 # The page has already run the reader, including user transforms.
                 binding["processor"].set_data_all(samples[source])
                 continue
-            reader = self._readers[index] if self.web and index < len(self._readers) else None
-            if reader is not None and reader(binding, context["data"], context["last_action"]):
+            if reader is not None and reader(binding, data, last_action):
                 continue
             kind = binding["type"]
             if not simulation and kind == "obs-mujoco-query":
                 config = binding["data"]
                 name = config["target"]
-                with np.errstate(over="ignore", invalid="ignore"):
+                fill_observation, _, transform_vector = _reader()
+                with _arrays().errstate(over="ignore", invalid="ignore"):
                     vector = transform_vector(state.measurements[name], config)
-                if not np.isfinite(vector).all():
+                if not _arrays().isfinite(vector).all():
                     raise AdapterError(f"non-finite measured sensor.data input for {name!r}")
                 binding["processor"].set_data(vector)
             elif (state.imu is not None and kind in _IMU and binding["data"].get("targetKind") != "body"
                     and binding["data"].get("gravityTargetKind") != "body"):
                 imu = state.imu
+                np = _arrays()
+                fill_observation, projected_gravity_from_quaternion, transform_vector = _reader()
                 if kind == "obs-imu":
                     vector = (*imu.orientation, *imu.angular_velocity)
                 elif kind == "obs-base-ang-vel":
@@ -299,4 +347,4 @@ class Observations:
                     vector = projected_gravity_from_quaternion(quat)
                 binding["processor"].set_data(transform_vector(np.asarray(vector, dtype=np.float32), binding["data"]))
             else:
-                fill_observation(binding, context)
+                _reader()[0](binding, context)

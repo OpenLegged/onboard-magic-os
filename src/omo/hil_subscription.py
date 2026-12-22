@@ -6,6 +6,8 @@ nodes. The controller consumes those slots without a second scene model.
 from __future__ import annotations
 
 import json
+import math
+import struct
 
 from botlab.compat import zip
 
@@ -59,6 +61,21 @@ def _sensor(binding):
             "dims": [len(slot) for slot in binding["processor"].output_buffers]}
 
 
+#: Up to this many values, a sensor slot is read for finiteness element by element in Python;
+#: from more on, by numpy at once. Measured on an i7-13790F (Python 3.10, numpy 2.2): 16 values
+#: take 0.35 us in Python against 0.95 through numpy, 64 take 0.8 either way.
+_SHORT = 32
+_numpy = None  # numpy, once a sample is read: importing this module stays light
+
+
+def _arrays():
+    global _numpy
+    if _numpy is None:
+        import numpy
+        _numpy = numpy
+    return _numpy
+
+
 class HilSubscription:
     def __init__(self, model, bindings, *, web, free_roots):
         self.robot = {"nq": model.nq, "nv": model.nv} if web else None
@@ -105,21 +122,26 @@ class HilSubscription:
         """Check the entire sensor snapshot before passing any slot to the SDK."""
         if not self.sensors and samples is None:
             return {}
-        import numpy as np
+        np = _arrays()
 
         if samples is None or samples.keys() != self.sensors.keys():
             raise AdapterError(f"expected sensor samples for {sorted(self.sensors)}")
         values = {}
         for node, spec in self.sensors.items():
             slots = samples[node]
-            if len(slots) != len(spec["dims"]):
+            dims = spec["dims"]
+            if len(slots) != len(dims):
                 raise AdapterError(f"wrong number of sensor outputs for {node}")
             outputs = []
-            for index, (raw, size) in enumerate(zip(slots, spec["dims"], strict=True)):
+            for index, (raw, size) in enumerate(zip(slots, dims, strict=True)):
                 if not isinstance(raw, bytes) or len(raw) != size * 4:
                     raise AdapterError(f"sensor {node} output {index} requires {size} floats")
                 vector = np.frombuffer(raw, dtype="<f4")
-                if not np.isfinite(vector).all():
+                if size > _SHORT:
+                    finite = np.isfinite(vector).all()
+                else:
+                    finite = all(map(math.isfinite, struct.unpack(f"<{size}f", raw)))
+                if not finite:
                     raise AdapterError(f"non-finite sensor output for {node}")
                 outputs.append(vector)
             if spec["type"] == "obs-camera" and spec["data"].get("includeAgeSteps"):
