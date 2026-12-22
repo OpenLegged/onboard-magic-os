@@ -236,9 +236,11 @@ class WebSimulation:
                                  frame.generation, frame.session, frame.kind)
                 self._emit(RECEIPT, denied)
                 return
+            outgoing = replace(frame, generation=frame.generation - self._offset) if self._offset else frame
             if self._offset or not reusable:
-                outgoing = replace(frame, generation=frame.generation - self._offset) if self._offset else frame
                 text = transport.encode_frame(outgoing, telemetry=telemetry)
+            if reusable:
+                text = transport.RelayCommand(text, outgoing, telemetry)
             self._command_count += 1
             self._pending = frame
             self._sent_at = state.stamp

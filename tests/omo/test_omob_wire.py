@@ -42,6 +42,7 @@ from omo.contract import (
     RobotState,
 )
 from omo.wire import WireBus, omob
+from omo.wire.bus import encode
 
 # Not a skip: OMO supports Python 3.8+, and the pinned botlab-python imports its codec on every one
 # of them. A codec that does not import is a broken pin or install, and skipping here hid that.
@@ -429,6 +430,45 @@ def test_what_the_host_publishes_is_what_the_page_reads():
     ended, shown = transport.decode_web_command(arrived[1][1])
     assert (ended.kind, ended.expires_at, shown) == (STOP, float("inf"), None)
     assert transport.decode_web_reset(arrived[2][1]) == (1, subscription)
+
+
+def test_a_command_and_its_telemetry_leave_as_one_message():
+    sent = []
+
+    class Stream:
+        def sendall(self, data):
+            sent.append(bytes(data))
+
+        def close(self):
+            pass
+
+    host = WireBus(page_wire=True)
+    host.attach(Stream())
+    frame = CommandFrame("sim", 1, "s", "omo", "run", 1, 0.06, mode="botlab", output={"ctrl": [0.5]})
+    host.publish(COMMAND, transport.encode_frame(frame, telemetry=TELEMETRY))
+    host.publish(COMMAND, transport.encode_frame(frame, telemetry={
+        **TELEMETRY, "metrics": {f"metric {index}": 0.5 for index in range(5000)},
+    }))
+    host.close()
+    kinds = [[item.header.type for item in omob.load().frames.OmoWireReader().push(data)] for data in sent]
+    assert kinds == [[2, 22], [2], [22]]  # a large one is not worth copying
+
+
+@pytest.mark.parametrize("telemetry", [None, TELEMETRY])
+def test_a_relayed_command_is_the_frame_its_text_says(monkeypatch, telemetry):
+    monkeypatch.setattr(omob.time, "time", lambda: 1.0)
+    output = {"substepPd": {"target": [0.5], "kps": [1], "kds": [0.1], "ctrlIndices": [1]}}
+    text = transport.encode_frame(
+        CommandFrame("sim", 1, "s", "omo", "run", 1, 0.06, mode="botlab", output=output), telemetry=telemetry)
+    frame, shown, reusable = transport.decode_relay_command(text)
+    assert reusable
+    link = omob.OmobLink(omob.load())
+    monkeypatch.setattr(omob.transport, "decode_web_command", lambda _: pytest.fail("read twice"))
+    relayed = link.encode(COMMAND, transport.RelayCommand(text, frame, shown))
+    monkeypatch.undo()
+    monkeypatch.setattr(omob.time, "time", lambda: 1.0)
+    assert relayed == link.encode(COMMAND, text)
+    assert encode(COMMAND, transport.RelayCommand(text, frame, shown)) == encode(COMMAND, text)
 
 
 def test_a_command_that_promised_telemetry_must_be_followed_by_it():

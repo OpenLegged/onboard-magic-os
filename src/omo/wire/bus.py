@@ -54,6 +54,8 @@ MAX_FRAME = MAX_FRAME_BYTES - _LENGTH.size
 ON_CONNECT = (INFO, STATE)
 
 _CHUNK = 65536
+#: Small frames of one publication leave as one message. Beyond this a copy costs more.
+_JOINED = 65536
 #: How long :meth:`WireBus.spin_forever` spins at a time.
 _SLICE = 0.1
 _CLOSED = "this bus is closed"
@@ -280,8 +282,13 @@ class WireBus:
             if self._subscribers.get(topic):
                 self._frames.append((topic, text, keep, True))  # told here too, in a spin
             if self._stream is not None:
-                for frame in frames:
-                    self._write(frame)
+                # A command and its telemetry go as one message: the page waits for both, and
+                # each message costs an encryption and a system call.
+                if len(frames) > 1 and sum(map(len, frames)) <= _JOINED:
+                    self._write(b"".join(frames))
+                else:
+                    for frame in frames:
+                        self._write(frame)
 
     def _encode(self, topic: str, text, keep: bool) -> list[bytes]:
         """The frames that carry one publication on the peer's wire. On the
