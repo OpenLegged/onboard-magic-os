@@ -518,7 +518,8 @@ _FRAME_FIELDS = frozenset(CommandFrame.__dataclass_fields__)
 
 class RelayCommand(str):
     """A command's JSON text, with the frame and display data the relay read from it.
-    The page's binary wire writes those. Reading the text again would double the work."""
+    The page's binary wire writes those. Reading the text again would double the work.
+    A command of a host in this process never had a text: it is empty."""
 
     __slots__ = ("frame", "telemetry")
 
@@ -568,32 +569,36 @@ _DISPLAY_FIELDS = frozenset(_DISPLAY_KEYS)
 
 
 def _web_command(document, text):
-    frame = frame_from_document(document, text)
-    telemetry = document.get("telemetry")
-    if not isinstance(telemetry, dict) or document.get("kind") != CONTROL:
-        return frame, None
-    # An invalid display sample must never prevent the next command or stop.
+    telemetry = document.get("telemetry") if document.get("kind") == CONTROL else None
+    return frame_from_document(document, text), displayed(telemetry)
+
+
+def displayed(telemetry) -> dict | None:
+    """What of a step's telemetry the page is shown; ``None`` when it cannot be read.
+    An invalid display sample must never prevent the next command or stop."""
+    if not isinstance(telemetry, dict):
+        return None
     if (not _count(telemetry.get("calls"))
             or _number(telemetry.get("inference_ms")) is None
             or _number(telemetry.get("compute_ms")) is None
             or (telemetry.get("receipt_ms") is not None and _number(telemetry["receipt_ms"]) is None)):
-        return frame, None
+        return None
     for name in ("metrics", "readback"):
         values = telemetry.get(name)
         if not isinstance(values, dict):
-            return frame, None
+            return None
         for value in values.values():
             if _number(value) is None:
-                return frame, None
+                return None
     if telemetry.keys() == _DISPLAY_FIELDS:
-        return frame, telemetry
+        return telemetry
     display = {k: telemetry.get(k) for k in _DISPLAY_KEYS}
     decisions = telemetry.get("decisions")
     events = telemetry.get("sceneEvents")
     keys = telemetry.get("claimedKeys")
-    if isinstance(keys, list) and keys and all(map(_text, keys)):
+    if isinstance(keys, (list, tuple)) and keys and all(map(_text, keys)):
         display["claimedKeys"] = keys
-    if isinstance(events, list) and events and all(isinstance(item, dict) for item in events):
+    if isinstance(events, (list, tuple)) and events and all(isinstance(item, dict) for item in events):
         # Event payloads are the only free-form display values. JSON exponent
         # overflow inside one must not break the command or other metrics.
         try:
@@ -602,13 +607,13 @@ def _web_command(document, text):
             pass
         else:
             display["sceneEvents"] = events
-    if isinstance(decisions, list) and all(
+    if isinstance(decisions, (list, tuple)) and all(
         isinstance(item, dict) and set(item) == {"nodeId", "stateCode", "elapsedSteps", "simTime"}
         and _text(item["nodeId"]) and type(item["stateCode"]) is int and _count(item["elapsedSteps"])
         and _number(item["simTime"]) is not None for item in decisions
     ):
         display["decisions"] = decisions
-    return frame, display
+    return display
 
 
 def frame_from_document(document, fallback=None):

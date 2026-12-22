@@ -250,7 +250,9 @@ class WebSimulation:
     def _command(self, text):
         with self._lock:
             state, info = self.state, self.info
-            frame, telemetry, reusable = transport.decode_relay_command(text)
+            direct = isinstance(text, transport.RelayCommand)  # from a host in this process
+            frame, telemetry, reusable = ((text.frame, text.telemetry, True) if direct
+                                          else transport.decode_relay_command(text))
             if not isinstance(frame, CommandFrame) or state is None or not self._connected():
                 return
             gate = Gate(info.target_id, state.generation, info.modes, {},
@@ -272,7 +274,7 @@ class WebSimulation:
                 self._emit(RECEIPT, denied)
                 return
             outgoing = replace(frame, generation=frame.generation - self._offset) if self._offset else frame
-            if self._offset or not reusable:
+            if not direct and (self._offset or not reusable):
                 text = transport.encode_frame(outgoing, telemetry=telemetry)
             if reusable:
                 text = transport.RelayCommand(text, outgoing, telemetry)

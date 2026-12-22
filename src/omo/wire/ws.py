@@ -113,11 +113,8 @@ class _Refused(Exception):
 
 
 def _unmask(payload: bytes, key: bytes) -> bytes:
-    """A client's payload as it wrote it before masking. Short frames go byte
-    by byte; long ones are XORed as integers a MiB at a time, which bounds
-    what a camera frame costs on top of itself."""
-    if len(payload) < 1024:
-        return bytes(byte ^ key[index & 3] for index, byte in enumerate(payload))
+    """A client's payload as it wrote it before masking, XORed as integers a
+    MiB at a time, which bounds what a camera frame costs on top of itself."""
     out = bytearray(len(payload))
     view = memoryview(out)
     step = 1 << 20

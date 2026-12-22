@@ -352,6 +352,34 @@ def test_one_state_to_the_host_and_one_command_to_the_page_without_a_document(mo
     assert sim.idle_marker() is None  # a command reached the page
 
 
+def test_a_command_reaches_a_binary_page_as_the_same_frames_without_a_document(monkeypatch):
+    """The host is in this process: what the page reads is what the text would have made of
+    the command and its telemetry, and no text is made or read."""
+    telemetry = {"metrics": {"error": 0.25}, "readback": {"vx": 1}, "calls": 2, "inference_ms": 1.5,
+                 "compute_ms": 2.5, "receipt_ms": None, "claimedKeys": ("w",),
+                 "sceneEvents": ({"kind": "ball", "x": 1.0},), "unknown": object()}
+    document = {key: value for key, value in telemetry.items() if key != "unknown"}
+    monkeypatch.setattr("omo.wire.omob.time.time", lambda: 7.0)
+    sent = []
+    monkeypatch.setattr(WireBus, "_write", lambda self, frame: sent.append(bytes(frame)))
+    _port, bus, sim = controller()
+    bus.page.seed_codec({"samples": {}, "generation": 1, "parameters": None, "seq": 0})
+    sim._describe(transport.encode_info(BROWSER))
+    sim._observe(INITIAL)
+    text = transport.encode_frame(FRAME, telemetry=document)
+    frame, shown, _ = transport.decode_relay_command(text)
+    expected = b"".join(bytes(part) for part in bus.page.frames(COMMAND, transport.RelayCommand(text, frame, shown)))
+    for name in ("encode_frame", "decode_relay_command"):
+        monkeypatch.setattr(transport, name, lambda *_, **__: pytest.fail("a document was made"))
+    sim._command(bus.encode_command(FRAME, telemetry=telemetry))
+    assert b"".join(sent) == expected
+    # The gate is the same one: a value that is not finite never reaches the page.
+    sent.clear()
+    sim._pending = None
+    sim._command(bus.encode_command(replace(FRAME, output={"ctrl": [float("nan")]})))
+    assert sent == []
+
+
 def test_the_page_s_management_goes_to_the_service_and_its_frames_come_back():
     port, bus, sim = controller()
     bus.page._frames.append((INFO, transport.encode_info(BROWSER), True, False))

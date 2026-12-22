@@ -162,6 +162,11 @@ class WireBus:
         """The stream the page is read on and written to; ``None`` without a page."""
         return self._stream
 
+    @property
+    def binary(self) -> bool:
+        """Whether the page speaks BotLab's wire, not the JSON envelope."""
+        return self._link is not None
+
     def export_codec(self) -> dict | None:
         """The OMOB codec's state for this page — the sensor samples it keeps
         for the generation, the declared parameters — or ``None`` while the

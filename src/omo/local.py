@@ -62,7 +62,7 @@ from pathlib import Path
 
 from botlab.hil.protocol import MAX_FRAME_BYTES
 
-from . import contract
+from . import contract, transport
 from ._errors import AdapterError
 from .bus import INFO, MANAGE_REQUEST, RECEIPT, STATE, MemoryBus
 from .manage import Refused
@@ -653,6 +653,13 @@ class DirectBus(MemoryBus):
     @property
     def now(self) -> float:
         return time.monotonic()
+
+    def encode_command(self, frame, *, telemetry=None):
+        """A control for the endpoint in this process, which gates it and
+        writes it on the page's wire: no document in between."""
+        if frame.kind != contract.CONTROL or not self.page.binary:
+            return transport.encode_frame(frame, telemetry=telemetry)
+        return transport.RelayCommand("", frame, transport.displayed(telemetry))
 
     def publish(self, topic: str, text, *, keep: bool = False) -> None:
         """A kept message is for whoever joins late, as on any bus. One that is
