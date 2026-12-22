@@ -84,10 +84,12 @@ class OutputLayout:
         if info and self.mode not in info.modes:
             raise AdapterError(f"backend does not support {self.mode}")
         self._pd_indices = None
+        self.clipped_joints: list[str] = []
         model_limits = self.limits if limit_pd_target_to_joint_range else None
         self.bind_pd_limits(info.limits if info else model_limits)
         targets = self.targets(control, pd)  # check addressing before computing any commands
         if self.mode == POSITION_PD:
+            self.clipped_joints.clear()
             # The target buffer is not initialized until the graph has run.
             # Validate only the static constraints, including PD torque bounds.
             probe = CommandFrame("check", 0, "check", "omo", "check", 0, 1.0, CONTROL,
@@ -100,27 +102,30 @@ class OutputLayout:
                 if problem:
                     raise AdapterError(problem)
 
-    def bind_pd_limits(self, limits):
+    def bind_pd_limits(self, limits, *, clamp=True):
         if self.mode != POSITION_PD:
             return
-        # The graph stores targets as float32 before widening them to float64.
-        # Restore only exact outward roundings of the active position endpoints.
-        self._pd_endpoints = {}
-        for name, limit in (limits or {}).items():
-            span = limit.position
-            if span is None or span.low > span.high:
-                continue
-            low, high = c_float(span.low).value, c_float(span.high).value
-            if math.isfinite(low) and low < span.low:
-                self._pd_endpoints[name, low] = float(span.low)
-            if math.isfinite(high) and high > span.high:
-                self._pd_endpoints[name, high] = float(span.high)
+        self._clamp_pd = clamp
+        # Leave empty intersections to the final gate. No target can satisfy both ranges.
+        self._pd_limits = {
+            name: span for name, limit in (limits or {}).items()
+            if (span := limit.position) is not None and span.low <= span.high
+        }
 
     def _pd_position(self, name, value):
         q = float(value)
-        return self._pd_endpoints.get((name, q), q)
+        span = self._pd_limits.get(name)
+        if span is None or span.low <= q <= span.high or not math.isfinite(q):
+            return q
+        bound = span.low if q < span.low else span.high
+        # Legacy reject profiles allow only the graph's exact float32 endpoint rounding.
+        if not self._clamp_pd and q != c_float(bound).value:
+            return q
+        self.clipped_joints.append(name)
+        return float(bound)
 
     def targets(self, control, pd):
+        self.clipped_joints.clear()
         if self.mode in (EFFORT, MUJOCO_CTRL):
             if control is None or len(control) != len(self.actuation) or pd is not None:
                 raise AdapterError("raw control must provide one value per actuator")

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import csv
 import os
-from collections import deque
+from collections import Counter, deque
 from dataclasses import dataclass, fields
 from pathlib import Path
 
@@ -53,6 +53,7 @@ class Step:
     max_json_ms: float | None = None
     max_pipe_ms: float | None = None
     display_drops: int = 0
+    q_des_clips: int = 0
 
     def response(self, now, start, stats, state):
         # The worker shares the board's monotonic clock. No subtraction of
@@ -93,6 +94,7 @@ class ControlLog:
 
     def __init__(self, capacity=8192):
         self.rows = deque(maxlen=capacity)
+        self._clips = Counter()
         self.count = 0
         self.current = self.ready = self.active = None
         self.first: Step | None = None
@@ -134,6 +136,11 @@ class ControlLog:
         self.rows.append(self.current)
         return self.current
 
+    def record_clips(self, names):
+        """Count once on receipt, regardless of subsequent writes or eviction."""
+        self.current.q_des_clips = len(names)
+        self._clips.update(names)
+
     def sine_result(self, start, now, due, age, expires):
         row = self.request(start, due or start, age, expires - start)
         # Sine has no worker process.
@@ -158,6 +165,7 @@ class ControlLog:
                     last_sent=self.active.step if self.active else None,
                     last_write=self.active.last_write if self.active else None,
                     last_step=last.step, state=last.state,
+                    **({"q_des_clips": dict(self._clips)} if self._clips else {}),
                     **{k: round(v, 3) for k in ("previous_left_ms", "compute_ms", "worker_done_ms",
                                                 "reply_ms", "first_output_ms")
                        if (v := getattr(last, k)) is not None})

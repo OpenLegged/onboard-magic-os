@@ -44,8 +44,31 @@ def test_command_roundtrip_requires_complete_named_targets_and_keeps_binary64(mo
     if mode == POSITION_PD:
         frame = replace(frame, targets=(("joint0", pd(.2, 7., .1, .05, .7, -2., 3.)), frame.targets[1]))
     payload = wire.pack_reply(replace(frame, targets=frame.targets[::-1]), {**STATS, "metrics": {"extra": 1}})
-    assert len(payload) == wire.reply_size == (9 if mode == EFFORT else 21) * 8
+    assert len(payload) == wire.reply_size == (9 * 8 if mode == EFFORT else 21 * 8 + len(NAMES))
     assert wire.unpack_reply(payload, SESSION) == (frame, STATS)
+
+
+def test_pd_clip_flags_follow_negotiated_order_and_reset_on_next_reply():
+    wire = StepWire(NAMES, ROLES, POSITION_PD)
+    frame = control(target_id="bench", generation=5, session="token")
+    reversed_frame = replace(frame, targets=frame.targets[::-1])
+    plain = wire.pack_reply(frame, STATS)
+    clipped = wire.pack_reply(reversed_frame, dict(STATS, clipped_joints=["joint1"]))
+    assert clipped == b"\x00\x01" + plain[2:]
+    assert wire.unpack_reply(clipped, SESSION) == (frame, dict(STATS, clipped_joints=("joint1",)))
+    assert wire.pack_reply(frame, dict(STATS, clipped_joints=[])) == plain
+    assert wire.unpack_reply(plain, SESSION) == (frame, STATS)
+    with pytest.raises(AuthorityError, match="clip flags"):
+        wire.unpack_reply(b"\x02" + clipped[1:], SESSION)
+
+
+@pytest.mark.parametrize("mode, names", [
+    (EFFORT, ["joint0"]), (POSITION_PD, ["unknown"]), (POSITION_PD, ["joint1", "joint1"]),
+])
+def test_invalid_clipped_joints(mode, names):
+    wire = StepWire(NAMES, ROLES, mode)
+    with pytest.raises(AuthorityError, match="clipped joints"):
+        wire.pack_reply(control(mode=mode), dict(STATS, clipped_joints=names))
 
 
 def test_order_changes_are_byte_identical_and_later_steps_leave_snapshots_intact():

@@ -33,13 +33,13 @@ _joint_name = attrgetter("name")
 _target_name = itemgetter(0)
 
 
-def _unpack(layout, payload, integers=0):
+def _unpack(layout, payload, header=0):
     try:
         values = layout.unpack(payload)
     except (struct.error, TypeError, BufferError) as exc:
         raise AuthorityError(f"invalid policy payload, expected {layout.size} bytes") from exc
-    # Struct.unpack yields plain floats after the two unsigned reply counters.
-    if not all(map(math.isfinite, values[integers:])):
+    # Only the reply counters and clip flags precede the binary64 fields.
+    if not all(map(math.isfinite, values[header:])):
         raise AuthorityError("non-finite policy payload")
     return values
 
@@ -74,10 +74,11 @@ class StepWire:
             count += size
         self._request = struct.Struct(f"<{count}d")
         self._joints = tuple((name, self._offset + 3 * i) for i, name in enumerate(self.names))
-        # Sequence, calls, expiry, worker start, compute, inference, CPU, targets.
+        # One flag per PD joint, sequence, calls, expiry, worker start, compute, inference, CPU, targets.
         width = 1 if mode == EFFORT else 7
-        self._reply = struct.Struct(f"<QQ{5 + width * len(self.names)}d")
-        self._targets = tuple((name, 7 + width * i) for i, name in enumerate(self.names))
+        self._no_clips = bytes(0 if mode == EFFORT else len(self.names))
+        self._reply = struct.Struct(f"<{len(self._no_clips)}sQQ{5 + width * len(self.names)}d")
+        self._targets = tuple((name, 8 + width * i) for i, name in enumerate(self.names))
         self.request_size = self._request.size
         self.reply_size = self._reply.size
 
@@ -150,17 +151,28 @@ class StepWire:
                     values.extend((t.q_des, t.dq_des, t.kp, t.kd, t.tau_ff, t.tau_min, t.tau_max))
             if type(frame.sequence) is not int or type(stats["calls"]) is not int or not _finite_column(values):
                 raise AuthorityError("invalid numeric policy reply")
-            return self._reply.pack(*values)
+            flags = self._no_clips
+            if clipped := stats.get("clipped_joints"):
+                names = set(clipped)
+                if self.mode == EFFORT or not names <= self._keys or len(names) != len(clipped):
+                    raise AuthorityError("invalid clipped joints")
+                flags = bytes(name in names for name in self.names)
+            return self._reply.pack(flags, *values)
         except (AttributeError, TypeError, ValueError, KeyError, IndexError, struct.error) as exc:
             raise AuthorityError("malformed policy reply") from exc
 
     def unpack_reply(self, payload, session):
-        data = _unpack(self._reply, payload, integers=2)
-        sequence, calls, expires_at, start, compute, inference, cpu = data[:7]
+        data = _unpack(self._reply, payload, header=3)
+        flags, sequence, calls, expires_at, start, compute, inference, cpu = data[:8]
+        stats = dict(_worker_start=start, compute_ms=compute, inference_ms=inference, calls=calls, cpu_ms=cpu)
+        if flags != self._no_clips:
+            if max(flags) > 1:
+                raise AuthorityError("invalid policy clip flags")
+            stats["clipped_joints"] = tuple(name for name, flag in zip(self.names, flags, strict=True) if flag)
         if self.mode == EFFORT:
-            targets = tuple((name, Effort(tau)) for name, tau in zip(self.names, data[7:], strict=True))
+            targets = tuple((name, Effort(tau)) for name, tau in zip(self.names, data[8:], strict=True))
         else:
             targets = tuple((name, PositionPd(*data[i:i + 7])) for name, i in self._targets)
         frame = CommandFrame(session.target, session.generation, session.session, "omo", "run",
                              sequence, expires_at, CONTROL, self.mode, targets)
-        return frame, dict(_worker_start=start, compute_ms=compute, inference_ms=inference, calls=calls, cpu_ms=cpu)
+        return frame, stats

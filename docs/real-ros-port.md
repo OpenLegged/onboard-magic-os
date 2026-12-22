@@ -268,6 +268,8 @@ protection:
 
 真机运行或标定结束后，在板上查看 `~/botlab/runs/<运行编号>.timing.csv`。项目每次请求计算记一行，重复发布同一目标只增加 `writes`。标定每次生成正弦目标记一行。BotLab 日志中的 `omo-timing` 给出文件名、最后请求的步号 `last_step`、最后确认发布的步号 `last_sent` 和发布序号 `last_write`。
 
+本地策略在组装 PD 指令帧时发生目标角裁剪，`omo-timing` 会增加 `q_des_clips`，按关节名汇总本次运行中发生裁剪的帧数。统计以发送器收到的有效策略回复为准。同一帧重复发布只计一次，未发生裁剪时省略此项。
+
 先看相邻两行。以第 28 步的请求为时间零点，假设其首次确认发布在 11.514 ms，换帧时限为 40 ms，则第 28 步的目标到 51.514 ms 才过期。若第 29 步在 21.302 ms 请求，`previous_left_ms` 为 30.212 ms。关闭换帧超时时，`previous_left_ms` 和 `output_deadline_ms` 均留空。
 
 | 字段 | 读法 |
@@ -278,6 +280,7 @@ protection:
 | `to_worker_ms`、`compute_ms`、`from_worker_ms` | 从请求到策略开始、策略计算、从计算结束到发送器读完结果。首尾两段包含进程调度、编解码和等待 |
 | `cpu_ms` | 策略计算线程实际占用的 CPU 时间，不包括其他推理线程。与 `compute_ms` 的差值包含等待及调度时间 |
 | `inference_ms`、`calls` | 控制图上报的推理耗时与调用次数。推理耗时已计入计算，不要重复相加 |
+| `q_des_clips` | 本步组装指令帧时裁剪了多少个关节的 PD 目标角。不包含项目控制器内部自行裁剪的次数 |
 | `worker_done_ms`、`reply_ms`、`first_output_ms` | 从请求分别到计算完成、发送器取得结果、首次确认发布。可分别与 `previous_left_ms` 比较 |
 | `wait_send_ms`、`send_ms`、`margin_ms` | 取得结果到调用发送端口、首次发送调用、确认发布时距首发截止还剩多久。发送调用含检查、组装及 ROS 发布，不代表驱动已执行 |
 | `max_loop_gap_ms`、`max_sample_ms`、`max_map_ms` | 完整采样间隔、读取状态和映射观测的最大值。原生周期模式仅在请求时完整采样 |

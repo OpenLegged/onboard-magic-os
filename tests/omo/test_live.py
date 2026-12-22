@@ -204,10 +204,23 @@ def test_startup_stops_at_failed_command_without_recording_arguments(ros, tmp_pa
     assert board.calls == [("down", BOTH[0])]
 
 
-def test_policy_process_reuses_real_controller_and_no_actuator_port(project, rig):
-    rig.guard.clock = time.monotonic
+@pytest.mark.parametrize("clip", [False, True])
+def test_policy_process_reuses_real_controller_and_no_actuator_port(project, rig, clip, tmp_path, monkeypatch):
+    import yaml
+
+    from omo.adapter import load_manifest
     from omo.real.sender import latest_sample
+
+    if clip:
+        preset = project / "arm.preset.yaml"
+        doc = yaml.safe_load(preset.read_text())
+        doc["jointPositionLimits"]["joint1"] = [-0.97, 2]
+        preset.write_text(yaml.safe_dump(doc))
+        rig.guard.manifest = load_manifest(project)
+    rig.guard.clock = time.monotonic
+    monkeypatch.chdir(tmp_path)
     with live.open_policy(project, lambda: True, rig.guard) as policy:
+        policy.log = live.ControlLog()
         first = {**rig.report, "samples": rig.report["samples"][:1]}
         until = time.monotonic() + 2
         measured = latest_sample(rig.guard.manifest, "demo", first, stamp(4))
@@ -219,8 +232,12 @@ def test_policy_process_reuses_real_controller_and_no_actuator_port(project, rig
             time.sleep(.001)
         assert frame and frame.kind == CONTROL, policy.end
         assert frame.session == rig.guard.session
+        assert dict(frame.targets)["joint1"].q_des == pytest.approx(-0.97 if clip else -1.4)
+        assert policy.log.current.q_des_clips == int(clip)
+        assert "clipped_joints" not in policy.telemetry
         assert "metrics" not in policy.telemetry and policy.telemetry["compute_ms"] >= 0
         assert "metrics" in policy.report(frame.sequence)
+    assert policy.log.save(1).get("q_des_clips") == ({"joint1": 1} if clip else None)
 
 
 @pytest.mark.parametrize("stop_ok", [False, True])

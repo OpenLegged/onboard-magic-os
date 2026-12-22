@@ -181,7 +181,8 @@ class ReplayController:
         if previous is None:
             self._prepare_gates(state)
             first_gate = self._raw_gate if self._raw_gates else self._gate
-            layout.bind_pd_limits(first_gate.joints)
+            # Standalone profiles with conditioning already own their position policy.
+            layout.bind_pd_limits(first_gate.joints, clamp=self._conditioner is None)
         result = self.project.compute(
             state, simulation=state.qpos is not None, parameters=parameters, commands=commands, dt=dt,
         )
