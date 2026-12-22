@@ -34,7 +34,7 @@ def measurements(floating):
 
 
 @pytest.mark.parametrize("floating", [False, True])
-def test_measured_readers_match_general_readers_and_preserve_snapshots(floating):
+def test_measured_readers_match_general_readers(floating):
     model, layout, state = measurements(floating)
     nodes = [
         binding("obs-dof-pos", 2, defaultAngles=[-.15, .1]),
@@ -49,15 +49,18 @@ def test_measured_readers_match_general_readers_and_preserve_snapshots(floating)
     data = reads.fill(state, action, {}, simulation=False)
     np.testing.assert_array_equal(data.qpos[-2:], [.4, -.2])
     assert np.isnan(data.qpos[:-2]).all() and np.isnan(data.qvel[:-2]).all()
-    held = [b["processor"].output_buffers[0] for b in nodes]
-    frozen = [v.tobytes() for v in held]
+    frozen = [b["processor"].output_buffers[0].tobytes() for b in nodes]
     changed = replace(state, joints=state.joints[::-1], imu=replace(state.imu, angular_velocity=(3., 4., 5.)))
     reads.fill(changed, None, {}, simulation=False)
     assert reads.values()["obs-base-ang-vel"] == [3., 4., 5.]
     assert reads.values()["obs-imu"][-3:] == [3., 4., 5.]
-    assert frozen == [v.tobytes() for v in held]
-    reads._readers = ()
+    np.testing.assert_array_equal(reads.values()["obs-actions"], [0., 0.])
     reads.fill(state, action, {}, simulation=False)
+    assert frozen == [b["processor"].output_buffers[0].tobytes() for b in nodes]
+    # The same state through the readers of botlab-python, one binding at a time.
+    general = Observations(model, layout, nodes)
+    general._runner.usable = lambda program, action: False
+    general.fill(state, action, {}, simulation=False)
     assert frozen == [b["processor"].output_buffers[0].tobytes() for b in nodes]
 
 

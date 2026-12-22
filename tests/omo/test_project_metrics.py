@@ -121,7 +121,7 @@ def test_failed_run_is_not_counted(tmp_path, monkeypatch):
         project.compute(state, simulation=True)
         before = project.telemetry()
         processor = project._run.session.compiled_plans()[0]["executor"].get_processor("actor")
-        monkeypatch.setattr(processor._runtime.session, "run", fail)
+        monkeypatch.setattr(processor._binding, "bound", SimpleNamespace(run=fail))
         with pytest.raises(ValueError, match="test inference failed"):
             project.compute(state, simulation=True)
         assert project.telemetry() == before

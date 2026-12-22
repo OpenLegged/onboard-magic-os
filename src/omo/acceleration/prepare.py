@@ -9,6 +9,7 @@ import tempfile
 from contextlib import closing
 from pathlib import Path
 
+import numpy as np
 from botlab.compat import zip
 
 from .compilers import create_compiler, inspect_onnx_ports
@@ -122,7 +123,15 @@ def verify(model, folder, *, samples, options=None, min_cosine=0.99, max_relativ
     with closing(AcceleratorSession(spec, path, options or {})) as session:
         for inputs in feeds:
             expected = reference.run(None, inputs)
-            actual = session.run(None, inputs)
+            bound = session.bind({name: tuple(port.shape) for name, port in session._inputs.items()})
+            for name, buffer in bound.inputs.items():
+                buffer[...] = inputs[name].reshape(buffer.shape)
+            bound.run()
+            actual = [bound.outputs[name] for name in session._outputs]
+            # The session no longer checks: a controller's model node does, once per output.
+            for name, result in zip(session._outputs, actual, strict=True):
+                if not np.isfinite(result).all():
+                    raise ValueError(f"Invalid accelerator output {name!r}: not finite")
             for ref, result in zip(expected, actual, strict=True):
                 cosine, error = _compare(ref, result)
                 worst_cosine = min(worst_cosine, cosine)
