@@ -43,8 +43,10 @@ class PlainReaders(ObservationRunner):
     """No compiled program: every binding goes through fill_observation, as before there was one."""
 
     def program(self, bindings, skip=()):
+        model = self._model
         return SimpleNamespace(written=frozenset(), rest=(), skip=frozenset(skip), has_actions=False,
-                               skipped=(), readopt=lambda: None, run=lambda *args: None)
+                               skipped=(), readopt=lambda: None, run=lambda *args: None,
+                               qpos=np.zeros(model.nq), qvel=np.zeros(model.nv))
 
 
 def test_live_values_match_unprepared_sdk_for_scoped_robot(scene):

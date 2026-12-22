@@ -9,7 +9,6 @@ from __future__ import annotations
 
 import math
 from collections.abc import Mapping
-from dataclasses import dataclass
 from types import MappingProxyType, SimpleNamespace
 from typing import TYPE_CHECKING
 
@@ -21,9 +20,10 @@ from .contract import ACTIVE, IDLE, MUJOCO_CTRL, SIM_DATA_SHAPES, SIMULATION_INP
 from .hil_subscription import HilSubscription
 
 if TYPE_CHECKING:
-    from numpy import ndarray
+    pass
 
 _IMU = {"obs-base-ang-vel", "obs-projected-gravity", "obs-imu"}
+_NO_FIELDS = {}
 #: What the step's path reads, resolved at the first ``Observations`` (see its ``__init__``).
 _FILL_OBSERVATION = (None, None, None)
 _ObservationError = ValueError
@@ -51,14 +51,16 @@ def _finite_coordinates(values):
     return all(map(math.isfinite, values))
 
 
-@dataclass(frozen=True)
 class _SimulationData:
-    """Read-only view for SDK observation readers. No physics or cached samples."""
+    """Read-only view for SDK observation readers. No physics or cached samples.
 
-    qpos: ndarray
-    qvel: ndarray
-    time: float
-    fields: Mapping[str, tuple[float, ...]]
+    ``qpos`` / ``qvel`` are read-only views of the observation program's own float64 buffers
+    (one object for as long as that program lives); ``time`` and ``fields`` are the step's."""
+
+    __slots__ = ("qpos", "qvel", "time", "fields")
+
+    def __init__(self, qpos, qvel, time, fields):
+        self.qpos, self.qvel, self.time, self.fields = qpos, qvel, time, fields
 
     def __getattr__(self, name):
         if name in self.fields:
@@ -130,7 +132,10 @@ class Observations:
         _ObservationError = ObservationError
         self._runner = ObservationRunner(model, quaternions=tuple(self._quaternions))
         self._check64 = nonfinite(np.float64)
-        self._sim_layout = None
+        self._nq, self._nv = model.nq, model.nv
+        self._sim_layouts, self._sim_layouts_version, self._sim_last = {}, -1, None
+        self._data = self._data_program = None
+        self._fields_source, self._fields = None, MappingProxyType({})
         self._skip_key = self._compiled = None
         if not web:
             self._joint_names = tuple(layout.actuation)
@@ -160,11 +165,14 @@ class Observations:
         if not simulation and (self.web or state.sensors is not None or state.parameters is not None):
             raise AdapterError("browser observations require a simulation state")
         samples = self.subscription.read(state.sensors)
+        generation, sequence, session = state.generation, state.sequence, state.session
         if (not isinstance(state.target_id, str) or not state.target_id
-                or any(type(n) is not int or n < 0 for n in (state.generation, state.sequence))
-                or (state.session is not None and (not isinstance(state.session, str) or not state.session))):
+                or type(generation) is not int or generation < 0
+                or type(sequence) is not int or sequence < 0
+                or (session is not None and (not isinstance(session, str) or not session))):
             raise AdapterError("invalid target, generation, sequence or session")
-        if not math.isfinite(state.stamp) or state.stamp < 0:
+        stamp = state.stamp
+        if not math.isfinite(stamp) or stamp < 0:
             raise AdapterError("state timestamp must be finite and non-negative")
         inputs = state.inputs
         valid = None
@@ -179,13 +187,13 @@ class Observations:
         if self.web and (state.joints or state.imu is not None):
             raise AdapterError("browser samples carry simulation buffers only")
         if simulation:
-            if (state.qpos is None or state.qvel is None
-                    or len(state.qpos) != self.model.nq or len(state.qvel) != self.model.nv):
+            qpos, qvel = state.qpos, state.qvel
+            if qpos is None or qvel is None or len(qpos) != self._nq or len(qvel) != self._nv:
                 raise AdapterError(
-                    f"simulation requires full qpos[{self.model.nq}] and qvel[{self.model.nv}]"
+                    f"simulation requires full qpos[{self._nq}] and qvel[{self._nv}]"
                     " including floating base and passive joints"
                 )
-            if coordinates and (not _finite_coordinates(state.qpos) or not _finite_coordinates(state.qvel)):
+            if coordinates and (not _finite_coordinates(qpos) or not _finite_coordinates(qvel)):
                 raise AdapterError("non-finite simulation coordinates")
             self._check_sim_data(state.sim_data)
             if coordinates and any(
@@ -196,47 +204,68 @@ class Observations:
         return samples
 
     def _check_sim_data(self, fields):
-        """The state's dynamic buffers: their names and sizes are settled once per set of
-        fields; each step copies them into one float64 buffer and checks it in one call."""
-        layout = self._sim_layout
-        if layout is None or layout[0] != self.sim_fields.version:
-            columns, offset = [], 0
-            for name in sorted(self.sim_fields):
-                dimension, width = SIM_DATA_SHAPES[name]
-                columns.append((name, offset, getattr(self.model, dimension) * width))
-                offset += columns[-1][2]
-            layout = self._sim_layout = (
-                self.sim_fields.version, tuple(columns), frozenset(self.sim_fields), np.zeros(offset, np.float64))
-        _version, columns, names, buffer = layout
-        fields = {} if fields is None else fields
-        if not isinstance(fields, Mapping):
-            raise AdapterError("sim_data must be a mapping")
-        if missing := names - fields.keys():
-            raise AdapterError("missing simulation fields: " + ", ".join(f"sim_data.{k}" for k in sorted(missing)))
-        for name in fields:
-            if name not in SIM_DATA_SHAPES:
-                raise AdapterError(f"unknown simulation field sim_data.{name}")
-        for name, offset, size in columns:
+        """The state's dynamic buffers, checked as they come.
+
+        A layout (which field goes where in one float64 buffer, and which fields are present
+        but not read by the project) is settled once per set of field names; a step then copies
+        each field into its place and checks the whole buffer in one call. A missing field, an
+        unknown one, a wrong length or a non-finite value fails that step."""
+        if type(fields) is not dict and not isinstance(fields, Mapping):
+            if fields is not None:
+                raise AdapterError("sim_data must be a mapping")
+            fields = _NO_FIELDS
+        keys = fields.keys()
+        last = self._sim_last
+        if last is not None and keys == last[0]:  # the usual case: the same fields as last step
+            layout = last[1]
+        else:
+            layout = self._sim_layouts.get(frozenset(keys))
+            if layout is None:
+                layout = self._settle_sim_data(keys)
+            self._sim_last = (frozenset(keys), layout)
+        buffer, columns, extras = layout
+        for name, place, size, _start in columns:
             values = fields[name]
-            # The length is compared here: copyto would spread a single value over the column.
-            if not isinstance(values, tuple) or len(values) != size:
+            # The length is compared here: the copy would spread a single value over the place.
+            if type(values) is not tuple or len(values) != size:
                 raise AdapterError(f"simulation requires finite sim_data.{name}[{size}]")
             try:
-                np.copyto(buffer[offset:offset + size], values)
+                place[:] = values
             except (TypeError, ValueError):
                 raise AdapterError(f"simulation requires finite sim_data.{name}[{size}]") from None
         bad = self._check64(buffer)
         if bad >= 0:
-            for name, offset, size in columns:
-                if bad < offset + size:
+            for name, _place, size, start in columns:
+                if bad < start + size:
                     raise AdapterError(f"simulation requires finite sim_data.{name}[{size}]")
-        for name in fields.keys() - names:  # a field the project does not read: checked as it comes
-            dimension, width = SIM_DATA_SHAPES[name]
-            size = getattr(self.model, dimension) * width
+        for name, size in extras:  # present but not read: checked as it comes
             values = fields[name]
-            if (not isinstance(values, tuple) or len(values) != size
+            if (type(values) is not tuple or len(values) != size
                     or not all(map(math.isfinite, values))):
                 raise AdapterError(f"simulation requires finite sim_data.{name}[{size}]")
+
+    def _settle_sim_data(self, keys):
+        """The layout for one set of ``sim_data`` names, remembered by it."""
+        version, names = self.sim_fields.version, frozenset(self.sim_fields)
+        if not self._sim_layouts or self._sim_layouts_version != version:
+            self._sim_layouts, self._sim_layouts_version, self._sim_last = {}, version, None
+        if missing := names - keys:
+            raise AdapterError("missing simulation fields: " + ", ".join(f"sim_data.{k}" for k in sorted(missing)))
+        for name in keys:
+            if name not in SIM_DATA_SHAPES:
+                raise AdapterError(f"unknown simulation field sim_data.{name}")
+        columns, offset = [], 0
+        for name in sorted(names):
+            dimension, width = SIM_DATA_SHAPES[name]
+            columns.append((name, offset, getattr(self.model, dimension) * width))
+            offset += columns[-1][2]
+        buffer = np.zeros(offset, np.float64)
+        layout = (buffer, tuple((name, buffer[at:at + size], size, at) for name, at, size in columns),
+                  tuple((name, getattr(self.model, SIM_DATA_SHAPES[name][0]) * SIM_DATA_SHAPES[name][1])
+                        for name in keys - names))
+        self._sim_layouts[frozenset(keys)] = layout
+        self._sim_last = (frozenset(keys), layout)
+        return layout
 
     def _validate_joint_sample(self, state, valid, simulation):
         layout = self.layout.actuation
@@ -287,27 +316,43 @@ class Observations:
         samples = self.validate(state, simulation=simulation, coordinates=False)
         if state.status not in (IDLE, ACTIVE):
             raise AdapterError(f"cannot compute from a {state.status} state")
-        model = self.model
-        if simulation:
-            # All SDK readers share this frame. Convert the wire tuples once,
-            # keeping the snapshot read-only even when a reader takes a view.
-            qpos = np.array(state.qpos, dtype=np.float64)
-            qvel = np.array(state.qvel, dtype=np.float64)
-            qpos.flags.writeable = qvel.flags.writeable = False
-            data = _SimulationData(qpos, qvel, state.stamp, MappingProxyType(state.sim_data or {}))
-        else:
+        program, pending = self._program(simulation)
+        data = self._frame(state, program, simulation)
+        context = {
+            "model": self.model, "data": data, "last_action": last_action,
+            "parameters": parameters, "now_seconds": state.stamp,
+        }
+        if samples:
+            context["samples"] = samples
+        self._fill_bindings(state, context, simulation, program, pending)
+        return data
+
+    def _frame(self, state, program, simulation):
+        """What the SDK readers see of this state: for a simulation, read-only views of the
+        observation program's own float64 buffers, filled here once from the wire's tuples; for
+        a measured state, NaN outside the sampled joints, as before."""
+        if not simulation:
+            model = self.model
             data = SimpleNamespace(
                 qpos=np.full(model.nq, np.nan), qvel=np.full(model.nv, np.nan),
             )
             for joint, entry in zip(state.joints, self._joint_entries, strict=True):
                 data.qpos[entry.qpos], data.qvel[entry.dof] = joint.position, joint.velocity
-        context = {
-            "model": model, "data": data, "last_action": last_action,
-            "parameters": parameters, "now_seconds": state.stamp,
-        }
-        if samples:
-            context["samples"] = samples
-        self._fill_bindings(state, context, simulation)
+            return data
+        np.copyto(program.qpos, state.qpos)
+        np.copyto(program.qvel, state.qvel)
+        data = self._data
+        if self._data_program is not program:
+            qpos, qvel = program.qpos.view(), program.qvel.view()
+            qpos.flags.writeable = qvel.flags.writeable = False  # the snapshot stays read-only
+            self._data = data = _SimulationData(qpos, qvel, 0.0, MappingProxyType({}))
+            self._data_program, self._fields_source = program, None
+        data.time = state.stamp
+        sim_data = state.sim_data
+        if sim_data is not self._fields_source:
+            self._fields = MappingProxyType(sim_data or {})
+            self._fields_source = sim_data
+        data.fields = self._fields
         return data
 
     def release_controls(self):
@@ -341,10 +386,9 @@ class Observations:
                 index for index in range(len(self.bindings)) if index not in program.written))
         return program, cached[1]
 
-    def _fill_bindings(self, state, context, simulation):
+    def _fill_bindings(self, state, context, simulation, program, pending):
         samples = context.get("samples", {})
         fill_observation, projected_gravity_from_quaternion, transform_vector = _FILL_OBSERVATION
-        program, pending = self._program(simulation)
         last_action = context.get("last_action")
         if not self._runner.usable(program, last_action):
             # Every binding by fill_observation, which hands the processors other buffers: the
