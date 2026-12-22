@@ -40,6 +40,7 @@ import numpy as np
 
 from .. import transport
 from .._errors import OmoError
+from .._shared_images import SharedImage, descriptors
 from ..bus import (
     COMMAND,
     DETACH,
@@ -148,8 +149,13 @@ def _float32(values) -> bytes:
     return np.ascontiguousarray(values, dtype="<f4").tobytes()
 
 
-def _image(entry) -> bytes:
-    """A camera image as the controller reads it: RGB and depth as float32 normalized to [0, 1]."""
+def _image(entry, store=None):
+    """A camera image as the controller reads it: RGB and depth as float32 normalized to [0, 1].
+
+    With a shared-image store the normalized floats are written straight into
+    the slot mapping and the returned descriptor names that slot; without one
+    the same values come back as the original bytes.
+    """
     size = entry.height * entry.width
     kind = entry.kind
     if kind in ("jpeg", "rgb8"):
@@ -157,12 +163,18 @@ def _image(entry) -> bytes:
         pixels = load().frames.decode_rgb_jpeg(entry.data) if kind == "jpeg" else entry.data
         if pixels.size != size * 3:
             raise ValueError(f"[omo] a {kind} frame of {pixels.size} bytes is not {entry.width}x{entry.height}")
+        if store is not None:
+            return store.write_array(pixels, 255)
         return (pixels.astype("<f4") / np.float32(255)).tobytes()
     data = entry.data
     if data.size != size:
         raise ValueError(f"[omo] a {kind} frame of {data.size} values is not {entry.width}x{entry.height}")
     if kind == "depth16":
+        if store is not None:
+            return store.write_array(data, 65535)
         return (data.astype("<f4") / np.float32(65535)).tobytes()
+    if store is not None:
+        return store.write_array(data)
     return _float32(data)
 
 
@@ -171,25 +183,41 @@ class _Samples:
     float sensor's slots by index; a camera's images by channel, then the frame's age, then its
     gimbal angles."""
 
-    __slots__ = ("floats", "images", "age", "angles")
+    __slots__ = ("floats", "images", "age", "angles", "store")
 
     def __init__(self) -> None:
         self.floats = {}
         self.images = {}
         self.age = None
         self.angles = None
+        self.store = None
 
-    def keep(self, entry) -> None:
+    def keep(self, entry, store=None) -> None:
         # An image is 2-D, whatever carries it: a camera's depth goes out as 16-bit or as the floats
         # the renderer read. A float sensor's slot is 1-D, whatever its index.
         if entry.kind != "float" or len(entry.dims) == 2:
-            self.images[entry.channel] = _image(entry)
+            previous = self.images.get(entry.channel)
+            value = _image(entry, store)
+            self.images[entry.channel] = value
+            if type(value) is SharedImage:
+                self.store = store
+            if type(previous) is SharedImage:
+                owner = self.store if self.store is not None else store
+                owner.release_service(previous)
         else:
             self.floats[entry.channel] = _float32(entry.data)
         if entry.age_steps is not None:
             self.age = _float32(np.array([entry.age_steps]))
         if entry.gimbal is not None:
             self.angles = _float32(np.array([entry.gimbal["pan"], entry.gimbal["tilt"]]))
+
+    def clear(self, store=None) -> None:
+        images, self.images = self.images, {}
+        owner = self.store if self.store is not None else store
+        for value in images.values():
+            if type(value) is SharedImage:
+                owner.release_service(value)
+        self.store = None
 
     def slots(self) -> tuple:
         slots = [self.floats[index] for index in sorted(self.floats)]
@@ -247,15 +275,58 @@ def _declared(project):
 class OmobLink:
     """One peer's OMOB link: what came off it, decoded; what goes onto it, encoded."""
 
-    def __init__(self, frames: Frames):
+    def __init__(self, frames: Frames, shared_images=None):
         self._omob = frames.frames
         self._topics = frames.topics  # control frame type -> topic
         self._types = {topic: kind for kind, topic in frames.topics.items()}  # topic -> control frame type
         self._samples = {}  # sensor id -> its latest samples
+        self._shared = shared_images  # local service slots; None keeps sensor bytes
         self._generation = None  # the generation those samples and the last state are of
         self._parameters = None
         self._awaiting = None  # (command, sequence, generation): one that announced a telemetry frame
         self._sample_seq = 0
+
+    def set_shared_images(self, store) -> None:
+        """Use shared slots for images decoded from now on (service private link)."""
+        self._shared = store
+
+    def _clear_samples(self) -> None:
+        samples, self._samples = self._samples, {}
+        for item in samples.values():
+            item.clear(self._shared)
+
+    def close(self) -> None:
+        """Release any shared slots held by this link's cached samples."""
+        self._clear_samples()
+
+    def _retain_sensors(self, sensors) -> None:
+        if self._shared is None or not sensors:
+            return
+        retained = []
+        try:
+            for image in descriptors(sensors):
+                self._shared.retain_service(image)
+                retained.append(image)
+        except BaseException:
+            for image in retained:
+                self._shared.release_service(image)
+            raise
+
+    def _release_sensors(self, sensors) -> None:
+        if self._shared is None or not sensors:
+            return
+        for image in descriptors(sensors):
+            self._shared.release_service(image)
+
+    def release_message(self, topic: str, message) -> None:
+        """Release a state that will never be handed to this service."""
+        if topic == STATE and self._shared is not None and isinstance(message, RobotState):
+            self._release_sensors(message.sensors)
+
+    def _discard_arrived(self, arrived: list, start: int) -> None:
+        for message in arrived[start:]:
+            self.release_message(message[0], message[1])
+        del arrived[start:]
 
     # -- what the peer sent ----------------------------------------------------
 
@@ -265,12 +336,18 @@ class OmobLink:
         each one that is a message. A sensor frame is not one: it is kept for
         the state it names. What is not a frame this wire defines raises
         :class:`OmoError`: it ends the link."""
+        start = len(arrived)
         try:
             self._receive(buffer, arrived)
         except ValueError as error:  # the codec's every refusal
+            self._discard_arrived(arrived, start)
             raise OmoError(str(error)) from error
         except ImportError as error:  # no JPEG decoder on this board
+            self._discard_arrived(arrived, start)
             raise OmoError(str(error)) from error
+        except BaseException:
+            self._discard_arrived(arrived, start)
+            raise
 
     def _receive(self, buffer: bytearray, arrived: list) -> None:
         omob = self._omob
@@ -362,13 +439,15 @@ class OmobLink:
         # one before it, and so is a state queued from before a reset: neither may use the other's.
         sensors = self._sensors() if self._generation == view.generation else None
         if self._generation is None or view.generation > self._generation:
-            self._samples.clear()
+            self._clear_samples()
             self._generation = view.generation
-        return RobotState(
+        state = RobotState(
             view.target_id, view.generation, view.sequence, view.stamp, view.status,
             (), _inputs(view.inputs, bool(bad)), None, view.reason, qpos, qvel, view.session,
             sim_data, controls, parameters, sensors, view.paused,
         )
+        self._retain_sensors(sensors)
+        return state
 
     def _sensor(self, frame: bytes, generation: int) -> None:
         """Keep the latest sample of every slot the frame carries, for its generation."""
@@ -376,12 +455,12 @@ class OmobLink:
         if generation == omob.OMOB_NO_GENERATION:
             raise ValueError("[omo] a sensor frame names no generation")
         if self._generation is None or generation > self._generation:
-            self._samples.clear()
+            self._clear_samples()
             self._generation = generation
         elif generation < self._generation:
             return  # of a generation the robot has left
         for entry in omob.decode_omo_sensor_frame(frame):
-            self._samples.setdefault(entry.id, _Samples()).keep(entry)
+            self._samples.setdefault(entry.id, _Samples()).keep(entry, self._shared)
 
     def _sensors(self):
         """Every sensor's slots in the order the controller reads them, or ``None`` with no sample."""

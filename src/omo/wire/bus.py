@@ -142,7 +142,20 @@ class WireBus:
         #: speaks first, so a bus that serves one needs no such thing: it is how OMO plays the page.
         self._speaks_page_wire = page_wire
         # The peer's wire: BotLab's (omo.wire.omob.OmobLink) once the peer spoke it, or the JSON envelope.
+        self._shared_images = None
         self._link = self._page_link() if page_wire else None
+        self._drop_listeners = []
+
+    def set_shared_images(self, store) -> None:
+        """Let the page link put camera images into shared slots (local HIL)."""
+        with self._lock:
+            self._shared_images = store
+            if self._link is not None:
+                self._link.set_shared_images(store)
+
+    def on_disconnect(self, callback) -> None:
+        """Call after the peer and its queued messages are gone."""
+        self._drop_listeners.append(callback)
 
     @property
     def now(self) -> float:
@@ -238,8 +251,9 @@ class WireBus:
                         self._hand_over()
         finally:
             with self._lock:
-                self._drop("page disconnected")
+                listeners = self._drop("page disconnected")
                 self._gone = None
+            self._notify(listeners)
 
     def close(self) -> None:
         """End this bus, from whichever thread. A spin in progress ends
@@ -248,7 +262,13 @@ class WireBus:
             self._closed = True
             stream, self._stream = self._stream, None
             listener, self._listener = self._listener, None
-            self._frames.clear()
+            frames, self._frames = self._frames, deque()
+            link = self._link
+            if link is not None:
+                link.close()
+            listeners, self._drop_listeners = self._drop_listeners, []
+        self._release_frames(frames, link)
+        self._notify(listeners)
         for end in (listener, stream):
             if end is not None:
                 _shut(end)
@@ -266,10 +286,16 @@ class WireBus:
                 return
             self.connection += 1
             self._stream = stream
+            if self._link is not None:
+                self._link.close()
             self._link = self._page_link() if self._speaks_page_wire else None  # each peer says which wire it speaks
+            listeners = []
             for topic in ON_CONNECT:
                 for frame in self._sent.get(topic, ()):
-                    self._write(frame)
+                    if self._stream is None:
+                        break
+                    listeners.extend(self._write(frame))
+        self._notify(listeners)
 
     # -- the bus -------------------------------------------------------------
 
@@ -288,14 +314,18 @@ class WireBus:
                 self._latest[topic] = text
             if self._subscribers.get(topic):
                 self._frames.append((topic, text, keep, True))  # told here too, in a spin
+            listeners = []
             if self._stream is not None:
                 # A command and its telemetry go as one message: the page waits for both, and
                 # each message costs an encryption and a system call.
                 if len(frames) > 1 and sum(map(len, frames)) <= _JOINED:
-                    self._write(b"".join(frames))
+                    listeners.extend(self._write(b"".join(frames)))
                 else:
                     for frame in frames:
-                        self._write(frame)
+                        if self._stream is None:
+                            break
+                        listeners.extend(self._write(frame))
+        self._notify(listeners)
 
     def _encode(self, topic: str, text, keep: bool) -> list[bytes]:
         """The frames that carry one publication on the peer's wire. On the
@@ -414,44 +444,64 @@ class WireBus:
             self._lost(str(error))
         return True
 
-    @staticmethod
-    def _page_link() -> OmobLink:
+    def _page_link(self) -> OmobLink:
         """The link to a peer on BotLab's wire, or why there is none on this interpreter."""
         frames = load()
         if frames is None:
             raise OmoError(f"the peer speaks OMOB v1 and its codec cannot be loaded: {missing()}")
-        return OmobLink(frames)
+        return OmobLink(frames, self._shared_images)
 
     def _lost(self, why: str) -> None:
         with self._lock:
-            self._drop(why)
+            listeners = self._drop(why)
+        self._notify(listeners)
 
-    def _drop(self, why: str) -> None:
+    @staticmethod
+    def _notify(listeners) -> None:
+        for callback in listeners:
+            callback()
+
+    def _release_frames(self, frames, link) -> None:
+        if link is None:
+            return
+        for frame in frames:
+            if not frame[3]:  # published here, not received from the peer
+                link.release_message(frame[0], frame[1])
+
+    def _drop(self, why: str) -> list:
         """The peer is gone (the lock is held). What it sent and was not yet
         handed over went with it — nothing half a link carried is trusted —
         while what this side published stays to be told here. A bus that
         listens is free to take its next peer; any other has no next one,
-        and :attr:`gone` says why."""
+        and :attr:`gone` says why. Returns the disconnect callbacks, which
+        the caller runs after releasing the lock."""
         stream, self._stream = self._stream, None
-        self._frames = deque(frame for frame in self._frames if frame[3])
+        frames, self._frames = self._frames, deque(frame for frame in self._frames if frame[3])
+        link = self._link
+        if link is not None:
+            link.close()
+        listeners, self._drop_listeners = self._drop_listeners, []
+        self._release_frames(frames, link)
         self._buffer.clear()
         if stream is None:
-            return
+            return listeners
         if self._listener is None:
             self._gone = f"the peer is gone: {why}"
         _shut(stream)
+        return listeners
 
-    def _write(self, frame: bytes) -> None:
+    def _write(self, frame: bytes) -> list:
         try:
             self._stream.sendall(frame)
         except OSError as error:
-            self._drop(f"the link failed: {error}")
+            return self._drop(f"the link failed: {error}")
+        return []
 
     def _hand_over(self) -> bool:
         """Call the subscribers of the first message read and not yet handed
         over — one message per spin, as on ROS 2."""
         while self._frames:
-            topic, text, keep, _ = self._frames.popleft()
+            topic, text, keep, published = self._frames.popleft()
             if keep:
                 self._latest[topic] = text
             callbacks = self._subscribers.get(topic)
@@ -459,6 +509,8 @@ class WireBus:
                 for callback in callbacks:
                     callback(text)
                 return True
+            if not published and self._link is not None:
+                self._link.release_message(topic, text)
         return False
 
     def _fire(self) -> None:
