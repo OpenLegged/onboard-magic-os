@@ -158,22 +158,27 @@ def _image(entry) -> bytes:
 class _Samples:
     """The latest sample of each of one sensor's slots, in the order the controller reads them: a
     float sensor's slots by index; a camera's images by channel, then the frame's age, then its
-    gimbal angles."""
+    gimbal angles. The order is found again only when a slot the sensor never had arrives."""
 
-    __slots__ = ("floats", "images", "age", "angles")
+    __slots__ = ("floats", "images", "age", "angles", "order")
 
     def __init__(self) -> None:
         self.floats = {}
         self.images = {}
         self.age = None
         self.angles = None
+        self.order = None  # (the floats' channels, the images'), in order
 
     def keep(self, entry) -> None:
         # An image is 2-D, whatever carries it: a camera's depth goes out as 16-bit or as the floats
         # the renderer read. A float sensor's slot is 1-D, whatever its index.
         if entry.kind != "float" or len(entry.dims) == 2:
+            if self.order is not None and entry.channel not in self.images:
+                self.order = None
             self.images[entry.channel] = _image(entry)
         else:
+            if self.order is not None and entry.channel not in self.floats:
+                self.order = None
             self.floats[entry.channel] = _float32(entry.data)
         if entry.age_steps is not None:
             self.age = _float32(np.array([entry.age_steps]))
@@ -181,8 +186,11 @@ class _Samples:
             self.angles = _float32(np.array([entry.gimbal["pan"], entry.gimbal["tilt"]]))
 
     def slots(self) -> tuple:
-        slots = [self.floats[index] for index in sorted(self.floats)]
-        slots += [self.images[channel] for channel in sorted(self.images)]
+        if self.order is None:
+            self.order = (sorted(self.floats), sorted(self.images))
+        floats, images = self.order
+        slots = [self.floats[index] for index in floats]
+        slots += [self.images[channel] for channel in images]
         if self.age is not None:
             slots.append(self.age)
         if self.angles is not None:
@@ -191,6 +199,8 @@ class _Samples:
 
 
 def _inputs(items, bad: bool):
+    if not bad and len(items) == 1 and items[0].name == "simulation" and items[0].valid:
+        return SIMULATION_INPUTS  # the one descriptor a valid browser sample has, made once
     parsed = tuple(InputStatus(item.name, item.valid) for item in items)
     if bad:
         parsed += (InputStatus(transport.UNREADABLE, False),)
@@ -393,8 +403,12 @@ class OmobLink:
             self._generation = generation
         elif generation < self._generation:
             return  # of a generation the robot has left
+        samples = self._samples
         for entry in omob.decode_omo_sensor_frame(frame):
-            self._samples.setdefault(entry.id, _Samples()).keep(entry)
+            kept = samples.get(entry.id)
+            if kept is None:
+                kept = samples[entry.id] = _Samples()
+            kept.keep(entry)
 
     def _sensors(self):
         """Every sensor's slots in the order the controller reads them, or ``None`` with no sample."""
