@@ -154,19 +154,12 @@ class CompiledProject:
             self.output = OutputLayout(model, session.control_payload(), info)
         self.observations = Observations(model, self.output, session.observation_bindings(), web=web)
         self.observations.sim_fields.update(session.controller_fields())
-        # The step's metrics and command readback are published when a telemetry asks for them
-        # (``telemetry``), not during the step: host.py asks every step, as before; a host that
-        # sends telemetry at a rate would ask on those steps only.
-        session.telemetry_due = lambda: False
 
     def telemetry(self) -> dict:
         """Serialize the same result as a local step. Deliver scene events once."""
         step = self._result
         if step is None:
             return {"metrics": {}, "readback": {}, "calls": 0, "inference_ms": 0.0}
-        publish, self._publish = getattr(self, "_publish", None), None
-        if publish is not None:
-            publish()
         result = self.step_telemetry(step, events=not self._events_sent)
         self._events_sent = True
         return result
@@ -313,8 +306,6 @@ class CompiledProject:
             guard.commit(deviations)
         self._step_index += 1
         self._result = step
-        step_output = step
-        self._publish = lambda: session.publish_step_telemetry(step_output)
         self._events_sent = False
         self._last_action = step.action
         return step
@@ -329,7 +320,6 @@ class CompiledProject:
         if self._gravity_guard:
             self._gravity_guard.reset()
         self._result = None
-        self._publish = None
         self._step_index = 0
         self._last_action = None
         if hasattr(self, "output") and hasattr(self.output, "reset"):

@@ -218,7 +218,8 @@ class Observations:
                 raise AdapterError(f"unknown simulation field sim_data.{name}")
         for name, offset, size in columns:
             values = fields[name]
-            if not isinstance(values, tuple):
+            # The length is compared here: copyto would spread a single value over the column.
+            if not isinstance(values, tuple) or len(values) != size:
                 raise AdapterError(f"simulation requires finite sim_data.{name}[{size}]")
             try:
                 np.copyto(buffer[offset:offset + size], values)
@@ -263,7 +264,6 @@ class Observations:
 
                 self._needs_imu = validate_measurements(self.model, self.bindings, layout)
                 self._sensor_sizes = sensor_sizes(self.bindings)
-                self._prepare_readers(measured=True)
                 self._measurement_bindings = self.bindings
             if self._needs_imu and state.imu is None:
                 raise AdapterError("this project requires a measured IMU")
