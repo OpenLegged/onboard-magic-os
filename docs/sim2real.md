@@ -31,7 +31,7 @@ Q1-Boxing/
 | BotLab 项目 | 模型、控制器、策略和动作资源，观测来源、历史初始化、动作语义 | 全部 |
 | [`config/runtime.yaml`](https://github.com/OpenLegged/onboard-magic-os/blob/main/examples/arm/config/runtime.yaml) | 项目名、策略频率、物理频率及可选的过渡时长、重力偏差检查和 PD 目标角范围开关 | 项目控制器、OMO 仿真与实测回放 |
 | [`*.preset.yaml`](https://github.com/OpenLegged/onboard-magic-os/blob/main/examples/arm/arm.preset.yaml) | 原生关节名称、策略与电机顺序、默认姿态、动作缩放、增益、位置范围和转速限矩曲线 | 控制器和绑定预设的真机适配 |
-| 项目中的 `config/sim2real.yaml` | 原厂接口、关节与传动映射、能力、硬件限位、控制权、保护、自检和板端推理线程数。其 `calibration` 段记录单机身份、标定版本、关节方向与零位、IMU 安装旋转与零偏 | 真机、录制回放及 HIL 的推理与项目启停 |
+| 项目中的 `config/sim2real.yaml` | 原厂接口、关节与传动映射、能力、硬件限位、控制权、保护、自检、板端推理线程数和 CPU 选核。其 `calibration` 段记录单机身份、标定版本、关节方向与零位、IMU 安装旋转与零偏 | 真机、录制回放及 HIL 的推理与项目启停 |
 | 本次运行选择 | 项目版本、目标设备、场景、连接、命名空间、时钟与调度方式 | 全部 |
 
 **运行参数**　以下为 `config/runtime.yaml` 示例。`_label` 只用于 BotLab 界面显示。`transition_s` 由需要起始过渡的控制器显式使用，单位为秒。
@@ -60,7 +60,20 @@ inference:
 
 `ort_threads` 只接受 1 到 64 的整数，不能写成字符串、浮点数或布尔值。板端服务显式设置的 `OMO_ORT_THREADS` 优先于项目配置。此设置不影响浏览器本地仿真。
 
-修改线程数后重新部署项目并启动新一轮运行，无需重启板端服务。若 `lifecycle.on_stop` 包含阻尼，清单内容参与[启停授权](#板端控制权交接)校验，修改线程数后可能需要重新确认授权。
+### 板端控制器选核
+
+要让板端 HIL 控制器和真机策略计算进程使用大核，在 `config/sim2real.yaml` 中添加以下配置。已有 `inference` 时，只需在同一段添加 `cpu_affinity`。
+
+```yaml
+inference:
+  cpu_affinity: big
+```
+
+`cpu_affinity` 只接受小写的 `auto`（默认，沿用现有调度）、`big`（大核）或 `little`（小核）。选核不改变常驻服务、ROS 指令发送进程或关节标定的 CPU 绑定，也不改变模型的 NPU 加速设置。
+
+在 Linux 上，OMO 按 `cpu_capacity` 区分大小核，只在服务启动时允许的 CPU 范围内选择。若无法区分，例如 systemd 已将服务限制在同一类核心上，显式选择大核或小核时会保留继承的 CPU 绑定。运行日志中的 `omo-affinity` 会列出选定的 CPU 编号或沿用原绑定的原因。
+
+修改线程数或选核设置后，重新部署项目并启动新一轮运行即可，无需重启板端服务。若 `lifecycle.on_stop` 包含阻尼，清单内容参与[启停授权](#板端控制权交接)校验，可能需要重新确认授权。
 
 ## 2. 真机适配
 
@@ -92,7 +105,7 @@ inference:
 | `limits` | `position`、`velocity`、`effort` 和 `gains` 分别限制位置、速度、力矩和增益。可选的 `slew` 限制控制器目标角或直接力矩的变化率 |
 | `behaviors` | `standby`、`stop`、`hold`、`stand` 分别描述待机、停止、保持和站立行为 |
 | `io` | `inputs` 和 `outputs` 描述[话题映射](#按项目名称绑定-ros-话题)，兼容 `joint_state`、`imu` 和 `joint_command`，可选 `services` 列出服务，`rates`、`qos`、`clocks`、`freshness` 描述频率、服务质量、时钟和时效 |
-| `inference` | `ort_threads` 指定[板端推理线程数](#板端推理线程数) |
+| `inference` | `ort_threads` 指定[板端推理线程数](#板端推理线程数)，`cpu_affinity` 用于[板端控制器选核](#板端控制器选核) |
 | `lifecycle` | `on_start`、`on_stop` 分别列出启动和停止步骤。可选 `command_timeout_s` 为单条命令的超时秒数，默认 25 |
 | `protection` | `sender_watchdog` 和 `hal_or_hardware_watchdog` 分别描述发送端超时处理和底层独立保护 |
 | `selfcheck` | 只读自检列表 |

@@ -87,7 +87,7 @@ SSH 临时授权或直连令牌让网页连接设备。带启停动作的项目�
 
 无 ROS 时，OMO 通过本地进程通道接收网页观测。有 ROS 1 或 ROS 2 时，OMO 通过 ROS 话题交换同样的观测与动作。两种情况下，项目、控制图、模型推理和动作计算都在控制器中执行。网页只需启动一次 HIL。
 
-模型[默认在 NPU 或 BPU 上运行](acceleration.md)，服务和控制器默认绑在小核上。无法加速的模型使用 ONNX Runtime CPU，运行日志会写明原因。可在启动服务前设置以下环境变量。
+模型[默认在 NPU 或 BPU 上运行](acceleration.md)，服务和控制器默认绑在小核上。要为单个项目的控制器选择大核，可在 `config/sim2real.yaml` 中设置 [`inference.cpu_affinity`](sim2real.md#板端控制器选核)。无法加速的模型使用 ONNX Runtime CPU，运行日志会写明原因。可在启动服务前设置以下环境变量。
 
 | 变量 | 含义 |
 | --- | --- |

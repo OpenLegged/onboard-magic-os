@@ -260,6 +260,8 @@ def test_partial_frame_does_not_lose_its_progress_timeout(partial):
     ([440, 440, 1024, None], []),
 ])
 def test_cpu_preference_respects_allowed_set_and_restores_on_exit(monkeypatch, capacities, expected):
+    from omo import affinity
+
     changes = []
 
     def capacity(path):
@@ -269,10 +271,10 @@ def test_cpu_preference_respects_allowed_set_and_restores_on_exit(monkeypatch, c
         return str(value)
 
     with monkeypatch.context() as patch:
-        patch.setattr(local.sys, "platform", "linux")
-        patch.setattr(local.os, "sched_getaffinity", lambda pid: {3, 4, 5, 6}, raising=False)
-        patch.setattr(local.os, "sched_setaffinity", lambda pid, cpus: changes.append(cpus), raising=False)
-        patch.setattr(local.Path, "read_text", capacity)
-        with pytest.raises(RuntimeError), local.hil_cpus():
+        patch.setattr(affinity.sys, "platform", "linux")
+        patch.setattr(affinity.os, "sched_getaffinity", lambda pid: {3, 4, 5, 6}, raising=False)
+        patch.setattr(affinity.os, "sched_setaffinity", lambda pid, cpus: changes.append(cpus), raising=False)
+        patch.setattr(affinity.Path, "read_text", capacity)
+        with pytest.raises(RuntimeError), affinity.hil_cpus():
             raise RuntimeError
     assert changes == expected

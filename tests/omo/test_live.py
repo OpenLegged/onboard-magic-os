@@ -120,6 +120,33 @@ def test_real_controller_inherits_resolved_thread_count(local, monkeypatch, thre
     assert f"threads {expected}" in [line for _, line in ended["lines"]]
 
 
+@pytest.mark.parametrize(("affinity", "calibrating"), [("big", False), ("little", False), ("big", True)])
+def test_cpu_affinity_only_reaches_the_real_policy(local, monkeypatch, affinity, calibrating):
+    page, launched = local
+    monkeypatch.setattr(page.bus, "paired_browser", page.bus.is_current)
+    page.keeper._cpu_clusters = {"big": {4, 5}, "little": {0, 1}}
+    doc = _profile().document
+    doc["behaviors"]["hold"] = _first_calibration()["behaviors"]["hold"]
+    doc["inference"] = {"cpu_affinity": affinity}
+    args = deploy(page, doc, True)
+    args.pop("seconds")
+    args["stream"] = STREAM
+    assert page.ask("robot.observe", **args)["ok"]
+    page.hear("robot.sample")
+    assert launched == [None]
+    if calibrating:
+        args["calibration"] = dict(joint="joint1", amplitude=.01, frequency=1, duration=.25)
+    result = page.ask("start", mode="real", device="demo", confirm_motion=True, **args)
+    assert result["ok"], result
+    options = launched[1]
+    if calibrating:
+        assert options["calibration"] == args["calibration"]
+        assert "policy_cpus" not in options
+    else:
+        assert options["policy_cpus"] == ([4, 5] if affinity == "big" else [0, 1])
+    assert page.ask("stop")["run"]["released"]
+
+
 def test_live_request_bound_to_stream_device_build_and_motion_confirmation(local, monkeypatch):
     page, launched = local
     monkeypatch.setattr(page.bus, "paired_browser", lambda conn: page.bus.is_current(conn))

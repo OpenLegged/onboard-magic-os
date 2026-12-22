@@ -13,6 +13,7 @@ import threading
 from pathlib import Path
 
 from .._errors import OmoError
+from ..affinity import hil_cpus
 from ..manage import _ORPHAN_GUARD, Keeper, host_duration
 from ..upgrade import installed
 from ..web_sim import WebSimulation
@@ -207,8 +208,6 @@ def run(
         options = dict(namespace=namespace, timeout=timeout, inspection=inspection,
                        device=device, port=address[1], direct_token_file=direct_token_file)
         if local:
-            from ..local import hil_cpus
-
             def command(folder, seconds, wait):
                 return [
                     sys.executable, "-u", "-c", _ORPHAN_GUARD,
@@ -216,15 +215,13 @@ def run(
                     *host_duration(seconds), "--timeout", repr(wait),
                 ]
 
-            with hil_cpus():
-                return _run_service(None, wire, root, command=command, **options)
+            with hil_cpus() as clusters:
+                return _run_service(None, wire, root, command=command, cpu_clusters=clusters, **options)
         # Only report a backend after require_ros() succeeded. Offline tools default to 2.
         options.update(ros=os.environ.get("ROS_DISTRO"), ros_version=ros_version())
         if device is not None:
-            from ..local import hil_cpus
-
-            with hil_cpus(), ros_session(managed=True):
-                return _run_service(None, wire, root, managed_ros=True, **options)
+            with hil_cpus() as clusters, ros_session(managed=True):
+                return _run_service(None, wire, root, managed_ros=True, cpu_clusters=clusters, **options)
         with simulation_bus("omo_web_sim", namespace) as bus:
             return _run_service(bus, wire, root, **options)
     finally:
