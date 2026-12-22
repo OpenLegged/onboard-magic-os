@@ -299,6 +299,14 @@ _STATE_STR_REF = struct.Struct("<II")
 _STATE_FIXED = struct.Struct("<BBHIIIII")
 _STATE_TAIL = struct.Struct("<qII")
 _STATE_RESERVED = struct.Struct("<II")
+_STATE_DESCRIPTOR = struct.Struct("<IHBBIIIIII")
+_STATE_ELEMENT_BYTES = (1, 2, 4, 8, 4, 4, 1, 1, 2, 2, 1)
+_STATE_SIZED_BY_CONTENT = frozenset((7, 10))
+_STATE_SECTIONS = frozenset(("joints", "qpos", "qvel", "inputs_valid", "parameters", "controls"))
+_STATE_ACTUATORS = frozenset(("ctrl", "actuator_force", "actuator_length", "actuator_velocity"))
+_STATE_INCOMPLETE = "incomplete simulation sample"
+_STATE_DIMENSIONS = "simulation coordinates exceed scene dimensions"
+_STATE_ACTUATOR = "simulation actuator buffers do not match the adapter"
 
 
 class PendingState:
@@ -338,6 +346,16 @@ class PendingState:
         """Drop this state's references to its images: once, when it is replaced or delivered."""
         samples, self._samples = self._samples, None
         self._link._release_sensors(self._link._sensors_of(samples))
+
+    def content_reason(self, dimensions=None):
+        """Why this frame's content needs immediate delivery, without a full decode.
+
+        Realtime scheduling may hold intermediate states until their control period.
+        A state whose content is incomplete or malformed must still reach the
+        controller at once instead of being merged or dropped. The full contract
+        state is built only when the state is actually delivered.
+        """
+        return self._link._pending_content_reason(self, dimensions)
 
 
 class OmobLink:
@@ -592,6 +610,161 @@ class OmobLink:
         )
         self._retain_sensors(self._sensors_of(samples))
         return pending
+
+    def _pending_content_reason(self, pending: PendingState, dimensions):
+        """Cheap structural and content check of a pending STATE frame.
+
+        It mirrors the checks a delivered state would fail, but keeps the frame
+        raw: no RobotState, contract tuples or sensor images are built here.
+        A structural refusal returns a marker; delivery then decodes the frame
+        and reports the codec's own error as the run fault.
+        """
+        mv = memoryview(pending.frame)
+        meta_end = HEADER_BYTES + struct.unpack_from("<I", mv, 28)[0]
+        meta_flags, desc_count, str_off, str_len, desc_off = struct.unpack_from(
+            "<HHIII", mv, _STATE_STRING_TABLE)
+        input_count = struct.unpack_from("<H", mv, _STATE_FIXED_AT + 2)[0]
+        fixed_end = _STATE_INPUTS_AT + input_count * _STATE_STR_REF.size
+        if (meta_flags != 0 or str_off < fixed_end or str_off + str_len > meta_end
+                or desc_off < str_off + str_len or desc_off % 8 != 0
+                or desc_off + desc_count * _STATE_DESCRIPTOR.size > meta_end):
+            return "invalid state frame"
+        status_code, flags, _header_inputs, njoints, nq, nv, nparam, control_count = (
+            _STATE_FIXED.unpack_from(mv, _STATE_FIXED_AT))
+
+        def text(offset, length):
+            if offset + length > str_len:
+                raise ValueError("string outside table")
+            return bytes(mv[str_off + offset:str_off + offset + length]).decode("utf-8")
+
+        def reference(at):
+            offset, length = _STATE_STR_REF.unpack_from(mv, at)
+            if offset == 0xFFFFFFFF:
+                if length:
+                    raise ValueError("null string has length")
+                return None
+            return text(offset, length)
+
+        try:
+            sections = {}
+            end = meta_end
+            for index in range(desc_count):
+                at = desc_off + index * _STATE_DESCRIPTOR.size
+                name_off, name_len, dtype, rank, d0, d1, d2, d3, offset, byte_length = (
+                    _STATE_DESCRIPTOR.unpack_from(mv, at))
+                dims = (d0, d1, d2, d3)
+                if dtype >= len(_STATE_ELEMENT_BYTES) or not 1 <= rank <= 4:
+                    raise ValueError("bad descriptor")
+                if any(value != 0 for value in dims[rank:]):
+                    raise ValueError("dimension past rank")
+                shape = dims[:rank]
+                elements = 1
+                for value in shape:
+                    elements *= value
+                if (dtype not in _STATE_SIZED_BY_CONTENT
+                        and byte_length != elements * _STATE_ELEMENT_BYTES[dtype]):
+                    raise ValueError("section size mismatch")
+                if (offset < meta_end or offset % 8 != 0 or offset + byte_length > len(mv)
+                        or offset < end):
+                    raise ValueError("section outside data area")
+                end = offset + byte_length
+                name = text(name_off, name_len)
+                if name in sections:
+                    raise ValueError("duplicate section")
+                sections[name] = (dtype, shape, offset, byte_length)
+
+            def section(name, dtype=None, rank=None, shape=None, *, required=False):
+                item = sections.get(name)
+                if item is None:
+                    if required:
+                        raise ValueError("missing section")
+                    return None
+                actual_dtype, actual_shape, offset, byte_length = item
+                if ((dtype is not None and actual_dtype != dtype)
+                        or (rank is not None and len(actual_shape) != rank)
+                        or (shape is not None and actual_shape != tuple(shape))):
+                    raise ValueError("section shape mismatch")
+                return item
+
+            section("joints", 2, 2, (njoints, 3), required=njoints > 0)
+            qpos_section = section("qpos", 2, 1, (nq,), required=nq > 0)
+            qvel_section = section("qvel", 2, 1, (nv,), required=nv > 0)
+            if bool(flags & 0x10) != (nparam > 0 and "parameters" in sections):
+                raise ValueError("parameters flag mismatch")
+            parameter_section = section(
+                "parameters", 2, 1, (nparam,), required=nparam > 0)
+            if bool(flags & 0x20) != ("controls" in sections):
+                raise ValueError("controls flag mismatch")
+            if bool(flags & 0x20) != (control_count > 0):
+                raise ValueError("controls count mismatch")
+
+            names = []
+            for index in range(input_count):
+                name = reference(_STATE_INPUTS_AT + index * _STATE_STR_REF.size)
+                if name is None:
+                    raise ValueError("null input name")
+                names.append(name)
+
+            def finite(item):
+                dtype = "<f4" if item[0] == 2 else "<f8"
+                offset, byte_length = item[2], item[3]
+                values = np.frombuffer(mv[offset:offset + byte_length], dtype=dtype)
+                return bool(np.isfinite(values).all())
+
+            bad = False
+            all_inputs_valid = input_count > 0
+            if input_count > 0:
+                valid_section = section("inputs_valid", 0, 1, (input_count,))
+                if valid_section is None:
+                    raise ValueError("missing inputs_valid")
+                offset, byte_length = valid_section[2], valid_section[3]
+                valid_bytes = mv[offset:offset + byte_length]
+                if any(value > 1 for value in valid_bytes):
+                    raise ValueError("bad inputs_valid value")
+                all_inputs_valid = all(value == 1 for value in valid_bytes)
+            complete_inputs = (
+                input_count > 0 and "simulation" in names and len(set(names)) == len(names)
+                and all_inputs_valid)
+            if qpos_section is not None and not finite(qpos_section):
+                bad = True
+            if qvel_section is not None and not finite(qvel_section):
+                bad = True
+            if parameter_section is not None and not finite(parameter_section):
+                bad = True
+            sim_lengths = {}
+            for name, item in sections.items():
+                if name in _STATE_SECTIONS:
+                    continue
+                if not name.startswith("sim_data."):
+                    raise ValueError("unknown section")
+                if item[0] not in (2, 3) or len(item[1]) != 1:
+                    raise ValueError("bad sim_data section")
+                field = name[len("sim_data."):]
+                sim_lengths[field] = item[1][0]
+                if not finite(item):
+                    bad = True
+            controls = section("controls")
+            if controls is not None:
+                offset, byte_length = controls[2], controls[3]
+                try:
+                    parsed = transport.decode_controls(
+                        list(self._omob.decode_omo_controls(mv[offset:offset + byte_length])))
+                except (ImportError, ValueError, OverflowError):
+                    raise ValueError("bad controls") from None
+                if len(parsed) != control_count:
+                    raise ValueError("controls count mismatch")
+        except (ValueError, UnicodeDecodeError, struct.error):
+            return "invalid state frame"
+
+        if bad or not complete_inputs or njoints > 0 or nq == 0 or nv == 0:
+            return _STATE_INCOMPLETE
+        if dimensions is not None:
+            if nq > dimensions["nq"] or nv > dimensions["nv"]:
+                return _STATE_DIMENSIONS
+            nu = dimensions["nu"]
+            if any(sim_lengths[name] != nu for name in _STATE_ACTUATORS if name in sim_lengths):
+                return _STATE_ACTUATOR
+        return None
 
     def _decode_pending(self, pending: PendingState) -> RobotState:
         """Decode a realtime state whole against the sensor snapshot it was sampled with."""
