@@ -37,6 +37,9 @@ RUNNING = "running"
 STOPPING = "stopping"
 FAULT = "fault"
 
+#: How often a page is told the numbers it only displays.
+DISPLAY_HZ = 10
+
 
 @dataclass(frozen=True)
 class TickReport:
@@ -170,6 +173,7 @@ class ControlHost:
         self._sequence = 0
         self._began = self.adapter.time
         self._advanced = 0
+        self._told = None  # the states and keys the page last heard of
         self._timings = Timings(1 / self._project.control_hz, history=record_timings and not self._web_hil)
         self._state = RUNNING
         return self._session
@@ -215,9 +219,7 @@ class ControlHost:
         self._timings.computed()
         self._sequence = frame.sequence
         if self._web_hil:
-            telemetry = {**self._project.telemetry(), **self._timings.latest_ms()}
-            telemetry["receipt_ms"] = adapter.receipt_ms
-            receipt = adapter.command(frame, telemetry=telemetry)
+            receipt = adapter.command(frame, telemetry=self._telemetry(result))
         else:
             receipt = adapter.command(frame)
         self._timings.answered()
@@ -248,6 +250,22 @@ class ControlHost:
         return TickReport(
             self.steps, state.stamp, frame.sequence, receipt, period, ended
         )
+
+    def _telemetry(self, result) -> dict | None:
+        """What goes to the page beside this step's command, or ``None``.
+
+        Numbers it only displays go at ``DISPLAY_HZ``. What it acts on or
+        counts goes with the step it happened in: a scene event, a state
+        machine's switch, a change of the keys claimed, a compute past its
+        period. A step that says nothing was therefore on time."""
+        told = ([item["stateCode"] for item in result.decisions], result.claimed_keys)
+        timings = self._timings.latest_ms()
+        every = max(1, round(self._project.control_hz / DISPLAY_HZ))
+        if (self._advanced % every and told == self._told and not result.scene_events
+                and timings["compute_ms"] <= 1000 / self._project.control_hz):
+            return None
+        self._told = told
+        return {**self._project.telemetry(), **timings, "receipt_ms": self.adapter.receipt_ms}
 
     def stop(self) -> Receipt:
         """End the run, recording stop acknowledgement separately from release."""
