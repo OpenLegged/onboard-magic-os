@@ -238,10 +238,8 @@ def _read_archive(stream, where: Path | None) -> list[str]:
         with tarfile.open(fileobj=stream, mode="r:") as archive:
             seen: set[str] = set()
             directories: set[str] = set()
-            while True:
-                member = archive.next()
-                if member is None:
-                    break
+            # On Python 3.8–3.10, calling archive.next() directly on an empty tar seeks to -1.
+            for member in archive:
                 if not member.isfile():
                     raise Refused(f"{member.name!r} is not a regular file")
                 path = _relative(member.name)

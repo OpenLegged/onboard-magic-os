@@ -74,6 +74,11 @@ def test_an_archive_is_ustar_with_nothing_of_its_maker_and_reads_back_as_it_was_
         assert (written.stat().st_mode & 0o777) == 0o644
 
 
+def test_empty_archive_has_no_members_and_writes_nothing(tmp_path):
+    assert unpack_archive(pack_archive([]), tmp_path) == []
+    assert not list(tmp_path.iterdir())
+
+
 def test_the_same_files_make_the_same_archive_and_the_digest_names_them():
     assert hashlib.sha256(pack_archive(ARM)).hexdigest() == SHA
     again = pack_archive(reversed(ARM))
