@@ -10,6 +10,8 @@ import re
 from dataclasses import dataclass
 from pathlib import Path
 
+import numpy as np
+
 
 def digest(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
@@ -112,9 +114,10 @@ def create_backend(name, options):
             raise ValueError(f"Expected one installed botlab.hil.backends plugin for {name!r}")
         factory = matches[0].load()
     backend = factory(**options)
-    for method in ("describe", "load", "infer", "close"):
+    for method in ("describe", "load", "bind", "close"):
         if not callable(getattr(backend, method, None)):
-            raise ValueError(f"Backend {name!r} is missing {method}()")
+            # No per-call infer() path is left: a backend without bind() cannot run a controller.
+            raise ValueError(f"Backend {name!r} is missing {method}(): it must bind resident buffers")
     return backend
 
 
@@ -144,7 +147,13 @@ def _ports(kind, expected, actual):
 
 
 class AcceleratorSession:
-    """The small session interface shared by graph nodes and Model.predict."""
+    """The small session interface shared by graph nodes and Model.predict: bound buffers only.
+
+    ``bind(shapes)`` hands out the backend's resident float32 buffers as ``inputs`` / ``outputs``
+    (by ONNX port name, with the ONNX shapes) and a ``run()`` over them. The caller writes the
+    inputs, runs, and reads the outputs; the finite checks are the caller's (botlab's model
+    nodes), each once, in the compiled loop.
+    """
 
     def __init__(self, spec, path, options):
         self._backend = create_backend(spec["backend"], options)
@@ -168,28 +177,21 @@ class AcceleratorSession:
     def get_outputs(self):
         return list(self._outputs.values())
 
-    def run(self, output_names, feeds):
-        import numpy as np
-
+    def bind(self, shapes):
         if self._handle is None:
             raise RuntimeError("Accelerator session is closed")
-        if feeds.keys() != self._inputs.keys():
-            raise ValueError("Accelerator input names differ from the ONNX model")
-        for name, port in self._inputs.items():
-            value = feeds[name]
-            if value.shape != port.shape or value.dtype != np.float32 or not np.isfinite(value).all():
-                raise ValueError(f"Invalid accelerator input {name!r}, expected finite float32 {port.shape}")
-        names = output_names or self._outputs
-        if any(name not in self._outputs for name in names):
-            raise ValueError("Unknown accelerator output name")
-        outputs = self._backend.infer(self._handle, feeds)
-        if outputs.keys() != self._outputs.keys():
-            raise ValueError("Accelerator output names differ from the ONNX model")
-        for name, port in self._outputs.items():
-            value = outputs[name]
-            if value.shape != port.shape or value.dtype != np.float32 or not np.isfinite(value).all():
-                raise ValueError(f"Invalid accelerator output {name!r}, expected finite float32 {port.shape}")
-        return [outputs[name].copy() for name in names]
+        bound = self._backend.bind(self._handle)
+        for ports, buffers, kind in ((self._inputs, bound.inputs, "input"), (self._outputs, bound.outputs, "output")):
+            if not isinstance(buffers, dict) or buffers.keys() != ports.keys():
+                raise ValueError(f"Accelerator {kind} names differ from the ONNX model")
+            for name, port in ports.items():
+                value = buffers[name]
+                if type(value) is not np.ndarray or value.dtype != np.float32 or value.shape != port.shape:
+                    raise ValueError(
+                        f"Accelerator binds {kind} {name!r} as {getattr(value, 'dtype', type(value))} "
+                        f"{getattr(value, 'shape', None)}, expected float32 {port.shape}"
+                    )
+        return bound
 
     def close(self):
         if self._handle is not None:

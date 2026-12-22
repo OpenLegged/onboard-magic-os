@@ -27,7 +27,8 @@ def no_control_loop_compilation(request, monkeypatch):
     exercises the compilation itself."""
     if request.module.__name__.rsplit(".", 1)[-1] != "test_control_loop":
         monkeypatch.setattr(control_loop, "compile_once",
-                            lambda cancelled: "omo: control plans run through NumPy: not compiled in tests")
+                            lambda cancelled: "omo: the control loop is left to the test's controller")
+        monkeypatch.setattr(control_loop, "require", lambda: None)
 
 
 def hide_ros(monkeypatch):
