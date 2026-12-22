@@ -7,6 +7,7 @@ import socket
 import struct
 import sys
 import threading
+from collections import deque
 from contextlib import closing, contextmanager, suppress
 from dataclasses import replace
 from types import SimpleNamespace
@@ -875,6 +876,49 @@ def test_generation_clear_and_link_close_release_every_slot():
         assert len(pool) == 0
     finally:
         pool.close()
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="shared image slots require Linux memfd")
+def test_the_first_image_maps_even_when_the_spin_has_no_time_left():
+    with _chain() as (sim, publish, _wire, _left):
+        publish(INFO, transport.encode_info(BROWSER), keep=True)
+        publish(STATE, replace(INITIAL, sensors=_camera(*SMALL, 0)))
+        soon(lambda: sim.state is not None and sim.state.sensors)
+        with _controller(sim) as port:
+            infos, states = _expect(port, INFO), _expect(port, STATE)
+            port.spin(2)
+            assert infos
+            soon(lambda: port.spin(0) or states)
+            assert states[0].sensors["cam"] == (_expected_rgb(*SMALL, 0),)
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="shared image slots require Linux memfd")
+def test_the_controller_cannot_shrink_the_shared_file_under_the_service():
+    pool = SharedImagePool()
+    try:
+        image = pool.write_array("cam", np.ones(64, dtype=np.float32))
+        _, _, _, [fd] = pool.group_fds(image.slot >> 2)
+        try:
+            with pytest.raises(PermissionError):
+                os.ftruncate(fd, 0)
+        finally:
+            os.close(fd)
+        # Another channel still grows it.
+        pool.write_array("other", np.ones(100_000, dtype=np.float32))
+        assert _slot_bytes(pool, image) == np.ones(64, dtype="<f4").tobytes()
+    finally:
+        pool.close()
+
+
+def test_every_disconnect_is_told_not_only_the_first():
+    bus = WireBus.__new__(WireBus)
+    bus._stream = bus._link = bus._listener = None
+    bus._frames, bus._buffer, bus._drop_listeners, bus._gone = deque(), bytearray(), [], None
+    told = []
+    bus.on_disconnect(lambda: told.append(1))
+    for _ in range(3):
+        bus._notify(bus._drop("gone"))
+    assert len(told) == 3
 
 
 # -- non-Linux and memfd failure ----------------------------------------------

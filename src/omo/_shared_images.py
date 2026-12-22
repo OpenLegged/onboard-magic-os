@@ -15,6 +15,8 @@ from ._errors import OmoError
 #: Latest sample, state in flight, controller reading, and next frame decoded.
 SLOTS_PER_CHANNEL = 4
 _ALIGN = 4
+_MFD_FLAGS = 1 | 2  # MFD_CLOEXEC | MFD_ALLOW_SEALING
+_F_ADD_SEALS, _F_SEAL_SHRINK = 1033, 2  # linux/fcntl.h; Python names them from 3.9
 _MAX_U64 = (1 << 64) - 1
 MAX_SLOT_BYTES = 512 * 1024 * 1024  # OMOB's 48 MiB limit is bytes on the wire
 MAX_GROUP_OFFSET = 1 << 40
@@ -54,19 +56,27 @@ def _memfd_create(name: str) -> int:
     create = getattr(os, "memfd_create", None)
     if create is not None:
         try:
-            fd = create(name, 1)
+            fd = create(name, _MFD_FLAGS)
         except OSError as error:
             raise SharedImageError(f"cannot create a memfd: {error}") from error
     else:
         try:
             call = ctypes.CDLL(ctypes.util.find_library("c") or None, use_errno=True).memfd_create
             call.argtypes, call.restype = [ctypes.c_char_p, ctypes.c_uint], ctypes.c_int
-            fd = call(name.encode("ascii", "replace"), 1)
+            fd = call(name.encode("ascii", "replace"), _MFD_FLAGS)
         except (OSError, AttributeError) as error:
             raise SharedImageError("this Linux Python cannot create a memfd") from error
         if fd < 0:
             raise SharedImageError(f"cannot create a memfd: {os.strerror(ctypes.get_errno())}")
     os.set_inheritable(fd, False)
+    import fcntl  # POSIX only, like the memfd
+
+    try:
+        # The controller gets this fd: were it to shrink the file, the service would die of SIGBUS.
+        fcntl.fcntl(fd, _F_ADD_SEALS, _F_SEAL_SHRINK)
+    except OSError as error:
+        os.close(fd)
+        raise SharedImageError(f"cannot seal a memfd: {error}") from error
     return fd
 class _Slot:
     __slots__ = ("seq", "service", "sends", "acked", "bad")

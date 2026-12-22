@@ -124,17 +124,17 @@ def _pack(value):
     return pickle.dumps(value, protocol=5)
 
 
-def _unpack(packet, resolve_sensors=None, deadline=None):
+def _unpack(packet, resolve_sensors=None):
     value = _SampleReader(io.BytesIO(packet)).load()
     if type(value) is tuple:
         if len(value) != 13:
             raise ValueError("invalid simulation snapshot")
         if resolve_sensors is not None and value[11]:
-            value = value[:11] + (resolve_sensors(value[11], deadline),) + value[12:]
+            value = value[:11] + (resolve_sensors(value[11]),) + value[12:]
         return contract.RobotState("sim", *value[:4], (), contract.SIMULATION_INPUTS, None, *value[4:])
     if (resolve_sensors is not None and type(value) is contract.RobotState
             and value.sensors):
-        value = HostPort._with_sensors(value, resolve_sensors(value.sensors, deadline))
+        value = HostPort._with_sensors(value, resolve_sensors(value.sensors))
     return value
 
 
@@ -583,15 +583,18 @@ class HostPort:
             raise ValueError("closing an unknown shared image group")
         entry[1].close()
 
-    def _install_group(self, group_id, deadline):
-        """Ask the service once for a slot group's fd and map its shared pages."""
+    def _install_group(self, group_id):
+        """Ask the service once for a slot group's fd and map its shared pages.
+
+        The state naming the group is already here, so this waits as long as
+        the link allows, not for what is left of the caller's spin."""
+        deadline = time.monotonic() + self._socket.gettimeout()
         try:
             _send(self._socket, _GROUP_REQUEST + encode_group_request(group_id))
         except OSError as error:
             raise AdapterError("local HIL service disconnected") from error
         while True:
-            wait = None if deadline is None else max(0.0, deadline - time.monotonic())
-            packet = self._inbox.receive(wait, fds=True)
+            packet = self._inbox.receive(max(0.0, deadline - time.monotonic()), fds=True)
             if packet is None:
                 raise AdapterError("the local HIL service did not send shared image descriptors")
             if packet[:1] == _FDS:
@@ -611,11 +614,11 @@ class HostPort:
                 return
             self._pending.append(packet)
 
-    def _read_slot(self, image, deadline):
+    def _read_slot(self, image):
         group_id, index = image.slot >> 2, image.slot & 3
         entry = self._groups.get(group_id)
         if entry is None:
-            self._install_group(group_id, deadline)
+            self._install_group(group_id)
             entry = self._groups[group_id]
         nbytes, mapping, acks = entry
         if image.nbytes != nbytes:
@@ -636,7 +639,7 @@ class HostPort:
             state.measurements,
         )
 
-    def _materialize_sensors(self, state_sensors, deadline):
+    def _materialize_sensors(self, state_sensors):
         """Copy shared slots to bytes and acknowledge each slot in shared memory."""
         if not state_sensors:
             return state_sensors
@@ -644,7 +647,7 @@ class HostPort:
             name, slots = next(iter(state_sensors.items()))
             if len(slots) == 1 and type(slots[0]) is SharedImage:
                 image = checked_image(slots[0])
-                return {name: (self._read_slot(image, deadline),)}
+                return {name: (self._read_slot(image),)}
         sensors = {}
         resolved = {}
         changed = False
@@ -663,18 +666,12 @@ class HostPort:
                         raise ValueError("shared image descriptors disagree")
                     items.append(previous[0])
                     continue
-                value = self._read_slot(image, deadline)
+                value = self._read_slot(image)
                 resolved[key] = (value, image)
                 items.append(value)
                 changed = True
             sensors[name] = tuple(items)
         return sensors if changed else state_sensors
-
-    def _materialize(self, state, deadline):
-        if not state.sensors:
-            return state
-        sensors = self._materialize_sensors(state.sensors, deadline)
-        return state if sensors is state.sensors else self._with_sensors(state, sensors)
 
     def spin(self, seconds):
         deadline = None if seconds is None else time.monotonic() + seconds
@@ -696,7 +693,7 @@ class HostPort:
                 if packet == b"X":
                     self.reset_requested = self._confirm_reset
                     return
-                sample = _unpack(packet, self._materialize_sensors, deadline)
+                sample = _unpack(packet, self._materialize_sensors)
                 topic = _TYPES[type(sample)]
             except AdapterError:
                 self._discard()

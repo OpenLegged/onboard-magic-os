@@ -487,7 +487,7 @@ class WireBus:
         link = self._link
         if link is not None:
             link.close()
-        listeners, self._drop_listeners = self._drop_listeners, []
+        listeners = list(self._drop_listeners)  # every disconnect, not only the first
         self._release_frames(frames, link)
         self._buffer.clear()
         if stream is None:
