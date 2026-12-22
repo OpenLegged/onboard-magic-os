@@ -6,12 +6,6 @@ import math
 from dataclasses import replace
 
 import numpy as np
-from botlab._runtime._checks import (
-    PD_BOUNDS,
-    PD_CTRL_INDEX,
-    PD_DUPLICATE,
-    PD_NONFINITE,
-)
 from botlab.compat import zip
 
 from ._errors import AdapterError
@@ -59,7 +53,18 @@ class BrowserOutput:
     mode = BOTLAB
 
     def __init__(self, model, info):
-        from botlab._runtime._checks import nonfinite, pd_check
+        # Here, not at import: botlab-python's runtime loads MuJoCo, and a process that only
+        # handles frames (never a controller) must not pull that in.
+        from botlab._runtime._checks import (
+            PD_BOUNDS,
+            PD_CTRL_INDEX,
+            PD_DUPLICATE,
+            PD_NONFINITE,
+            PD_QPOS_INDEX,
+            PD_QVEL_INDEX,
+            nonfinite,
+            pd_check,
+        )
 
         dims = info.dimensions
         if dims["nu"] != model.nu or dims["nq"] < model.nq or dims["nv"] < model.nv:
@@ -67,6 +72,10 @@ class BrowserOutput:
         self.dimensions = {"nq": model.nq, "nv": model.nv, "nu": model.nu}
         self._nu = model.nu
         self._nonfinite, self._nonfinite64, self._pd_check = nonfinite(), nonfinite(np.float64), pd_check()
+        #: What ``pd_check`` answers, by code: the message's column or kind.
+        self._codes = {PD_NONFINITE: "value", PD_BOUNDS: "bounds", PD_DUPLICATE: "duplicate",
+                       PD_CTRL_INDEX: PD_INDEX_NAMES[0], PD_QPOS_INDEX: PD_INDEX_NAMES[1],
+                       PD_QVEL_INDEX: PD_INDEX_NAMES[2]}
 
     def check(self, result):
         """Refuse a step whose action is not whole and finite, naming the column and place."""
@@ -101,16 +110,16 @@ class BrowserOutput:
         if problem:
             raise AdapterError(self._problem(problem))
 
-    @staticmethod
-    def _problem(problem):
+    def _problem(self, problem):
         code, column, index = problem >> 56, (problem >> 48) & 0xFF, problem & 0xFFFFFFFFFFFF
-        if code == PD_NONFINITE:
+        kind = self._codes[code]
+        if kind == "value":
             return f"non-finite substepPd value in {PD_COLUMNS[column]} at index {index}"
-        if code == PD_BOUNDS:
+        if kind == "bounds":
             return f"substepPd effortMin exceeds effortMax at index {index}"
-        if code == PD_DUPLICATE:
+        if kind == "duplicate":
             return f"duplicate substepPd actuator at index {index}"
-        return f"invalid substepPd.{PD_INDEX_NAMES[code - PD_CTRL_INDEX]} index at {index}"
+        return f"invalid substepPd.{kind} index at {index}"
 
     def frame(self, state, result, *, session, sequence, validity_s,
               controller="omo", task="run") -> CommandFrame:
