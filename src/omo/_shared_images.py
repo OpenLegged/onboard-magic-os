@@ -1,21 +1,4 @@
-"""Shared image slots between the local simulation service and its controller.
-
-On Linux the service decodes camera frames straight into a memfd-backed slot.
-The state sent over the private socket only describes the slot; its descriptor
-is passed with ``SCM_RIGHTS`` and the controller reads the pixels through a
-read-only mapping. The controller copies each slot into ordinary bytes at the
-receiving boundary, then returns the slot: no mapping survives into a control
-step or into an observation buffer.
-
-A slot is reused only after neither the service nor the controller references
-it.  The service keeps a reference while the slot holds a channel's latest
-image (and while its current state still names it); a state sent to the
-controller holds another until the controller returns it.  Running out of
-slots is an error, never an overwrite or a dropped frame.
-"""
-
-from __future__ import annotations
-
+"""Fixed shared-image slots in one memfd arena, acknowledged in the page header."""
 import ctypes
 import ctypes.util
 import mmap
@@ -29,380 +12,347 @@ import numpy as np
 
 from ._errors import OmoError
 
-#: A slot entry in the service -> controller descriptor packet: slot id, token,
-#: and the capacity of the mapping in bytes.
-SLOT_STRUCT = struct.Struct("<QQQ")
-#: A return entry: slot id and token.
-PAIR_STRUCT = struct.Struct("<QQ")
-COUNT_STRUCT = struct.Struct("!I")
-#: A return packet lists at most this many slots.
-MAX_RETURN_SLOTS = 256
-#: A single image slot cannot be larger than this; the OMOB frame limit is 48 MiB
-#: and an image is carried as float32, with decoded JPEGs perhaps larger still.
-MAX_SLOT_BYTES = 512 * 1024 * 1024
-#: Slots are four-byte float cells.
+#: Latest sample, state in flight, controller reading, and next frame decoded.
+SLOTS_PER_CHANNEL = 4
 _ALIGN = 4
-
-
+_MAX_U64 = (1 << 64) - 1
+MAX_SLOT_BYTES = 512 * 1024 * 1024  # OMOB's 48 MiB limit is bytes on the wire
+MAX_GROUP_OFFSET = 1 << 40
+ACK_STRUCT = struct.Struct("<Q")
+_ACK_UNPACK, _ACK_PACK = ACK_STRUCT.unpack_from, ACK_STRUCT.pack_into
+_SCALE_255, _SCALE_65535 = np.float32(255), np.float32(65535)
+HEADER_BYTES = ACK_STRUCT.size * SLOTS_PER_CHANNEL
+GROUP_STRUCT = struct.Struct("<QQQ")  # group id, slot byte capacity, arena offset
+ID_STRUCT = struct.Struct("<Q")       # group id: request / retirement
+_BAD_IMAGE = "invalid shared image descriptor"
+_BAD_GROUP = "invalid shared image group descriptor"
+_BAD_ID = "invalid shared image group id"
 class SharedImageError(OmoError):
-    """A shared image slot could not be allocated, written or used safely."""
-
-
+    pass
 @dataclass(frozen=True)
 class SharedImage:
-    """A reference to one image in shared memory.
-
-    ``nbytes`` is the exact image payload length; the slot's mapping may be
-    larger after a camera sends a smaller frame into a slot it already owns.
-    """
-
     slot: int
-    token: int
+    seq: int
     nbytes: int
-
-
 def _is_uint(value) -> bool:
-    return type(value) is int and value >= 0
-
-
+    return type(value) is int and 0 <= value <= _MAX_U64
 def checked_image(value) -> SharedImage:
-    """Validate an untrusted descriptor read from the local channel."""
+    """Validate an untrusted slot descriptor from the local channel."""
     if type(value) is not SharedImage:
-        raise ValueError("shared image descriptor has the wrong type")
-    if not (_is_uint(value.slot) and _is_uint(value.token) and _is_uint(value.nbytes)):
-        raise ValueError("shared image descriptor has invalid fields")
-    if value.token == 0 or value.nbytes <= 0 or value.nbytes % _ALIGN:
-        raise ValueError("shared image descriptor has an invalid size or token")
-    if value.nbytes > MAX_SLOT_BYTES or value.slot > 0xFFFFFFFFFFFFFFFF:
-        raise ValueError("shared image descriptor is out of range")
+        raise ValueError(_BAD_IMAGE)
+    slot, seq, nbytes = value.slot, value.seq, value.nbytes
+    if (type(slot) is not int or type(seq) is not int or type(nbytes) is not int
+            or slot < SLOTS_PER_CHANNEL or slot > _MAX_U64
+            or seq <= 0 or seq > _MAX_U64
+            or nbytes <= 0 or nbytes > MAX_SLOT_BYTES or nbytes % _ALIGN):
+        raise ValueError(_BAD_IMAGE)
     return value
-
-
-_libc = None
-_libc_checked = False
-
-
 def _memfd_create(name: str) -> int:
-    """Create a close-on-exec memfd on Linux, without requiring os.memfd_create.
-
-    Some statically-built Python interpreters (including the board's) expose
-    socket.sendmsg but not os.memfd_create; libc still provides the syscall.
-    Any failure is an error: the caller must not silently fall back to copying
-    image bytes on Linux.
-    """
-    global _libc, _libc_checked
+    """Create a close-on-exec Linux memfd, with a libc fallback."""
     if sys.platform != "linux":
         raise SharedImageError("shared image slots require Linux memfd")
     create = getattr(os, "memfd_create", None)
     if create is not None:
-        flags = getattr(os, "MFD_CLOEXEC", 1)
         try:
-            try:
-                return create(name, flags)
-            except TypeError:  # very old signature without flags
-                return create(name)
+            fd = create(name, 1)
         except OSError as error:
             raise SharedImageError(f"cannot create a memfd: {error}") from error
-    if not _libc_checked:
-        _libc_checked = True
+    else:
         try:
-            libc_name = ctypes.util.find_library("c")
-            candidate = ctypes.CDLL(libc_name, use_errno=True) if libc_name else ctypes.CDLL(None, use_errno=True)
-            function = candidate.memfd_create
-            function.argtypes = [ctypes.c_char_p, ctypes.c_uint]
-            function.restype = ctypes.c_int
-            _libc = function
-        except (OSError, AttributeError):
-            _libc = None
-    if _libc is None:
-        raise SharedImageError("this Linux Python cannot create a memfd")
-    fd = _libc(name.encode("ascii", "replace"), 1)  # MFD_CLOEXEC
-    if fd < 0:
-        error = ctypes.get_errno()
-        raise SharedImageError(f"cannot create a memfd: {os.strerror(error)}")
+            call = ctypes.CDLL(ctypes.util.find_library("c") or None, use_errno=True).memfd_create
+            call.argtypes, call.restype = [ctypes.c_char_p, ctypes.c_uint], ctypes.c_int
+            fd = call(name.encode("ascii", "replace"), 1)
+        except (OSError, AttributeError) as error:
+            raise SharedImageError("this Linux Python cannot create a memfd") from error
+        if fd < 0:
+            raise SharedImageError(f"cannot create a memfd: {os.strerror(ctypes.get_errno())}")
     os.set_inheritable(fd, False)
     return fd
-
-
 class _Slot:
-    __slots__ = ("slot", "token", "fd", "size", "mapping", "service_refs", "sent_refs")
-
-    def __init__(self, slot, token, fd, size):
-        self.slot = slot
-        self.token = token
-        self.fd = fd
-        self.size = size
-        self.mapping = mmap.mmap(fd, size, access=mmap.ACCESS_WRITE)
-        self.service_refs = 0
-        self.sent_refs = 0
-
-    def close(self):
-        mapping, self.mapping = self.mapping, None
-        fd, self.fd = self.fd, -1
-        error = None
-        try:
-            if mapping is not None:
-                mapping.close()
-        except BufferError as caught:
-            # A numpy view still alive would pin the mapping; dropping it is a
-            # bug, so let it fail rather than hide a stale reference, but the
-            # descriptor is always released.
-            error = caught
-        finally:
-            if fd >= 0:
-                os.close(fd)
-        if error is not None:
-            raise error
-
-
+    __slots__ = ("seq", "service", "sends", "acked", "bad")
+    def __init__(self):
+        self.seq = self.service = self.sends = self.acked = 0
+        self.bad = False
+class _Group:
+    def __init__(self, ident, key, size, offset, mapping, views):
+        self.id, self.key, self.size = ident, key, size
+        self.offset, self.mapping, self.views = offset, mapping, views
+        self.slots = [_Slot() for _ in range(SLOTS_PER_CHANNEL)]
+        self.next_seq = self.services = self.cursor = 0
 class SharedImagePool:
-    """The service-side owner of shared image slots and their lifetimes."""
-
-    def __init__(self, *, max_slots: int = 16):
-        if type(max_slots) is not int or max_slots <= 0:
-            raise ValueError(f"max_slots must be a positive integer, not {max_slots!r}")
-        self.max_slots = max_slots
-        self._lock = threading.RLock()
-        self._slots = {}
-        self._next_token = 0
-
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._groups, self._channels = {}, {}
+        self._next_id = self._next_offset = 0
+        self._closed, self._fd = [], None
+        self._sensor_cache = (None, [])
     def __len__(self):
         with self._lock:
-            return len(self._slots)
-
-    def _free_slot_id(self):
-        slot = 0
-        while slot in self._slots:
-            slot += 1
-        return slot
-
-    def _new_slot(self, nbytes):
-        if len(self._slots) >= self.max_slots:
-            raise SharedImageError(
-                f"no free shared image slot ({len(self._slots)} of {self.max_slots} are in use)"
-            )
-        fd = _memfd_create("omo-image")
-        try:
-            os.ftruncate(fd, nbytes)
-            self._next_token += 1
-            slot = _Slot(self._free_slot_id(), self._next_token, fd, nbytes)
-        except BaseException:
+            return len(self._groups)
+    def descriptors_for(self, sensors) -> list:
+        """Descriptors of a state's sensor mapping, reused across its readers."""
+        cached, images = self._sensor_cache
+        if sensors is cached:
+            return images
+        images = descriptors(sensors) if sensors else []
+        self._sensor_cache = (sensors, images)
+        return images
+    def clear_descriptors(self) -> None:
+        self._sensor_cache = (None, [])
+    def _close(self, group):
+        if self._groups.get(group.id) is not group:
+            return
+        del self._groups[group.id]
+        if self._channels.get(group.key) is group:
+            del self._channels[group.key]
+        self._closed.append(group.id)
+        group.views, mapping, group.mapping = [], group.mapping, None
+        if mapping is not None:
+            mapping.close()
+        if not self._groups and self._fd is not None:
+            fd, self._fd = self._fd, None
+            self._next_offset = 0
+            os.close(fd)
+    def _ack(self, group, index, slot):
+        raw = _ACK_UNPACK(group.mapping, index * ACK_STRUCT.size)[0]
+        if raw > slot.sends or raw < slot.acked:
+            slot.bad = True
+            raise SharedImageError("invalid shared image acknowledgement")
+        slot.acked = raw
+        return raw
+    def _pending(self, group, index, slot):
+        return slot.sends - self._ack(group, index, slot)
+    def _maybe_free(self, group):
+        if group.services:
+            return
+        for index, slot in enumerate(group.slots):
+            if slot.service or slot.bad:
+                return
             try:
+                if self._pending(group, index, slot):
+                    return
+            except SharedImageError:
+                return
+        self._close(group)
+    def _new_group(self, key, size):
+        created = self._fd is None
+        if created:
+            self._fd = _memfd_create("omo-images")
+        fd, offset = self._fd, self._next_offset
+        length = HEADER_BYTES + size * SLOTS_PER_CHANNEL
+        end = (offset + length + mmap.PAGESIZE - 1) // mmap.PAGESIZE * mmap.PAGESIZE
+        mapping = None
+        try:
+            os.ftruncate(fd, end)
+            mapping = mmap.mmap(fd, length, access=mmap.ACCESS_WRITE, offset=offset)
+            np.frombuffer(mapping, dtype=np.uint8)[::mmap.PAGESIZE] = 0
+            views = [np.ndarray((size // _ALIGN,), dtype="<f4", buffer=mapping,
+                                offset=HEADER_BYTES + i * size)
+                     for i in range(SLOTS_PER_CHANNEL)]
+        except BaseException:
+            if mapping is not None:
+                mapping.close()
+            if created:
+                self._fd, self._next_offset = None, 0
                 os.close(fd)
-            except OSError:
-                pass
             raise
-        self._slots[slot.slot] = slot
-        return slot
-
-    def _maybe_free(self, slot):
-        if slot.service_refs == 0 and slot.sent_refs == 0:
-            del self._slots[slot.slot]
-            slot.close()
-
-    def write_array(self, values, divisor=None) -> SharedImage:
-        """Normalize ``values`` into a new slot, exactly as the bytes path did.
-
-        ``divisor`` is 255 for rgb8/jpeg and 65535 for depth16; ``None`` copies
-        float values directly.  The write happens into the shared mapping, not
-        into an intermediate bytes object.
-        """
-        source = np.asarray(values)
-        count = int(source.size)
-        if count <= 0:
+        self._next_offset, self._next_id = end, self._next_id + 1
+        group = _Group(self._next_id, key, size, offset, mapping, views)
+        old = self._channels.get(key)
+        self._groups[group.id] = self._channels[key] = group
+        if old is not None:
+            self._maybe_free(old)
+        return group
+    def write_array(self, key, values, divisor=None, release=None) -> SharedImage:
+        """Normalize values into a free slot of key's group and return its descriptor."""
+        source = values
+        if type(source) is not np.ndarray:
+            source = np.asarray(source)
+        if source.ndim != 1:
+            source = source.reshape(-1)
+        nbytes = int(source.size) * _ALIGN
+        if not nbytes:
             raise ValueError("shared image has no values")
-        nbytes = count * _ALIGN
         if nbytes > MAX_SLOT_BYTES:
             raise SharedImageError("shared image exceeds the slot size limit")
         with self._lock:
-            slot = self._new_slot(nbytes)
-            slot.service_refs += 1
-            target = flat = None
-            try:
-                target = np.ndarray((count,), dtype="<f4", buffer=slot.mapping)
-                flat = source.reshape(-1)
-                if divisor is None:
-                    np.copyto(target, flat, casting="unsafe")
-                else:
-                    np.divide(flat, np.float32(divisor), out=target, casting="unsafe")
-            except BaseException:
-                target = flat = None
-                slot.service_refs -= 1
-                self._maybe_free(slot)
-                raise
-            target = flat = None
-            return SharedImage(slot.slot, slot.token, nbytes)
-
-    def retain_service(self, image) -> None:
-        image = checked_image(image)
-        with self._lock:
-            slot = self._slots.get(image.slot)
-            if slot is None or slot.token != image.token:
-                raise SharedImageError("stale shared image slot")
-            if image.nbytes > slot.size:
-                raise SharedImageError("shared image descriptor exceeds its slot")
-            slot.service_refs += 1
-
-    def release_service(self, image) -> None:
-        image = checked_image(image)
-        with self._lock:
-            slot = self._slots.get(image.slot)
-            if slot is None or slot.token != image.token or slot.service_refs <= 0:
+            old = self._live(release) if release is not None else None
+            if old is not None and old[1].service <= 0:
                 raise SharedImageError("releasing an unknown shared image slot")
-            slot.service_refs -= 1
-            self._maybe_free(slot)
-
+            group = self._channels.get(key)
+            if group is None or group.size != nbytes:
+                group = self._new_group(key, nbytes)
+            slots, mapping = group.slots, group.mapping
+            index = group.cursor
+            for _ in range(SLOTS_PER_CHANNEL):
+                slot = slots[index]
+                if not slot.service and not slot.bad:
+                    raw = _ACK_UNPACK(mapping, index * ACK_STRUCT.size)[0]
+                    if raw > slot.sends or raw < slot.acked:
+                        slot.bad = True
+                    else:
+                        slot.acked = raw
+                        if raw == slot.sends:
+                            break
+                index = (index + 1) & 3
+            else:
+                raise SharedImageError("no free shared image slot")
+            target = group.views[index]
+            try:
+                if divisor is None:
+                    np.copyto(target, source, casting="unsafe")
+                else:
+                    scale = (_SCALE_255 if divisor == 255 else
+                             _SCALE_65535 if divisor == 65535 else np.float32(divisor))
+                    np.divide(source, scale, out=target)
+            except BaseException:
+                self._maybe_free(group)
+                raise
+            seq = group.next_seq + 1
+            group.next_seq = seq
+            slot.seq, slot.service = seq, 1
+            group.services += 1
+            group.cursor = (index + 1) & 3
+            result = SharedImage(group.id * SLOTS_PER_CHANNEL + index, seq, nbytes)
+            if old is not None:
+                old_group, old_slot = old
+                old_slot.service -= 1
+                old_group.services -= 1
+                if not old_group.services:
+                    self._maybe_free(old_group)
+            return result
+    def _live(self, image):
+        if type(image) is not SharedImage:
+            checked_image(image)
+        slot_id, seq, nbytes = image.slot, image.seq, image.nbytes
+        if (type(slot_id) is not int or type(seq) is not int or type(nbytes) is not int
+                or slot_id < SLOTS_PER_CHANNEL or slot_id > _MAX_U64
+                or seq <= 0 or seq > _MAX_U64
+                or nbytes <= 0 or nbytes > MAX_SLOT_BYTES or nbytes % _ALIGN):
+            checked_image(image)
+        group = self._groups.get(slot_id >> 2)
+        slot = group.slots[slot_id & 3] if group is not None else None
+        if slot is None or nbytes != group.size or slot.seq != seq or slot.bad:
+            raise SharedImageError("stale shared image slot")
+        if not slot.service:
+            try:
+                pending = self._pending(group, slot_id & 3, slot)
+            except SharedImageError as error:
+                raise SharedImageError("stale shared image slot") from error
+            if not pending:
+                raise SharedImageError("stale shared image slot")
+        return group, slot
+    def retain_service(self, image) -> None:
+        with self._lock:
+            group, slot = self._live(image)
+            slot.service += 1
+            group.services += 1
+    def release_service(self, image) -> None:
+        with self._lock:
+            group, slot = self._live(image)
+            if slot.service <= 0:
+                raise SharedImageError("releasing an unknown shared image slot")
+            slot.service -= 1
+            group.services -= 1
+            if not group.services:
+                self._maybe_free(group)
     def retain_send(self, images) -> list:
-        """Pin unique descriptors in one state and return their fd entries.
-
-        Entries are ``(slot, token, capacity, fd)``; the send ref keeps each
-        slot and its fd alive until the controller returns it (or detaches).
-        """
-        unique = []
-        seen = set()
         with self._lock:
-            parsed = []
-            for raw in images:
-                image = checked_image(raw)
-                key = (image.slot, image.token)
-                if key in seen:
-                    continue
-                seen.add(key)
-                slot = self._slots.get(image.slot)
-                if slot is None or slot.token != image.token:
-                    raise SharedImageError("stale shared image slot")
-                if image.nbytes > slot.size:
-                    raise SharedImageError("shared image descriptor exceeds its slot")
-                parsed.append((slot, image))
-            for slot, _image in parsed:
-                slot.sent_refs += 1
-            for slot, _image in parsed:
-                unique.append((slot.slot, slot.token, slot.size, slot.fd))
-        return unique
-
-    def undo_sent(self, entries) -> None:
-        """Undo :meth:`retain_send` when the state never left this process."""
+            if len(images) == 1:
+                _, slot = self._live(images[0])
+                slot.sends += 1
+                return [images[0]]
+            images = list(dict.fromkeys(images))
+            live = [self._live(image) for image in images]
+            for _, slot in live:
+                slot.sends += 1
+            return images
+    def undo_send(self, images) -> None:
         with self._lock:
-            for slot_id, token, _capacity, _fd in entries:
-                slot = self._slots.get(slot_id)
-                if slot is None or slot.token != token or slot.sent_refs <= 0:
-                    raise SharedImageError("undoing an unknown shared image send")
-                slot.sent_refs -= 1
-                self._maybe_free(slot)
-
-    def return_sent(self, payload: bytes) -> None:
-        """Validate and apply the controller's return message for one state."""
-        if not isinstance(payload, (bytes, bytearray, memoryview)):
-            raise ValueError("invalid shared image return")
-        payload = bytes(payload)
-        if len(payload) < COUNT_STRUCT.size:
-            raise ValueError("invalid shared image return")
-        (count,) = COUNT_STRUCT.unpack_from(payload, 0)
-        if count == 0 or count > MAX_RETURN_SLOTS or count > self.max_slots:
-            raise ValueError("invalid shared image return")
-        expected = COUNT_STRUCT.size + count * PAIR_STRUCT.size
-        if len(payload) != expected:
-            raise ValueError("invalid shared image return")
-        pairs = []
-        seen = set()
-        offset = COUNT_STRUCT.size
-        for _ in range(count):
-            slot_id, token = PAIR_STRUCT.unpack_from(payload, offset)
-            offset += PAIR_STRUCT.size
-            key = (slot_id, token)
-            if key in seen:
-                raise ValueError("duplicate shared image return")
-            seen.add(key)
-            slot = self._slots.get(slot_id)
-            if slot is None or slot.token != token or slot.sent_refs <= 0:
-                raise ValueError("shared image return names an unknown slot")
-            pairs.append(slot)
-        for slot in pairs:
-            slot.sent_refs -= 1
-            self._maybe_free(slot)
-
+            for group, slot in [self._live(image) for image in images]:
+                if slot.sends <= slot.acked:
+                    raise SharedImageError("undoing an unsent shared image slot")
+                slot.sends -= 1
+                self._maybe_free(group)
+    def group_fds(self, group_id):
+        with self._lock:
+            group = self._groups.get(_check_id(group_id))
+            if group is None or self._fd is None:
+                raise SharedImageError("unknown shared image group")
+            return group.id, group.size, group.offset, [os.dup(self._fd)]
+    def retire_channels(self) -> None:
+        with self._lock:
+            self._sensor_cache = (None, [])
+            self._channels.clear()
+            for group in list(self._groups.values()):
+                self._maybe_free(group)
+    def drain_closed(self) -> list:
+        with self._lock:
+            for group in list(self._groups.values()):
+                if self._groups.get(group.id) is group:
+                    self._maybe_free(group)
+            closed, self._closed = self._closed, []
+            return closed
     def detach_controller(self) -> None:
-        """Forget every state reference held by a gone controller."""
         with self._lock:
-            for slot in list(self._slots.values()):
-                slot.sent_refs = 0
-                self._maybe_free(slot)
-
+            for group in list(self._groups.values()):
+                for index, slot in enumerate(group.slots):
+                    slot.sends = slot.acked = 0
+                    slot.bad = False
+                    _ACK_PACK(group.mapping, index * ACK_STRUCT.size, 0)
+                self._maybe_free(group)
     def close(self) -> None:
         with self._lock:
-            slots = list(self._slots.values())
-            self._slots.clear()
-            for slot in slots:
-                slot.close()
-
-
-def encode_fd_entries(entries) -> bytes:
-    """Encode ``(slot, token, capacity, fd)`` entries; fds travel out of band."""
-    if not entries or len(entries) > MAX_RETURN_SLOTS:
-        raise ValueError("invalid shared image descriptor count")
-    parts = [COUNT_STRUCT.pack(len(entries))]
-    for slot, token, capacity, _ in entries:
-        if (not _is_uint(slot) or not _is_uint(token) or token == 0
-                or not _is_uint(capacity) or capacity <= 0 or capacity % _ALIGN
-                or capacity > MAX_SLOT_BYTES):
-            raise ValueError("invalid shared image descriptor")
-        parts.append(SLOT_STRUCT.pack(slot, token, capacity))
-    return b"".join(parts)
-
-
-def decode_fd_entries(payload: bytes) -> list:
-    """Parse and validate a descriptor packet (without its leading type byte)."""
-    if not isinstance(payload, (bytes, bytearray, memoryview)):
-        raise ValueError("invalid shared image descriptor packet")
-    payload = bytes(payload)
-    if len(payload) < COUNT_STRUCT.size:
-        raise ValueError("invalid shared image descriptor packet")
-    (count,) = COUNT_STRUCT.unpack_from(payload, 0)
-    if count == 0 or count > MAX_RETURN_SLOTS:
-        raise ValueError("invalid shared image descriptor count")
-    if len(payload) != COUNT_STRUCT.size + count * SLOT_STRUCT.size:
-        raise ValueError("invalid shared image descriptor packet")
-    entries = []
-    seen = set()
-    offset = COUNT_STRUCT.size
-    for _ in range(count):
-        slot, token, capacity = SLOT_STRUCT.unpack_from(payload, offset)
-        offset += SLOT_STRUCT.size
-        if (token == 0 or capacity <= 0 or capacity % _ALIGN
-                or capacity > MAX_SLOT_BYTES or (slot, token) in seen
-                or slot > 0xFFFFFFFFFFFFFFFF):
-            raise ValueError("invalid shared image descriptor")
-        seen.add((slot, token))
-        entries.append((slot, token, capacity))
-    return entries
-
-
-def encode_return(images) -> bytes:
-    pairs = []
-    seen = set()
-    for image in images:
-        image = checked_image(image)
-        key = (image.slot, image.token)
-        if key not in seen:
-            seen.add(key)
-            pairs.append(key)
-    if not pairs or len(pairs) > MAX_RETURN_SLOTS:
-        raise ValueError("invalid shared image return")
-    return COUNT_STRUCT.pack(len(pairs)) + b"".join(PAIR_STRUCT.pack(*pair) for pair in pairs)
-
-
+            self._sensor_cache = (None, [])
+            groups, self._groups, self._channels, self._closed = (
+                list(self._groups.values()), {}, {}, [])
+            for group in groups:
+                group.views, mapping, group.mapping = [], group.mapping, None
+                if mapping is not None:
+                    mapping.close()
+            fd, self._fd = self._fd, None
+            self._next_offset = 0
+            if fd is not None:
+                os.close(fd)
+def _check_group(group_id, nbytes, offset):
+    if not (_is_uint(group_id) and group_id and _is_uint(nbytes)
+            and 0 < nbytes <= MAX_SLOT_BYTES and not nbytes % _ALIGN
+            and _is_uint(offset) and offset <= MAX_GROUP_OFFSET
+            and not offset % mmap.PAGESIZE):
+        raise ValueError(_BAD_GROUP)
+def encode_group(group_id, nbytes, offset) -> bytes:
+    _check_group(group_id, nbytes, offset)
+    return GROUP_STRUCT.pack(group_id, nbytes, offset)
+def decode_group(payload) -> tuple:
+    if not isinstance(payload, (bytes, bytearray, memoryview)) or len(payload) != GROUP_STRUCT.size:
+        raise ValueError(_BAD_GROUP)
+    fields = GROUP_STRUCT.unpack(payload)
+    _check_group(*fields)
+    return fields
+def _check_id(group_id):
+    if not _is_uint(group_id) or not group_id:
+        raise ValueError(_BAD_ID)
+    return group_id
+def encode_closed(group_id) -> bytes:
+    return ID_STRUCT.pack(_check_id(group_id))
+def decode_closed(payload) -> int:
+    if not isinstance(payload, (bytes, bytearray, memoryview)) or len(payload) != ID_STRUCT.size:
+        raise ValueError(_BAD_ID)
+    (group_id,) = ID_STRUCT.unpack(payload)
+    return _check_id(group_id)
+encode_group_request, decode_group_request = encode_closed, decode_closed
 def descriptors(sensors) -> list:
-    """Every distinct shared descriptor named by a state's sensor mapping, in order."""
-    found = []
-    seen = set()
+    """Every distinct shared descriptor named by a state's sensors, in order."""
     if not sensors:
-        return found
+        return []
+    if len(sensors) == 1:
+        slots = next(iter(sensors.values()))
+        if len(slots) == 1 and type(slots[0]) is SharedImage:
+            return [checked_image(slots[0])]
+    found = {}
     for slots in sensors.values():
         for raw in slots:
             if type(raw) is SharedImage:
-                image = checked_image(raw)
-                key = (image.slot, image.token)
-                if key not in seen:
-                    seen.add(key)
-                    found.append(image)
-    return found
+                checked_image(raw)
+                found.setdefault((raw.slot, raw.seq), raw)
+    return list(found.values())

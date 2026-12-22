@@ -157,6 +157,13 @@ class WireBus:
         """Call after the peer and its queued messages are gone."""
         self._drop_listeners.append(callback)
 
+    def clear_shared_images(self) -> None:
+        """Release the page link's cached shared slots (project reset/reload)."""
+        with self._lock:
+            link = self._link
+            if link is not None:
+                link.close()
+
     @property
     def now(self) -> float:
         return time.monotonic()

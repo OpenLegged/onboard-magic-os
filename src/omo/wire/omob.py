@@ -40,7 +40,7 @@ import numpy as np
 
 from .. import transport
 from .._errors import OmoError
-from .._shared_images import SharedImage, descriptors
+from .._shared_images import SharedImage
 from ..bus import (
     COMMAND,
     DETACH,
@@ -149,12 +149,13 @@ def _float32(values) -> bytes:
     return np.ascontiguousarray(values, dtype="<f4").tobytes()
 
 
-def _image(entry, store=None):
+def _image(entry, store=None, *, release=None):
     """A camera image as the controller reads it: RGB and depth as float32 normalized to [0, 1].
 
-    With a shared-image store the normalized floats are written straight into
-    the slot mapping and the returned descriptor names that slot; without one
-    the same values come back as the original bytes.
+    With a local shared store every image is written straight into its channel's
+    slot group and returned as a descriptor. Without one (non-Linux or another
+    page link) images stay on the original bytes path. ``release`` retires a
+    replaced shared sample in the same locked write.
     """
     size = entry.height * entry.width
     kind = entry.kind
@@ -164,17 +165,17 @@ def _image(entry, store=None):
         if pixels.size != size * 3:
             raise ValueError(f"[omo] a {kind} frame of {pixels.size} bytes is not {entry.width}x{entry.height}")
         if store is not None:
-            return store.write_array(pixels, 255)
+            return store.write_array((entry.id, entry.channel), pixels, 255, release)
         return (pixels.astype("<f4") / np.float32(255)).tobytes()
     data = entry.data
     if data.size != size:
         raise ValueError(f"[omo] a {kind} frame of {data.size} values is not {entry.width}x{entry.height}")
-    if kind == "depth16":
-        if store is not None:
-            return store.write_array(data, 65535)
-        return (data.astype("<f4") / np.float32(65535)).tobytes()
     if store is not None:
-        return store.write_array(data)
+        if kind == "depth16":
+            return store.write_array((entry.id, entry.channel), data, 65535, release)
+        return store.write_array((entry.id, entry.channel), data, None, release)
+    if kind == "depth16":
+        return (data.astype("<f4") / np.float32(65535)).tobytes()
     return _float32(data)
 
 
@@ -197,13 +198,16 @@ class _Samples:
         # the renderer read. A float sensor's slot is 1-D, whatever its index.
         if entry.kind != "float" or len(entry.dims) == 2:
             previous = self.images.get(entry.channel)
-            value = _image(entry, store)
+            release = previous if type(previous) is SharedImage else None
+            value = _image(entry, store, release=release)
             self.images[entry.channel] = value
             if type(value) is SharedImage:
                 self.store = store
-            if type(previous) is SharedImage:
+                if release is not None and store is not None:
+                    release = None
+            if release is not None:
                 owner = self.store if self.store is not None else store
-                owner.release_service(previous)
+                owner.release_service(release)
         else:
             self.floats[entry.channel] = _float32(entry.data)
         if entry.age_steps is not None:
@@ -304,7 +308,7 @@ class OmobLink:
             return
         retained = []
         try:
-            for image in descriptors(sensors):
+            for image in self._shared.descriptors_for(sensors):
                 self._shared.retain_service(image)
                 retained.append(image)
         except BaseException:
@@ -315,7 +319,7 @@ class OmobLink:
     def _release_sensors(self, sensors) -> None:
         if self._shared is None or not sensors:
             return
-        for image in descriptors(sensors):
+        for image in self._shared.descriptors_for(sensors):
             self._shared.release_service(image)
 
     def release_message(self, topic: str, message) -> None:

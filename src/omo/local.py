@@ -21,10 +21,10 @@ import struct
 import sys
 import threading
 import time
+from collections import deque
 from concurrent.futures import Future
 from concurrent.futures import TimeoutError as FutureTimeout
 from contextlib import contextmanager, suppress
-from dataclasses import replace
 from pathlib import Path
 
 from botlab.hil.protocol import MAX_FRAME_BYTES
@@ -32,14 +32,19 @@ from botlab.hil.protocol import MAX_FRAME_BYTES
 from . import contract, transport
 from ._errors import AdapterError
 from ._shared_images import (
+    ACK_STRUCT,
+    HEADER_BYTES,
+    SLOTS_PER_CHANNEL,
     SharedImage,
     SharedImageError,
     SharedImagePool,
     checked_image,
-    decode_fd_entries,
-    descriptors,
-    encode_fd_entries,
-    encode_return,
+    decode_closed,
+    decode_group,
+    decode_group_request,
+    encode_closed,
+    encode_group,
+    encode_group_request,
 )
 from .bus import COMMAND, INFO, RECEIPT, RESET, STATE
 from .manage import Refused
@@ -53,10 +58,12 @@ _CLASSES = {cls.__name__: cls for cls in (*_TYPES, contract.InputStatus, contrac
 _OPERATIONS = {COMMAND: b"C", RESET: b"R"}
 #: A BotLab control on BotLab's wire, as the controller wrote it for the page (omo.wire.omob).
 _BINARY = b"B"
-#: A service -> controller packet listing shared image slots whose fds follow by SCM_RIGHTS.
+#: A service -> controller packet describing one slot group; its fds follow by SCM_RIGHTS.
 _FDS = b"S"
-#: A controller -> service packet returning the shared slots of one received state.
-_RETURN = b"T"
+#: A controller -> service request for the fds of one slot group.
+_GROUP_REQUEST = b"Q"
+#: A service -> controller packet saying one slot group was retired and its mapping can close.
+_CLOSED = b"U"
 
 
 @contextmanager
@@ -117,12 +124,17 @@ def _pack(value):
     return pickle.dumps(value, protocol=5)
 
 
-def _unpack(packet):
+def _unpack(packet, resolve_sensors=None, deadline=None):
     value = _SampleReader(io.BytesIO(packet)).load()
     if type(value) is tuple:
         if len(value) != 13:
             raise ValueError("invalid simulation snapshot")
+        if resolve_sensors is not None and value[11]:
+            value = value[:11] + (resolve_sensors(value[11], deadline),) + value[12:]
         return contract.RobotState("sim", *value[:4], (), contract.SIMULATION_INPUTS, None, *value[4:])
+    if (resolve_sensors is not None and type(value) is contract.RobotState
+            and value.sensors):
+        value = HostPort._with_sensors(value, resolve_sensors(value.sensors, deadline))
     return value
 
 
@@ -167,18 +179,19 @@ _ANC_SPACE = socket.CMSG_SPACE(4096) if hasattr(socket, "CMSG_SPACE") else 4096
 
 
 class _Inbox:
-    """One read for common frames. Keep any following receipt or state in order."""
+    """One read for common frames. Keep any following receipt or state in order.
 
-    def __init__(self, sock, *, allow_fds=False):
+    Ordinary traffic uses the original os.read(8192)/recv path.  recvmsg is
+    used only while a controller explicitly waits for a shared-slot group's
+    fds, so small-image projects pay none of its syscall overhead.
+    """
+
+    def __init__(self, sock):
         self.sock = sock
         self.tail = b""
-        self._allow_fds = allow_fds
         self._fds = []
-        self._recvmsg = getattr(sock, "recvmsg", None)
 
-    def _read_some(self, size):
-        if self._recvmsg is None:
-            return os.read(self.sock.fileno(), size)
+    def _read_fds(self, size):
         data, ancillary, flags, _ = self.sock.recvmsg(size, _ANC_SPACE)
         received = []
         try:
@@ -190,8 +203,6 @@ class _Inbox:
                     fds = array.array("i")
                     fds.frombytes(payload[:len(payload) - len(payload) % fds.itemsize])
                     received.extend(fds)
-            if received and not self._allow_fds:
-                raise ValueError("unexpected shared descriptors on this channel")
             for fd in received:
                 os.set_inheritable(fd, False)
             self._fds.extend(received)
@@ -202,7 +213,12 @@ class _Inbox:
                     os.close(fd)
         return data
 
-    def receive(self, wait=None):
+    def _read_some(self, size, fds):
+        if fds:
+            return self._read_fds(size)
+        return os.read(self.sock.fileno(), size)
+
+    def receive(self, wait=None, *, fds=False):
         sock = self.sock
         data = self.tail
         if not data:
@@ -210,36 +226,38 @@ class _Inbox:
                 return None
             # Single reader on a POSIX socketpair. A timed recv would poll
             # the same descriptor again after select has reported readiness.
-            data = self._read_some(65536)
+            data = self._read_some(8192, fds)
             if not data:
                 raise EOFError
         if len(data) < _LENGTH.size:
-            data = self._complete(data, _LENGTH.size)
+            data = self._complete(data, _LENGTH.size, fds)
         length, = _LENGTH.unpack_from(data)
         if not 0 < length <= MAX_FRAME_BYTES:
             raise ValueError("invalid local HIL message size")
         end = _LENGTH.size + length
         if len(data) < end:
-            data = self._complete(data, end)
+            data = self._complete(data, end, fds)
         self.tail = data[end:]
         return data[_LENGTH.size:end]
 
-    def _complete(self, data, end):
+    def _complete(self, data, end, fds):
         # Large or fragmented packets retain the socket's progress timeout.
         result = bytearray(data)
         while len(result) < end:
-            chunk = self._read_some(end - len(result))
+            if fds:
+                chunk = self._read_fds(end - len(result))
+            else:
+                chunk = self.sock.recv(end - len(result))
             if not chunk:
                 raise EOFError
             result.extend(chunk)
         return result
 
     def take_fds(self, count):
-        if count < 0 or len(self._fds) < count:
+        if count < 0 or len(self._fds) != count:
             raise ValueError("shared image descriptors did not arrive")
-        taken = self._fds[:count]
-        del self._fds[:count]
-        return taken
+        fds, self._fds = self._fds, []
+        return fds
 
     def discard_fds(self):
         fds, self._fds = self._fds, []
@@ -254,8 +272,9 @@ class LocalSimulation(WebSimulation):
     def __init__(self, page, *, timeout):
         self._pool = SharedImagePool() if sys.platform == "linux" else None
         self._state_images = set()
-        super().__init__(None, page, timeout=timeout)
+        self._sent_groups = set()
         self._host = None
+        super().__init__(None, page, timeout=timeout)
         self._owner = None  # No samples until the child has finished importing.
         self._sample = None
         self._reset_done = None
@@ -267,12 +286,57 @@ class LocalSimulation(WebSimulation):
             if listener is not None:
                 listener(self._release_state_images)
 
+    def _describe(self, text):
+        with self._lock:
+            clear = getattr(self.page, "clear_shared_images", None)
+            if clear is not None:
+                clear()
+            super()._describe(text)
+            self._flush_closed()
+
+    def _reset(self, text):
+        with self._lock:
+            request = transport.decode_web_reset(text)
+            if (request is not None and self._connected() and self.state is not None
+                    and request[0] == self.state.generation
+                    and (not self._stop or self._confirmed)):
+                clear = getattr(self.page, "clear_shared_images", None)
+                if clear is not None:
+                    clear()
+                if self._pool is not None:
+                    self._pool.retire_channels()
+                super()._reset(text)
+                self._release_state_images()
+            self._flush_closed()
+
     def _release_state_images(self):
         with self._lock:
             old, self._state_images = self._state_images, set()
-            if old and self._pool is not None:
+            if self._pool is not None:
+                self._pool.clear_descriptors()
                 for image in old:
                     self._pool.release_service(image)
+            self._flush_closed()
+
+    def _flush_closed(self):
+        pool = self._pool
+        if pool is None:
+            return
+        closed = pool.drain_closed()
+        if not closed:
+            return
+        if self._host is None:
+            self._sent_groups.difference_update(closed)
+            return
+        for group_id in closed:
+            if group_id not in self._sent_groups:
+                continue
+            self._sent_groups.discard(group_id)
+            try:
+                _send(self._host, _CLOSED + encode_closed(group_id))
+            except OSError:
+                self.disconnect()
+                break
 
     def _clear(self, reason):
         self._release_state_images()
@@ -281,32 +345,41 @@ class LocalSimulation(WebSimulation):
     def _observe(self, text):
         pool = self._pool
         with self._lock:
-            incoming = descriptors(text.sensors) if (
-                pool is not None and type(text) is contract.RobotState) else ()
+            incoming = (pool.descriptors_for(text.sensors) if (
+                pool is not None and type(text) is contract.RobotState) else ())
             try:
                 super()._observe(text)
             finally:
                 if pool is not None:
                     self._sync_state_images(pool, incoming)
+                    self._flush_closed()
 
     def _sync_state_images(self, pool, incoming):
         state = self.state
-        new = set(descriptors(state.sensors)) if state is not None and state.sensors else set()
+        new = pool.descriptors_for(state.sensors) if state is not None and state.sensors else []
         old = self._state_images
+        same = bool(new) and new is incoming
+        if not same:
+            new_set, incoming_set = set(new), set(incoming)
+            transferred = bool(new_set) and incoming_set == new_set
+        else:
+            new_set, transferred = set(new), True
         acquired = []
         try:
-            for image in new:
-                pool.retain_service(image)
-                acquired.append(image)
+            if not transferred:
+                for image in new:
+                    pool.retain_service(image)
+                    acquired.append(image)
         except BaseException:
             for image in acquired:
                 pool.release_service(image)
             raise
         for image in old:
             pool.release_service(image)
-        for image in incoming:
-            pool.release_service(image)
-        self._state_images = new
+        if not transferred:
+            for image in incoming:
+                pool.release_service(image)
+        self._state_images = new_set
 
     @contextmanager
     def attach(self, connection):
@@ -358,6 +431,7 @@ class LocalSimulation(WebSimulation):
         with self._lock:
             sock, self._host, self._owner = self._host, None, None
             self._sample = None
+            self._sent_groups.clear()
             if self._pool is not None:
                 self._pool.detach_controller()
             if self._reset_done is not None:
@@ -366,6 +440,7 @@ class LocalSimulation(WebSimulation):
             if sock is not None:
                 with suppress(OSError):
                     sock.shutdown(socket.SHUT_RDWR)
+            self._flush_closed()
 
     def _emit(self, topic, value, *, original=None):
         if self._owner is None:
@@ -383,7 +458,7 @@ class LocalSimulation(WebSimulation):
                 return
             self._sample = moment
         body = _pack(value)
-        images = descriptors(value.sensors) if topic == STATE and self._pool is not None else ()
+        images = self._pool.descriptors_for(value.sensors) if topic == STATE and self._pool is not None else ()
         if not images:
             try:
                 _send(self._host, body, snapshot=topic == STATE)
@@ -391,35 +466,30 @@ class LocalSimulation(WebSimulation):
                 self.disconnect()
             return
         _check_body(body)
-        entries = self._pool.retain_send(images)
-        descriptor_sent = False
+        retained = self._pool.retain_send(images)
         try:
-            descriptor_body = _FDS + encode_fd_entries(entries)
-            _send_fds(self._host, descriptor_body, [entry[3] for entry in entries])
-            descriptor_sent = True
             _send(self._host, body, snapshot=True)
         except OSError:
-            # disconnect forgets every state the gone controller had not returned.
             self.disconnect()
         except BaseException:
-            if descriptor_sent:
-                self.disconnect()
-            else:
-                self._pool.undo_sent(entries)
+            self._pool.undo_send(retained)
+            self._flush_closed()
             raise
 
     def _serve(self, sock, connection):
         try:
-            inbox = _Inbox(sock, allow_fds=False)
+            inbox = _Inbox(sock)
             if inbox.receive() != b"H":
                 return
             with self._lock:
                 if (self._host is not sock or self._link != connection
                         or not self.page.is_current(connection) or self.state is None):
                     return
+                self._sent_groups.clear()
                 self._owner = connection
                 self._emit(INFO, self.info)
                 self._publish_state()
+                self._flush_closed()
             while True:
                 packet = inbox.receive()
                 with self._lock:
@@ -436,13 +506,21 @@ class LocalSimulation(WebSimulation):
                     elif packet == b"A" and self._reset_done is not None:
                         self._reset_done.set_result(None)
                         self._reset_done = None
-                    elif packet[:1] == _RETURN:
+                    elif packet[:1] == _GROUP_REQUEST:
                         if self._pool is None:
                             return
-                        self._pool.return_sent(packet[1:])
+                        group_id = decode_group_request(packet[1:])
+                        gid, size, offset, fds = self._pool.group_fds(group_id)
+                        try:
+                            _send_fds(self._host, _FDS + encode_group(gid, size, offset), fds)
+                        finally:
+                            for fd in fds:
+                                with suppress(OSError):
+                                    os.close(fd)
+                        self._sent_groups.add(gid)
                     else:
                         return
-        except (EOFError, OSError, ValueError, FrameTooLarge):
+        except (EOFError, OSError, ValueError, FrameTooLarge, SharedImageError):
             pass  # A broken or malformed stream belongs to this run only.
         finally:
             with self._lock:
@@ -458,8 +536,9 @@ class HostPort:
         os.set_inheritable(fd, False)
         self._socket = socket.socket(fileno=fd)
         self._socket.settimeout(timeout)
-        self._inbox = _Inbox(self._socket, allow_fds=True)
-        self._received = {}  # (slot, token) -> (capacity, fd)
+        self._inbox = _Inbox(self._socket)
+        self._groups = {}  # group id -> (capacity in bytes, shared mappings, acks)
+        self._pending = deque()
         self._callbacks = {}
         self.reset_requested = None
         _send(self._socket, b"H")
@@ -490,103 +569,141 @@ class HostPort:
         except OSError as error:
             raise AdapterError("local HIL service disconnected") from error
 
-    def _close_received(self):
-        received, self._received = self._received, {}
-        for _capacity, fd in received.values():
-            with suppress(OSError):
-                os.close(fd)
+    def _discard(self):
+        self._pending.clear()
+        groups, self._groups = self._groups, {}
         self._inbox.discard_fds()
+        for _size, mapping, _acks in groups.values():
+            with suppress(OSError, BufferError):
+                mapping.close()
 
-    def _accept_fds(self, packet):
-        if self._received:
-            raise ValueError("shared image descriptors arrived for another state")
-        entries = decode_fd_entries(packet[1:])
-        fds = self._inbox.take_fds(len(entries))
+    def _close_group(self, group_id):
+        entry = self._groups.pop(group_id, None)
+        if entry is None:
+            raise ValueError("closing an unknown shared image group")
+        entry[1].close()
+
+    def _install_group(self, group_id, deadline):
+        """Ask the service once for a slot group's fd and map its shared pages."""
         try:
-            for fd in fds:
-                os.set_inheritable(fd, False)
-        except BaseException:
-            for fd in fds:
-                with suppress(OSError):
-                    os.close(fd)
-            raise
-        for (slot, token, capacity), fd in zip(entries, fds):
-            self._received[(slot, token)] = (capacity, fd)
+            _send(self._socket, _GROUP_REQUEST + encode_group_request(group_id))
+        except OSError as error:
+            raise AdapterError("local HIL service disconnected") from error
+        while True:
+            wait = None if deadline is None else max(0.0, deadline - time.monotonic())
+            packet = self._inbox.receive(wait, fds=True)
+            if packet is None:
+                raise AdapterError("the local HIL service did not send shared image descriptors")
+            if packet[:1] == _FDS:
+                gid, nbytes, offset = decode_group(packet[1:])
+                if gid != group_id:
+                    raise ValueError("shared image descriptors for another slot group")
+                [fd] = self._inbox.take_fds(1)
+                try:
+                    mapping = mmap.mmap(
+                        fd, HEADER_BYTES + nbytes * SLOTS_PER_CHANNEL,
+                        access=mmap.ACCESS_WRITE, offset=offset,
+                    )
+                finally:
+                    with suppress(OSError):
+                        os.close(fd)
+                self._groups[group_id] = (nbytes, mapping, [0] * SLOTS_PER_CHANNEL)
+                return
+            self._pending.append(packet)
 
-    def _materialize(self, state):
-        """Copy shared image slots into ordinary bytes and return the slots."""
-        if not self._received and (
-                state.sensors is None
-                or not any(type(raw) is SharedImage
-                           for slots in state.sensors.values() for raw in slots)):
-            return state
-        used = []
-        used_keys = set()
-        resolved = {}
+    def _read_slot(self, image, deadline):
+        group_id, index = image.slot >> 2, image.slot & 3
+        entry = self._groups.get(group_id)
+        if entry is None:
+            self._install_group(group_id, deadline)
+            entry = self._groups[group_id]
+        nbytes, mapping, acks = entry
+        if image.nbytes != nbytes:
+            raise ValueError("shared image descriptor size does not match its slot group")
+        start = HEADER_BYTES + index * nbytes
+        value = mapping[start:start + nbytes]
+        acks[index] += 1
+        ACK_STRUCT.pack_into(mapping, index * ACK_STRUCT.size, acks[index])
+        return value
+
+    @staticmethod
+    def _with_sensors(state, sensors):
+        return contract.RobotState(
+            state.target_id, state.generation, state.sequence, state.stamp,
+            state.status, state.joints, state.inputs, state.imu, state.reason,
+            state.qpos, state.qvel, state.session, state.sim_data,
+            state.controls, state.parameters, sensors, state.paused,
+            state.measurements,
+        )
+
+    def _materialize_sensors(self, state_sensors, deadline):
+        """Copy shared slots to bytes and acknowledge each slot in shared memory."""
+        if not state_sensors:
+            return state_sensors
+        if len(state_sensors) == 1:
+            name, slots = next(iter(state_sensors.items()))
+            if len(slots) == 1 and type(slots[0]) is SharedImage:
+                image = checked_image(slots[0])
+                return {name: (self._read_slot(image, deadline),)}
         sensors = {}
-        try:
-            if state.sensors is not None:
-                for name, slots in state.sensors.items():
-                    items = []
-                    for raw in slots:
-                        if type(raw) is SharedImage:
-                            image = checked_image(raw)
-                            key = (image.slot, image.token)
-                            if key not in resolved:
-                                pending = self._received.get(key)
-                                if pending is None:
-                                    raise ValueError("shared image descriptor arrived without its fd")
-                                capacity, fd = pending
-                                if image.nbytes > capacity:
-                                    raise ValueError("shared image descriptor exceeds its slot")
-                                mapping = mmap.mmap(fd, capacity, access=mmap.ACCESS_READ)
-                                try:
-                                    resolved[key] = mapping[:image.nbytes]
-                                finally:
-                                    mapping.close()
-                            elif len(resolved[key]) != image.nbytes:
-                                raise ValueError("shared image descriptors disagree on their size")
-                            if key not in used_keys:
-                                used_keys.add(key)
-                                used.append(image)
-                            items.append(resolved[key])
-                        else:
-                            items.append(raw)
-                    sensors[name] = tuple(items)
-            if used_keys != set(self._received):
-                raise ValueError("shared image descriptors do not match their state")
-        finally:
-            self._close_received()
-        if used:
-            try:
-                _send(self._socket, _RETURN + encode_return(used))
-            except OSError as error:
-                raise AdapterError("local HIL service disconnected") from error
-        if not used:
+        resolved = {}
+        changed = False
+        for name, slots in state_sensors.items():
+            items = []
+            for raw in slots:
+                if type(raw) is not SharedImage:
+                    items.append(raw)
+                    continue
+                image = checked_image(raw)
+                group_id, index = divmod(image.slot, SLOTS_PER_CHANNEL)
+                key = (group_id, index)
+                previous = resolved.get(key)
+                if previous is not None:
+                    if previous[1] != image:
+                        raise ValueError("shared image descriptors disagree")
+                    items.append(previous[0])
+                    continue
+                value = self._read_slot(image, deadline)
+                resolved[key] = (value, image)
+                items.append(value)
+                changed = True
+            sensors[name] = tuple(items)
+        return sensors if changed else state_sensors
+
+    def _materialize(self, state, deadline):
+        if not state.sensors:
             return state
-        return replace(state, sensors=sensors)
+        sensors = self._materialize_sensors(state.sensors, deadline)
+        return state if sensors is state.sensors else self._with_sensors(state, sensors)
 
     def spin(self, seconds):
         deadline = None if seconds is None else time.monotonic() + seconds
         while True:
             wait = None if deadline is None else max(0.0, deadline - time.monotonic())
             try:
-                packet = self._inbox.receive(wait)
+                if self._pending:
+                    packet = self._pending.popleft()
+                else:
+                    packet = self._inbox.receive(wait)
                 if packet is None:
                     return
-                if packet[:1] == _FDS:
-                    self._accept_fds(packet)
+                kind = packet[:1]
+                if kind == _CLOSED:
+                    self._close_group(decode_closed(packet[1:]))
                     continue
+                if kind == _FDS:
+                    raise ValueError("shared image descriptors without a request")
                 if packet == b"X":
                     self.reset_requested = self._confirm_reset
                     return
-                sample = _unpack(packet)
+                sample = _unpack(packet, self._materialize_sensors, deadline)
                 topic = _TYPES[type(sample)]
-                if topic == STATE:
-                    sample = self._materialize(sample)
+            except AdapterError:
+                self._discard()
+                raise
             except (EOFError, OSError, KeyError, ValueError, pickle.UnpicklingError,
                     SharedImageError) as error:
-                self._close_received()
+                self._discard()
                 raise AdapterError("local HIL service disconnected or sent an invalid sample") from error
             self._callbacks[topic](sample)
             return
@@ -596,5 +713,5 @@ class HostPort:
         _send(self._socket, b"A")
 
     def close(self):
-        self._close_received()
+        self._discard()
         self._socket.close()
