@@ -68,11 +68,12 @@ class PageLink:
             if not isinstance(data, bytes):
                 raise OSError("the page sent a text frame where a record was due")
             self.check_lease()
-            self._left = memoryview(data)
-        left, self._left = self._left, None
-        if len(left) > bufsize:
-            self._left = left[bufsize:]
-        return bytes(left[:bufsize])
+            self._left = data
+        data, self._left = self._left, None
+        if len(data) > bufsize:  # served in pieces: the rest waits as a view of the record
+            view = memoryview(data)
+            self._left, data = view[bufsize:], bytes(view[:bufsize])
+        return data
 
     def sendall(self, data) -> None:
         self.check_lease()

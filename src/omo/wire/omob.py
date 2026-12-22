@@ -228,7 +228,11 @@ class OmobLink:
     """One peer's OMOB link: what came off it, decoded; what goes onto it, encoded."""
 
     def __init__(self, frames: Frames):
-        self._omob = frames.frames
+        codec = frames.frames
+        self._omob = codec
+        self._header = codec.HEADER_STRUCT  # the 32-byte head, as the codec reads it
+        self._magic = codec.OMOB_MAGIC
+        self._max_payload = codec.OMOB_MAX_PAYLOAD_BYTES
         self._topics = frames.topics  # control frame type -> topic
         self._types = {topic: kind for kind, topic in frames.topics.items()}  # topic -> control frame type
         self._samples = {}  # sensor id -> its latest samples
@@ -239,38 +243,58 @@ class OmobLink:
 
     # -- what the peer sent ----------------------------------------------------
 
-    def receive(self, buffer: bytearray, arrived: list) -> None:
+    def receive(self, buffer, arrived: list) -> bytes:
         """Take the whole frames off the start of ``buffer`` — cut and glued
         anywhere — and append ``(topic, payload, keep)`` to ``arrived`` for
         each one that is a message. A sensor frame is not one: it is kept for
-        the state it names. What is not a frame this wire defines raises
+        the state it names. What is left does not form a whole frame yet: it
+        is returned for the caller to keep with what comes next — unless
+        ``buffer`` is a ``bytearray``, whose frames are cut off it, and
+        nothing is returned. What is not a frame this wire defines raises
         :class:`OmoError`: it ends the link."""
         try:
-            self._receive(buffer, arrived)
+            return self._receive(buffer, arrived)
         except ValueError as error:  # the codec's every refusal
             raise OmoError(str(error)) from error
         except ImportError as error:  # no JPEG decoder on this board
             raise OmoError(str(error)) from error
 
-    def _receive(self, buffer: bytearray, arrived: list) -> None:
-        omob = self._omob
-        while len(buffer) >= HEADER_BYTES:
-            # Copies, never views of the buffer: a refusal keeps the frame it was raised in alive
-            # in its traceback, and a view held there would keep the bus from clearing the buffer.
-            header = omob.read_omo_wire_header(bytes(memoryview(buffer)[:HEADER_BYTES]))
-            size = HEADER_BYTES + header.payload_size
-            if len(buffer) < size:
-                return
-            message = self._take(bytes(memoryview(buffer)[:size]), header)
-            del buffer[:size]
+    def _receive(self, buffer, arrived: list) -> bytes:
+        """The frames of an immutable ``buffer`` are read through views of it:
+        nothing they leave behind keeps the record alive or the caller from
+        letting it go. Those of a ``bytearray`` are copied out before it is
+        cut: a refusal keeps the frame it was raised in alive in its
+        traceback, and a view held there would keep the caller from clearing
+        the buffer. Each frame's head is read once here, for what frames it;
+        the codec reads it again, whole, when it decodes the frame."""
+        cut = isinstance(buffer, bytearray)
+        view = None if cut else memoryview(buffer)
+        at, size = 0, len(buffer)
+        while size - at >= HEADER_BYTES:
+            magic, _, flags, kind, _, seq, payload, _, generation, _ = self._header.unpack_from(buffer, at)
+            if magic != self._magic:
+                raise OmoError("[omo] what came from the peer is not an OMOB v1 frame")
+            if payload > self._max_payload:
+                raise OmoError(
+                    f"[omo] a frame of {HEADER_BYTES + payload} bytes is past the "
+                    f"{HEADER_BYTES + self._max_payload} byte gateway limit"
+                )
+            end = at + HEADER_BYTES + payload
+            if end > size:
+                break
+            message = self._take(bytes(buffer[at:end]) if cut else view[at:end], kind, seq, generation, flags)
+            at = end
             if message is not None:
                 arrived.append(message)
+        if cut:
+            del buffer[:at]
+            return b""
+        return bytes(view[at:])
 
-    def _take(self, frame: bytes, header):
+    def _take(self, frame, kind: int, seq: int, generation: int, flags: int):
         omob = self._omob
-        kind = header.type
         if kind == omob.OMO_SENSOR:
-            self._sensor(frame, header.generation)
+            self._sensor(frame, generation)
             return None
         if kind == omob.OMO_STATE:
             if self._awaiting is not None:
@@ -283,12 +307,12 @@ class OmobLink:
                 raise OmoError(_PROMISED)
             command = omob.decode_omo_command_frame(frame)
             if command.telemetry_follows:
-                self._awaiting = (command, header.seq, header.generation)
+                self._awaiting = (command, seq, generation)
                 return None
             return COMMAND, _command_text(command), False
         if kind == omob.OMO_TELEMETRY:
             waiting = self._awaiting
-            if waiting is None or (header.seq, header.generation) != waiting[1:]:
+            if waiting is None or (seq, generation) != waiting[1:]:
                 raise OmoError(_STRAY)
             self._awaiting = None
             telemetry = omob.decode_omo_control_frame(frame).document
@@ -302,7 +326,7 @@ class OmobLink:
             if request is None:
                 raise ValueError("[omo] the reset request is not understood")
             self._parameters = _declared(request[1])
-        return topic, text, bool(header.flags & omob.OMOB_FLAG_KEEP)
+        return topic, text, bool(flags & omob.OMOB_FLAG_KEEP)
 
     def _read_state(self, frame: bytes) -> RobotState:
         """The state, with the sensors read for it. What in it cannot be read

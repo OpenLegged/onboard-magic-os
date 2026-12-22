@@ -419,16 +419,23 @@ class WireBus:
             self._lost("the peer closed the connection")
             return False
         link = self._link
-        self._buffer += chunk
-        try:
-            if link is None and speaks_omob(self._buffer):
+        data = chunk
+        if link is None:
+            self._buffer += chunk
+            if speaks_omob(self._buffer):
                 link = self._link = self._page_link()
+                data = bytes(self._buffer)  # the buffer is the JSON wire's: the page's wire reads the record as it is
+                self._buffer.clear()
+        try:
             if link is None:
                 while (frame := decode(self._buffer)) is not None:
                     self._frames.append((*frame, False))
             else:
+                if self._buffer:  # the start of a frame came with the read before
+                    data = bytes(self._buffer) + data
+                    self._buffer.clear()
                 arrived = []
-                link.receive(self._buffer, arrived)
+                self._buffer += link.receive(data, arrived)  # what is not a whole frame yet
                 self._frames.extend((*message, False) for message in arrived)
         except OmoError as error:
             self._lost(str(error))
