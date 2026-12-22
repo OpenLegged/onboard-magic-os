@@ -15,13 +15,12 @@ import time
 import pytest
 
 from omo.wire import ws
-from tests.omo.gateway_support import expect_close
+from tests.omo.gateway_support import CONNECT_OPTIONS, expect_close
 
 pytest.importorskip("websockets")
 from websockets.exceptions import ConnectionClosed  # noqa: E402
 from websockets.sync.client import connect as ws_connect  # noqa: E402
 
-CONNECT_OPTIONS = {"proxy": None, "legacy": True}
 CHAT = "the page is gone"
 ACCEPT = b"Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n"
 
@@ -91,7 +90,7 @@ class Listener:
         while time.monotonic() < deadline:
             try:
                 chunk = raw.recv(65536)
-            except TimeoutError:
+            except socket.timeout:  # its own class before Python 3.10
                 continue
             if not chunk:
                 break
@@ -255,7 +254,6 @@ def test_keepalive_pings_an_idle_client_and_ends_a_silent_one():
         # websockets' client answers a ping from its reader: the link stays.
         with link.dial() as client:
             time.sleep(0.6)
-            assert client.state.name == "OPEN"
             assert client.protocol.state.name == "OPEN"
         # A client that says nothing back is closed with 1011 after the pong's time.
         raw, _ = link.raw()

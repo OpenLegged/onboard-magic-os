@@ -28,7 +28,8 @@ from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 
 from ._errors import OmoError
 from .wire import ws
-from .wire.records import TAG as _TAG, Records
+from .wire.records import TAG as _TAG
+from .wire.records import Records
 
 _AUTH_TIMEOUT = 5
 # The installer's default, the operator's own (--token) or the random value an

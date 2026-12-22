@@ -14,14 +14,12 @@ import socket
 import threading
 import time
 from concurrent.futures import Future
-from contextlib import closing
 from dataclasses import replace
 
 import pytest
 from botlab.hil.wsstream import WebSocketStream
 
 from omo import board_channel, local, transport
-from omo._errors import AdapterError
 from omo.bus import COMMAND, INFO, MANAGE_REQUEST, RECEIPT, STATE
 from omo.contract import ACTIVE, CONTROL, Receipt
 from omo.manage import REPLY, Refused
@@ -29,14 +27,13 @@ from omo.remote import RemoteAdapter
 from omo.wire import ws
 from omo.wire.bus import WireBus, decode, encode
 from omo.wire.page import MAX_RECORD, PageLink
+from tests.omo.gateway_support import CONNECT_OPTIONS, DEVICE
 from tests.omo.test_board_channel import BOARD_TOKEN, Client
-from tests.omo.gateway_support import DEVICE
 from tests.omo.test_web_sim import BROWSER, FRAME, INITIAL, Page
 
 pytest.importorskip("websockets")
 from websockets.sync.client import connect as ws_connect  # noqa: E402
 
-CONNECT_OPTIONS = {"proxy": None, "legacy": True}
 ORIGIN = "https://botlab.example"
 
 
@@ -322,7 +319,10 @@ def controller():
 def test_one_state_to_the_host_and_one_command_to_the_page_without_a_document(monkeypatch):
     out = []
     monkeypatch.setattr(WireBus, "publish", lambda self, topic, text, **options: out.append((topic, text)))
-    unexpected = lambda *_, **__: pytest.fail("a state or a receipt must reach the host as itself, not as a document")
+
+    def unexpected(*_, **__):
+        pytest.fail("a state or a receipt must reach the host as itself, not as a document")
+
     for field in ("encode_state", "decode_state", "encode_receipt", "decode_receipt"):
         monkeypatch.setattr(transport, field, unexpected)
     port, bus, sim = controller()
@@ -516,7 +516,7 @@ def test_partial_packet_does_not_lose_its_progress_timeout(partial):
         inbox = local._Inbox(parent)
         child.sendall(local._LENGTH.pack(1) + b"T" + partial)
         assert inbox.receive() == b"T"
-        with pytest.raises(TimeoutError):
+        with pytest.raises(socket.timeout):  # its own class before Python 3.10
             inbox.receive()
 
 

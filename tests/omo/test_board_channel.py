@@ -20,11 +20,11 @@ from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 
 from omo import authority, board_channel, network, wire
-from omo.wire import ws
 from omo._cli import main
 from omo._errors import OmoError
 from omo.manage import Keeper
 from omo.ros import runtime, serve
+from omo.wire import ws
 from tests.omo.gateway_support import (
     DEVICE,
     ORIGIN,

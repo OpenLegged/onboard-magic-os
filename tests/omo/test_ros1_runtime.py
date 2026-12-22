@@ -12,9 +12,7 @@ from omo import manage
 from omo._cli import main
 from omo._errors import AdapterError, AuthorityError, OmoError
 from omo.ros import ros1, ros1_native, runtime, serve
-from omo.ros.managed import RosSimulation
 from tests.omo.conftest import hide_ros
-from tests.omo.test_local import Browser
 
 
 @pytest.fixture
