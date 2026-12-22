@@ -78,7 +78,7 @@ def test_botlab_source_reads_the_pinned_tag(tmp_path):
 
 
 @pytest.mark.parametrize("device", [None, "lab-3"])
-@pytest.mark.parametrize("revision", [None, "a" * 40, "dev-20261220"])
+@pytest.mark.parametrize("revision", [None, "a" * 40, "dev-20261221"])
 @pytest.mark.parametrize("ros_setup", [None, "/opt/vendor_ws/install/setup.bash"])
 @pytest.mark.parametrize("token", [None, "lab-robot.1"])
 def test_download_and_stage_same_revision(monkeypatch, tmp_path, device, revision, ros_setup, token, capsys):
