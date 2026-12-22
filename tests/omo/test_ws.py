@@ -353,3 +353,23 @@ def test_unmasking_matches_the_byte_wise_rule_across_its_chunks():
     masked = bytes(byte ^ key[index & 3] for index, byte in enumerate(payload))
     assert ws._unmask(masked, key) == payload
     assert ws._unmask(masked[1:], key[1:] + key[:1]) == payload[1:]
+
+
+def test_a_frame_s_payload_stays_whole_once_the_next_one_is_read_into_the_same_buffer():
+    """A frame is unmasked where it lies in the framer's buffer, which the next frame is read
+    into: the payload handed out is the frame's own bytes, never a view of that buffer."""
+    ours, theirs = socket.socketpair()
+    try:
+        first = bytes(index % 251 for index in range(30000))
+        second = bytes(index * 7 % 253 for index in range(30000))
+        theirs.sendall(mask_frame(0x2, first) + mask_frame(0x2, second))
+        framer = ws.Framer(ours, 1 << 20)
+        opcode, one = framer.read(5)
+        other, two = framer.read(5)
+        assert (opcode, other) == (ws.BINARY, ws.BINARY)
+        assert type(one) is bytes and type(two) is bytes
+        assert (one, two) == (first, second)
+        assert not framer.buffer
+    finally:
+        ours.close()
+        theirs.close()
