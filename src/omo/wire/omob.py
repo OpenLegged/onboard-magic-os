@@ -128,6 +128,15 @@ def _float32(values) -> bytes:
     return np.ascontiguousarray(values, dtype="<f4").tobytes()
 
 
+_F32 = np.dtype("<f4")
+
+
+def _normalized(values, scale: int) -> bytes:
+    """Whole-number pixels as float32 in [0, 1]: one pass, the conversion and the division
+    together, where a cast and then a division each go over the image once."""
+    return np.divide(values, scale, dtype=_F32).tobytes()
+
+
 def _image(entry) -> bytes:
     """A camera image as the controller reads it: RGB and depth as float32 normalized to [0, 1]."""
     size = entry.height * entry.width
@@ -137,12 +146,12 @@ def _image(entry) -> bytes:
         pixels = load().frames.decode_rgb_jpeg(entry.data) if kind == "jpeg" else entry.data
         if pixels.size != size * 3:
             raise ValueError(f"[omo] a {kind} frame of {pixels.size} bytes is not {entry.width}x{entry.height}")
-        return (pixels.astype("<f4") / np.float32(255)).tobytes()
+        return _normalized(pixels, 255)
     data = entry.data
     if data.size != size:
         raise ValueError(f"[omo] a {kind} frame of {data.size} values is not {entry.width}x{entry.height}")
     if kind == "depth16":
-        return (data.astype("<f4") / np.float32(65535)).tobytes()
+        return _normalized(data, 65535)
     return _float32(data)
 
 
