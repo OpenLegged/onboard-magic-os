@@ -7,6 +7,8 @@ which this module defers to. The readers read one state the caller supplies
 the offsets a binding carries.
 """
 
+import operator
+
 import numpy as np
 from botlab.observations import observation_mapping, projected_gravity_from_quaternion
 
@@ -39,8 +41,42 @@ def _matches(mapping, expected):
     return True
 
 
+_same_object = operator.is_
+
+
+def _saved(mapping, *, lists_as_tuples=False) -> tuple:
+    """A binding's dict, or its config, as it is when a reader is prepared: the items
+    :func:`_matches` reads — a list as itself in a binding, as the tuple it was checked to be
+    in a config, whose elements are followed — and beside them what tells the usual case,
+    nothing replaced and nothing moved, without a Python-level turn per item."""
+    keys, values, lists, items = [], [], [], []
+    for key, value in mapping.items():
+        keys.append(key)
+        values.append(value)
+        if type(value) is list and lists_as_tuples:
+            lists.append((value, tuple(value)))
+            items.append((key, tuple(value)))
+        else:
+            items.append((key, value))
+    return tuple(items), tuple(keys), tuple(values), tuple(lists)
+
+
+def _same(mapping, saved) -> bool:
+    """Whether ``mapping`` is still the dict :func:`_saved` read: every verdict of
+    :func:`_matches`, read at C speed while every object is where it was."""
+    items, keys, values, lists = saved
+    if type(mapping) is not dict or len(mapping) != len(keys):
+        return False
+    if not (all(map(_same_object, mapping, keys)) and all(map(_same_object, mapping.values(), values))):
+        return _matches(mapping, items)  # something was replaced or moved: item by item
+    for value, copy in lists:
+        if len(value) != len(copy) or not all(map(_same_object, value, copy)):
+            return False
+    return True
+
+
 def _unchanged(binding, saved, config, fields):
-    return _matches(binding, saved) and _matches(config, fields)
+    return _same(binding, saved) and _same(config, fields)
 
 
 def prepare_reader(binding, model, roots, *, measured=False):
@@ -110,7 +146,7 @@ def prepare_reader(binding, model, roots, *, measured=False):
         return None  # Keep the normal validation error and its timing.
     if gather is not None and gather.size == dim and np.array_equal(gather, np.arange(dim)):
         gather = None
-    saved, fields = tuple(binding.items()), tuple(fields)
+    saved, fields = _saved(binding), _saved(config, lists_as_tuples=True)
     processor = binding["processor"]
 
     def fill(current, data, action):
