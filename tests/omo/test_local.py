@@ -4,11 +4,13 @@ The service reads the page itself between runs; a run hands the socket to the
 controller process with the record keys and counts and the endpoint's state,
 and reads the controller's relay of the page's management meanwhile; the run's
 end hands it all back. Here the controller is played by the test over the same
-channel a real one inherits, with the records decrypted either way to prove
-the counts run on across the hand-over without a gap or a repeat.
+channel a real one inherits, on descriptors of its own as a process has them,
+with the records decrypted either way to prove the counts run on across the
+hand-over without a gap or a repeat.
 """
 
 import json
+import os
 import pickle
 import socket
 import threading
@@ -154,10 +156,10 @@ def test_the_page_link_hands_over_to_a_controller_and_comes_back():
         with service.attach(service._link) as (page_fd, channel_fd):
             assert service.stream.relay is not None
             # The controller, over the channel it inherits.
-            port = local.DirectPort(channel_fd, 2)
+            port = local.DirectPort(os.dup(channel_fd), 2)
             record = port.take()
             assert (record["keys"], record["link"], record["sim"]["info"]) == (None, 1, BROWSER)
-            link = PageLink.attached(page_fd, record)
+            link = PageLink.attached(os.dup(page_fd), record)
             port.send(b"T")
             assert service._relay.taken.wait(1)
             # The page's next word reaches the controller alone, not the service.
@@ -197,7 +199,7 @@ def test_a_controller_that_never_took_the_page_leaves_it_with_the_service():
         paired.wait(lambda: paired.simulation is not None and paired.simulation.status()["ready"])
         service = paired.simulation
         with service.attach(service._link) as (_, channel_fd):
-            port = local.DirectPort(channel_fd, 2)
+            port = local.DirectPort(os.dup(channel_fd), 2)
             port.take()
             port.socket.shutdown(socket.SHUT_RDWR)  # gone before it said T
             service._relay.finished.wait(2)
@@ -217,7 +219,7 @@ def test_a_controller_that_took_the_page_and_vanished_ends_the_page_link():
         paired.wait(lambda: paired.simulation is not None and paired.simulation.status()["ready"])
         service = paired.simulation
         with service.attach(service._link) as (_, channel_fd):
-            port = local.DirectPort(channel_fd, 2)
+            port = local.DirectPort(os.dup(channel_fd), 2)
             port.take()
             port.send(b"T")
             service._relay.taken.wait(1)
@@ -244,11 +246,11 @@ def test_record_counts_run_on_across_the_hand_over_without_a_gap_or_a_repeat():
         records = service.stream.records
         assert (records.received, records.sent) == (2, 0)  # the pairing's reply is not a record
         with service.attach(service._link) as (page_fd, channel_fd):
-            port = local.DirectPort(channel_fd, 2)
+            port = local.DirectPort(os.dup(channel_fd), 2)
             record = port.take()
             assert record["keys"] == (records.read_key, records.write_key)
             assert (record["received"], record["sent"]) == (2, 0)
-            link = PageLink.attached(page_fd, record)
+            link = PageLink.attached(os.dup(page_fd), record)
             port.send(b"T")
             # The controller reads the page's third record under count 2, and answers under count 0.
             paired.page.send(paired.wire.frames(STATE, transport.encode_state(INITIAL))[0])
@@ -437,7 +439,7 @@ def test_a_lease_revoked_under_a_run_ends_the_link_as_it_did_the_reads():
         paired.wait(lambda: paired.simulation is not None and paired.simulation.status()["ready"])
         service = paired.simulation
         with service.attach(service._link) as (_, channel_fd):
-            port = local.DirectPort(channel_fd, 2)
+            port = local.DirectPort(os.dup(channel_fd), 2)
             port.take()
             port.send(b"T")
             service._relay.taken.wait(1)
