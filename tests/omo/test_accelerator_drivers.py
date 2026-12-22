@@ -7,6 +7,7 @@ from unittest.mock import Mock
 
 import numpy as np
 import pytest
+from botlab.compat import zip
 
 from omo.acceleration import bpu, rknn
 
