@@ -182,14 +182,14 @@ class AcceleratorSession:
             raise RuntimeError("Accelerator session is closed")
         bound = self._backend.bind(self._handle)
         for ports, buffers, kind in ((self._inputs, bound.inputs, "input"), (self._outputs, bound.outputs, "output")):
-            if buffers.keys() != ports.keys():
+            if not isinstance(buffers, dict) or buffers.keys() != ports.keys():
                 raise ValueError(f"Accelerator {kind} names differ from the ONNX model")
             for name, port in ports.items():
                 value = buffers[name]
-                if value.dtype != np.float32 or value.shape != port.shape:
+                if type(value) is not np.ndarray or value.dtype != np.float32 or value.shape != port.shape:
                     raise ValueError(
-                        f"Accelerator binds {kind} {name!r} as {value.dtype} {value.shape}, "
-                        f"expected float32 {port.shape}"
+                        f"Accelerator binds {kind} {name!r} as {getattr(value, 'dtype', type(value))} "
+                        f"{getattr(value, 'shape', None)}, expected float32 {port.shape}"
                     )
         return bound
 
