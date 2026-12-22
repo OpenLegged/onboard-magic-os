@@ -8,12 +8,9 @@ from __future__ import annotations
 
 import ctypes
 import math
-import time
 from collections.abc import Mapping
 from contextlib import ExitStack
 from typing import TYPE_CHECKING
-
-from botlab._control import ControllerInput
 
 from ._errors import AdapterError, OmoError
 from .gravity_guard import load_gravity_guard, policy_gravity
@@ -85,13 +82,6 @@ class CompiledProject:
         self._result = None
         self._step_index = 0
         self._last_action = None
-        # Telemetry goes to the page at most ten times a second (a step with a scene event
-        # always carries its own): the metrics and readback of the other steps are not computed.
-        self._telemetry_period = 0.1
-        self._telemetry_at = None
-        self._telemetry_step = None
-        self._telemetry_cache = {}
-        self._parameters_sent = {}
 
     @property
     def name(self) -> str:
@@ -164,31 +154,21 @@ class CompiledProject:
             self.output = OutputLayout(model, session.control_payload(), info)
         self.observations = Observations(model, self.output, session.observation_bindings(), web=web)
         self.observations.sim_fields.update(session.controller_fields())
-        session.telemetry_due = self._telemetry_due
-
-    def _telemetry_due(self) -> bool:
-        """Asked by the session while a step runs: whether this step's metrics and command
-        readback are wanted (a telemetry carrying them goes out after it)."""
-        due = self._telemetry_at is None or time.monotonic() - self._telemetry_at >= self._telemetry_period
-        if due:
-            self._telemetry_step = self._step_index
-        return due
+        # The step's metrics and command readback are published when a telemetry asks for them
+        # (``telemetry``), not during the step: host.py asks every step, as before; a host that
+        # sends telemetry at a rate would ask on those steps only.
+        session.telemetry_due = lambda: False
 
     def telemetry(self) -> dict:
-        """Serialize the same result as a local step. Deliver scene events once.
-
-        A telemetry is built when one is due (ten a second) or the step has a scene event;
-        the other steps hand back the last one, with this step's inference count and time."""
+        """Serialize the same result as a local step. Deliver scene events once."""
         step = self._result
         if step is None:
             return {"metrics": {}, "readback": {}, "calls": 0, "inference_ms": 0.0}
-        if step.scene_events or self._telemetry_step == self._step_index - 1:
-            self._telemetry_cache = result = self.step_telemetry(step, events=not self._events_sent)
-            self._telemetry_at = time.monotonic()
-            self._events_sent = True
-            return result
-        result = dict(self._telemetry_cache)
-        result["calls"], result["inference_ms"] = step.calls, step.inference_ms
+        publish, self._publish = getattr(self, "_publish", None), None
+        if publish is not None:
+            publish()
+        result = self.step_telemetry(step, events=not self._events_sent)
+        self._events_sent = True
         return result
 
     @property
@@ -257,6 +237,8 @@ class CompiledProject:
         Parameters persist like BotLab's sliders. Set a mapped command to
         None to release its override. The caller owns time and physics.
         """
+        from botlab import ControllerInput
+
         session = self._run.session
         if session.has_controller_group and not simulation:
             raise ProjectNotSupported("multi-robot controllers require simulation")
@@ -267,11 +249,8 @@ class CompiledProject:
             dt = period
         if not math.isfinite(dt) or not math.isclose(dt, period, rel_tol=1e-6):
             raise ProjectNotSupported(f"the compiled graph requires a step of {period:g} s")
-        sent = self._parameters_sent
         for name, value in (parameters or {}).items():
-            if name not in sent or sent[name] != value:  # a parameter persists, like a slider
-                self._run.set_parameter(name, value)
-                sent[name] = value
+            self._run.set_parameter(name, value)
         for name, value in (commands or {}).items():
             if value is None:
                 self._run.clear_command(name)
@@ -334,6 +313,8 @@ class CompiledProject:
             guard.commit(deviations)
         self._step_index += 1
         self._result = step
+        step_output = step
+        self._publish = lambda: session.publish_step_telemetry(step_output)
         self._events_sent = False
         self._last_action = step.action
         return step
@@ -348,11 +329,9 @@ class CompiledProject:
         if self._gravity_guard:
             self._gravity_guard.reset()
         self._result = None
+        self._publish = None
         self._step_index = 0
         self._last_action = None
-        self._parameters_sent = {}
-        self._telemetry_at = self._telemetry_step = None
-        self._telemetry_cache = {}
         if hasattr(self, "output") and hasattr(self.output, "reset"):
             self.output.reset()
 

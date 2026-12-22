@@ -86,8 +86,9 @@ class BrowserOutput:
             return
         if pd.keys() != PD_KEYS:
             raise AdapterError("incomplete substepPd buffers")
-        if not all(len(column) == nu for column in pd.values()):
-            raise AdapterError("incomplete substepPd buffers")
+        width = len(pd["target"])
+        if not width or any(len(column) != width for column in pd.values()):
+            raise AdapterError("incomplete substepPd buffers")  # a group's PD covers its own joints
         for key in PD_COLUMNS:
             column = pd[key]
             bad = (self._nonfinite64 if column.dtype == np.float64 else self._nonfinite)(column)
@@ -104,7 +105,7 @@ class BrowserOutput:
                 length = dimensions[PD_INDICES[key]]
                 if int(values.min()) < 0 or int(values.max()) >= length:
                     raise AdapterError(f"invalid substepPd.{key} index")
-            if len(set(pd["ctrl_indices"].tolist())) != nu:
+            if len(set(pd["ctrl_indices"].tolist())) != len(pd["ctrl_indices"]):
                 raise AdapterError("duplicate substepPd actuator")
             self._indices = indices
 
