@@ -216,13 +216,15 @@ class Observations:
             fields = _NO_FIELDS
         keys = fields.keys()
         last = self._sim_last
-        if last is not None and keys == last[0]:  # the usual case: the same fields as last step
-            layout = last[1]
+        if last is not None and last[2] == self.sim_fields.version and keys == last[0]:
+            layout = last[1]  # the usual case: the same fields as last step
         else:
-            layout = self._sim_layouts.get(frozenset(keys))
+            layout = None
+            if self._sim_layouts_version == self.sim_fields.version:
+                layout = self._sim_layouts.get(frozenset(keys))
             if layout is None:
                 layout = self._settle_sim_data(keys)
-            self._sim_last = (frozenset(keys), layout)
+            self._sim_last = (frozenset(keys), layout, self.sim_fields.version)
         buffer, columns, extras = layout
         for name, place, size, _start in columns:
             values = fields[name]
@@ -264,7 +266,6 @@ class Observations:
                   tuple((name, getattr(self.model, SIM_DATA_SHAPES[name][0]) * SIM_DATA_SHAPES[name][1])
                         for name in keys - names))
         self._sim_layouts[frozenset(keys)] = layout
-        self._sim_last = (frozenset(keys), layout)
         return layout
 
     def _validate_joint_sample(self, state, valid, simulation):

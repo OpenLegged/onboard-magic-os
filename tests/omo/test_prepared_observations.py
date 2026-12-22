@@ -167,3 +167,12 @@ def test_action_dtype_without_buffer_format_uses_sdk_conversion(scene):
     reads = Observations(model, None, [binding("obs-actions", 2)], web=True)
     reads.fill(state, np.ones(2, dtype="timedelta64[ns]"), {}, simulation=True)
     assert reads.values()["obs-actions"] == [1., 1.]
+
+
+def test_a_field_required_later_is_missed_at_the_next_state(scene):
+    model, state = scene
+    reads = Observations(model, None, [binding("obs-base-height", 1)], web=True)
+    reads.fill(state, None, {}, simulation=True)
+    reads.sim_fields.add("ctrl")  # the state's own names did not change, what is required did
+    with pytest.raises(AdapterError, match="missing simulation fields: sim_data.ctrl"):
+        reads.fill(state, None, {}, simulation=True)
