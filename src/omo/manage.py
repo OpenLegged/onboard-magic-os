@@ -64,7 +64,7 @@ from . import _clock as time
 from ._errors import AuthorityError, OmoError
 from .acceleration.auto import TIMEOUT, converts, prepare_project
 from .adapter.manifest import DEFAULT_ORT_THREADS, MANIFEST_PATH, ProjectSettings, project_settings
-from .affinity import controller_command, controller_cpus
+from .affinity import controller_command, controller_cpus, loading_cpus, placement
 from .bus import MANAGE_EVENT, MANAGE_REPLY, MANAGE_REQUEST
 from .hil import timing as hil_timing
 from .hil.store import (
@@ -791,8 +791,14 @@ class Keeper:
         the queue wins. Join before the caller can clean up the workspace.
         """
         cancelled = False
+
+        def one_time():
+            # The service stays on the small cores; this one-time file work may use every core it may.
+            with placement(loading_cpus(self._cpu_clusters)):
+                return work()
+
         with ThreadPoolExecutor(max_workers=1, thread_name_prefix="omo-project") as worker:
-            result = worker.submit(work)
+            result = worker.submit(one_time)
             result.add_done_callback(self._queue.put)
             while True:
                 asked = self._queue.get()
@@ -1261,7 +1267,7 @@ class Keeper:
                         command = [*command, "--local-fd", str(channel_fd), "--page-fd", str(page_fd)]
                 if not physical:
                     # Pinned in the child before it execs the controller; the service keeps its own affinity.
-                    command = controller_command(command, cpus)
+                    command = controller_command(command, cpus, self._cpu_clusters)
                 process = subprocess.Popen(
                     command,
                     pass_fds=fds,

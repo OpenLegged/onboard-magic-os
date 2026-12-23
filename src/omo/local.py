@@ -897,16 +897,18 @@ class DirectSimulation(WebSimulation):
 
 
 def run_direct(project, service_fd: int, page_fd: int, *, timeout: float, seconds,
-               describe: Callable, run: Callable) -> int:
+               describe: Callable, run: Callable, loading=None) -> int:
     """``omo wire host`` behind the paired service: the page link handed over,
     the endpoint and the host in this process, the device's management
     relayed to the service.
 
     ``describe(host)`` says what runs; ``run(host, seconds)`` runs it and
-    returns the exit status. Whatever ends the run, the link goes back to the
-    service first — with the counts and the endpoint's state — and the page's
-    socket is let go of without a shutdown, which would end the page's link
-    for the service too.
+    returns the exit status. ``loading``, when the service let this controller
+    load on more CPUs than it controls on, is asked to put the process back
+    once the project is open and before the first control period. Whatever
+    ends the run, the link goes back to the service first — with the counts
+    and the endpoint's state — and the page's socket is let go of without a
+    shutdown, which would end the page's link for the service too.
     """
     from .host import ControlHost
 
@@ -932,6 +934,8 @@ def run_direct(project, service_fd: int, page_fd: int, *, timeout: float, second
         with ControlHost(project, adapter=adapter) as host:
             # Every step's numbers reach the board's record, whatever the page is told.
             sim.record = host.record
+            if loading is not None:
+                loading.control_again()
             describe(host)
             print(f"adapter: {adapter.target_id} on the page link the service handed over", flush=True)
             return run(host, seconds, terminate=True)
