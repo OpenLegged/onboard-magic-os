@@ -34,6 +34,7 @@ keeper sits on the stream's side of any bus.
 
 from __future__ import annotations
 
+import base64
 import io
 import json
 import os
@@ -46,6 +47,7 @@ import sys
 import tarfile
 import tempfile
 import threading
+import zlib
 from collections import deque
 from collections.abc import Callable, Iterable
 from concurrent.futures import ThreadPoolExecutor
@@ -55,7 +57,7 @@ from functools import partial
 from importlib import metadata
 from pathlib import Path
 
-from botlab.hil.protocol import HilError
+from botlab.hil.protocol import MAX_CHUNK_BYTES, HilError
 
 from . import __version__, authority, control_loop, plan_contract
 from . import _clock as time
@@ -89,6 +91,13 @@ DIRECT_LINK = {"version": 1}
 #: envelope, a third larger than the bytes — a quarter of the bus's longest
 #: message.
 CHUNK = 256 * 1024
+#: A chunk may travel as one gzip member instead (``blob.put`` with ``encoding``
+#: ``"gzip"``, which ``status`` offers as ``gzipUpload``). What the member may
+#: add to a chunk that did not compress — its header and trailer, and the
+#: headers of the blocks deflate stores such data in — so that no chunk is
+#: refused for its encoding that its raw form takes. What it holds is bounded
+#: by the chunk limit itself, never by what the member says.
+GZIP_OVERHEAD = 1024
 #: What one deployment may hold. The device's disk is the limit beyond this.
 MAX_ARCHIVE = MAX_CONTROLLER_BYTES
 MAX_FILES = MAX_CONTROLLER_FILES
@@ -490,6 +499,39 @@ def host_command(folder: Path, seconds: float | None, timeout: float, namespace:
     return [sys.executable, "-u", "-c", _ORPHAN_GUARD, *host]
 
 
+def _gunzip(request: dict) -> bytes:
+    """The chunk a ``blob.put`` carries as one gzip member (``encoding`` is
+    ``"gzip"``; ``data`` the member in base64). What the store is given is the
+    chunk itself: ``sha256`` and the progress are of these bytes all along.
+
+    The member must be whole and alone — a second member, padding or any other
+    byte after its trailer is refused — and hold a nonempty chunk no longer
+    than the chunk limit. It is decoded to no more than that, so a member
+    that would expand past it costs the limit and not its content."""
+    if request["encoding"] != "gzip":
+        raise Refused('blob.put encoding must be "gzip"')
+    encoded = request.get("data")
+    if not isinstance(encoded, str) or len(encoded) > ((MAX_CHUNK_BYTES + GZIP_OVERHEAD + 2) // 3) * 4:
+        raise Refused("Blob chunk must be base64 within the chunk limit")
+    try:
+        member = base64.b64decode(encoded, validate=True)
+    except ValueError as error:
+        raise Refused("Invalid blob chunk base64") from error
+    # The gzip format, alone: the decoder reads one member and checks its trailer.
+    inflater = zlib.decompressobj(zlib.MAX_WBITS | 16)
+    try:
+        chunk = inflater.decompress(member, MAX_CHUNK_BYTES + 1)
+    except zlib.error as error:
+        raise Refused(f"Blob chunk gzip member is corrupt: {error}") from error
+    if len(chunk) > MAX_CHUNK_BYTES:
+        raise Refused("Blob chunk decompresses beyond the chunk limit")
+    if not inflater.eof or inflater.unused_data:
+        raise Refused("Blob chunk must be exactly one whole gzip member")
+    if not chunk:
+        raise Refused("Blob chunk must be nonempty")
+    return chunk
+
+
 # -- the keeper -----------------------------------------------------------------
 
 
@@ -838,7 +880,7 @@ class Keeper:
                 **({"robot_debug": 1} if paired else {}),
                 **({"upgrade": self._upgrade.capability()} if paired and self._upgrade else {}),
                 **({"direct_link": DIRECT_LINK} if self._simulation is not None and self._channel is not None else {}),
-                "projects": 1, "deploymentVersions": 1, "stagedDeploy": 1,
+                "projects": 1, "deploymentVersions": 1, "stagedDeploy": 1, "gzipUpload": 1,
             },
             "simulation": self._simulation.status() if self._simulation is not None else None,
             "version": _version(),
@@ -879,6 +921,10 @@ class Keeper:
             elif op == "projects.commit":
                 manifest = self._store.staged_manifest(request.get("staging"), self._owner)
                 _check_archive(self._store, _controller(manifest))
+            elif op == "blob.put" and "encoding" in request:
+                # The member is decoded here; the dispatch and the store see the chunk itself,
+                # under the same rules as one that travelled raw.
+                request = {**request, "data": base64.b64encode(_gunzip(request)).decode("ascii")}
             return dispatch_upload(self._store, self._owner, request)
 
     def _load(self, request: dict) -> dict:

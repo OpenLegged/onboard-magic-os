@@ -174,7 +174,7 @@ head 42.timing.csv             # 查看逐帧记录
 
 - [版本库](https://github.com/OpenLegged/onboard-magic-os/blob/main/src/omo/hil/store.py)（基于 botlab-python 的 `botlab.hil.artifacts`）按 `project_id` 归组。保留项目的 `botlab.identity.json`。配套网页优先采用 `botlab.yaml` 中显式声明的 ID，内置示例可另有稳定的 `deploymentId`。部署 ID 由 1 至 80 个英文字母、数字、下划线或连字符组成。
 - 清单声明 `execution_kind=controller`、`backend=omo`。`build_id` 是对去除自身字段后的规范化清单计算的 SHA-256，覆盖 `project_digest` 和资源摘要。控制器构建带一个项目归档，归档 SHA-256 用于对象校验和去重。归档上限为 512 MiB、4096 个文件，根目录须有 `main.py` 和 `controller.py`。
-- [管理服务](https://github.com/OpenLegged/onboard-magic-os/blob/main/src/omo/manage.py)处理 `projects.stage`。缺少的对象通过 `blob.put` 分块上传，再用 `projects.commit` 提交，取消使用 `projects.cancel`。无论已部署还是新上传，网页都通过 `projects.load` 确认所选版本，以设备返回的 `current_build_id` 为准。每个项目只有一个当前版本。
+- [管理服务](https://github.com/OpenLegged/onboard-magic-os/blob/main/src/omo/manage.py)处理 `projects.stage`。缺少的对象通过 `blob.put` 分块上传，再用 `projects.commit` 提交，取消使用 `projects.cancel`。`status` 的 `capabilities.gzipUpload` 为 1 时，分块可带 `encoding: "gzip"`：`data` 是一个原始分块单独压成的一个 gzip member 的 base64，`sha256`、`size`、`chunk` 和上传进度仍指原始字节；板端只接受完整且唯一的 member，解出的分块须非空且不超过分块上限，尾随数据、损坏数据或其他 `encoding` 一律拒绝。不带 `encoding` 时与原先相同。`system.put`（OMO 升级包）不压缩。无论已部署还是新上传，网页都通过 `projects.load` 确认所选版本，以设备返回的 `current_build_id` 为准。每个项目只有一个当前版本。
 - 网页 HIL 以 `project_id` 和 `build_id` 发出 `start`，省略 `seconds`。服务核验清单和归档，在本次运行的私有临时目录中展开项目并启动控制器，结束后清理。命令行可用 `--seconds` 做定长对照。真实设备输出另走绑定设备与采集会话的启动请求。
 
 ### 统一状态与指令
