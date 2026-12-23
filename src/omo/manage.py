@@ -1241,8 +1241,11 @@ class Keeper:
         log = open(self._runs / f"{number}.log", "w", encoding="utf-8")
         keyboard = None
         try:
-            preference = "auto" if physical and "calibration" in physical else settings.cpu_affinity
-            cpus, note = controller_cpus(preference, self._cpu_clusters)
+            if physical and "calibration" in physical:
+                cpus, note = [], None  # the sender's own sine: there is no policy process to place
+            else:
+                cpus, note = controller_cpus(settings.cpu_affinity, self._cpu_clusters)
+            prefer = settings.cpu_affinity == "auto"
             if physical:
                 from .real.keyboard import KeyboardSender
                 from .real.monitor import command as live_command
@@ -1251,6 +1254,8 @@ class Keeper:
                 options = {**physical, "generation": number}
                 if cpus:
                     options["policy_cpus"] = cpus
+                    if prefer:
+                        options["policy_prefer"] = True
                 if "calibration" not in physical:
                     keyboard = KeyboardSender()
                     options["keyboard_fd"] = keyboard.reader.fileno()
@@ -1269,7 +1274,7 @@ class Keeper:
                         command = [*command, "--local-fd", str(channel_fd), "--page-fd", str(page_fd)]
                 if not physical:
                     # Pinned in the child before it execs the controller; the service keeps its own affinity.
-                    command = controller_command(command, cpus, self._cpu_clusters)
+                    command = controller_command(command, cpus, self._cpu_clusters, prefer=prefer)
                 process = subprocess.Popen(
                     command,
                     pass_fds=fds,

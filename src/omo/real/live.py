@@ -465,7 +465,8 @@ def _drive(folder, manifest, device, options, alive, log=None):
                 with startup.phase("policy"):
                     kwargs = {"keyboard_fd": options["keyboard_fd"]} if "keyboard_fd" in options else {}
                     policy = stack.enter_context(
-                        open_policy(folder, alive, guard, options.get("policy_cpus"), **kwargs))
+                        open_policy(folder, alive, guard, options.get("policy_cpus"),
+                                     prefer=options.get("policy_prefer") is True, **kwargs))
             with startup.phase("ros"):
                 port = stack.enter_context(RosPort(manifest, device, output=True))
             with startup.phase("gc"):

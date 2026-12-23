@@ -28,13 +28,16 @@ def cpu_clusters() -> dict[str, set[int]]:
 
 
 def controller_cpus(preference: str, clusters: dict[str, set[int]] | None = None) -> tuple[list[int], str | None]:
-    """Resolve one launch. An empty snapshot must never trigger a broader probe."""
-    if preference == "auto":
-        return [], None
+    """Resolve one launch. An empty snapshot must never trigger a broader probe.
+
+    ``auto`` prefers the big cores: where the topology tells them apart, the controller
+    is placed on them from the start, inference and numeric-library threads included;
+    where it does not, the controller keeps the CPUs it inherited."""
     if clusters is None:
         clusters = cpu_clusters()
-    cpus = sorted(clusters.get(preference, ()))
-    detail = f"CPUs {cpus}" if cpus else "no distinct CPU clusters available, inheriting affinity"
+    cpus = sorted(clusters.get("big" if preference == "auto" else preference, ()))
+    detail = f"{'big ' if preference == 'auto' else ''}CPUs {cpus}" if cpus else (
+        "no distinct CPU clusters available, inheriting affinity")
     return cpus, f"omo-affinity: {preference} requested, {detail}"
 
 
@@ -55,6 +58,10 @@ def placement(cpus):
             allowed = os.sched_getaffinity(0)
             os.sched_setaffinity(0, cpus)
             previous = allowed
+            given = os.sched_getaffinity(0)
+            if set(cpus) - given:  # a cpuset kept some of them
+                print(f"omo-affinity: on the allowed CPUs {sorted(given)}, not all of {sorted(cpus)}",
+                      file=sys.stderr)
         except OSError as exc:
             print(f"omo-affinity: inheriting affinity ({exc})", file=sys.stderr)
     try:
@@ -81,16 +88,37 @@ _BIND = (
     "os.sched_setaffinity(0, {int(n) for n in sys.argv[1].split(',')})\n"
     "os.execvp(sys.argv[2], sys.argv[2:])\n"
 )
+# ``auto`` only prefers its CPUs. Where a cpuset or mask keeps the child from them it goes on
+# with what it inherited — saying so first, its stderr being the run's log — instead of failing.
+_PREFER = (
+    "import os, sys\n"
+    "wanted = {int(n) for n in sys.argv[1].split(',')}\n"
+    "inherited = sorted(os.sched_getaffinity(0))\n"
+    "note = ''\n"
+    "try:\n"
+    "    os.sched_setaffinity(0, wanted)\n"
+    "    given = sorted(os.sched_getaffinity(0))\n"
+    "    if set(given) != wanted:\n"
+    "        note = 'on the allowed CPUs %s, not all of the big CPUs %s' % (given, sorted(wanted))\n"
+    "except OSError as exc:\n"
+    "    note = 'on the inherited CPUs %s: the big CPUs %s are not allowed (%s)' % ("
+    "inherited, sorted(wanted), exc)\n"
+    "if note:\n"
+    "    print('omo-affinity: auto, ' + note, file=sys.stderr, flush=True)\n"
+    "os.execvp(sys.argv[2], sys.argv[2:])\n"
+)
 
 
 def controller_command(command: list[str], cpus: list[int] | None,
-                       clusters: dict[str, set[int]] | None = None) -> list[str]:
+                       clusters: dict[str, set[int]] | None = None, *, prefer: bool = False) -> list[str]:
     """The controller's command, placed. A project that chose CPUs has it pinned there before it
     execs. One that did not inherits the service's mask — and where the service knows a wider set
     than that, the controller is told to load there (``--load-cpus``) and goes back to what it
-    inherited before its first control period (:class:`Loading`)."""
+    inherited before its first control period (:class:`Loading`). ``prefer``: the CPUs are what
+    ``auto`` found, not a project's choice — kept where allowed, and said over where not."""
     if cpus:
-        return [sys.executable, "-S", "-c", _BIND, ",".join(map(str, cpus)), *command]
+        return [sys.executable, "-S", "-c", _PREFER if prefer else _BIND,
+                ",".join(map(str, cpus)), *command]
     load = loading_cpus(clusters)
     if set(load) - os.sched_getaffinity(0):  # CPUs the child would not inherit
         return [*command, "--load-cpus", ",".join(map(str, load))]
