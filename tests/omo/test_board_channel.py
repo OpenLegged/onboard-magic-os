@@ -13,7 +13,6 @@ from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
-from botlab import _websocket
 from botlab.hil import protocol
 from botlab.hil.wsstream import WebSocketStream
 from cryptography.hazmat.primitives import hashes
@@ -25,6 +24,7 @@ from omo._cli import main
 from omo._errors import OmoError
 from omo.manage import Keeper
 from omo.ros import runtime, serve
+from omo.wire import ws
 from tests.omo.gateway_support import (
     DEVICE,
     ORIGIN,
@@ -88,7 +88,7 @@ def board(tmp_path, monkeypatch, token_file):
     monkeypatch.setattr(authority, "run_command", execute)
     monkeypatch.setattr(Keeper, "_launch", launch)
     ready = queue.Queue()
-    bind = _websocket.serve
+    bind = ws.serve
 
     def loopback(handler, host, port, **options):
         if host == "127.0.0.1":
@@ -98,7 +98,7 @@ def board(tmp_path, monkeypatch, token_file):
         ready.put(listener.socket.getsockname()[1])
         return listener
 
-    monkeypatch.setattr(_websocket, "serve", loopback)
+    monkeypatch.setattr(ws, "serve", loopback)
     bus = wire.WireBus()
     keeper = Keeper(bus, tmp_path, channel=Mock(), device=DEVICE)
     server = serve._gateway(DEVICE, 0, tmp_path, bus, direct_token_file=token_file)
@@ -278,7 +278,7 @@ def test_botlab_record_vectors(monkeypatch):
 def test_revoked_lease_blocks_buffered_and_inflight_data():
     stopped = threading.Event()
     records = Mock()
-    records.socket.protocol.state = board_channel.State.OPEN
+    records.socket.closed = False
     stream = board_channel._PairedStream(records, b"first", stopped)
     assert stream.recv(1) == b"f"
     stopped.set()
@@ -304,7 +304,7 @@ def test_deploy_restart_and_handoff_over_encrypted_channel(tmp_path, monkeypatch
     monkeypatch.setenv("BOTLAB_HIL_GATEWAY_TOKEN", TOKEN)
     monkeypatch.setattr(network, "private_addresses", lambda: (ADDRESS,))
     started, ready = queue.Queue(), queue.Queue()
-    create, bind = serve._gateway, _websocket.serve
+    create, bind = serve._gateway, ws.serve
 
     def capture(*args, **kwargs):
         server = create(*args, **kwargs)
@@ -320,7 +320,7 @@ def test_deploy_restart_and_handoff_over_encrypted_channel(tmp_path, monkeypatch
         return listener
 
     monkeypatch.setattr(serve, "_gateway", capture)
-    monkeypatch.setattr(_websocket, "serve", loopback)
+    monkeypatch.setattr(ws, "serve", loopback)
     service = threading.Thread(target=serve.run, args=(("127.0.0.1", 0), tmp_path / "store"),
                                kwargs={"device": DEVICE, "local": True, "direct_token_file": token_file},
                                daemon=True)

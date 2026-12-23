@@ -19,6 +19,8 @@
 3. 每条后续二进制消息使用 AES-256-GCM，密文后附 16 字节认证标签，无附加认证数据。两个方向各自从 0 计数，以 12 字节大端编码作为 IV。省略线上计数值。消息按顺序处理，每把密钥最多使用 2³² 次。两端采用 [Web Crypto](https://developer.mozilla.org/en-US/docs/Web/API/AesGcmParams) 和 [cryptography](https://cryptography.io/en/latest/hazmat/primitives/aead/)。
 4. 网页首先发送加密的 HIL v2 `hello`。板端验证首条消息后才尝试占用控制器，随后按现有 `pipe.open` 流程进入 OMO。认证失败、篡改或重放会关闭连接，不回退到明文。断开、撤销或移除网卡后，失效会话不能继续提交命令。
 
+这两个监听上的 WebSocket 由 OMO 自己成帧（`omo.wire.ws`），不经过 `websockets` 库：运行期间服务进程把连接的 socket 交给控制器进程，**密钥和两个方向的计数随 socket 一起交接**，不重新计数，所以同一连接不会重复使用 IV（见[页面链路](page-link.md)）。`websockets` 仍用于独立中继网关。
+
 ## 跨仓测试向量
 
 仅用于测试。令牌为 `omo1.` 加 43 个大写 A，设备 ID 为 `board`，来源为 `https://botlab.example`。C 为依次递增的字节 0 至 31，S 为 32 至 63。每次加密相同的四字节明文 `01 02 03 04`。下表将密文连同标签编码为 Base64，实际线上传二进制。
@@ -29,3 +31,5 @@
 | 1 | `TBDEQuXC3IsKjioDuUweJZDDf+A=` | `AjgK+YEKpqf3dNugsKEq17Cci0w=` |
 
 回归测试见 OMO 的 `tests/omo/test_board_channel.py` 和 BotLab 的 `src/platform/boardChannel.test.ts`。
+
+链路交接前后计数连续的向量在 `tests/fixtures/omo-direct-link.json`（与 BotLab 的 `src/domain/hil/golden/omo-direct-link.json` 逐字节相同）：同一配对下，每个方向 5 条记录，第 0–1 条由服务进程收发，第 2–3 条由控制器进程收发，第 4 条回到服务进程。`tests/omo/test_wire_records.py` 与 BotLab 的 `boardChannel.test.ts` 各自回放。

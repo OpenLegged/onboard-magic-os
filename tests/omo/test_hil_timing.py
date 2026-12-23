@@ -2,12 +2,12 @@
 
 import csv
 import os
-from dataclasses import replace
+from dataclasses import astuple, replace
 from types import SimpleNamespace
 
 import pytest
 
-from omo import transport, web_sim
+from omo import local, transport, web_sim
 from omo.bus import COMMAND, DETACH, RECEIPT, STATE, MemoryBus
 from omo.contract import ACTIVE, CONTROL, Receipt
 from omo.hil.timing import HilTiming
@@ -17,6 +17,28 @@ TELEMETRY = dict(calls=2, compute_ms=21, inference_ms=3.5, receipt_ms=777,
                  metrics={"private": 123456}, readback={"secret": 123456})
 ACK = Receipt(True, 1, None, 0, "sim", 1, FRAME.session, CONTROL)
 NEXT = replace(INITIAL, sequence=1, stamp=0.02, session=FRAME.session, status=ACTIVE)
+
+
+def test_the_recording_is_handed_to_the_service_with_the_page_link(tmp_path):
+    """A direct run's controls are the controller process's to forward. What its
+    endpoint recorded crosses the channel as plain values, and the service saves it."""
+    recorded = HilTiming()
+    recorded.observe(INITIAL, 0, advanced=True)
+    recorded.command(FRAME, INITIAL, .02, TELEMETRY, .01)
+    recorded.receipt(True, .012)
+    recorded.observe(NEXT, .02, advanced=True)
+    recorded.command(replace(FRAME, sequence=2), NEXT, .02, None, .03)
+    kept = HilTiming()
+    kept.restore(local._unpack(local._pack(recorded.export())))
+    assert kept.count == 2 and [astuple(r) for r in kept.rows] == [astuple(r) for r in recorded.rows]
+    details, rows = kept.snapshot(.05)
+    assert details["pending"] == dict(generation=1, sequence=2, paused=False, elapsed_ms=20,
+                                      receipt=False, state=False)
+    assert [row.step for row in rows] == [1]
+    stats = kept.save(tmp_path / "1.timing.csv")
+    assert (stats["steps"], stats["saved"], stats["dropped"], stats["samples"], stats["incomplete"]) == (2, 2, 0, 1, 1)
+    assert [row["status"] for row in csv.DictReader((tmp_path / "1.timing.csv").read_text().splitlines())] == [
+        "completed", "ended"]
 
 
 @pytest.mark.parametrize("state_first", [True, False])

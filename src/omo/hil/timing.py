@@ -7,6 +7,7 @@ import os
 from collections import deque
 from dataclasses import dataclass, fields
 from itertools import islice
+from operator import attrgetter
 
 from botlab.compat import SLOTS
 
@@ -31,6 +32,10 @@ class Step:
     period_ms: float | None = None
     paused: bool = False
     status: str = "pending"
+
+
+#: A row's values as a plain tuple. ``astuple`` copies each value deeply, which the control thread cannot afford.
+as_row = attrgetter(*(field.name for field in fields(Step)))
 
 
 def summary(rows):
@@ -117,6 +122,24 @@ class HilTiming:
                 row.status = "completed"
                 self._current = None
         self._state_at = now
+
+    def export(self) -> dict:
+        """The recording as plain values, for the service when the controller
+        process that made it hands the page link back: the channel carries no
+        class of OMO's but the contract's. The last row is still the one
+        pending unless it ended."""
+        current = self._current
+        return dict(count=self.count, rows=[as_row(row) for row in self.rows], pending=current is not None,
+                    origin=getattr(self, "_origin", None), sent_at=self._sent_at if current is not None else None,
+                    state_at=self._state_at)
+
+    def restore(self, record: dict) -> None:
+        """Take the recording over from the process that exported ``record``:
+        its rows are the run's from here, and the Keeper saves them."""
+        self.count = record["count"]
+        self.rows = deque((Step(*values) for values in record["rows"]), maxlen=self.rows.maxlen)
+        self._current = self.rows[-1] if record["pending"] else None
+        self._origin, self._sent_at, self._state_at = record["origin"], record["sent_at"], record["state_at"]
 
     def snapshot(self, now):
         # Finished rows are immutable. Copy only references while holding the

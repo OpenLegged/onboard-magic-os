@@ -2,6 +2,7 @@
 
 import os
 import sys
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, call
 
@@ -11,9 +12,7 @@ from omo import manage
 from omo._cli import main
 from omo._errors import AdapterError, AuthorityError, OmoError
 from omo.ros import ros1, ros1_native, runtime, serve
-from omo.ros.managed import RosSimulation
 from tests.omo.conftest import hide_ros
-from tests.omo.test_local import Browser
 
 
 @pytest.fixture
@@ -101,36 +100,28 @@ def test_managed_gateway_is_lazy_isolated_and_reuses_rospy(rospy, monkeypatch, t
     monkeypatch.setenv("ROS_MASTER_URI", "http://localhost:12345")
     monkeypatch.setenv("ROS_DISTRO", "noetic")
 
-    def gateway(bus, wire, root, *, managed_ros, namespace, timeout, ros, **options):
+    def gateway(bus, wire, root, *, command, namespace, timeout, ros, device, **options):
         assert not rospy.init_node.called
-        assert managed_ros and ros == "noetic" and options["ros_version"] == 1
+        assert ros == "noetic" and options["ros_version"] == 1
         assert os.environ["ROS_IP"] == "127.0.0.1" and "ROS_HOSTNAME" not in os.environ
-        device = manage._host_environment()
-        assert (device["ROS_HOSTNAME"], device["ROS_IP"]) == ("device.local", "192.0.2.3")
-        runtime.configure_managed_host(device)
-        assert device["ROS_IP"] == "127.0.0.1" and "ROS_HOSTNAME" not in device
-        assert device["ROS_MASTER_URI"] == "http://localhost:12345"
-        page = Browser()
-        simulation = RosSimulation(page, namespace, timeout)
-        runs = set()
-        for _ in range(2):
-            page.handshake()
-            with simulation.attach(page.connection) as run:
-                runs.add(run)
-            simulation.disconnect()
-            page.connection += 1
-        assert len(runs) == 2
-        rospy.init_node.assert_called_once()
-        assert rospy.init_node.call_args.kwargs["disable_signals"]
-        assert not rospy.signal_shutdown.called
-        assert rospy.Publisher.return_value.unregister.call_count == 8
-        assert rospy.Subscriber.return_value.unregister.call_count == 6
-        latches = {args[0].split("/")[-1]: kw["latch"] for args, kw in rospy.Publisher.call_args_list}
-        assert latches == {"info": True, "state": True, "receipt": False, "restart": False}
+        # The service's ROS context is the loopback's for its lifetime; the device's own settings are what its processes get.
+        env = manage._host_environment()
+        assert (env["ROS_HOSTNAME"], env["ROS_IP"]) == ("device.local", "192.0.2.3")
+        assert env["ROS_MASTER_URI"] == "http://localhost:12345"
+        # A paired device's controller is the wire host on the page link handed to it — on a board
+        # with ROS as on one without: no ROS node of its own, no run namespace, nothing to configure.
+        host = command(Path("project"), None, timeout)
+        assert host[4:] == [sys.executable, "-u", "-m", "omo", "wire", "host", "project",
+                            "--until-stopped", "--timeout", repr(timeout)]
+        assert (device, namespace) == ("test", "/omo")
+        # Whatever in the service uses ROS — a damping check, a lifecycle command —
+        # initializes it inside the loopback session, and it is shut down once at exit.
+        rospy.init_node("omo_probe", disable_signals=True)
         return 0
 
     monkeypatch.setattr(serve, "_run_service", gateway)
     assert main(["serve", "--device", "test", "--root", str(tmp_path)]) == 0
+    rospy.init_node.assert_called_once()
     rospy.signal_shutdown.assert_called_once()
     assert (os.environ["ROS_HOSTNAME"], os.environ["ROS_IP"]) == ("device.local", "192.0.2.3")
 
