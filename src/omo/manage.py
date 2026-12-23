@@ -47,6 +47,7 @@ import tempfile
 import threading
 from collections import deque
 from collections.abc import Callable, Iterable
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext, suppress
 from dataclasses import asdict
 from functools import partial
@@ -520,8 +521,8 @@ def _why(run: _Run, ended: str, code: int) -> str | None:
 
 class Keeper:
     """Answers management on ``bus`` — the adapter's side of the stream — for
-    the device this runs on. Requests are taken one at a time, on a thread of
-    their own: the bus's spin only hands them over. The control host it starts
+    the device this runs on. The management thread serializes requests but
+    services heartbeats while a worker prepares a project. The control host it starts
     is a process of this device, kept in the root and ended by the page's
     word, by its own time running out, or by the service's end."""
 
@@ -561,6 +562,7 @@ class Keeper:
         self._timeout = timeout
         self._grace = grace
         self._queue: queue.Queue = queue.Queue()
+        self._deferred = deque()  # only the management thread touches this
         self._thread: threading.Thread | None = None
         self._preparation: threading.Thread | None = None
         self._closing = threading.Event()
@@ -668,7 +670,9 @@ class Keeper:
                             stats = {**details, **hil_timing.summary(rows)}
                             run.feed("omo-hil: " + json.dumps(stats, allow_nan=False), live=True)
                 try:
-                    asked = self._queue.get(timeout=0.5)
+                    if self._closing.is_set():
+                        break
+                    asked = self._deferred.popleft() if self._deferred else self._queue.get(timeout=0.5)
                 except queue.Empty:
                     if self._connection is not None and not self._bus.is_current(self._connection):
                         self._drop_link()
@@ -680,10 +684,7 @@ class Keeper:
                 connection, request, arrived = asked
                 if not self._bus.is_current(connection):
                     continue
-                # Backlogged messages cannot renew a lease or initiate a delayed handoff.
-                if (request["op"] == "robot.alive" or request.get("mode") == "real") and time.monotonic() - arrived >= 1:
-                    self._bus.publish(REPLY, json.dumps({"id": request["id"], "ok": False,
-                                       "error": "Expired real session request"}), expected_connection=connection)
+                if self._expired(connection, request, arrived):
                     continue
                 if self._connection != connection:
                     self._drop_link()
@@ -694,6 +695,54 @@ class Keeper:
         finally:
             self._close_monitor()
             self._cancel_uploads()
+
+    def _expired(self, connection, request: dict, arrived: float) -> bool:
+        # Backlogged messages cannot renew a lease or initiate a delayed handoff.
+        if (request["op"] == "robot.alive" or request.get("mode") == "real") and time.monotonic() - arrived >= 1:
+            self._bus.publish(REPLY, json.dumps({"id": request["id"], "ok": False,
+                               "error": "Expired real session request"}), expected_connection=connection)
+            return True
+        return False
+
+    def _prepare(self, work, *, stream=None, cancellable=True):
+        """Run file work off the management thread without handing over the session.
+
+        Only service the original connection's heartbeats and cancellation here.
+        Even status can take the store lock held by the worker. Replay other
+        requests in order, with their original arrival times, after preparation.
+        The completion marker goes through the same FIFO so a close already in
+        the queue wins. Join before the caller can clean up the workspace.
+        """
+        cancelled = False
+        with ThreadPoolExecutor(max_workers=1, thread_name_prefix="omo-project") as worker:
+            result = worker.submit(work)
+            result.add_done_callback(self._queue.put)
+            while True:
+                asked = self._queue.get()
+                if asked is result:
+                    break
+                if asked is None or self._closing.is_set():
+                    raise Refused("Service closing during project preparation")
+                connection, request, arrived = asked
+                if not self._bus.is_current(connection) or self._expired(*asked):
+                    continue
+                op = request["op"]
+                if op in ("start", "robot.observe"):
+                    # Never replay a queued start after a stop, even on reconnect.
+                    self._bus.publish(REPLY, json.dumps({"id": request["id"], "ok": False,
+                                       "error": "Project preparation in progress"}), expected_connection=connection)
+                    continue
+                urgent = op == "robot.alive" or (cancellable and op in ("robot.close", "stop"))
+                if connection != self._connection or not urgent:
+                    self._deferred.append(asked)
+                    continue
+                if ((op == "robot.close" and stream and request.get("stream") == stream)
+                        or (op == "stop" and request.get("user_stop") is not True)):
+                    cancelled = True
+                self._answer(request)
+        if cancelled or self._closing.is_set() or not self._bus.is_current(self._connection):
+            raise Refused("Request cancelled during project preparation")
+        return result.result()
 
     def _cancel_uploads(self) -> None:
         self._store.cancel_stagings(self._owner)
@@ -829,13 +878,15 @@ class Keeper:
         pending, self._approval = self._approval, None
 
         def check():
-            if self._thread is None or not self._bus.paired_browser(self._connection):
+            if self._closing.is_set() or self._thread is None or not self._bus.paired_browser(self._connection):
                 raise Refused("The paired browser disconnected")
 
         check()
         if pending is None or self.running:
             raise Refused("No pending controller review. Click Run again in BotLab.")
-        return pending.confirm(self._store, request, check)
+        # Review verifies the entire archive too. Keep its transaction atomic:
+        # a close or stop cannot undo an approval already saved on disk.
+        return self._prepare(lambda: pending.confirm(self._store, request, check), cancellable=False)
 
     def _paired(self):
         if not self._device or self._thread is None or not self._bus.paired_browser(self._connection):
@@ -901,7 +952,7 @@ class Keeper:
         self._close_monitor()
         workspace = _Workspace(prefix="observe-", dir=self._runs)
         try:
-            self._unpack(*selection, workspace, current=True)
+            self._prepare(lambda: self._unpack(*selection, workspace, current=True), stream=stream)
             self._paired()
             self._monitor = Monitor(workspace, self._device, selection, stream, self._connection,
                                     self._stream_event, _host_environment())
@@ -971,24 +1022,33 @@ class Keeper:
         workspace = _Workspace(prefix="controller-", dir=self._runs)
         lock = seat = timing = None
         try:
-            # The release remains immutable. A running project never writes
-            # back to the store, including Python's generated bytecode.
-            deployed = self._unpack(project, build, workspace, current=bool(physical),
-                                    target="real" if physical else "hil")
-            settings = project_settings(Path(workspace.name) / MANIFEST_PATH)
+            def unpack():
+                # Only the private workspace is writable, never the deployed release.
+                deployed = self._unpack(project, build, workspace, current=bool(physical),
+                                        target="real" if physical else "hil")
+                return deployed, project_settings(Path(workspace.name) / MANIFEST_PATH)
+
+            stream = physical["stream"] if physical else None
+            deployed, settings = self._prepare(unpack, stream=stream)
             lifecycle = settings.lifecycle
             if lifecycle is not None:
                 # Persisted approval never elevates an unpaired client.
                 if self._device:
                     self._paired()
                 require_approved(self._store.root, project, lifecycle)
-            # Before any control authority is taken: a model may still be converting.
-            # The page waits 120 s for a start, so both share one limit.
-            if not physical:
-                control_loop.wait(TIMEOUT + start_at - time.monotonic())
-            control_loop.require()
-            acceleration = prepare_project(Path(workspace.name), wait=not physical,
-                                           timeout=TIMEOUT + start_at - time.monotonic())
+
+            def prepare_models():
+                # The page waits 120 s for a start, so both share one limit.
+                if not physical:
+                    control_loop.wait(TIMEOUT + start_at - time.monotonic())
+                control_loop.require()
+                acceleration = prepare_project(Path(workspace.name), wait=not physical,
+                                               timeout=TIMEOUT + start_at - time.monotonic())
+                if physical and self._store.current(project) != build:
+                    raise Refused("Select the current deployed build before using real hardware")
+                return acceleration
+
+            acceleration = self._prepare(prepare_models, stream=stream)
             if physical:
                 self._physical(request, project, build)
             self._close_monitor()

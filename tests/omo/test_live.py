@@ -3,12 +3,13 @@
 import csv
 import json
 import sys
+import threading
 from unittest.mock import Mock
 
 import pytest
 
 from omo import _clock as time
-from omo import authority
+from omo import authority, manage
 from omo._errors import AuthorityError
 from omo.contract import CONTROL
 from omo.real import live, monitor
@@ -150,6 +151,118 @@ def test_live_request_bound_to_stream_device_build_and_motion_confirmation(local
     assert page.hear("run.ended")["run"]["id"] == run["id"]
     assert not page.ask("start", **args)["ok"]
     assert len(launched) == 2
+
+
+@pytest.mark.parametrize("step", ["archive", "models", "approval"])
+def test_heartbeat_during_project_preparation(local, monkeypatch, step):
+    page, launched = local
+    monkeypatch.setattr(page.bus, "paired_browser", page.bus.is_current)
+    monkeypatch.setattr(sys.modules[__name__], "OBSERVER", OBSERVER.replace("calibrated=True", "calibrated=False"))
+    args = deploy(page, _first_calibration(), step != "approval")
+    args.pop("seconds")
+    args.update(stream=STREAM)
+    assert page.ask("robot.observe", **args)["ok"]
+    page.hear("robot.sample")
+    args.update(mode="real", device="demo", confirm_motion=True,
+                calibration=dict(joint="joint1", amplitude=.01, frequency=1, duration=.25))
+    op = "start"
+    if step == "approval":
+        args = page.ask("start", **args)["review"]
+        args.pop("lifecycle")
+        op = "ownership.approve"
+
+    entered, release = threading.Event(), threading.Event()
+    name = "prepare_project" if step == "models" else "_check_archive"
+    original = getattr(manage, name)
+
+    def blocked(*a, **kw):
+        assert threading.current_thread() is not page.keeper._thread
+        entered.set()
+        assert release.wait(8)
+        return original(*a, **kw)
+
+    monkeypatch.setattr(manage, name, blocked)
+    pulse = Mock(wraps=monitor.heartbeat)
+    monkeypatch.setattr(monitor, "heartbeat", pulse)
+    page.page.publish(manage.REQUEST, json.dumps(dict(op=op, id=500, **args)))
+    try:
+        assert entered.wait(3)
+        # Status takes the store lock, already held inside _check_archive.
+        page.page.publish(manage.REQUEST, json.dumps(dict(op="status", id=501)))
+        page.keeper._queue.put((page.bus.connection, dict(op="robot.alive", id=502, stream=STREAM),
+                                time.monotonic() - 2))
+        assert page.ask("robot.alive", stream="wrong", wait=2)["ok"]
+        assert page.ask("robot.alive", stream=STREAM, wait=2)["ok"]
+        pulse.assert_called_once_with(page.keeper._monitor.process)
+        assert [r["id"] for r in page.replies] == [502] and not page.replies[0]["ok"]
+        assert launched == [None]
+    finally:
+        release.set()
+    assert page.ask("status")["ok"]
+    assert [r["id"] for r in page.replies] == [502, 500, 501]
+    assert page.replies[1]["ok"], page.replies
+    if step == "approval":
+        assert page.replies[1]["approved"] and launched == [None]
+    else:
+        assert launched[1]["calibration"] == args["calibration"]
+        page.ask("stop")
+
+
+@pytest.mark.parametrize("cancel", ["stop", "robot.close", "disconnect", "stale", "failure"])
+def test_no_delayed_handoff_after_interrupted_preparation(local, monkeypatch, cancel):
+    page, launched = local
+    monkeypatch.setattr(page.bus, "paired_browser", page.bus.is_current)
+    args = deploy(page, _profile().document, True)
+    args.pop("seconds")
+    args.update(stream=STREAM)
+    assert page.ask("robot.observe", **args)["ok"]
+    page.hear("robot.sample")
+    args.update(mode="real", device="demo", confirm_motion=True)
+    entered, release = threading.Event(), threading.Event()
+    folders = []
+
+    def prepare(folder, **kw):
+        folders.append(folder)
+        entered.set()
+        assert release.wait(8)
+        if cancel == "failure":
+            raise manage.Refused("model unavailable")
+        return []
+
+    monkeypatch.setattr(manage, "prepare_project", prepare)
+    page.page.publish(manage.REQUEST, json.dumps(dict(op="start", id=500, **args)))
+    try:
+        assert entered.wait(3)
+        assert not page.ask("start", wait=2, **args)["ok"]
+        if cancel == "disconnect":
+            old = page.bus.connection
+            page.disconnect()
+            page.connect()
+            deadline = time.monotonic() + 2
+            while page.bus.is_current(old):
+                assert time.monotonic() < deadline
+                time.sleep(.01)
+            # Reject even a fresh connection's start. It must not run later
+            # ahead of a stop that arrived during the original preparation.
+            reply = page.ask("start", project_id=args["project_id"], build_id=args["build_id"], wait=2)
+            assert not reply["ok"] and "in progress" in reply["error"]
+            page.page.publish(manage.REQUEST, json.dumps(dict(op="stop", id=501)))
+        elif cancel == "stale":
+            page.keeper._monitor.process.kill()
+            page.hear("robot.error")
+        elif cancel != "failure":
+            assert page.ask(cancel, stream=STREAM, wait=2)["ok"]
+    finally:
+        release.set()
+    assert page.ask("status")["ok"]
+    assert launched == [None] and not page.keeper.running
+    assert not folders[0].exists()
+    if cancel == "disconnect":
+        assert [r["id"] for r in page.replies] == [501]
+    else:
+        reply, = page.replies
+        expected = {"stale": "Fresh calibrated", "failure": "model unavailable"}.get(cancel, "cancelled")
+        assert reply["id"] == 500 and not reply["ok"] and expected in reply["error"]
 
 
 def test_launch_stamp_only_for_drive(monkeypatch):
