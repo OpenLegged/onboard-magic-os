@@ -36,6 +36,10 @@ from .contract import (
 
 #: How far a wait looks ahead at a time, on the bus clock.
 _STEP = 0.01
+_MIN_WAIT = 0.0002
+
+#: Realtime: how often the target in effect goes out, as a robot's motors are sent theirs.
+COMMAND_HZ = 200
 
 
 class ResetRequested(Exception):
@@ -74,6 +78,9 @@ class RemoteAdapter:
         self._last: RobotState  # the last state the host went by: what the next one must be after
         self._realtime = False
         self._unanswered: dict[tuple, tuple[CommandFrame, float]] = {}
+        self._repeats = 0  # how often one control is sent again until the next
+        self._repeat: tuple[CommandFrame, float, int] | None = None  # the control, when it is due, how often still
+        self.sequence = 0  # realtime: the last control sequence sent, repeats included
         # A bus to an endpoint in this process carries a command as it is (omo.local).
         self._encode_command = getattr(bus, "encode_command", transport.encode_frame)
         bus.subscribe(INFO, self._on_info, keep=True)
@@ -96,6 +103,13 @@ class RemoteAdapter:
     def realtime(self) -> bool:
         """Whether the adapter and this host run on the realtime clock."""
         return self._realtime
+
+    def repeat(self, control_hz: float) -> None:
+        """Realtime: send each control again every ``1 / COMMAND_HZ`` until the next one.
+
+        Only while this host waits for a state, on its own thread: a controller that hangs
+        repeats nothing. A repeat keeps its control's expiry, so it cannot outlive it either."""
+        self._repeats = max(0, math.ceil(COMMAND_HZ / control_hz) - 1) if self._realtime else 0
 
     # -- what the adapter is ------------------------------------------------
 
@@ -170,6 +184,7 @@ class RemoteAdapter:
             return Receipt(False, None, "frame: not a CommandFrame", self.time)
         if self._realtime and frame.kind != STOP:
             return self._command_realtime(frame, telemetry)
+        self._repeat = None
         if (self._in_flight or self._step) and frame.kind != STOP:
             raise AdapterError("previous command still pending")
         self._seen = self._arrivals
@@ -218,6 +233,12 @@ class RemoteAdapter:
         self._seen = self._arrivals
         self._last = self._state
         self._stray = None
+        self._send_realtime(frame, telemetry)
+        self._repeat = (frame, self._bus.now + 1 / COMMAND_HZ, self._repeats) if self._repeats else None
+        return Receipt(True, frame.sequence, None, self.time, frame.target_id,
+                       frame.generation, frame.session, frame.kind)
+
+    def _send_realtime(self, frame: CommandFrame, telemetry=None) -> None:
         sent_at = self._bus.now
         key = (frame.session, frame.generation, frame.sequence)
         self._unanswered[key] = (frame, sent_at)
@@ -230,8 +251,22 @@ class RemoteAdapter:
         except BaseException:
             self._unanswered.pop(key, None)
             raise
-        return Receipt(True, frame.sequence, None, self.time, frame.target_id,
-                       frame.generation, frame.session, frame.kind)
+        self.sequence = frame.sequence
+
+    def _until_repeat(self) -> float:
+        """Send the control in effect again when it is due. Returns how long until the next time."""
+        if self._repeat is None:
+            return _STEP
+        frame, due, left = self._repeat
+        wait = due - self._bus.now
+        if wait > 0:
+            return wait
+        again = dataclasses.replace(frame, sequence=self.sequence + 1)
+        # The grid stays the first send's: a late repeat does not push the ones after it.
+        due += 1 / COMMAND_HZ
+        self._repeat = (frame, due, left - 1) if left > 1 else None
+        self._send_realtime(again)
+        return max(0.0, due - self._bus.now) or _MIN_WAIT
 
     def advance(self) -> PeriodReport | None:
         """Wait for the state after the last one — after it by the adapter's
@@ -271,6 +306,8 @@ class RemoteAdapter:
         physics is the adapter's to restore."""
         before = self.generation
         self._reset_to = before + 1
+        self._repeat = None
+        self.sequence = 0
         self._step = None
         self._error = None
         self._unanswered.clear()
@@ -316,7 +353,8 @@ class RemoteAdapter:
                 if required:
                     raise AdapterError(f"no {what} within {self._timeout:g} s")
                 return False
-            self._bus.spin(min(remaining, _STEP))
+            repeat = self._until_repeat() if self._realtime and allow_pause and not self._error else _STEP
+            self._bus.spin(min(remaining, _STEP, repeat))
         return True
 
     def _on_info(self, text: str | AdapterInfo) -> None:

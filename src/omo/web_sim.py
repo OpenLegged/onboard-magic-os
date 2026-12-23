@@ -621,6 +621,8 @@ class WebSimulation:
             if reusable:
                 text = transport.RelayCommand(text, outgoing, telemetry)
             self._command_count += 1
+            # Sent again, not computed: the state the controller has now is still the one it answered.
+            repeated = realtime and self._last is not None and frame.output is self._last.output
             if realtime and frame.kind != STOP:
                 self._session = frame.session
                 self._last = frame
@@ -636,7 +638,7 @@ class WebSimulation:
                 else:
                     self._last = frame
             self.page.publish(COMMAND, text, expected_connection=self._link)
-            if realtime and frame.kind != STOP:
+            if realtime and frame.kind != STOP and not repeated:
                 self._busy = False
                 self._deliver_if_due()
 

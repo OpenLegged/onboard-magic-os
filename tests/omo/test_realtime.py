@@ -470,6 +470,37 @@ def test_realtime_receipts_are_checked_asynchronously_and_refusal_stops():
     assert not adapter.state().inputs[-1].valid
 
 
+def test_a_control_goes_out_every_5_ms_until_the_next_state_and_never_from_a_busy_controller():
+    bus = MemoryBus()
+    sent = []
+    bus.subscribe(COMMAND, lambda text: sent.append((bus.now, transport.decode_web_command(text)[0])))
+    bus.publish(INFO, transport.encode_info(REALTIME_BROWSER), keep=True)
+    script = [(0.0, INITIAL), (0.031, active_state(1, 0.02, generation=1)), (0.120, active_state(2, 0.04, generation=1))]
+
+    def page():
+        while script and bus.now >= script[0][0]:
+            bus.publish(STATE, transport.encode_state(script.pop(0)[1]))
+
+    bus.every(0.001, page)
+    adapter = RemoteAdapter(bus, timeout_s=0.5)
+    adapter.repeat(50)
+    first = control_frame(adapter, 1)
+    assert adapter.command(first).accepted
+    assert adapter.advance().status == ACTIVE
+    frames = [frame for _, frame in sent]
+    assert [frame.sequence for frame in frames] == [1, 2, 3, 4] and adapter.sequence == 4
+    assert all(frame.output == first.output and frame.expires_at == first.expires_at for frame in frames)
+    gaps = [after - before for (before, _), (after, _) in zip(sent, sent[1:])]
+    assert gaps == pytest.approx([0.005] * 3, abs=0.0021)
+    # Computing: this thread is not in advance(), so nothing goes out.
+    bus.spin(0.02)
+    assert len(sent) == 4
+    # A late state: three repeats, then silence, and the page's watchdog ends the run.
+    assert adapter.command(control_frame(adapter, 5)).accepted
+    assert adapter.advance().sequence == 2
+    assert [frame.sequence for _, frame in sent] == list(range(1, 9))
+
+
 def test_stop_is_synchronous_and_the_next_run_needs_a_reset():
     bus = MemoryBus()
     sent = []

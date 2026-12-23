@@ -267,6 +267,7 @@ class ControlHost:
                 sequence=frame.sequence, receipt=receipt, period=period,
             )
         if self._realtime:
+            self._sequence = adapter.sequence  # its repeats took numbers too
             self._count_skipped(state.stamp, period.stamp)
         self._advanced += 1
         ended = None
@@ -404,6 +405,8 @@ class ControlHost:
         info = self.adapter.info if self.adapter.remote else None
         self._web_hil = info is not None and info.web_hil
         self._realtime = self._web_hil and info.offers_realtime
+        if self._realtime:
+            self.adapter.repeat(self._project.control_hz)
         try:
             self._project.prepare(info)
             # Compiling a large project can outlive the page's idle sample.
