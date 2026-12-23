@@ -12,6 +12,7 @@ from botlab._release import WORKSPACE_ARCHIVE_MANIFEST, create_project_archive
 from omo._errors import AdapterError, ManifestError
 from omo.adapter import load_manifest, validate_manifest
 from omo.adapter.manifest import read_yaml
+from omo.manage import Refused, _read_archive, pack_archive
 from omo.replay import ReplayController
 from tests.omo.conftest import EXAMPLE, MAIN, profile_path
 
@@ -25,6 +26,22 @@ def edit(path, **fields):
     data = read_yaml(path)
     data.update(fields)
     path.write_text(yaml.safe_dump(data))
+
+
+def test_profile_only_extracts_the_referenced_preset_in_any_order(project, tmp_path):
+    manifest = read_yaml(profile_path(project))
+    manifest["robot"]["preset"] = "assets/bench/arm.preset.yaml"
+    files = [("assets/bench/arm.preset.yaml", (project / "arm.preset.yaml").read_bytes()),
+             ("config/runtime.yaml", (project / "config/runtime.yaml").read_bytes()),
+             ("config/sim2real.yaml", yaml.safe_dump(manifest).encode())]
+    folder = tmp_path / "profile"
+    data = pack_archive([("unused.preset.yaml", b"unused"), *files, ("policy.onnx", b"unused")])
+    _read_archive(io.BytesIO(data), folder, profile_only=True)
+    assert load_manifest(folder).preset == "assets/bench/arm.preset.yaml"
+    assert {p.relative_to(folder).as_posix() for p in folder.rglob("*") if p.is_file()} == set(dict(files))
+    duplicate = pack_archive([*files, ("unused", b""), ("unused", b"")])
+    with pytest.raises(Refused, match="two files"):
+        _read_archive(io.BytesIO(duplicate), folder, profile_only=True)
 
 
 def test_profile_resolves_project_without_importing_controller_or_mutating_source(project):

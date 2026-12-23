@@ -63,6 +63,7 @@ class WebSimulation:
         self._offset = 0
         self._command_count = 0  # Survives resets within a page connection.
         self._latest = None
+        self._timing = None
         self._clear("waiting for a simulation model")
         page.subscribe(INFO, self._describe)
         page.subscribe(STATE, self._observe)
@@ -87,7 +88,29 @@ class WebSimulation:
         if setter is not None:
             setter(enabled)
 
+    def set_timing(self, timing):
+        with self._lock:
+            self._timing = timing
+
+    def _step_record(self):
+        """The host's numbers for a control that carries no telemetry: where the
+        host is in this process and tells the page only now and then; nothing
+        where the telemetry is all there is."""
+        return None
+
+    def timing_snapshot(self):
+        # A slow publication must not hold up a stop request for diagnostics.
+        if not self._lock.acquire(blocking=False):
+            return None
+        try:
+            if self._timing is not None:
+                return self._timing.snapshot(time.monotonic())
+        finally:
+            self._lock.release()
+
     def _clear(self, reason):
+        if self._timing is not None:
+            self._timing.interrupt("detached" if reason else "reset")
         self._drop_latest()
         self.info = self.state = self._pending = None
         self._session = None
@@ -425,6 +448,8 @@ class WebSimulation:
     def _fail_realtime(self, reason):
         self._drop_latest()
         self._reason = reason
+        if self._timing is not None:
+            self._timing.interrupt("fault")
         previous = self.state
         if previous is None:
             return
@@ -486,6 +511,13 @@ class WebSimulation:
         if previous is None or (previous.sequence, previous.stamp) != (state.sequence, state.stamp):
             self._busy = True
         self._publish_state()
+        if self._timing is not None:
+            if self._reason or self.state.status == FAULT:
+                self._timing.interrupt("fault")
+            else:
+                advanced = previous is None or (previous.sequence, previous.stamp) != (state.sequence, state.stamp)
+                # ``_seen`` is when the page's state arrived, not when it was delivered.
+                self._timing.observe(self.state, self._seen, advanced=advanced, realtime=True)
 
     def _deliver_if_due(self):
         if (self._defer_delivery or self._clock is None
@@ -525,6 +557,8 @@ class WebSimulation:
                 # Report the fault without advancing the trusted clock used for STOP.
                 self._reason = state.reason or "simulation did not advance one period for the control"
                 self.state = replace(previous, inputs=(InputStatus(transport.UNREADABLE, False),))
+                if self._timing is not None:
+                    self._timing.interrupt("fault")
                 self._publish_state()
                 return
             # An invalid input must reach a running host, never masquerade as
@@ -564,6 +598,12 @@ class WebSimulation:
             # text can go on as it came when nothing in it was resolved.
             rewrite = self._offset or self._reason or state.sensors or state.parameters
             self._publish_state(text if isinstance(text, str) and not rewrite else None)
+            if self._timing is not None:
+                if self._reason or self.state.status == FAULT:
+                    self._timing.interrupt("fault")
+                else:
+                    advanced = previous is None or previous.sequence != state.sequence
+                    self._timing.observe(self.state, self._seen, advanced=advanced)
 
     def _publish_state(self, original=None):
         try:
@@ -629,14 +669,23 @@ class WebSimulation:
                 self._max_sent = (frame.sequence if self._max_sent is None
                                   else max(self._max_sent, frame.sequence))
                 self._unanswered[(frame.session, frame.generation, frame.sequence)] = frame
+                if self._timing is not None and not repeated:
+                    # A row per computed control: a repeat sends the same target again, it is no step.
+                    self._timing.command(frame, state, info.control_period, telemetry or self._step_record(),
+                                         time.monotonic())
             else:
                 self._pending = frame
                 self._sent_at = state.stamp if not realtime else now
                 self._session = frame.session
                 if frame.kind == STOP:
                     self._stop = frame
+                    if self._timing is not None:
+                        self._timing.interrupt("stopped")
                 else:
                     self._last = frame
+                    if self._timing is not None:
+                        self._timing.command(frame, state, info.control_period, telemetry or self._step_record(),
+                                             time.monotonic())
             self.page.publish(COMMAND, text, expected_connection=self._link)
             if realtime and frame.kind != STOP and not repeated:
                 self._busy = False
@@ -666,6 +715,9 @@ class WebSimulation:
                     return
                 del self._unanswered[key]
                 self._emit(RECEIPT, response)
+                # Only the receipt of the control itself, not of its repeats, is its row's.
+                if self._timing is not None:
+                    self._timing.receipt(response.accepted, time.monotonic(), sequence=frame.sequence)
                 return
             if self._pending is None:
                 return
@@ -673,6 +725,8 @@ class WebSimulation:
                     and (self._pending.kind == STOP or response.stamp == self._sent_at)):
                 if self._pending.kind == STOP:
                     self._confirmed = response.accepted
+                elif self._timing is not None:
+                    self._timing.receipt(response.accepted, time.monotonic())
                 self._pending = None
                 self._emit(RECEIPT, response)
 
@@ -684,6 +738,8 @@ class WebSimulation:
             requested, project = request
             if (self._connected() and self.state is not None and requested == self.state.generation
                     and (not self._stop or self._confirmed)):
+                if self._timing is not None:
+                    self._timing.interrupt("reset")
                 clock = project.get("clock") if isinstance(project, dict) else None
                 self._pending_reset = True
                 self._pending_clock = dict(clock) if isinstance(clock, dict) else None

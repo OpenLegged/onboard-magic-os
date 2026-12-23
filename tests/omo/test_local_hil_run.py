@@ -1,5 +1,6 @@
 """Run a deployed controller twice through the paired, local omo serve gateway."""
 
+import csv
 import json
 import os
 import queue
@@ -66,9 +67,35 @@ def test_local_hil_stop_while_paused_and_restart(tmp_path, page, monkeypatch, ha
     check_controller_restart(tmp_path, page, monkeypatch, handoff=handoff)
 
 
-def check_controller_restart(tmp_path, page, monkeypatch, *, handoff=False):
+def test_csv_collision_does_not_change_stop_or_block_the_next_run(tmp_path, page, monkeypatch):
+    check_controller_restart(tmp_path, page, monkeypatch, block_first_save=True)
+
+
+def check_timing(runs, run_id, generation, stats, *, blocked):
+    assert json.loads((runs / f"{run_id}.json").read_text())["hil_timing"] == stats
+    lines = (runs / f"{run_id}.log").read_text().splitlines()
+    assert json.loads(lines[-1].split("omo-timing: ")[1]) == stats
+    if blocked:
+        assert stats == {"save_error": "FileExistsError"}
+        assert (runs / "1.timing.csv").read_text() == "existing"
+        return
+    assert stats["steps"] == stats["saved"] == 3
+    assert (stats["samples"], stats["incomplete"], stats["paused"]) == (1, 2, 2)
+    assert stats["target_hz"] == 50 and stats["actual_hz"] > 0
+    assert stats["file"] == f"{run_id}.timing.csv"
+    rows = list(csv.DictReader((runs / stats["file"]).read_text().splitlines()))
+    assert [r["step"] for r in rows] == ["1", "2", "3"]
+    assert [r["sequence"] for r in rows] == ["1", "2", "1"]
+    assert [int(r["generation"]) for r in rows] == [generation - 1, generation - 1, generation]
+    assert [r["status"] for r in rows] == ["completed", "reset", "stopped"]
+    assert all(float(r["receipt_ms"]) >= 0 and float(r["compute_ms"]) >= 0 for r in rows)
+
+
+def check_controller_restart(tmp_path, page, monkeypatch, *, handoff=False, block_first_save=False):
     # The controller starts in its own working directory for either connection.
     monkeypatch.setenv("PYTHONPATH", str(Path(serve.__file__).resolve().parents[2]))
+    monkeypatch.setattr("omo.manage.HIL_LOG_INTERVAL", 0)
+    runs = tmp_path / "store" / "runs"
     messages = defaultdict(deque)
     for topic in (RESET, COMMAND, REPLY, EVENT):
         page.subscribe(topic, messages[topic].append)
@@ -153,6 +180,12 @@ def check_controller_restart(tmp_path, page, monkeypatch, *, handoff=False):
         acknowledge(state, CONTROL, 2)
         page.publish(STATE, transport.encode_state(replace(state, paused=True)))
         assert ask("status")["simulation"]["ready"]
+        live = [json.loads(line.split("omo-hil: ")[1]) for _, line in ask("log")["lines"]
+                if line.startswith("omo-hil: ")]
+        assert live[-1]["steps"] == 2 and live[-1]["samples"] == 1
+        assert live[-1]["pending"]["paused"] and live[-1]["pending"]["receipt"]
+        assert not live[-1]["pending"]["state"]
+        assert not (runs / f"{run_id}.timing.csv").exists()
         if handoff:
             assert not marker.exists()
 
@@ -180,11 +213,15 @@ def check_controller_restart(tmp_path, page, monkeypatch, *, handoff=False):
             with pytest.raises(AuthorityError):
                 authority.device_lock()
 
+        blocked = block_first_save and run_id == 1
+        if blocked:
+            (runs / "1.timing.csv").write_text("existing")
         stop = request("stop")
         acknowledge(state, STOP, 1)
         ended = answer(stop)["run"]
         assert (ended["id"], ended["ended"], ended["by"]) == (run_id, "stopped", "page"), ended
         assert ended["stop_confirmed"]
+        check_timing(runs, run_id, state.generation, ended["hil_timing"], blocked=blocked)
         if handoff:
             assert marker.exists()
             assert json.loads(take(EVENT)) == {"event": "run.restoring", "run": {**run, "restoring": True}}

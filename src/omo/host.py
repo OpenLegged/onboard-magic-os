@@ -294,6 +294,13 @@ class ControlHost:
         self._told = told
         return {**self._project.telemetry(), **timings, "receipt_ms": self.adapter.receipt_ms}
 
+    def record(self) -> dict:
+        """This step's numbers for the board's own timing record (``omo.hil.timing``):
+        kept for every step, whether or not the page is told them."""
+        step = self._project.last_result
+        return {"compute_ms": self._timings.latest_ms()["compute_ms"],
+                "calls": step.calls, "inference_ms": step.inference_ms}
+
     def stop(self) -> Receipt:
         """End the run, recording stop acknowledgement separately from release."""
         self._require(RUNNING, "stop")

@@ -16,7 +16,7 @@ import socket
 import threading
 import time
 from concurrent.futures import Future
-from dataclasses import replace
+from dataclasses import astuple, replace
 
 import pytest
 from botlab.hil.wsstream import WebSocketStream
@@ -24,6 +24,7 @@ from botlab.hil.wsstream import WebSocketStream
 from omo import board_channel, local, transport
 from omo.bus import COMMAND, INFO, MANAGE_REQUEST, RECEIPT, STATE
 from omo.contract import ACTIVE, CONTROL, Receipt
+from omo.hil.timing import Step
 from omo.manage import REPLY, Refused
 from omo.remote import RemoteAdapter
 from omo.wire import ws
@@ -486,6 +487,39 @@ def test_a_packet_that_is_not_what_it_says_ends_the_page_link(packet):
         relay._status = Future()  # a status is being waited for, as a `Q` leaves it
         with pytest.raises(OSError, match="not readable"):
             relay.recv(1)
+
+
+@pytest.mark.parametrize("packet", [
+    b"g" + local._pack(["not", "a", "snapshot"]), b"g" + local._pack(([], [])),
+    b"g" + local._pack(({"steps": 1}, [[1, 2]])),
+])
+def test_a_timing_snapshot_that_is_not_what_it_says_ends_the_page_link(packet):
+    """A snapshot of the run's timings the service cannot read as rows is not guessed at."""
+    parent, child = socket.socketpair()
+    with parent, child:
+        local._send(child, packet)
+        parent.settimeout(1)
+        simulation = local.LocalSimulation.__new__(local.LocalSimulation)
+        stream = local.PageStream.__new__(local.PageStream)
+        stream.relay = relay = local.Relay(parent, stream, simulation)
+        relay._snapshot = Future()  # a snapshot is being waited for, as a `G` leaves it
+        with pytest.raises(OSError, match="not readable"):
+            relay.recv(1)
+
+
+def test_a_timing_snapshot_crosses_the_channel_as_plain_rows():
+    parent, child = socket.socketpair()
+    with parent, child:
+        row = Step(1, 1, 1, 0.0, 1.5, 20.0, 2.0, 3.0, 1.0, 2, 4.0, 5.0, 30.0, False, "completed")
+        local._send(child, b"g" + local._pack(({"steps": 1}, [astuple(row)])))
+        parent.settimeout(1)
+        simulation = local.LocalSimulation.__new__(local.LocalSimulation)
+        stream = local.PageStream.__new__(local.PageStream)
+        stream.relay = relay = local.Relay(parent, stream, simulation)
+        relay._snapshot = Future()
+        with pytest.raises(TimeoutError):  # dealt with: the reader looks at the page again
+            relay.recv(1)
+        assert relay._snapshot.result() == ({"steps": 1}, [row])
 
 
 def test_the_endpoint_state_round_trips_whole():
