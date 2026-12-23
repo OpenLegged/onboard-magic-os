@@ -6,6 +6,12 @@ package then installs it in a systemd unit of its own, because the installation
 restarts this service, and restores the previous release if anything fails. Its
 outcome is in ``upgrade.json``, which the restarted service reports.
 
+From format 2 on, a package may also carry the board's NPU tools, for a board
+whose ``status`` names them in the upgrade capability: the unit checks them and
+puts them in place before the restart, and puts the previous ones back with the
+release. An older OMO refuses such a package by its format, and never installs
+OMO without the tools.
+
 A paired browser can already deploy and run code as this user, so an upgrade
 grants it nothing new.
 """
@@ -24,13 +30,26 @@ import sys
 from contextlib import suppress
 from pathlib import Path
 
+from .acceleration.auto import target
 from .manage import CHUNK, MAX_ARCHIVE, Refused, _read_archive
 
 UNIT = "omo-upgrade.service"
 MANIFEST = "omo-upgrade.json"
 FORMAT = 1
+#: Format 2 is format 1 plus the board's NPU tools in one compressed file. An OMO that
+#: knows only format 1 refuses it by name, and never installs OMO without the tools.
+NPU_FORMAT = 2
+FORMATS = (FORMAT, NPU_FORMAT)
+NPU_ARCHIVE = "npu.tar.gz"
 HELPERS = ("install_release.py", "board_services.py")
 _SHA256 = re.compile(r"[0-9a-f]{64}")
+
+
+def _accelerator() -> str | None:
+    """The inference tools a package can carry for this board: the Rockchip NPU tools, on a
+    board with that NPU and a Python they are built for. What install_board.py installs over SSH."""
+    board = target() if platform.machine() == "aarch64" and sys.version_info[:2] <= (3, 12) else None
+    return "rknn" if board is not None and board[0] == "rknn" else None
 
 
 def installed() -> Upgrade | None:
@@ -71,9 +90,11 @@ class Upgrade:
         self._expected: tuple[int, str] | None = None
 
     def capability(self) -> dict:
-        """What a package has to be built for."""
+        """What a package has to be built for, and which of its inference tools it may carry."""
+        accelerator = _accelerator()
         return {"version": FORMAT, "machine": platform.machine(),
-                "python": list(sys.version_info[:3]), "libc": _libc()}
+                "python": list(sys.version_info[:3]), "libc": _libc(),
+                **({"accelerator": accelerator} if accelerator else {})}
 
     def status(self) -> dict | None:
         """The last upgrade: ``installing``, ``restarting``, ``done`` or ``failed``."""
@@ -196,7 +217,7 @@ class Upgrade:
             digests = manifest["sha256"], manifest["wheelhouse_sha256"]
         except (ValueError, KeyError, TypeError) as error:
             raise Refused("this is not an OMO upgrade package") from error
-        if fields["format"] != FORMAT:
+        if type(fields["format"]) is not int or fields["format"] not in FORMATS:
             raise Refused(f"unsupported upgrade package format {fields['format']!r}")
         if (not isinstance(fields["revision"], str) or fields["wheel"] not in files
                 or not all(isinstance(item, str) and _SHA256.fullmatch(item) for item in digests)):
@@ -205,4 +226,22 @@ class Upgrade:
         if (fields["machine"], fields["python"]) != here:
             raise Refused(f"this package is for {fields['machine']} with Python {fields['python']}, "
                           f"the board is {here[0]} with Python {here[1]}")
+        if fields["format"] == NPU_FORMAT:
+            self._check_npu(manifest, files)
         return manifest
+
+    def _check_npu(self, manifest: dict, files: list[str]) -> None:
+        """A package with NPU tools says what they are, can install them, and is for a board
+        that has the NPU."""
+        npu = manifest.get("npu")
+        if (not isinstance(npu, dict) or NPU_ARCHIVE not in files
+                or not isinstance(npu.get("version"), str) or not npu["version"]
+                or not all(isinstance(npu.get(key), str) and _SHA256.fullmatch(npu[key])
+                           for key in ("sha256", "tree_sha256"))):
+            raise Refused("this is not an OMO upgrade package: its NPU tools are not described")
+        # The package's own board_services.py installs them. One from a release that predates
+        # the tools would install OMO, drop them and report success.
+        if f'NPU_ARCHIVE = "{NPU_ARCHIVE}"'.encode() not in (self._package / "board_services.py").read_bytes():
+            raise Refused("this package carries NPU tools that its own installer cannot install")
+        if _accelerator() != "rknn":
+            raise Refused("this package carries the Rockchip NPU tools, and the board has no Rockchip NPU")
