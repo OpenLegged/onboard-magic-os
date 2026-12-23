@@ -502,7 +502,7 @@ def test_never_accepts_future_measurements(ros):
 
 def test_output_rejects_pending_or_wrong_device_before_ros():
     profile = _validate_profile(direct_document())
-    profile.document["limits"]["velocity"] = None
+    profile.document["limits"]["effort"] = None
     profile = _validate_profile(profile.document)
     with pytest.raises(AdapterError, match="pending") as error:
         RosPort(profile, "demo", output=True)
@@ -510,7 +510,7 @@ def test_output_rejects_pending_or_wrong_device_before_ros():
     assert set(profile.for_live("demo").output_pending).issubset(missing)
     assert "protection.sender_watchdog" not in missing
     assert not {"behaviors.standby", "behaviors.stop", "behaviors.stand", "selfcheck"}.intersection(missing)
-    assert "limits.velocity" in missing
+    assert "limits.effort" in missing
     assert not any("stop" in key for key in missing)
     assert not {"io.joint_state.fields.device_ok", "io.joint_state.fields.manual_takeover"}.intersection(missing)
     assert len(set(missing)) == len(missing)

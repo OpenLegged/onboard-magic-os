@@ -35,6 +35,11 @@ Range range(Value raw) {
     return result;
 }
 
+Range position_range(Value raw) {
+    if (raw.is_null()) return {std::numeric_limits<double>::lowest(), std::numeric_limits<double>::max()};
+    return range(raw);
+}
+
 Range gain_range(Value raw) {
     auto result = range(raw);
     require(result.low >= 0, "gain range must be nonnegative");
@@ -117,14 +122,15 @@ double Range::position_target(double value, const std::string& joint) const {
 }
 
 PresetLimits::PresetLimits(Value config, std::size_t joints) try {
-    if (!has(config, "limits")) return;
-    auto raw = field(config, "limits");
-    only(raw, {"position", "velocity", "effort", "gains", "slew", "torqueSpeed"});
-    require(raw.get_object().value().size() > 0, "expected a non-empty mapping");
-    require(!(has(raw, "position") && has(config, "jointPositionLimits")),
-            "position conflicts with jointPositionLimits");
-    require(!(has(raw, "effort") && has(config, "effortLimit")), "effort conflicts with effortLimit");
-    require(!(has(raw, "torqueSpeed") && has(config, "torqueSpeed")), "duplicate torqueSpeed");
+    const bool nested = has(config, "limits");
+    const bool legacy = !has(config, "presetVersion") || field(config, "presetVersion").get_uint64().value() == 1;
+    if (!legacy) require(field(config, "presetVersion").get_uint64().value() == 2, "invalid presetVersion");
+    if (!nested && !has(config, "torqueSpeed")) return;
+    auto raw = nested ? field(config, "limits") : config;
+    if (nested) {
+        only(raw, {"position", "velocity", "effort", "gains", "slew", "torqueSpeed"});
+        require(raw.get_object().value().size() > 0, "expected a non-empty mapping");
+    }
 
     auto order = field(config, "jointNames").get_array().value();
     require(order.size() == joints, "jointNames must match actionDimension");
@@ -136,7 +142,13 @@ PresetLimits::PresetLimits(Value config, std::size_t joints) try {
                 "jointNames must contain unique native joint names without surrounding whitespace");
         names.push_back(std::move(name));
     }
-    position = expand(raw, "position", names, range);
+    if (has(config, "torqueSpeed") && (!nested || !has(raw, "torqueSpeed"))) {
+        auto curves = expand(config, "torqueSpeed", names, curve);
+        if (legacy) torque_speed = std::make_shared<const std::vector<TorqueSpeed>>(std::move(curves));
+    }
+    if (!nested) return;
+    if (has(raw, "position")) require(!field(raw, "position").is_null(), "set unbounded joints individually");
+    position = expand(raw, "position", names, position_range);
     velocity = expand(raw, "velocity", names, range);
     effort = expand(raw, "effort", names, range);
     slew = expand(raw, "slew", names, positive);
@@ -149,7 +161,10 @@ PresetLimits::PresetLimits(Value config, std::size_t joints) try {
         kp = expand(gains, "kp", names, gain_range);
         kd = expand(gains, "kd", names, gain_range);
         // Only the device's stop path may select this gain.
-        if (has(gains, "safe_damping")) positive_field(gains, "safe_damping");
+        if (has(gains, "safe_damping")) {
+            require(legacy, "configure damping in lifecycle.on_stop");
+            positive_field(gains, "safe_damping");
+        }
     }
     working_gain(config, "kp", names, kp);
     working_gain(config, "kd", names, kd);

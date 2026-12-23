@@ -1,6 +1,9 @@
 """No hardware: actual management flow and ROS adapter against a fictional driver."""
 
+import hashlib
+import json
 from contextlib import nullcontext
+from dataclasses import replace
 from unittest.mock import Mock
 
 import pytest
@@ -8,6 +11,7 @@ import yaml
 
 from omo import authority
 from omo._errors import AdapterError, AuthorityError, ManifestError
+from omo.adapter import load_manifest
 from omo.adapter.manifest import _validate_profile
 from omo.real import damping
 from omo.real.ros_port import require_output
@@ -25,7 +29,6 @@ def example():
     doc = _damping(_profile().document)
     doc["lifecycle"]["on_stop"].pop()  # Always start policy_runtime only, even when initially off.
     doc["lifecycle"]["on_stop"][0]["kd"] = 5.
-    doc["limits"]["gains"]["safe_damping"] = 5.
     return doc
 
 
@@ -34,12 +37,55 @@ def test_dedicated_damping_does_not_raise_policy_gain_limits(tmp_path):
     profile = write_deployment(tmp_path, doc)
     require_output(profile, "demo")
     assert profile.document["limits"]["gains"]["kd"]["joint0"] == [0, 1]
+    assert profile.lifecycle.damping.kd == 5
+    old_digest = profile.lifecycle.damping_profile_sha256
+    unbound = replace(profile.lifecycle, damping_profile_sha256=None)
+    with pytest.raises(AdapterError, match="bound device profile"):
+        require_output(replace(profile, lifecycle=unbound), "demo")
+    doc["lifecycle"]["on_stop"][0]["kd"] = 4.
+    assert old_digest != write_deployment(tmp_path, doc).lifecycle.damping_profile_sha256
+    doc["limits"]["gains"] = None
+    assert require_output(write_deployment(tmp_path, doc), "demo").lifecycle.damping.kd == 4
+
+
+def test_legacy_damping_cap_still_has_to_match_lifecycle(tmp_path):
+    doc = example()
+    doc["limits"]["gains"]["safe_damping"] = 5.
+    with pytest.warns(UserWarning, match="safe_damping"):
+        require_output(write_deployment(tmp_path, doc), "demo")
     doc["limits"]["gains"]["safe_damping"] = 4.
     with pytest.raises(AdapterError, match="safe_damping"):
         require_output(write_deployment(tmp_path, doc), "demo")
     del doc["limits"]["gains"]["safe_damping"]
-    with pytest.raises(AdapterError, match="limits.gains.kd"):
+    doc["limits"]["gains"]["kp"]["joint0"][0] = 1
+    with pytest.raises(AdapterError, match="limits.gains.kp"):
         require_output(write_deployment(tmp_path, doc), "demo")
+
+
+def test_version_two_deployment_only_takes_damping_from_lifecycle(tmp_path):
+    write_deployment(tmp_path, example())
+    path = tmp_path / "arm.preset.yaml"
+    preset = yaml.safe_load(path.read_text())
+    preset["presetVersion"] = 2
+    path.write_text(yaml.safe_dump(preset))
+    assert require_output(load_manifest(tmp_path), "demo").lifecycle.damping.kd == 5.
+    preset["limits"]["gains"]["safe_damping"] = 5.
+    path.write_text(yaml.safe_dump(preset))
+    with pytest.raises(ManifestError, match="safe_damping.*lifecycle"):
+        load_manifest(tmp_path)
+
+
+@pytest.mark.parametrize("legacy", [True, False])
+def test_existing_damping_approval_survives_only_with_the_same_legacy_constraint(tmp_path, legacy):
+    doc = example()
+    if legacy:
+        doc["limits"]["gains"]["safe_damping"] = 5.
+    profile = write_deployment(tmp_path, doc)
+    old_payload = {"sim2real": yaml.safe_load(profile_path(tmp_path).read_text()),
+                   "resolved": profile.document, "hold_gains": profile.control.preset_gains}
+    old = json.dumps(old_payload, sort_keys=True, separators=(",", ":"), allow_nan=False)
+    same = profile.lifecycle.damping_profile_sha256 == hashlib.sha256(old.encode()).hexdigest()
+    assert same is legacy
 
 
 @pytest.mark.parametrize("case", [

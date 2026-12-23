@@ -15,6 +15,7 @@ from omo.real.proposals import output_gate
 from omo.real.ros_port import require_output
 from omo.real.sine import calibration_gains
 from tests.omo.conftest import EXAMPLE, ROOT, control, direct_document
+from tests.omo.deployment_fixture import write_deployment
 from tests.omo.test_mapped_outputs import FRAME, STAMP, _encode, _split
 
 
@@ -138,7 +139,40 @@ def test_gain_bounds_apply_to_sent_gains_and_explicit_limits(position):
     spec = position["io"]["joint_command"]
     spec["fields"]["kp"] = "stiffness"
     spec["units"]["kp"] = "Nm/rad"
-    with pytest.raises(AdapterError, match="limits.gains.kp.joint0"):
-        output_gate(_validate_profile(position), state)
+    limits = output_gate(_validate_profile(position), state).joints["joint0"]
+    assert limits.kp is None and limits.kd.high == 1
     position["limits"]["gains"] = None
-    assert "limits.gains" in _validate_profile(position).pending
+    assert "limits.gains" not in _validate_profile(position).pending
+
+
+def test_policy_limits_are_optional_and_explicit_continuous_motion_is_distinct_from_missing(tmp_path):
+    doc = direct_document()
+    limits = doc["limits"]
+    del limits["gains"], limits["velocity"]
+    limits["position"]["joint0"] = None
+    profile = require_output(write_deployment(tmp_path, doc), "demo")
+    state = SimpleNamespace(joints=[SimpleNamespace(name=name) for name in ("joint0", "joint1")],
+                            target_id="demo", generation=1)
+    gate = output_gate(profile, state)
+    assert gate.joints["joint0"].position is None and gate.joints["joint1"].position.high == 2
+    assert gate.joints["joint0"].velocity is None
+    assert gate.joints["joint0"].kp is gate.joints["joint1"].kd is None
+    assert gate.joints["joint0"].effort.high == 5
+    limits["position"] = {"joint0": None, "typo": [0, 2]}
+    with pytest.raises(ManifestError, match="limits.position"):
+        _validate_profile(doc)
+    limits["position"] = {"joint0": [None, 2], "joint1": [0, 2]}
+    assert "limits.position.joint0[0]" in _validate_profile(doc).output_pending
+    limits["position"] = None
+    assert "limits.position" in _validate_profile(doc).output_pending
+
+
+@pytest.mark.parametrize("key", ["velocity", "gains"])
+def test_optional_limit_sections_still_reject_incomplete_bounds(key):
+    doc = direct_document()
+    value = doc["limits"][key]
+    if key == "gains":
+        value = value["kp"]
+    value["joint1"][0] = None
+    with pytest.raises(AdapterError, match=f"limits.{key}"):
+        require_output(_validate_profile(doc), "demo")

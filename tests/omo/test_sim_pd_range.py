@@ -86,14 +86,14 @@ def test_sim_adapter_still_rejects_external_out_of_range_setpoints(tmp_path):
 
 
 @pytest.mark.parametrize("override", [True, False])
-def test_runtime_overrides_preset_for_simulation_and_device(tmp_path, override):
+def test_explicit_preset_precedes_legacy_runtime_for_simulation_and_device(tmp_path, override):
     path = arm(tmp_path, not override)
     (path / "config/runtime.yaml").write_text(yaml.safe_dump({
         "control_hz": 50, "limit_pd_target_to_joint_range": override,
     }))
     with ControlHost(path) as host:
         host.start()
-        expected = host.adapter.model.jnt_range[0, 1] if override else 0.75
+        expected = 0.75 if override else host.adapter.model.jnt_range[0, 1]
         with patch.object(host.adapter, "command", wraps=host.adapter.command) as send:
             for _ in range(2):
                 assert host.tick().receipt.accepted

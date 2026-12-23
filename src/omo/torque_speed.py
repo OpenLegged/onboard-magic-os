@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+import warnings
 from collections.abc import Mapping
 from dataclasses import dataclass
 from numbers import Real
@@ -138,6 +139,7 @@ def _runtime_range_override(project: str | Path | None) -> bool | None:
         return None
     if type(runtime[field]) is not bool:
         raise AdapterError(f"config/runtime.yaml {field}: expected true or false")
+    warnings.warn(f"config/runtime.yaml {field} is deprecated, use preset limitPdTargetToJointRange", stacklevel=3)
     return runtime[field]
 
 
@@ -158,17 +160,21 @@ def load_simulation_limits(
 ) -> tuple[dict[str, TorqueSpeed] | None, bool]:
     """Resolve active robot configs by scene namespace, independent of device files."""
     if not presets:
-        return None, True
-    check_range = _runtime_range_override(project)
+        return None, False
+    legacy_check = _runtime_range_override(project)
     defaults = set()
     curves = {}
     for prefix, config in presets.items():
-        default = config.get("limitPdTargetToJointRange", True)
+        legacy = config.get("presetVersion", 1) == 1
+        default = config.get("limitPdTargetToJointRange", legacy and (
+            legacy_check if legacy_check is not None else "position" in (config.get("limits") or {})
+        ))
         if type(default) is not bool:
             raise AdapterError("limitPdTargetToJointRange: expected true or false")
-        defaults.add(default)
+        if config.get("actionDimension") != 0:
+            defaults.add(default)
         limits = preset_limits(config)
-        if "torqueSpeed" in limits or "torqueSpeed" in config:
+        if "torqueSpeed" in limits or (legacy and "torqueSpeed" in config):
             source, field = ((limits, "limits.torqueSpeed") if "torqueSpeed" in limits
                              else (config, "torqueSpeed"))
             local = _curves(config.get("jointNames"), source["torqueSpeed"], field, "jointNames")
@@ -178,8 +184,6 @@ def load_simulation_limits(
                 if prefix + name in curves:
                     raise AdapterError(f"torqueSpeed: duplicate simulated joint {prefix + name!r}")
                 curves[prefix + name] = curve
-    if check_range is None:
-        if len(defaults) > 1:
-            raise AdapterError("conflicting preset flags: set limit_pd_target_to_joint_range in config/runtime.yaml")
-        check_range = defaults.pop()
-    return curves or None, check_range
+    if len(defaults) > 1:
+        raise AdapterError("conflicting preset flags: the OMO wire needs a common limitPdTargetToJointRange")
+    return curves or None, defaults.pop() if defaults else False

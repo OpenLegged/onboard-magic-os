@@ -92,6 +92,10 @@ def test_split_columns_and_gain_limits_by_joint(doc):
                             joints=[SimpleNamespace(name=k) for k, _ in FRAME.targets])
     output_gate(profile, state)
     del gains["kp"]
+    gate = output_gate(_validate_profile(doc), state)
+    assert gate.joints["joint0"].kp is None
+    assert gate.joints["joint1"].kd.high == 1
+    gains["kp"] = {"joint1": [0, 10]}
     with pytest.raises(AdapterError, match="limits.gains.kp.joint0"):
         output_gate(_validate_profile(doc), state)
     io["outputs"]["left"]["fields"]["position"] = "q"

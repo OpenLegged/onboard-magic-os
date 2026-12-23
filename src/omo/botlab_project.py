@@ -13,7 +13,7 @@ from typing import TYPE_CHECKING
 
 import numpy as np
 
-from ._errors import AdapterError, OmoError
+from ._errors import AdapterError, ManifestError, OmoError
 from .gravity_guard import load_gravity_guard, policy_gravity
 from .hil_subscription import simulation_fields
 from .observations import Observations
@@ -89,8 +89,20 @@ class CompiledProject:
             raise AdapterError(str(exc)) from exc
         from botlab._control import ControllerInput
 
+        from .adapter.project import verify_deployment
+
         self._input = ControllerInput  # the step's input, made without importing again
         try:
+            # A static plan exposes the original declarations for digest
+            # checks. The command bindings need each resolved active config.
+            self.robot_resources = tuple(
+                dict(item, config=self._run.session.preset_resolution(item["id"]).config)
+                for item in self._run.manifest["resources"] if item["kind"] == "robot"
+            )
+            try:
+                verify_deployment(self._run.directory, self.robot_resources, self._run.session)
+            except ManifestError as exc:
+                raise AdapterError(str(exc)) from exc
             self._run.session.register_scene_event_receiver(_page_plays_the_scene)
             self.torque_speed, self.limit_pd_target_to_joint_range = simulation_limits.install(
                 self.physics, directory, self.robot_resources,
@@ -123,10 +135,6 @@ class CompiledProject:
     @property
     def robot_sources(self) -> tuple[str, ...]:
         return tuple(item["source"] for item in self.robot_resources)
-
-    @property
-    def robot_resources(self) -> tuple[dict, ...]:
-        return tuple(item for item in self._run.manifest["resources"] if item["kind"] == "robot")
 
     @property
     def physics(self):

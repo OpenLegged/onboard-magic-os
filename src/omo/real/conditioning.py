@@ -65,6 +65,8 @@ def validate_conditioning(document, path=None) -> dict[str, TorqueSpeed] | None:
         positions = limits.get("position") if isinstance(limits, dict) else None
         _fields(positions, joints, "position_policy requires limits.position")
         for name, pair in positions.items():
+            if pair is None:
+                continue  # An explicitly continuous joint has no mechanical stop.
             _require(isinstance(pair, list) and len(pair) == 2 and all(map(_number, pair))
                      and pair[0] <= pair[1],
                      f"position_policy requires finite ordered limits.position.{name}")
@@ -194,7 +196,7 @@ class Conditioner:
                 lower, upper = _position_bounds(
                     name, target, sample, self._curves[name], feedforward=name in self._feedforward,
                 )
-            if self._positions:
+            if self._positions and self._positions[name] is not None:
                 low, high = self._positions[name]
                 lower, upper = max(lower, low), min(upper, high)
                 _require(lower <= upper, f"{name}: empty position and torque-speed intersection")

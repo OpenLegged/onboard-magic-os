@@ -378,6 +378,10 @@ def _bind_damping(plan: Lifecycle, source: dict, profile: dict, control: Project
     names = profile["joints"]["canonical_order"]
     _require(names, "joints.canonical_order", "required for damping")
     data = {"sim2real": source, "resolved": profile}
+    if "safe_damping" not in (profile["limits"]["gains"] or {}):
+        # An approval made while the policy kd range was mandatory must
+        # not silently authorize an independently chosen shutdown gain.
+        data["damping_gain_source"] = "lifecycle.on_stop"
     if control and control.preset_gains and profile["behaviors"]["hold"] is None:
         data["hold_gains"] = control.preset_gains
     try:
@@ -510,7 +514,7 @@ def read_yaml(path: Path) -> Any:
 def _normalize_defaults(document: dict) -> None:
     document.setdefault("calibration", None)
     document.setdefault("protection", {})
-    for section, keys in (("limits", ("slew", "gains")), ("behaviors", ("hold",)),
+    for section, keys in (("limits", ("velocity", "slew", "gains")), ("behaviors", ("hold",)),
                           ("io", ("clocks", "freshness", "imu")),
                           ("protection", ("sender_watchdog", "hal_or_hardware_watchdog"))):
         if isinstance(document.get(section), dict):
@@ -589,10 +593,9 @@ def _validate_profile(document: Any, *, path: Path | None = None, control: Proje
         schema["calibration"] = "joint_calibration"
     _check_object({key: value for key, value in document.items() if key not in ("lifecycle", "inference")},
                   schema, "", pending)
-    fields = (io["joint_command"] or {}).get("fields")
-    selected = set(COMMAND_FIELDS).intersection(fields) if isinstance(fields, dict) else set()
-    if selected and selected.isdisjoint(("kp", "kd")):
-        pending = [key for key in pending if key != "limits.gains"]
+    # Optional *sections*. An incomplete bound inside a supplied section
+    # stays pending, including a null endpoint in a range.
+    pending = [key for key in pending if key not in ("limits.velocity", "limits.gains")]
     # The internal transport may include status fields which do not gate output.
     ignored = ("io.freshness", "protection.sender_watchdog", "protection.stop_receipt",
                "io.services.stop", "io.joint_state.fields.stopped")
@@ -621,7 +624,14 @@ def _check(value: Any, schema: Any, path: str, pending: list[str]) -> None:
     elif schema == "map":
         _require(isinstance(value, dict), path, "must be a mapping")
         _require(value or path == "protection.sender_watchdog", path, "empty mapping; use null while unverified")
-        _collect_nulls(value, path, pending)
+        if path == "limits.position":
+            # A null value at the joint itself declares continuous motion.
+            # A missing section or a null endpoint is still unresolved.
+            for name, pair in value.items():
+                if pair is not None:
+                    _collect_nulls(pair, f"{path}.{name}", pending)
+        else:
+            _collect_nulls(value, path, pending)
     elif schema == "strmap":
         _check_strmap(value, path, pending)
     elif schema == "strlistmap":
@@ -630,6 +640,9 @@ def _check(value: Any, schema: Any, path: str, pending: list[str]) -> None:
         fields = _CALIBRATION
         if schema == "joint_calibration" and isinstance(value, dict) and "imu" not in value:
             fields = {k: v for k, v in fields.items() if k != "imu"}
+        if isinstance(value, dict) and "sine_max_velocity" in value:
+            shape = "map" if isinstance(value["sine_max_velocity"], dict) else "finite"
+            fields = {**fields, "sine_max_velocity": shape}
         _check_object(value, fields, path, pending)
         if value["schema"] is not None:
             _require(value["schema"] == CALIBRATION_SCHEMA, f"{path}.schema",
@@ -748,6 +761,10 @@ def _cross_check(document: dict[str, Any]) -> None:
     if order is not None:
         _require(order, "joints.canonical_order", "must name at least one joint")
         _require(len(set(order)) == len(order), "joints.canonical_order", "must not repeat a joint")
+        positions = document["limits"]["position"]
+        if positions and None in positions.values():
+            _require(positions.keys() == set(order), "limits.position",
+                     "continuous joints must be explicit in a complete joint map")
     vendor_map = joints["vendor_map"]
     if vendor_map is not None:
         names = [name for name in vendor_map.values() if name is not None]
@@ -764,6 +781,17 @@ def _cross_check(document: dict[str, Any]) -> None:
         )
 
     calibration = document["calibration"]
+    if calibration is not None and "sine_max_velocity" in calibration:
+        _require(_text(calibration["device_id"]), "calibration.device_id",
+                 "a calibration speed bound requires a device")
+        speed = calibration["sine_max_velocity"]
+        if isinstance(speed, dict):
+            _require(order and speed.keys() == set(order), "calibration.sine_max_velocity",
+                     "must cover exactly the canonical joints")
+            for name, limit in speed.items():
+                _positive(limit, f"calibration.sine_max_velocity.{name}")
+        else:
+            _positive(speed, "calibration.sine_max_velocity")
     if order is not None and calibration is not None and calibration["joints"] is not None:
         _require(set(calibration["joints"]) == set(order), "calibration.joints",
                  "must cover exactly the canonical joints")

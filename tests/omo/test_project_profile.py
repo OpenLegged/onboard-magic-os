@@ -177,7 +177,7 @@ def test_symlink_cannot_redirect_a_project_resource_outside_the_project(project,
         load_manifest(project)
 
 
-def test_limits_are_only_taken_from_the_preset_and_missing_values_stay_pending(project):
+def test_unlimited_model_needs_explicit_device_confirmation_and_device_yaml_cannot_override_preset(project):
     preset = project / "arm.preset.yaml"
     limits = read_yaml(preset)["limits"]
     del limits["position"]
@@ -193,11 +193,11 @@ def test_limits_are_only_taken_from_the_preset_and_missing_values_stay_pending(p
 
 
 @pytest.mark.parametrize("gain", ["kp", "kd"])
-def test_only_transmitted_gains_require_limits(project, gain):
+def test_transmitted_gain_limits_are_independently_optional(project, gain):
     gains = read_yaml(project / "arm.preset.yaml")["limits"]["gains"]
     del gains[gain]
     edit_limits(project, gains=gains)
-    assert load_manifest(project).output_pending == (f"limits.gains.{gain}",)
+    assert load_manifest(project).output_pending == ()
     path = profile_path(project)
     source = read_yaml(path)
     motors = source["io"]["outputs"]["motors"]
@@ -278,7 +278,7 @@ def test_retained_profile_must_match_the_compiled_range_switch(project):
     pytest.importorskip("mujoco")
     pytest.importorskip("onnxruntime")
     manifest = load_manifest(project)
-    edit(project / "config/runtime.yaml", limit_pd_target_to_joint_range=False)
+    edit(project / "arm.preset.yaml", limitPdTargetToJointRange=False)
     with pytest.raises(AdapterError, match="PD target range"):
         ReplayController(project, manifest=manifest)
 
@@ -297,3 +297,120 @@ def test_project_archive_keeps_the_profile_and_versions_the_calibration(project)
     profile = profile_path(project)
     profile.write_text(profile.read_text().replace("device_id: demo", "device_id: other"))
     assert load_project(project).project_digest != before.project_digest
+
+
+def _model_bound_preset(project):
+    """Build the same compact declaration used by a source or static deployment."""
+    from botlab._preset_resolution import resolve_preset_path
+
+    xml = project / ROBOT["model"]
+    model = xml.read_text().replace("<mujoco>", '<mujoco><compiler angle="radian"/>')
+    model = model.replace('<joint name=', '<joint range="-2 2" name=')
+    model = model.replace('<motor joint="joint0"/>', '<motor joint="joint0" ctrlrange="-5 5"/>')
+    model = model.replace('<motor joint="joint1"/>', '<motor joint="joint1" forcerange="-7 7"/>')
+    xml.write_text(model)
+    path = project / ROBOT["preset"]
+    raw = read_yaml(path)
+    for key in ("jointNames", "actionDimension", "jointQposOffset", "jointQvelOffset",
+                "limits", "limitPdTargetToJointRange"):
+        del raw[key]
+    raw.update(presetVersion=2, initialQpos=[1e-7, 0])
+    path.write_text(yaml.safe_dump(raw))
+    raw.pop("kind")
+    result = resolve_preset_path(raw, xml, root=project)
+    return {
+        "id": ROBOT["model"], "preset": ROBOT["preset"], "model": ROBOT["model"],
+        "model_sha256": hashlib.sha256(xml.read_bytes()).hexdigest(),
+        "preset_sha256": hashlib.sha256(path.read_bytes()).hexdigest(),
+        "effective": result.effective, "sources": result.sources,
+    }
+
+
+@pytest.mark.parametrize("compiled", [False, True])
+def test_deployed_snapshot_matches_resolved_controller_and_device(project, compiled):
+    from botlab.control_plan import PLAN_FILE, export_control_plan
+
+    row = _model_bound_preset(project)
+    if compiled:
+        (project / PLAN_FILE).write_bytes(export_control_plan(load_project(project)))
+    write_metadata(project, {**ROBOT, "resolutions": [row]})
+    with pytest.warns(UserWarning, match="filled from MJCF"):
+        manifest = load_manifest(project)
+    limits = manifest.document["limits"]
+    assert manifest.output_pending == ()
+    assert manifest.control.limit_pd_target_to_joint_range is False
+    assert limits["position"] == dict.fromkeys(("joint0", "joint1"), [-2, 2])
+    assert limits["effort"] == {"joint0": [-5, 5], "joint1": [-7, 7]}
+    assert limits["velocity"] is None and limits["gains"] is None
+    with ReplayController(project, manifest=manifest) as replay:
+        assert replay.project.preset_limits is None
+        assert replay.project.robot_resources[0]["config"]["jointNames"] == ["joint0", "joint1"]
+    assert "limits" not in read_yaml(project / ROBOT["preset"])
+
+
+@pytest.mark.parametrize("field", ["model_sha256", "preset_sha256", "effective", "sources"])
+def test_deployment_rejects_stale_or_forged_resolution(project, field):
+    row = _model_bound_preset(project)
+    if field == "effective":
+        row[field]["limits"]["effort"]["joint0"] = [-10, 10]
+    elif field == "sources":
+        row[field]["limits.effort"] = "preset"
+    else:
+        row[field] = "f" * 64
+    write_metadata(project, {**ROBOT, "resolutions": [row]})
+    with pytest.raises(ManifestError, match=field):
+        load_manifest(project)
+    # HIL-only deployments have no I/O profile.
+    write_metadata(project, {"resolutions": [row]})
+    with pytest.raises(AdapterError, match=field):
+        ReplayController(project)
+
+
+def test_profile_inspection_only_materializes_referenced_mjcf_files(project, tmp_path):
+    row = _model_bound_preset(project)
+    model = project / ROBOT["model"]
+    included = model.read_bytes()
+    model.write_text('<mujoco><include file="parts/arm.xml"/></mujoco>')
+    row["model_sha256"] = hashlib.sha256(model.read_bytes()).hexdigest()
+    write_metadata(project, {**ROBOT, "resolutions": [row]})
+    files = [(name, (project / name).read_bytes()) for name in
+             (".omo/robot.json", ROBOT["preset"], ROBOT["model"], "config/sim2real.yaml", "config/runtime.yaml")]
+    files.extend([("assets/parts/arm.xml", included), ("assets/other.xml", b"invalid"), ("controller.py", b"raise")])
+    folder = tmp_path / "inspect"
+    _read_archive(io.BytesIO(pack_archive(files)), folder, profile_only=True)
+    assert load_manifest(folder).ready
+    assert (folder / "assets/parts/arm.xml").read_bytes() == included
+    assert not (folder / "assets/other.xml").exists()
+    assert not (folder / "controller.py").exists()
+
+
+def test_legacy_limits_fill_device_bounds_without_widening_explicit_effort(project):
+    path = project / ROBOT["preset"]
+    raw = read_yaml(path)
+    del raw["limits"]
+    raw.update(effortLimit=[5, 7], jointPositionLimits={"joint0": [-1, 1], "joint1": None})
+    path.write_text(yaml.safe_dump(raw))
+    with pytest.warns(UserWarning, match="effortLimit"):
+        manifest = load_manifest(project)
+    assert manifest.document["limits"]["position"]["joint1"] is None
+    assert manifest.document["limits"]["effort"] == {"joint0": [-5, 5], "joint1": [-7, 7]}
+    edit(path, limits={"effort": [-1, 1]})
+    with pytest.warns(UserWarning, match="overrides legacy"):
+        assert load_manifest(project).document["limits"]["effort"]["joint0"] == [-1, 1]
+
+
+def test_v2_checks_even_a_fully_specified_layout_before_device_output(project):
+    path = project / ROBOT["preset"]
+    edit(path, presetVersion=2, jointNames=["joint1", "joint0"])
+    with pytest.raises(ManifestError, match="jointNames"):
+        load_manifest(project)
+    edit(path, jointNames=["joint0", "joint1"], actuatorJointOrder=[1, 0])
+    with pytest.raises(ManifestError, match="actuatorJointOrder"):
+        load_manifest(project)
+
+
+def test_v2_unknown_effort_never_enables_device_output(project):
+    path = project / ROBOT["preset"]
+    edit(path, presetVersion=2, limits={"position": [-1, 1]})
+    with pytest.raises(ManifestError, match="limits.effort"):
+        load_manifest(project)

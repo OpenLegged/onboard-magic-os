@@ -15,7 +15,7 @@ toolchain. The optional ROS 1 and ROS 2 transport extensions are the only C++ pa
 # In a clean Python 3.8+ virtual environment on the computer
 python -m pip install \
   "onboard-magic-os @ https://github.com/OpenLegged/onboard-magic-os/archive/refs/heads/main.zip" \
-  "botlab-python @ git+https://github.com/OpenLegged/botlab-python@7eb3b34962c3e033e771591c2e820ffbec217360"
+  "botlab-python @ git+https://github.com/OpenLegged/botlab-python@f91f872cb5dd231155eabcec539ac5fea74d1e27"
 # Prepare the matching browser runtime as described under Browser runtime.
 cd my-robot-project
 botlab run
@@ -300,7 +300,7 @@ smoke tests, no runtime archive needed).
 # In a clean Python 3.8+ virtual environment on the computer
 python -m pip install \
   "onboard-magic-os[runtime] @ https://github.com/OpenLegged/onboard-magic-os/archive/refs/heads/main.zip" \
-  "botlab-python[runtime] @ git+https://github.com/OpenLegged/botlab-python@7eb3b34962c3e033e771591c2e820ffbec217360"
+  "botlab-python[runtime] @ git+https://github.com/OpenLegged/botlab-python@f91f872cb5dd231155eabcec539ac5fea74d1e27"
 BOTLAB_STEPS=500 botlab run my-robot-project --headless
 ```
 

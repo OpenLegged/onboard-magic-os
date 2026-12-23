@@ -97,9 +97,13 @@ struct Plan::Impl {
 
     Impl(Graph graph, const fs::path& directory) : n(graph.joints), hz(graph.hz) {
         auto config = graph.config;
-        if (has(config, "limitPdTargetToJointRange") && !field(config, "limitPdTargetToJointRange").get_bool().value())
+        const bool legacy = !has(config, "presetVersion") || field(config, "presetVersion").get_uint64().value() == 1;
+        const bool check = has(config, "limitPdTargetToJointRange")
+            ? field(config, "limitPdTargetToJointRange").get_bool().value()
+            : legacy && !graph.limits.position.empty();
+        if (!check)
             graph.limits.position.clear();
-        else if (has(config, "jointPositionLimits"))
+        else if (graph.limits.position.empty() && has(config, "jointPositionLimits"))
             configure_legacy_ranges(config);
         ops.reserve(graph.nodes.size());  // input pointers remain stable
         for (auto& node : graph.nodes) {
@@ -126,6 +130,11 @@ struct Plan::Impl {
             auto name = string(item);
             require(seen.insert(name).second, "duplicate joint name");
             auto pair = field(ranges, name);
+            if (pair.is_null()) {
+                lower.push_back(std::numeric_limits<double>::lowest());
+                upper.push_back(std::numeric_limits<double>::max());
+                continue;
+            }
             require(pair.is_array(), "expected joint range pair");
             auto range = bounds(pair, 2);
             require(range[0] <= range[1], "inverted joint range");

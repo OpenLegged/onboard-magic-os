@@ -53,6 +53,23 @@ def _preset_position(name, value, limits):
     return value
 
 
+def _pd_budget(name, target, preset, physical):
+    """A valid preset budget may be wider than this model's motor capability."""
+    declared = preset.joints.get(name) if preset else None
+    if physical is None or declared is None or declared.effort is None:
+        return target
+    span = declared.effort
+    low, high = endpoint(target.tau_min, span), endpoint(target.tau_max, span)
+    if not span.low <= low <= high <= span.high:
+        raise AdapterError(f"joint {name!r}: invalid torque range [{low:g}, {high:g}] for preset effort range")
+    low, high = max(low, physical.low), min(high, physical.high)
+    if low > high:
+        raise AdapterError(f"joint {name!r}: empty PD and motor effort intersection")
+    if (low, high) == (target.tau_min, target.tau_max):
+        return target
+    return replace(target, tau_min=low, tau_max=high)
+
+
 class BrowserOutput:
     """The web scene can include passive coordinates after the project robots.
 
@@ -84,17 +101,18 @@ class BrowserOutput:
         self.dimensions = {"nq": model.nq, "nv": model.nv, "nu": model.nu}
         self._nu = model.nu
         self._preset = preset_limits
-        self._slew = Slew(preset_limits.slew if preset_limits else None)
+        self._slew = Slew(preset_limits)
         if preset_limits:
             import mujoco
 
             from .sim.mujoco_adapter import read_joints
 
-            joints, modes = read_joints(mujoco, model, names=preset_limits.joints)
-            if EFFORT not in modes or preset_limits.joints.keys() != joints.keys():
-                raise AdapterError("preset limits require direct joint torque actuators for jointNames")
+            joints, _ = read_joints(mujoco, model, names=preset_limits.joints)
+            if preset_limits.joints.keys() != joints.keys():
+                raise AdapterError("preset jointNames must match the actuator joints")
             self._drives = {
-                entry.actuator: (name, entry, model_limits.position if limit_pd_target_to_joint_range else None)
+                entry.actuator: (name, entry, model_limits.position if limit_pd_target_to_joint_range else None,
+                                 model_limits.effort)
                 for name, (entry, model_limits) in joints.items()
             }
         self._nonfinite, self._nonfinite64, self._pd_check = nonfinite(), nonfinite(np.float64), pd_check()
@@ -109,14 +127,17 @@ class BrowserOutput:
     def _check_commands(self, output, stamp):
         """The page executes PD in preference to raw ctrl at each mapped slot.
 
-        Check only the effective requests. Keep the original torque budgets so
+        Check only the effective requests. Keep the static torque budgets so
         the remote physics can re-evaluate its motor curve on every substep.
         """
         ctrl, pd = output.get("ctrl"), output.get("substepPd")
         slots = {index: i for i, index in enumerate(pd["ctrlIndices"])} if pd else {}
         targets = []
-        for index, (name, entry, stop) in self._drives.items():
+        for index, (name, entry, stop, effort) in self._drives.items():
+            direct = self._preset.units[name] == ("effort", 1.)
             if index in slots:
+                if not direct:
+                    raise AdapterError(f"joint {name!r}: substep PD requires a direct unit torque motor")
                 i = slots[index]
                 if (pd["qposIndices"][i], pd["qvelIndices"][i]) != (entry.qpos, entry.dof):
                     raise AdapterError(f"the plan reads joint {name!r} at the wrong model indices")
@@ -126,12 +147,16 @@ class BrowserOutput:
                 target = PositionPd(q, 0., pd["kps"][i], pd["kds"][i], 0.,
                                     pd["effortMin"][i], pd["effortMax"][i])
                 target = self._preset.checked(name, target)
+                target = _pd_budget(name, target, self._preset, effort)
                 # Write only to the wire copy, never the controller's live buffers.
                 pd["target"][i], pd["kps"][i], pd["kds"][i] = target.q_des, target.kp, target.kd
                 pd["effortMin"][i], pd["effortMax"][i] = target.tau_min, target.tau_max
             elif ctrl is not None:
-                target = self._preset.checked(name, Effort(ctrl[index]))
-                ctrl[index] = target.tau
+                if direct:
+                    target = self._preset.checked(name, Effort(ctrl[index]))
+                    ctrl[index] = target.tau
+                else:
+                    target = self._preset.checked(name, MujocoCtrl(ctrl[index]))
             else:
                 continue
             targets.append((name, target))
@@ -222,12 +247,14 @@ class OutputLayout:
             raise AdapterError(f"backend does not support {self.mode}")
         self._pd_indices = None
         self._preset = None  # The initial plan buffers are not a controller step.
-        self._slew = Slew(preset_limits.slew if preset_limits else None)
+        self._slew = Slew(preset_limits)
         self.clipped_joints: list[str] = []
         model_limits = self.limits if limit_pd_target_to_joint_range else None
         self.bind_pd_limits(info.limits if info else model_limits)
         targets = self.targets(control, pd)  # check addressing before computing any commands
         if self.mode == POSITION_PD:
+            targets = tuple((name, _pd_budget(name, target, preset_limits, self.limits[name].effort))
+                            for name, target in targets)
             self.clipped_joints.clear()
             # The target buffer is not initialized until the graph has run.
             # Validate only the static constraints, including PD torque bounds.
@@ -240,8 +267,8 @@ class OutputLayout:
                 problem = check_frame(probe, Gate("check", 0, MODES, limits), now=0.0)
                 if problem:
                     raise AdapterError(problem)
-        if preset_limits and (self.mode == MUJOCO_CTRL or not preset_limits.joints.keys() <= entries.keys()):
-            raise AdapterError("preset limits require direct joint torque actuators for jointNames")
+        if preset_limits and not preset_limits.joints.keys() <= entries.keys():
+            raise AdapterError("preset jointNames must match the actuator joints")
         self._preset = preset_limits
 
     def reset(self):
@@ -272,7 +299,10 @@ class OutputLayout:
         self.clipped_joints.clear()
         targets = self._targets(control, pd)
         if self._preset:
-            return tuple((name, self._preset.checked(name, target)) for name, target in targets)
+            targets = tuple((name, self._preset.checked(name, target)) for name, target in targets)
+            if self.mode == POSITION_PD:
+                targets = tuple((name, _pd_budget(name, target, self._preset, self.limits[name].effort))
+                                for name, target in targets)
         return targets
 
     def _targets(self, control, pd):

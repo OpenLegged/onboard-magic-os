@@ -73,6 +73,7 @@ def test_joint_range_keeps_double_precision(tmp_path, arm):
     config = arm["manifest"]["resources"][0]["config"]
     del config["limits"]
     config["effortLimit"] = [5, 7]
+    config["limitPdTargetToJointRange"] = True
     config["jointPositionLimits"] = {"joint0": [-2, 0.1], "joint1": [-0.97, 2]}
     arm["compiledController"]["plan"]["nodes"][0]["data"]["values"] = [0.1, -0.97]
     check(tmp_path, arm, valid=True)
@@ -263,7 +264,7 @@ def test_invalid_torque_speed(tmp_path, limited, invalid):
 @pytest.mark.parametrize(("key", "value"), [
     ("limits", {}), ("limits", None), ("jointNames", ["joint0", "joint0"]),
     ("jointNames", [" joint0", "joint1"]), ("jointNames", ["joint0"]), ("kp", [-1, 20]),
-    ("kd", 0.9), ("kd", [0.5]), ("jointPositionLimits", {}), ("effortLimit", [1, 2]),
+    ("kd", 0.9), ("kd", [0.5]), ("presetVersion", 3),
     ("torqueSpeed", {}), ("limitPdTargetToJointRange", 1),
 ])
 def test_conflicts_and_invalid_preset_even_with_pd_overrides(tmp_path, limited, key, value):
@@ -298,3 +299,35 @@ def test_unsupported_pd_modes_are_explicit(tmp_path, limited):
     config["actuatorJointOrder"] = [1, 0]
     pd["ctrlIndices"] = [0, 1]
     assert "nonidentity actuator mapping" in check(tmp_path, arm).stderr
+
+
+def test_v2_range_check_is_opt_in_and_allows_unbounded_wheels(tmp_path, limited):
+    arm, config, graph = limited
+    config["presetVersion"] = 2
+    del config["limits"]["gains"]["safe_damping"]
+    del config["limitPdTargetToJointRange"]
+    config["limits"]["position"]["joint1"] = None
+    config["jointPositionLimits"] = {"joint1": [-1, 1], "joint0": [-0.5, 0.5]}
+    config["effortLimit"] = [1, 2]
+    values = graph["nodes"][0]["data"]["values"] = [1.25, -20]
+    result = replay(tmp_path, arm, sample())
+    assert json.loads(result.stdout)["position"] == values
+    config["limitPdTargetToJointRange"] = True
+    assert "joint0" in replay(tmp_path, arm, sample()).stderr
+    values[0] = 0.75
+    assert json.loads(replay(tmp_path, arm, sample()).stdout)["position"] == values
+
+
+def test_default_joint_positions_reference_is_explicit_in_v2(tmp_path, arm):
+    robot = arm["manifest"]["resources"][0]
+    config = robot["config"]
+    arm["compiledController"]["plan"]["nodes"][0]["data"]["values"] = {
+        "$botlab": "default-joint-positions", "resource": robot["id"],
+    }
+    config.pop("defaultJointPositions", None)
+    config.update(initialQpos=[3, 0.25, 0.5], jointQposOffset=1)
+    assert json.loads(replay(tmp_path, arm, sample()).stdout)["position"] == [0.25, 0.5]
+    config["presetVersion"] = 2
+    assert "defaultJointPositions" in check(tmp_path, arm).stderr
+    config["defaultJointPositions"] = [0, -0.25]
+    assert json.loads(replay(tmp_path, arm, sample()).stdout)["position"] == [0, -0.25]

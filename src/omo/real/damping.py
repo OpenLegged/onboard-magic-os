@@ -65,22 +65,23 @@ def validate_damping(manifest):
     limits = manifest.document["limits"]
     rate = _number(manifest.document["io"]["rates"]["command_hz"])
     _timing_limits(manifest)
-    # Some devices specify a fixed gain for zero-stiffness damping separately
-    # from the per-joint policy gains. Never widen the policy's gate.
-    gains = limits["gains"]
+    # Damping is separately approved with the immutable lifecycle, including
+    # the device profile, kd and duration. Never widen the policy's gain gate.
+    if not manifest.lifecycle.damping_profile_sha256:
+        raise AdapterError("on_stop[0]: damping requires a bound device profile")
+    gains = limits.get("gains") or {}
+    # A legacy approval can still constrain the selected damping gain.
     dedicated = gains.get("safe_damping")
-    if dedicated is not None and (type(dedicated) not in (int, float)
-                                  or not math.isfinite(dedicated) or dedicated != step.kd):
+    if "safe_damping" in gains and (type(dedicated) not in (int, float)
+                                    or not math.isfinite(dedicated) or dedicated != step.kd):
         raise AdapterError("on_stop[0]: kd must match limits.gains.safe_damping")
     if step.duration_s * rate < 2:
         raise AdapterError("on_stop[0]: damping must span at least two command periods")
     for name in manifest.document["joints"]["canonical_order"]:
-        for key, value in (("kp", 0), ("kd", step.kd)):
-            if key == "kd" and dedicated is not None:
-                continue
-            bound = _limit(gains.get(key), f"gains.{key}", name)
-            if not bound.low <= value <= bound.high:
-                raise AdapterError(f"on_stop[0]: {name} damping outside limits.gains.{key}")
+        if "kp" in gains:
+            bound = _limit(gains["kp"], "gains.kp", name)
+            if not bound.low <= 0 <= bound.high:
+                raise AdapterError(f"on_stop[0]: {name} damping outside limits.gains.kp")
         effort = _limit(limits["effort"], "effort", name)
         if not effort.low <= 0 <= effort.high:
             raise AdapterError(f"on_stop[0]: {name} cannot use zero feedforward")

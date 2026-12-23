@@ -270,7 +270,7 @@ def _extract_profile(archive: tarfile.TarFile, members: dict, where: Path) -> No
     document = read_yaml(where / MANIFEST_PATH)
     if not isinstance(document, dict) or "io" not in document:
         return
-    from .adapter.project import ROBOT_METADATA, robot_paths
+    from .adapter.project import ROBOT_METADATA, needs_model, robot_metadata, robot_paths
 
     # Metadata is emitted by the project compiler. A local static declaration
     # also works. Neither inspection path runs the deployed controller.
@@ -282,6 +282,22 @@ def _extract_profile(archive: tarfile.TarFile, members: dict, where: Path) -> No
     for name in {model, preset} - {declaration, "config/runtime.yaml", MANIFEST_PATH.as_posix()}:
         if name in members:
             _extract_member(archive, members[name], where)
+
+    if (where / model).is_file() and (where / preset).is_file():
+        from botlab._errors import BotLabError
+        from botlab._mjcf import mjcf_dependencies
+
+        config = read_yaml(where / preset)
+        metadata = robot_metadata(where) if declaration == ROBOT_METADATA else {}
+        if isinstance(config, dict) and (needs_model(config) or "resolutions" in metadata):
+            def stage(relative):
+                member = members.get(relative.as_posix())
+                if member is not None:
+                    _extract_member(archive, member, where)
+            try:
+                mjcf_dependencies((where / model).resolve(), root=where.resolve(), materialize=stage)
+            except BotLabError as exc:
+                raise Refused(str(exc)) from exc
 
 
 def _read_archive(stream, where: Path | None, *, profile_only=False) -> list[str]:

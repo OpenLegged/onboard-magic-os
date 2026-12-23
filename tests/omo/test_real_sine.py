@@ -4,14 +4,16 @@ from types import SimpleNamespace
 
 import pytest
 
-from omo._errors import AdapterError, AuthorityError
+from omo._errors import AdapterError, AuthorityError, ManifestError
 from omo.adapter import load_manifest
 from omo.adapter.manifest import _validate_profile
 from omo.contract import IDLE, POSITION_PD, InputStatus, JointSample, RobotState
 from omo.real.proposals import output_gate
+from omo.real.ros_port import require_output
 from omo.real.samples import map_recording
 from omo.real.sine import Sine, calibration_gains
-from tests.omo.conftest import EXAMPLE
+from tests.omo.conftest import EXAMPLE, direct_document
+from tests.omo.deployment_fixture import write_deployment
 from tests.omo.test_real_supervisor import arm
 from tests.omo.test_real_supervisor import rig as rig
 
@@ -177,6 +179,73 @@ def test_optional_slew_does_not_disable_peak_velocity_checks(bench):
     profile.document["limits"]["velocity"]["joint1"] = [-.2, 5.]
     with pytest.raises(AdapterError, match="joint1: peak velocity"):
         Sine(profile, SETTINGS)
+
+
+def test_missing_velocity_only_blocks_calibration_and_is_not_a_request_parameter(tmp_path):
+    doc = direct_document()
+    del doc["limits"]["velocity"], doc["limits"]["gains"]
+    profile = write_deployment(tmp_path, doc)
+    assert not require_output(profile, "demo").output_pending
+    with pytest.raises(AdapterError, match="sine_max_velocity or limits.velocity"):
+        require_output(profile, "demo", calibration=True)
+    with pytest.raises(AdapterError, match="expected joint"):
+        Sine(profile, dict(SETTINGS, sine_max_velocity=99))
+
+
+@pytest.mark.parametrize("cap", [1., {"joint0": 0.3, "joint1": 1.}])
+def test_calibration_speed_is_device_bound_without_completed_calibration(tmp_path, cap):
+    doc = direct_document()
+    del doc["limits"]["velocity"], doc["limits"]["gains"]
+    doc["calibration"] = {"sine_max_velocity": cap}
+    with pytest.raises(ManifestError, match="device_id"):
+        write_deployment(tmp_path, doc)
+    doc["calibration"]["device_id"] = "demo"
+    profile = write_deployment(tmp_path, doc)
+    assert profile.calibration is None
+    with pytest.raises(AdapterError, match="device_id"):
+        require_output(profile, "other", calibration=True)
+    with pytest.raises(AdapterError, match="device_id"):
+        Sine(profile.for_live("other", calibration=True), SETTINGS)
+    live = require_output(profile, "demo", calibration=True)
+    sine = Sine(live, SETTINGS)
+    with pytest.raises(AdapterError, match="peak velocity"):
+        Sine(live, dict(SETTINGS, frequency=2))
+    with pytest.raises(AdapterError, match="amplitude PD effort"):
+        Sine(live, dict(SETTINGS, amplitude=.4, frequency=.1))
+    with pytest.raises(AdapterError, match="half the command rate"):
+        Sine(live, dict(SETTINGS, amplitude=.0001, frequency=100))
+    guard = SimpleNamespace(manifest=live, target="demo", phase="armed", generation=1,
+                            session="test", ttl=.1, clock=lambda: 0., first_control_at=None)
+    state = RobotState("demo", 1, 1, 0., IDLE, (JointSample("joint0", .2, 0., 0.), JointSample("joint1", -.3, 0., 0.)),
+                       (InputStatus("joint_state", True),))
+    sine.tick(guard, state)
+    for index in (0, 1):
+        samples = list(state.joints)
+        samples[index] = replace(samples[index], velocity=-1.1)
+        with pytest.raises(AdapterError, match=f"joint{index}: measured velocity"):
+            sine.tick(guard, replace(state, joints=tuple(samples)))
+
+
+@pytest.mark.parametrize("cap", [0, True, -1, None, float("inf"), [1], {}, {"joint0": 1},
+                                {"joint0": 1, "joint1": 0}, {"joint0": 1, "joint1": 1, "extra": 1}])
+def test_invalid_sine_velocity_overrides_are_rejected(cap):
+    doc = direct_document()
+    doc["calibration"]["sine_max_velocity"] = cap
+    with pytest.raises(ManifestError, match="sine_max_velocity"):
+        _validate_profile(doc)
+
+
+def test_sine_velocity_intersects_configured_limits_in_both_directions():
+    profile = load_manifest(EXAMPLE).for_live("demo", calibration=True)
+    profile.document["calibration"]["sine_max_velocity"] = 1.
+    Sine(profile, SETTINGS)
+    for bounds in ([-.2, 5.], [-5., .2]):
+        profile.document["limits"]["velocity"]["joint1"] = bounds
+        with pytest.raises(AdapterError, match="peak velocity"):
+            Sine(profile, SETTINGS)
+    profile.document["limits"]["velocity"]["joint1"] = [-5., 5.]
+    with pytest.raises(AdapterError, match="peak velocity"):
+        Sine(profile, dict(SETTINGS, frequency=2))
 
 
 @pytest.mark.parametrize("bad", [

@@ -431,7 +431,7 @@ def test_project_reference_gate_and_held_commands_follow_same_controller(project
         runtime = project / "config/runtime.yaml"
         runtime.write_text(runtime.read_text() + f"\nlimit_pd_target_to_joint_range: {str(override).lower()}\n")
     # The preset allows the reference. The model has a tighter 17 degree stop.
-    expected = np.deg2rad(17) if override else FAR[0]
+    expected = FAR[0]  # Explicit preset wins over obsolete runtime values.
     xml = project / "robot.xml"
     xml.write_text(xml.read_text().replace(
         '<joint name="joint0"', '<joint name="joint0" limited="true" range="-17 17"',
@@ -444,7 +444,7 @@ def test_project_reference_gate_and_held_commands_follow_same_controller(project
         proposal = policy.tick(first, stamp=stamp(4))
         assert proposal.kind == CONTROL
         assert dict(proposal.targets)["joint0"].q_des == pytest.approx(expected)
-        assert policy.controller.project.output.clipped_joints == (["joint0"] if override else [])
+        assert policy.controller.project.output.clipped_joints == []
         send, halt = Mock(return_value=True), Mock(return_value=True)
         sender = Sender(guard, send=send, stop=halt)
         sent = sender.tick(recording=first, stamp=stamp(4), frame=proposal)

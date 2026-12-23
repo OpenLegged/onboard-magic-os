@@ -101,8 +101,9 @@ def require_output(manifest: Manifest, device_id: str, *, calibration=False) -> 
     except (KeyError, TypeError) as exc:
         raise AdapterError(f"io.joint_command: invalid fields or units: {exc}") from exc
     if calibration:
-        from .sine import calibration_gains
+        from .sine import calibration_gains, calibration_velocity_limits
         calibration_gains(manifest)
+        calibration_velocity_limits(manifest)
     return manifest
 
 

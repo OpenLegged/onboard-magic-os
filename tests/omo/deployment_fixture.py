@@ -61,7 +61,7 @@ def sim2real_document(profile):
         doc["inference"] = profile["inference"]
     calibration = profile.get("calibration")
     if calibration:
-        doc["calibration"] = {key: calibration[key] for key in ("device_id", "joints", "imu")
+        doc["calibration"] = {key: calibration[key] for key in ("device_id", "joints", "imu", "sine_max_velocity")
                               if calibration.get(key) is not None}
     watchdog = profile.get("protection", {}).get("sender_watchdog") or {}
     timers = {key: watchdog[key] for key in ("ttl_s", "health_s", "target_timeout_s") if key in watchdog}

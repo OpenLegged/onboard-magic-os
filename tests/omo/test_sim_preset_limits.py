@@ -12,7 +12,7 @@ from omo._errors import AdapterError
 from omo.adapter import load_manifest
 from omo.botlab_project import CompiledProject
 from omo.bus import MemoryBus
-from omo.contract import EFFORT, Effort
+from omo.contract import EFFORT, MUJOCO_CTRL, Effort, MujocoCtrl
 from omo.host import FAULT, ControlHost
 from omo.replay import ReplayController
 from omo.sim import SimAdapter
@@ -41,6 +41,105 @@ def arm(tmp_path, *, raw=False, **limits):
 
 def frame(project, state, result):
     return project.output.frame(state, result, session="policy", sequence=1, validity_s=.04)
+
+
+@pytest.mark.parametrize("web", [True, False])
+def test_pd_budget_is_checked_against_the_preset_before_motor_clipping(tmp_path, web):
+    path = arm(tmp_path)
+    xml = path / "assets/robot.xml"
+    xml.write_text(xml.read_text().replace('<joint name="joint0"', '<joint actuatorfrcrange="-1 2" name="joint0"')
+                   .replace('<motor joint="joint0"', '<motor forcerange="-2 1.5" joint="joint0"'))
+    with closing(CompiledProject(path)) as project:
+        physics = project.physics
+        project.prepare(browser_info(physics.model) if web else None)
+        sample = SimAdapter(physics.model, physics.data).snapshot()
+        sample = browser_state(sample) if web else sample
+        result = project.compute(sample, simulation=True)
+        command = frame(project, sample, result)
+        if web:
+            pd_output = command.output["substepPd"]
+            assert (pd_output["effortMin"][0], pd_output["effortMax"][0]) == (-1, 1.5)
+        else:
+            target = dict(command.targets)["joint0"]
+            assert (target.tau_min, target.tau_max) == (-1, 1.5)
+        assert result.substep_pd["effort_max"][0] == 5
+        result.substep_pd["effort_max"][0] = 6
+        with pytest.raises(AdapterError, match="effort range"):
+            frame(project, sample, result)
+        result.substep_pd["effort_max"][0] = 5
+        result.substep_pd["effort_min"][0] = 3
+        with pytest.raises(AdapterError, match="empty PD"):
+            frame(project, sample, result)
+
+
+@pytest.mark.parametrize("web", [True, False])
+@pytest.mark.parametrize(("servo", "field"), [('position kp="10"', "position"), ('velocity kv="10"', "velocity")])
+def test_native_servo_bounds_and_slew_are_in_joint_units(tmp_path, web, servo, field):
+    path = arm(tmp_path, raw=True, position=[-.5, .5], velocity=[-.5, .5], effort=[-.1, .1], slew=1.)
+    preset = path / "arm.preset.yaml"
+    preset.write_text(yaml.safe_dump({**yaml.safe_load(preset.read_text()), "presetVersion": 2}))
+    xml = path / "assets/robot.xml"
+    xml.write_text(xml.read_text().replace("<motor ", f'<{servo} gear="-2" '))
+    with closing(CompiledProject(path)) as project:
+        physics = project.physics
+        project.prepare(browser_info(physics.model) if web else None)
+        adapter = SimNode(MemoryBus(), project).adapter
+        sample = adapter.snapshot()
+        sample = browser_state(sample) if web else sample
+        result = project.compute(sample, simulation=True)
+        result.control[:] = [1.1, .2]
+        with pytest.raises(AdapterError, match="limits." + field):
+            frame(project, sample, result)
+        result.control[0] = .9
+        command = frame(project, sample, result)
+        if web:
+            assert command.output["ctrl"] == pytest.approx([.9, .2])
+        else:
+            assert dict(command.targets)["joint0"].ctrl == pytest.approx(.9)
+        result.control[0] = .5
+        with pytest.raises(AdapterError, match="slew"):
+            frame(project, replace(sample, stamp=.02), result)
+        raw = control(mode=MUJOCO_CTRL, targets=(("joint0", MujocoCtrl(1.1)), ("joint1", MujocoCtrl(0.))))
+        assert field in adapter.command(raw).reason
+        assert adapter.command(replace(raw, targets=(("joint0", MujocoCtrl(.9)), raw.targets[1]))).accepted
+
+
+@pytest.mark.parametrize("legacy", [True, False])
+def test_mixed_motor_curve_leaves_servo_targets_untouched(tmp_path, legacy):
+    path = arm(tmp_path, raw=True)
+    file = path / "arm.preset.yaml"
+    preset = yaml.safe_load(file.read_text())
+    (preset if legacy else preset["limits"])["torqueSpeed"] = {name: dict(CURVE) for name in preset["jointNames"]}
+    file.write_text(yaml.safe_dump(preset))
+    xml = path / "assets/robot.xml"
+    xml.write_text(xml.read_text().replace('<motor joint="joint0"', '<position kp="10" joint="joint0"'))
+    with pytest.warns(UserWarning, match="native servos"):
+        with ControlHost(path) as host:
+            host.start()
+            host.tick()
+            assert host.accepted == 1
+            assert host.adapter.data.ctrl == pytest.approx([.9, -.5])
+        with closing(CompiledProject(path)) as project:
+            project.physics.step_substeps(1, ctrl=[.9, -1.4])
+            assert project.physics.data.ctrl == pytest.approx([.9, -.5])
+
+
+def test_geared_motor_curve_uses_signed_joint_units_on_each_substep(tmp_path):
+    path = arm(tmp_path, raw=True, torqueSpeed={"joint0": CURVE, "joint1": CURVE})
+    preset = path / "arm.preset.yaml"
+    preset.write_text(yaml.safe_dump({**yaml.safe_load(preset.read_text()), "presetVersion": 2}))
+    xml = path / "assets/robot.xml"
+    xml.write_text(xml.read_text().replace('<motor joint="joint0"', '<motor gear="-2" joint="joint0"'))
+    with closing(CompiledProject(path)) as project:
+        adapter = SimNode(MemoryBus(), project).adapter
+        command = control(mode=MUJOCO_CTRL, targets=(("joint0", MujocoCtrl(1.)), ("joint1", MujocoCtrl(0.))))
+        assert adapter.command(command).accepted
+        for speed, expected in [(-6, 0), (-4, .125), (6, .25)]:
+            adapter.data.qvel[0] = speed
+            adapter._substep()
+            assert adapter.data.ctrl[0] == pytest.approx(expected)
+        illegal = replace(command, sequence=2, targets=(("joint0", MujocoCtrl(3.)), command.targets[1]))
+        assert "limits.effort" in adapter.command(illegal).reason
 
 
 @pytest.mark.parametrize(("limits", "error"), [
@@ -238,6 +337,10 @@ def test_replay_checks_elapsed_time_between_recorded_targets(tmp_path, measured)
 
 def test_runtime_range_override_reaches_native_physics_and_keeps_other_checks(tmp_path):
     path = arm(tmp_path, position=[-.1, .1])
+    preset = path / "arm.preset.yaml"
+    config = yaml.safe_load(preset.read_text())
+    del config["limitPdTargetToJointRange"]
+    preset.write_text(yaml.safe_dump(config))
     runtime = path / "config/runtime.yaml"
     runtime.write_text(runtime.read_text() + "\nlimit_pd_target_to_joint_range: false\n")
     with closing(CompiledProject(path)) as project:

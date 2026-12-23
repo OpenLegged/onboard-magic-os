@@ -137,7 +137,7 @@ def check_keys(document):
     for name, keys in (
         ("inference", {"ort_threads", "cpu_affinity"}),
         ("sender_watchdog", {"health_s", "ttl_s", "target_timeout_s"}),
-        ("calibration", {"device_id", "joints", "imu"}),
+        ("calibration", {"device_id", "joints", "imu", "sine_max_velocity"}),
         ("lifecycle", {"on_start", "on_stop", "command_timeout_s"}),
         ("io", _IO),
     ):
@@ -311,10 +311,6 @@ def compile_manifest(source, path):
                for k in profile.pending if k not in optional]
     if "outputs" in raw and profile.lifecycle is None:
         pending.append("lifecycle")
-    if limits.get("gains"):
-        for key in ("kp", "kd"):
-            if key in profile.command_fields and key not in limits["gains"]:
-                pending.append(f"limits.gains.{key}")
     from ..real.graph import describe
 
     # Also reject conflicts across different kinds of endpoints before handing

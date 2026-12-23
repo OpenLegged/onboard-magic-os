@@ -90,12 +90,12 @@ def test_unsupported_motion_keeps_capture_open_and_never_takes_ownership(local, 
     page, launched = local
     monkeypatch.setattr(page.bus, "paired_browser", lambda conn: page.bus.is_current(conn))
     profile = _profile().document
-    profile["limits"]["velocity"] = None
+    profile["limits"]["effort"] = None
     args = deploy(page, profile)
     args.pop("seconds")
     args.update(stream=STREAM)
     reply = page.ask("robot.observe", **args)
-    assert reply["motion"] == "unsupported" and "limits.velocity" in reply["blocked"]
+    assert reply["motion"] == "unsupported" and "limits.effort" in reply["blocked"]
     page.hear("robot.sample")
     for _ in range(2):
         rejected = page.ask("start", mode="real", confirm_motion=True, device="demo", **args)
@@ -877,6 +877,25 @@ def _calibration_and_policy():
     doc = _profile().document
     doc["behaviors"]["hold"] = _first_calibration()["behaviors"]["hold"]
     return doc
+
+
+@pytest.mark.parametrize("has_cap", [False, True])
+def test_missing_velocity_limits_only_affect_calibration_readiness(local, monkeypatch, has_cap):
+    page, launched = local
+    monkeypatch.setattr(page.bus, "paired_browser", page.bus.is_current)
+    doc = _calibration_and_policy()
+    del doc["limits"]["velocity"], doc["limits"]["gains"]
+    if has_cap:
+        doc["calibration"]["sine_max_velocity"] = 1.
+    args = deploy(page, doc, True)
+    args.pop("seconds")
+    reply = page.ask("robot.observe", stream=STREAM, **args)
+    assert reply["motion"] == "ready", reply["blocked"]
+    assert reply["calibration_motion"] == ("ready" if has_cap else "unsupported")
+    if not has_cap:
+        assert "sine_max_velocity" in reply["calibration_blocked"]
+    page.hear("robot.sample")
+    assert launched == [None]
 
 
 @pytest.mark.parametrize("calibrating", [True, False])

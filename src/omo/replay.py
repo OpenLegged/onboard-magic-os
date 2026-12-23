@@ -25,7 +25,6 @@ from .contract import (
 )
 from .real.conditioning import limit_drive_effort
 from .real.proposals import output_gate
-from .torque_speed import preset_limits
 
 
 def _bind_profile(directory, manifest):
@@ -93,9 +92,12 @@ def _check_preset(project, manifest):
         raise AdapterError("robot torqueSpeed differs from the loaded device profile")
     if project.limit_pd_target_to_joint_range != manifest.control.limit_pd_target_to_joint_range:
         raise AdapterError("PD target range setting differs from the loaded device profile")
-    limits = preset_limits(config)
+    limits = project.session.preset_resolution(robots[0]["id"]).effective.get("limits", {})
     for field in ("position", "velocity", "effort", "gains", "slew"):
-        if limits.get(field) != doc["limits"].get(field):
+        expected = doc["limits"].get(field)
+        if field == "gains" and expected:
+            expected = {k: v for k, v in expected.items() if k != "safe_damping"} or None
+        if limits.get(field) != expected:
             raise AdapterError(f"preset limits.{field} differs from the loaded device profile")
 
 

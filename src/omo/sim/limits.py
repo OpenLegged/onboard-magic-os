@@ -5,11 +5,13 @@ simulation projects that declare only the original top-level motor curves.
 """
 from __future__ import annotations
 
+import warnings
+
 from botlab.compat import zip
 
 from .._errors import AdapterError
-from ..contract import EFFORT
 from ..torque_speed import load_simulation_limits
+from .commands import control_units
 from .mujoco_adapter import read_joints
 
 
@@ -31,7 +33,8 @@ class TorqueLimiter:
     """The per-substep executor limiter botlab-python calls before ``mj_step``.
 
     ``drives`` has one entry per actuator of the model: ``(dof, curve, low,
-    high)``. Each substep, the actuator's request is clipped at the velocity
+    high)`` or ``None`` for a slot without a legacy torque curve.
+    Each substep, the actuator's request is clipped at the velocity
     of its joint's dof, read from the whole-model ``qvel`` the command carries.
     """
 
@@ -44,7 +47,10 @@ class TorqueLimiter:
         if prepared is not None:
             drives = _with_pd_bounds(drives, prepared)
         data, request = command.data, command.command
-        for index, (dof, curve, low, high) in enumerate(drives):
+        for index, drive in enumerate(drives):
+            if drive is None:
+                continue
+            dof, curve, low, high = drive
             data.ctrl[index] = curve.clip(float(request[index]), float(data.qvel[dof]), low, high)
 
 
@@ -55,6 +61,8 @@ def _with_pd_bounds(drives, prepared):
         indices = range(len(drives))
     result = list(drives)
     for index, low, high in zip(indices, prepared.effort_min, prepared.effort_max, strict=True):
+        if drives[index] is None:
+            continue
         dof, curve, lower, upper = drives[index]
         result[index] = (dof, curve, max(lower, float(low)), min(upper, float(high)))
     return result
@@ -64,14 +72,15 @@ def _drives(physics, curves, mujoco):
     """Bind configured curves to actuator and velocity slots once per model."""
     model = physics.model
     # Other projects may have unnamed actuators or arbitrary transmissions.
-    joints, modes = read_joints(mujoco, model)
-    if EFFORT not in modes or len(joints) != model.nu:
-        raise AdapterError("torqueSpeed requires direct joint torque motors")
-    if list(curves) != sorted(joints, key=lambda name: joints[name][0].qpos):
+    joints, _ = read_joints(mujoco, model)
+    if list(curves) != sorted(joints.keys() & curves.keys(), key=lambda name: joints[name][0].qpos):
         raise AdapterError("torqueSpeed requires jointNames to match the simulated joints in native joint order")
     drives = [None] * model.nu
-    for name, (entry, limits) in joints.items():
-        curve = curves[name]
+    for name, curve in curves.items():
+        entry, limits = joints[name]
+        if control_units(mujoco, model, entry.actuator, 1)[0] != "effort":
+            warnings.warn(f"{name}: native servos do not apply legacy torqueSpeed", stacklevel=2)
+            continue
         low, high = curve.bounds(0.0) if limits.effort is None else curve.bounds(
             0.0, limits.effort.low, limits.effort.high
         )
@@ -89,12 +98,17 @@ def install(physics, project, robots) -> tuple[dict | None, bool]:
     presets = {}
     for resource in robots:
         config = resource.get("config") or {}
-        if "jointNames" in config and "actionDimension" in config:
+        if "jointNames" in config and config.get("actionDimension"):
             check_joint_names(physics, mujoco, str(resource["id"]), config["jointNames"])
         presets[physics.robot_scope(str(resource["id"]))["name_prefix"]] = config
     curves, check_range = load_simulation_limits(project, presets)
     if any("limits" in config for config in presets.values()):
         physics.set_pd_target_range_check(check_range)
-    if any("torqueSpeed" in config for config in presets.values()):
-        physics.set_substep_limiter(TorqueLimiter(_drives(physics, curves, mujoco)))
+    legacy = {prefix + name: curves[prefix + name] for prefix, config in presets.items()
+              if "torqueSpeed" in config and config.get("presetVersion", 1) == 1
+              for name in config["jointNames"]}
+    if legacy:
+        drives = _drives(physics, legacy, mujoco)
+        if any(drives):
+            physics.set_substep_limiter(TorqueLimiter(drives))
     return curves, check_range

@@ -14,11 +14,23 @@ from ..contract import (
     POSITION_PD,
     Effort,
     JointLimits,
+    MujocoCtrl,
     Range,
     _check_target,
     _malformed_target,
+    _outside,
 )
 from ..torque_speed import preset_limits
+
+
+def control_units(mujoco, model, slot, version):
+    """Use the SDK's per-actuator conversion for both graph and wire checks."""
+    from botlab._runtime._limits import _control_units
+
+    try:
+        return _control_units(model, mujoco, slot, version)
+    except ValueError as exc:
+        raise AdapterError(f"actuator {slot}: expected a direct joint torque motor or supported native servo") from exc
 
 
 def endpoint(value, span):
@@ -35,11 +47,21 @@ class PresetLimits:
 
     joints: dict[str, JointLimits]
     slew: dict[str, float]
+    units: dict[str, tuple[str, float]]
 
     def checked(self, name, target):
         """Apply endpoint recovery only to controller values, never raw external frames."""
         bounds = self.joints.get(name)
         if bounds is None:
+            return target
+        if isinstance(target, MujocoCtrl):
+            field, scale = self.units[name]
+            span = getattr(bounds, field)
+            value = endpoint(target.ctrl * scale, span)
+            if not math.isfinite(value):
+                raise AdapterError(f"joint {name!r}: non-finite {field} reference")
+            if problem := _outside(name, f"limits.{field}", value, span):
+                raise AdapterError(problem)
             return target
         if isinstance(target, Effort):
             mode = EFFORT
@@ -60,13 +82,18 @@ class PresetLimits:
 
 def bind_limits(physics, robots, check_range):
     """A resource can omit limits even when another robot declares them."""
-    joints, slew = {}, {}
+    import mujoco
+
+    from .mujoco_adapter import read_joints
+
+    joints, slew, units = {}, {}, {}
     for robot in robots:
         config = robot.get("config") or {}
         limits = preset_limits(config)
         if not limits:
             continue
         prefix = physics.robot_scope(str(robot["id"]))["name_prefix"]
+        entries, _ = read_joints(mujoco, physics.model, names={prefix + n for n in config["jointNames"]})
         ranges = {key: limits[key] for key in ("position", "velocity", "effort") if key in limits}
         if not check_range:
             ranges.pop("position", None)
@@ -76,17 +103,25 @@ def bind_limits(physics, robots, check_range):
             joint = prefix + name
             if joint in joints:
                 raise AdapterError(f"limits: duplicate simulated joint {joint!r}")
-            joints[joint] = JointLimits(**{key: Range(*values[name]) for key, values in ranges.items()})
+            if joint not in entries:
+                raise AdapterError(f"limits: no actuator for simulated joint {joint!r}")
+            units[joint] = control_units(
+                mujoco, physics.model, entries[joint][0].actuator, config.get("presetVersion", 1),
+            )
+            joints[joint] = JointLimits(**{
+                key: Range(*values[name]) for key, values in ranges.items() if values[name] is not None
+            })
             if "slew" in limits:
                 slew[joint] = limits["slew"][name]
-    return PresetLimits(joints, slew) if joints else None
+    return PresetLimits(joints, slew, units) if joints else None
 
 
 class Slew:
     """Remember accepted references, never the motor's clipped torque or measured state."""
 
-    def __init__(self, rates):
-        self.rates = rates
+    def __init__(self, preset):
+        self.rates = preset.slew if preset else None
+        self._units = preset.units if preset else None
         self.reset()
 
     def reset(self):
@@ -101,8 +136,12 @@ class Slew:
             rate = self.rates.get(name)
             if rate is None:
                 continue
-            field = "tau" if isinstance(target, Effort) else "q_des"
-            value = getattr(target, field)
+            if isinstance(target, MujocoCtrl):
+                field, scale = self._units[name]
+                value = target.ctrl * scale
+            else:
+                field = "tau" if isinstance(target, Effort) else "q_des"
+                value = getattr(target, field)
             previous = self._previous.get(name)
             if previous is not None:
                 last_field, last, stamp = previous
