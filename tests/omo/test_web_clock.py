@@ -92,7 +92,9 @@ class Browser:
 
 
 @pytest.fixture
-def rig(tmp_path, request):
+def rig(tmp_path, request, monkeypatch):
+    # Every step tells the page its numbers, so each step's timings can be read here.
+    monkeypatch.setattr("omo.host.DISPLAY_HZ", 50)
     source = ARM_CONTROLLER.replace("target=", "control=")
     if hasattr(request, "param"):
         source = source.replace("control=", f"end_after_steps={request.param}, control=")

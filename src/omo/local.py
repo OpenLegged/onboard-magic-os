@@ -90,6 +90,12 @@ _POLL = 0.05
 _TAKE = 2.0
 #: How long the reader of a controller's relay waits before it looks at the page's lease again.
 _LEASE = 0.2
+#: Bounds on what one realtime ``DirectBus.spin`` drains at once, so a page
+#: that keeps sending still lets the host return; a stalled socket's backlog
+#: is still emptied in one turn.
+_DRAIN_PACKETS = 64
+_DRAIN_READS = 64
+_DRAIN_FRAMES = 4096
 #: How long the management thread waits for the timings a run's controller recorded.
 _SNAPSHOT = 1.0
 
@@ -735,6 +741,10 @@ class DirectBus(MemoryBus):
             raise ValueError(f"seconds must be positive, not {seconds!r}")
         if self._deliver():
             return
+        sim = self.simulation
+        if sim is not None and sim._clock is not None:
+            self._spin_realtime(seconds)
+            return
         limit = time.monotonic() + seconds
         page_socket = self.link.connection.socket
         while True:
@@ -761,6 +771,95 @@ class DirectBus(MemoryBus):
                         self._served()
             if self._deliver():
                 return
+
+    @staticmethod
+    def _ready(sock) -> bool:
+        try:
+            return bool(select.select([sock], [], [], 0)[0])
+        except (OSError, ValueError):
+            return False
+
+    def _spin_realtime(self, seconds: float) -> None:
+        """In realtime, empty what has already arrived and deliver only the
+        newest state; intermediate states were fixed-header checked as they
+        arrived. Both links are served within one bound, so a page that keeps
+        sending still lets the host return."""
+        sim = self.simulation
+        page = self.page
+        limit = time.monotonic() + seconds
+        while True:
+            sim._defer_delivery = True
+            try:
+                capped = self._drain_realtime()
+            finally:
+                sim._defer_delivery = False
+            sim._deliver_if_due()
+            if self._deliver():
+                return
+            if capped:
+                return
+            left = limit - time.monotonic()
+            if left <= 0:
+                return
+            if not page.connected and not page._frames:
+                # Only the service is left to watch; the page's closed socket
+                # must not keep the selector from serving it.
+                try:
+                    ready = select.select([self.port.socket], [], [], left)[0]
+                except (OSError, ValueError):
+                    return
+                if not ready:
+                    return
+                continue
+            try:
+                ready = self._selector.select(left)
+            except (OSError, ValueError):
+                return
+            if not ready:
+                return
+
+    def _drain_realtime(self) -> bool:
+        """Take everything already waiting on the service channel and the
+        page link up to one turn's bound. ``True`` when the bound stopped the
+        drain with more still waiting."""
+        page = self.page
+        packets = reads = frames = 0
+        while True:
+            served = False
+            while packets < _DRAIN_PACKETS:
+                if self.port.inbox.tail or self._ready(self.port.socket):
+                    self._served()
+                    packets += 1
+                    served = True
+                else:
+                    break
+            if packets >= _DRAIN_PACKETS and (
+                    self.port.inbox.tail or self._ready(self.port.socket)):
+                return True
+            if page._frames:
+                while page._frames and frames < _DRAIN_FRAMES:
+                    page._hand_over()
+                    frames += 1
+                    served = True
+                if page._frames:
+                    return True
+            if page.connected:
+                if self.link.pending:
+                    if reads >= _DRAIN_READS:
+                        return True
+                    if page._read(self.link, 0):
+                        reads += 1
+                        served = True
+                        continue
+                elif self._ready(self.link.connection.socket):
+                    if reads >= _DRAIN_READS:
+                        return True
+                    if page._read(self.link, 0):
+                        reads += 1
+                        served = True
+                        continue
+            if not served:
+                return False
 
     def _served(self) -> None:
         """One packet of the service's."""
@@ -808,10 +907,17 @@ class DirectSimulation(WebSimulation):
     here, and what it says is handed to the host in this process — as the
     contract's own objects, never through a document or a socket."""
 
+    #: The host's numbers for the step in hand, once there is a host: it is in
+    #: this process, and tells the page its numbers only now and then.
+    record = None
+
     def __init__(self, bus, page, port, *, timeout):
         super().__init__(bus, page, timeout=timeout)
         self.port = port
         page.subscribe(MANAGE_REQUEST, self._manage)
+
+    def _step_record(self):
+        return self.record() if self.record is not None else None
 
     def _emit(self, topic, value, *, original=None):
         if topic == STATE:
@@ -861,6 +967,8 @@ def run_direct(project, service_fd: int, page_fd: int, *, timeout: float, second
     try:
         adapter = RemoteAdapter(bus, timeout_s=timeout)
         with ControlHost(project, adapter=adapter) as host:
+            # Every step's numbers reach the board's record, whatever the page is told.
+            sim.record = host.record
             describe(host)
             print(f"adapter: {adapter.target_id} on the page link the service handed over", flush=True)
             return run(host, seconds, terminate=True)

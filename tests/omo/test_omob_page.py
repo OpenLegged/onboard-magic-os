@@ -144,7 +144,15 @@ def test_botlab_page_runs_the_chain_in_lockstep(tmp_path, monkeypatch):
     assert [receipt["sequence"] for receipt in report["receipts"] if receipt["kind"] == "control"] == list(range(1, STEPS + 1))
     assert all(receipt["accepted"] for receipt in report["receipts"])
     assert report["receipts"][-1]["kind"] == "stop"
-    assert [entry is not None for entry in report["telemetry"][1:]] == [True] * STEPS
+    assert_display_rate(report["telemetry"][1:])
+
+
+def assert_display_rate(entries):
+    """Ten times a second, and with any step that computed past its period: no silent step was late."""
+    every = round(1 / PERIOD / 10)
+    assert all(entry is not None for entry in entries[::every])
+    assert all(entry is None or entry["compute_ms"] > PERIOD * 1000
+               for index, entry in enumerate(entries) if index % every)
 
 
 PAIRED_HARNESS = Path(__file__).with_name("omob_paired_page.mjs")
@@ -225,7 +233,7 @@ def test_botlab_page_runs_a_deployed_project_through_the_paired_service(tmp_path
     assert [receipt["sequence"] for receipt in report["receipts"] if receipt["kind"] == "control"] == list(range(1, taken + 1))
     assert all(receipt["accepted"] for receipt in report["receipts"])
     assert report["receipts"][-1]["kind"] == "stop"
-    assert [entry is not None for entry in report["telemetry"][1:taken + 1]] == [True] * taken
+    assert_display_rate(report["telemetry"][1:taken + 1])
     start = [reply for reply in report["replies"] if reply.get("id") == 1]
     assert start and start[0]["ok"] and start[0]["run"]["state"] == "running", report["replies"]
     stop = [reply for reply in report["replies"] if reply.get("id") == 2]

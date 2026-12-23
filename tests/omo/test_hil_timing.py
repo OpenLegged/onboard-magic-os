@@ -8,10 +8,10 @@ from types import SimpleNamespace
 import pytest
 
 from omo import local, transport, web_sim
-from omo.bus import COMMAND, DETACH, RECEIPT, STATE, MemoryBus
+from omo.bus import COMMAND, DETACH, INFO, RECEIPT, STATE, MemoryBus
 from omo.contract import ACTIVE, CONTROL, Receipt
 from omo.hil.timing import HilTiming
-from tests.omo.test_web_sim import FRAME, INITIAL, Page
+from tests.omo.test_web_sim import BROWSER, FRAME, INITIAL, Page
 
 TELEMETRY = dict(calls=2, compute_ms=21, inference_ms=3.5, receipt_ms=777,
                  metrics={"private": 123456}, readback={"secret": 123456})
@@ -135,3 +135,77 @@ def test_detach_or_invalid_physics_closes_only_pending_control(event, status):
     page.spin(.01)
     row, = timing.rows
     assert row.status == status and row.receipt_ms is None and row.period_ms is None
+
+
+REALTIME = replace(BROWSER, wire="omob/1", protocol_minor=1, clock_modes=("lockstep", "realtime"),
+                   default_clock_mode="realtime")
+CLOCK = {"plans": [], "fields": [], "clock": {"mode": "realtime", "state_rate_hz": 50, "command_timeout_s": .1}}
+
+
+def test_realtime_rows_are_the_computed_controls_answered_by_the_next_state_to_arrive(monkeypatch):
+    """Realtime counts states and commands apart and sends a control again every 5 ms: a row is a
+    computed control, and the first state to arrive after it went out is the one that answers it."""
+    bus, page = MemoryBus(), Page()
+    relay = web_sim.WebSimulation(bus, page)
+    timing = HilTiming()
+    relay.set_timing(timing)
+    now = 0
+    monkeypatch.setattr(web_sim, "time", SimpleNamespace(monotonic=lambda: now))
+
+    def described(generation):
+        page.publish(INFO, transport.encode_info(REALTIME))
+        page.publish(STATE, transport.encode_state(replace(INITIAL, generation=generation)))
+        page.spin(.01)
+
+    def control(sequence, output):
+        # As the host in this process hands it over (omo.local.DirectBus): the same output object
+        # again is a repeat, a new one a computed control.
+        frame = replace(FRAME, generation=2, session="s", sequence=sequence, expires_at=1.0, output=output)
+        relay._command(transport.RelayCommand("", frame, None))
+        return frame
+
+    def receipt(sequence):
+        page.publish(RECEIPT, transport.encode_receipt(Receipt(True, sequence, None, .02, "sim", 2, "s", CONTROL)))
+        page.spin(.01)
+
+    def state(**change):
+        page.publish(STATE, transport.encode_state(replace(
+            INITIAL, generation=2, status=ACTIVE, session="s", **change)))
+        page.spin(.01)
+
+    described(1)
+    relay._reset(transport.encode_reset(1, project=CLOCK))
+    described(2)
+    assert relay._clock is not None
+    now = .010
+    first = control(1, {"ctrl": [1.0]})
+    now = .015
+    control(2, first.output)  # the same target sent again...
+    assert len(timing.rows) == 1
+    now = .017
+    receipt(2)  # ...whose receipt is not the control's
+    assert timing.rows[-1].receipt_ms is None
+    now = .018
+    receipt(1)
+    assert timing.rows[-1].receipt_ms == pytest.approx(8)
+    now = .030
+    state(sequence=1, stamp=.02)
+    [(row)] = timing.rows
+    assert (row.state_to_command_ms, row.state_wait_ms, row.period_ms) == pytest.approx((10, 20, 30))
+    assert row.status == "completed"
+    now = .033
+    state(sequence=2, stamp=.04)  # held: the controller has not answered the sample before it
+    assert relay.state.sequence == 1
+    now = .035
+    control(3, {"ctrl": [2.0]})
+    assert relay.state.sequence == 2  # delivered once the control went out
+    assert (timing.rows[-1].state_to_command_ms, timing.rows[-1].state_wait_ms) == pytest.approx((5, None))
+    now = .040
+    state(sequence=2, stamp=.04, paused=True)
+    assert timing.rows[-1].paused
+    now = .045
+    receipt(3)
+    assert timing.rows[-1].receipt_ms == pytest.approx(10) and timing.rows[-1].status == "pending"
+    relay._command(transport.encode_frame(replace(
+        FRAME, generation=2, session="s", sequence=3, expires_at=1.0, kind="stop", mode="", output=None)))
+    assert [row.status for row in timing.rows] == ["completed", "stopped"]

@@ -63,7 +63,8 @@ def summary(rows):
 
 
 class HilTiming:
-    """One row per forwarded control. Mutations run under WebSimulation's lock."""
+    """One row per forwarded control — in realtime per computed one, as a repeat of the
+    same target is no step. Mutations run under WebSimulation's lock."""
 
     def __init__(self, capacity=8192):
         self.rows = deque(maxlen=capacity)
@@ -75,7 +76,10 @@ class HilTiming:
         if self._current is not None:
             self._current.status = reason
             self._current = None
-        self._state_at = None
+        if reason != "superseded":
+            # A reset, a fault or an end breaks the run of states; a control that went out
+            # over a row still pending does not, and the next row is measured from the same one.
+            self._state_at = None
 
     def command(self, frame, state, period, telemetry, now):
         if self._current is not None:
@@ -93,10 +97,10 @@ class HilTiming:
         )
         self.rows.append(self._current)
 
-    def receipt(self, accepted, now):
+    def receipt(self, accepted, now, *, sequence=None):
         # The relay has already checked the full address, sequence and stamp.
         row = self._current
-        if row is None:
+        if row is None or (sequence is not None and row.sequence != sequence):
             return
         row.receipt_ms = (now - self._sent_at) * 1000
         if not accepted:
@@ -105,16 +109,20 @@ class HilTiming:
             row.status = "completed"
             self._current = None
 
-    def observe(self, state, now, *, advanced):
+    def observe(self, state, now, *, advanced, realtime=False):
         row = self._current
         if not advanced:
             # WebSimulation already rejects sessions other than the current one or None.
-            if (row is not None and state.paused and state.status == ACTIVE
-                    and state.session is not None and state.sequence == row.sequence - 1):
+            if (row is not None and state.paused and state.status == ACTIVE and state.session is not None
+                    and (realtime or state.sequence == row.sequence - 1)):
                 row.paused = True
             return
-        # STATE can reach the relay before RECEIPT. Both waits start at send.
-        if row is not None and (state.generation, state.sequence) == (row.generation, row.sequence):
+        # STATE can reach the relay before RECEIPT. Both waits start at send. In realtime the
+        # page counts states and commands apart: the first state to arrive after the send is
+        # the one that answers the control, whatever its sequence. One held from before it is not.
+        answered = (row is not None and row.state_wait_ms is None and now >= self._sent_at) if realtime else (
+            row is not None and (state.generation, state.sequence) == (row.generation, row.sequence))
+        if answered:
             row.state_wait_ms = (now - self._sent_at) * 1000
             if self._state_at is not None:
                 row.period_ms = (now - self._state_at) * 1000

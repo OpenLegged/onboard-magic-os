@@ -96,6 +96,8 @@ def _print_summary(summary) -> None:
         f"{summary.accepted} commands accepted, {summary.rejected} refused"
     )
     print(f"host: {summary.state}" + (f" — {summary.reason}" if summary.reason else ""))
+    if getattr(summary, "realtime", False):
+        print(f"skipped: {getattr(summary, 'skipped', 0)} control periods")
     if summary.joints:
         print("joints: " + " ".join(f"{name}={value:+.6f}" for name, value in summary.joints.items()))
     print("omo-result: " + json.dumps({

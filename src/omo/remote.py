@@ -36,6 +36,10 @@ from .contract import (
 
 #: How far a wait looks ahead at a time, on the bus clock.
 _STEP = 0.01
+_MIN_WAIT = 0.0002
+
+#: Realtime: how often the target in effect goes out, as a robot's motors are sent theirs.
+COMMAND_HZ = 200
 
 
 class ResetRequested(Exception):
@@ -72,6 +76,11 @@ class RemoteAdapter:
         self._arrivals = 0  # states received, readable or not
         self._seen = 0  # the ones the host already has
         self._last: RobotState  # the last state the host went by: what the next one must be after
+        self._realtime = False
+        self._unanswered: dict[tuple, tuple[CommandFrame, float]] = {}
+        self._repeats = 0  # how often one control is sent again until the next
+        self._repeat: tuple[CommandFrame, float, int] | None = None  # the control, when it is due, how often still
+        self.sequence = 0  # realtime: the last control sequence sent, repeats included
         # A bus to an endpoint in this process carries a command as it is (omo.local).
         self._encode_command = getattr(bus, "encode_command", transport.encode_frame)
         bus.subscribe(INFO, self._on_info, keep=True)
@@ -84,10 +93,23 @@ class RemoteAdapter:
         self._last = self._state
         if self._info.target_id != self._state.target_id:
             raise AdapterError("the description and first state name different targets")
+        self._realtime = self._info.offers_realtime
 
     @property
     def info(self) -> AdapterInfo:
         return self._info
+
+    @property
+    def realtime(self) -> bool:
+        """Whether the adapter and this host run on the realtime clock."""
+        return self._realtime
+
+    def repeat(self, control_hz: float) -> None:
+        """Realtime: send each control again every ``1 / COMMAND_HZ`` until the next one.
+
+        Only while this host waits for a state, on its own thread: a controller that hangs
+        repeats nothing. A repeat keeps its control's expiry, so it cannot outlive it either."""
+        self._repeats = max(0, math.ceil(COMMAND_HZ / control_hz) - 1) if self._realtime else 0
 
     # -- what the adapter is ------------------------------------------------
 
@@ -160,6 +182,9 @@ class RemoteAdapter:
         operation and sequence can acknowledge the frame."""
         if not isinstance(frame, CommandFrame):
             return Receipt(False, None, "frame: not a CommandFrame", self.time)
+        if self._realtime and frame.kind != STOP:
+            return self._command_realtime(frame, telemetry)
+        self._repeat = None
         if (self._in_flight or self._step) and frame.kind != STOP:
             raise AdapterError("previous command still pending")
         self._seen = self._arrivals
@@ -198,6 +223,51 @@ class RemoteAdapter:
             self._session = frame.session
         return self._receipt
 
+    def _command_realtime(self, frame: CommandFrame, telemetry=None) -> Receipt:
+        """Publish a realtime control and return as sent. Its receipt is checked
+        when it arrives; a refusal is the error the next wait stops the run for."""
+        if frame.kind == CONTROL and (
+            self._error or self._bus.now - self._received_at > self._timeout
+        ):
+            return Receipt(False, frame.sequence, self._error or "the state expired", self.time)
+        self._seen = self._arrivals
+        self._last = self._state
+        self._stray = None
+        self._send_realtime(frame, telemetry)
+        self._repeat = (frame, self._bus.now + 1 / COMMAND_HZ, self._repeats) if self._repeats else None
+        return Receipt(True, frame.sequence, None, self.time, frame.target_id,
+                       frame.generation, frame.session, frame.kind)
+
+    def _send_realtime(self, frame: CommandFrame, telemetry=None) -> None:
+        sent_at = self._bus.now
+        key = (frame.session, frame.generation, frame.sequence)
+        self._unanswered[key] = (frame, sent_at)
+        if frame.kind == CONTROL:
+            self._session = frame.session
+        try:
+            text = self._encode_command(frame, telemetry=telemetry)
+            self._checkpoint()
+            self._bus.publish(COMMAND, text)
+        except BaseException:
+            self._unanswered.pop(key, None)
+            raise
+        self.sequence = frame.sequence
+
+    def _until_repeat(self) -> float:
+        """Send the control in effect again when it is due. Returns how long until the next time."""
+        if self._repeat is None:
+            return _STEP
+        frame, due, left = self._repeat
+        wait = due - self._bus.now
+        if wait > 0:
+            return wait
+        again = dataclasses.replace(frame, sequence=self.sequence + 1)
+        # The grid stays the first send's: a late repeat does not push the ones after it.
+        due += 1 / COMMAND_HZ
+        self._repeat = (frame, due, left - 1) if left > 1 else None
+        self._send_realtime(again)
+        return max(0.0, due - self._bus.now) or _MIN_WAIT
+
     def advance(self) -> PeriodReport | None:
         """Wait for the state after the last one — after it by the adapter's
         own count, not merely the next to arrive: an adapter that waits for
@@ -215,7 +285,7 @@ class RemoteAdapter:
                 self._arrivals > self._seen and not _same_moment(last, self._state)
             ),
             "the next state from the adapter",
-            required=False, allow_pause=self._step is not None,
+            required=False, allow_pause=self._step is not None or self._realtime,
         ):
             return None
         self._step = None
@@ -236,8 +306,14 @@ class RemoteAdapter:
         physics is the adapter's to restore."""
         before = self.generation
         self._reset_to = before + 1
+        self._repeat = None
+        self.sequence = 0
         self._step = None
         self._error = None
+        self._unanswered.clear()
+        self._paused_at = None
+        self._receipt = None
+        self._stray = None
         try:
             self._bus.publish(RESET, transport.encode_reset(before, project=project))
             self._await(
@@ -277,7 +353,8 @@ class RemoteAdapter:
                 if required:
                     raise AdapterError(f"no {what} within {self._timeout:g} s")
                 return False
-            self._bus.spin(min(remaining, _STEP))
+            repeat = self._until_repeat() if self._realtime and allow_pause and not self._error else _STEP
+            self._bus.spin(min(remaining, _STEP, repeat))
         return True
 
     def _on_info(self, text: str | AdapterInfo) -> None:
@@ -314,11 +391,15 @@ class RemoteAdapter:
             before = self._state
             # In lockstep, the new state may precede its receipt.
             session = self._in_flight.session if self._in_flight else self._session
+            idle_before_command = (
+                self._realtime and state.session is None and state.status == IDLE
+                and before.session is None
+            )
             if state.generation != before.generation:
                 self._error = "unexpected generation change without a reset"
             elif session is None and before.session is None and state.session is not None:
                 self._error = "unexpected session before the first command"
-            elif session and state.session != session and not (
+            elif session and state.session != session and not idle_before_command and not (
                 state.session is None and state.status == IDLE and (
                     self._session is None or (self._step and before.session is None and _same_moment(before, state))
                 )
@@ -331,6 +412,11 @@ class RemoteAdapter:
                     self._error = "invalid input on a repeated state"
                 elif state.status == FAULT:
                     self._error = state.reason or "adapter reported a fault"
+                elif self._realtime and (
+                        state.paused and state.status == ACTIVE and state.session is not None
+                        and (state.session == self._session
+                             or any(frame.session == state.session for frame, _ in self._unanswered.values()))):
+                    self._paused_at = self._bus.now
                 elif (state.paused and self._step is not None and state.status == ACTIVE
                       and state.session == self._step.session
                       and state.sequence + 1 == self._step.sequence):
@@ -338,9 +424,8 @@ class RemoteAdapter:
                 return
             elif state.sequence <= before.sequence or state.stamp <= before.stamp:
                 self._error = "state sequence or timestamp did not advance"
-            elif self._info is not None and self.info.web_hil and not self.info.matches_step(
-                before, state, self._step,
-            ):
+            elif (not self._realtime and self._info is not None and self.info.web_hil
+                  and not self.info.matches_step(before, state, self._step)):
                 self._error = state.reason or "simulation did not advance one period for the control"
         if self._error:
             if self._state is None:
@@ -352,6 +437,9 @@ class RemoteAdapter:
         self._arrivals += 1
 
     def _on_receipt(self, text: str | Receipt) -> None:
+        if self._realtime:
+            self._on_realtime_receipt(text)
+            return
         if self._in_flight is None or self._receipt is not None:
             return
         receipt = text if isinstance(text, Receipt) else transport.decode_receipt(text)
@@ -363,6 +451,33 @@ class RemoteAdapter:
             return
         self._receipt = receipt
         self.receipt_ms = (self._bus.now - self._sent_at) * 1000
+
+    def _on_realtime_receipt(self, text: str | Receipt) -> None:
+        receipt = text if isinstance(text, Receipt) else transport.decode_receipt(text)
+        if receipt is None:
+            return
+        flight = self._in_flight
+        if (flight is not None and self._receipt is None and receipt.answers(flight)
+                and receipt.stamp >= self._last.stamp):
+            self._receipt = receipt
+            self.receipt_ms = (self._bus.now - self._sent_at) * 1000
+            return
+        key = (receipt.session, receipt.generation, receipt.sequence)
+        entry = self._unanswered.get(key)
+        if entry is None:
+            self._stray = receipt
+            return
+        frame, sent_at = entry
+        if not receipt.answers(frame):
+            self._stray = receipt
+            return
+        del self._unanswered[key]
+        self.receipt_ms = (self._bus.now - sent_at) * 1000
+        if receipt.accepted:
+            if frame.kind == CONTROL:
+                self._session = frame.session
+        elif not self._error:
+            self._error = f"command {frame.sequence} was refused: {receipt.reason}"
 
 
 def _same_moment(last: RobotState, now: RobotState) -> bool:

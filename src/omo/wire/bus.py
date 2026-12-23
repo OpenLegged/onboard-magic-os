@@ -142,7 +142,15 @@ class WireBus:
         #: speaks first, so a bus that serves one needs no such thing: it is how OMO plays the page.
         self._speaks_page_wire = page_wire
         # The peer's wire: BotLab's (omo.wire.omob.OmobLink) once the peer spoke it, or the JSON envelope.
+        self._realtime = False
         self._link = self._page_link() if page_wire else None
+
+    def set_realtime(self, enabled: bool) -> None:
+        """Whether this side's BotLab link parses STATES lazily. Kept across
+        reconnect, where the next link is built with the same setting."""
+        self._realtime = bool(enabled)
+        if self._link is not None:
+            self._link.set_realtime(self._realtime)
 
     @property
     def now(self) -> float:
@@ -419,28 +427,36 @@ class WireBus:
             self._lost("the peer closed the connection")
             return False
         link = self._link
-        self._buffer += chunk
-        try:
-            if link is None and speaks_omob(self._buffer):
+        data = chunk
+        if link is None:
+            self._buffer += chunk
+            if speaks_omob(self._buffer):
                 link = self._link = self._page_link()
+                data = bytes(self._buffer)  # the buffer is the JSON wire's: the page's wire reads the record as it is
+                self._buffer.clear()
+        try:
             if link is None:
                 while (frame := decode(self._buffer)) is not None:
                     self._frames.append((*frame, False))
             else:
+                if self._buffer:  # the start of a frame came with the read before
+                    data = bytes(self._buffer) + data
+                    self._buffer.clear()
                 arrived = []
-                link.receive(self._buffer, arrived)
+                self._buffer += link.receive(data, arrived)  # what is not a whole frame yet
                 self._frames.extend((*message, False) for message in arrived)
         except OmoError as error:
             self._lost(str(error))
         return True
 
-    @staticmethod
-    def _page_link() -> OmobLink:
+    def _page_link(self) -> OmobLink:
         """The link to a peer on BotLab's wire, or why there is none on this interpreter."""
         frames = load()
         if frames is None:
             raise OmoError(f"the peer speaks OMOB v1 and its codec cannot be loaded: {missing()}")
-        return OmobLink(frames)
+        link = OmobLink(frames)
+        link.set_realtime(self._realtime)
+        return link
 
     def _lost(self, why: str) -> None:
         with self._lock:
