@@ -19,6 +19,7 @@ from botlab.hil import protocol
 
 from .. import _clock as time
 from .._errors import AuthorityError
+from ..affinity import controller_command
 from ..botlab_project import CompiledProject
 from ..contract import STOP
 from .policy import DevicePolicy
@@ -105,14 +106,15 @@ def compute_worker(folder, fd, display_fd):
 
 
 @contextmanager
-def open_policy(folder, alive, guard):
+def open_policy(folder, alive, guard, cpus=None):
     """Bind the immutable session and compare joint order before taking control."""
     local, remote = socket.socketpair()
     with local, remote:
         reports, output = socket.socketpair()
+        command = [sys.executable, "-m", "omo.real.live", "compute", str(folder),
+                   str(remote.fileno()), str(output.fileno())]
         with reports, output, subprocess.Popen(
-            [sys.executable, "-m", "omo.real.live", "compute", str(folder),
-             str(remote.fileno()), str(output.fileno())],
+            controller_command(command, cpus),
             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
             pass_fds=(remote.fileno(), output.fileno()),
         ) as process:

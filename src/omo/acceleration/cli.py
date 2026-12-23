@@ -2,10 +2,12 @@
 
 import json
 import os
+import sys
 from contextlib import contextmanager
 from pathlib import Path
 
 from .._errors import OmoError
+from ..affinity import controller_cpus, placement
 
 
 def _command(args):
@@ -58,6 +60,7 @@ def add_selection(parser):
 def selection(folders, *, host_project=None):
     """Carry host settings through ROS re-exec and isolated controller launches."""
     overrides = {}
+    cpus = None
     if folders is not None:
         paths = [str(folder.expanduser().resolve()) for folder in folders]
         if any(os.pathsep in path for path in paths):
@@ -69,12 +72,16 @@ def selection(folders, *, host_project=None):
         from ..adapter.manifest import MANIFEST_PATH, project_settings
 
         settings = project_settings(Path(host_project) / MANIFEST_PATH)
+        cpus, note = controller_cpus(settings.cpu_affinity)
+        if note:
+            print(note, file=sys.stderr)
         if "OMO_ORT_THREADS" not in os.environ:
             overrides["OMO_ORT_THREADS"] = str(settings.ort_threads)
     old = {name: os.environ.get(name) for name in overrides}
     try:
         os.environ.update(overrides)
-        yield
+        with placement(cpus):
+            yield
     finally:
         for name, value in old.items():
             if value is None:

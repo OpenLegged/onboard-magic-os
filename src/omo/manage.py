@@ -60,7 +60,8 @@ from . import __version__, authority, control_loop, plan_contract
 from . import _clock as time
 from ._errors import AuthorityError, OmoError
 from .acceleration.auto import TIMEOUT, converts, prepare_project
-from .adapter.manifest import DEFAULT_ORT_THREADS, MANIFEST_PATH, project_settings
+from .adapter.manifest import DEFAULT_ORT_THREADS, MANIFEST_PATH, ProjectSettings, project_settings
+from .affinity import controller_command, controller_cpus
 from .bus import MANAGE_EVENT, MANAGE_REPLY, MANAGE_REQUEST
 from .hil import timing as hil_timing
 from .hil.store import (
@@ -563,6 +564,7 @@ class Keeper:
         command: Callable[[Path, float | None, float], list[str]] | None = None,
         simulation=None,
         channel=None,
+        cpu_clusters=None,
         device: str | None = None,
         inspection: Callable[[], dict] | None = None,
         upgrade=None,
@@ -580,6 +582,7 @@ class Keeper:
         )
         self._simulation = simulation
         self._channel = channel
+        self._cpu_clusters = cpu_clusters
         self._device = device if channel is not None else None
         self._monitor = None
         self._runtime = _runtime_record()
@@ -1112,7 +1115,7 @@ class Keeper:
                     timing = hil_timing.HilTiming()
                     self._simulation.set_timing(timing)
                 run = self._launch(deployed, workspace, seconds, timeout, number, physical,
-                                   ort_threads=settings.ort_threads)
+                                   settings=settings)
                 run.connection = self._connection
                 for line in acceleration:
                     run.feed(line)
@@ -1158,7 +1161,7 @@ class Keeper:
 
     def _launch(
         self, deployed: dict, workspace: tempfile.TemporaryDirectory, seconds: float | None, timeout: float, number: int,
-        physical, *, ort_threads: int,
+        physical, *, settings: ProjectSettings,
     ) -> _Run:
         folder = Path(workspace.name)
         idle_marker = self._simulation.idle_marker() if self._simulation is not None else None
@@ -1166,13 +1169,18 @@ class Keeper:
         namespace = self._namespace
         log = open(self._runs / f"{number}.log", "w", encoding="utf-8")
         try:
+            preference = "auto" if physical and "calibration" in physical else settings.cpu_affinity
+            cpus, note = controller_cpus(preference, self._cpu_clusters)
             if physical:
                 from .real.monitor import command as live_command
                 from .real.monitor import heartbeat
                 self._paired()
-                command = live_command(folder, self._device, {**physical, "generation": number})
+                options = {**physical, "generation": number}
+                if cpus:
+                    options["policy_cpus"] = cpus
+                command = live_command(folder, self._device, options)
             with (self._channel.attach(self._connection) if self._channel and not physical else nullcontext()) as link:
-                env = _host_environment(ort_threads=ort_threads)
+                env = _host_environment(ort_threads=settings.ort_threads)
                 inference = {**self._runtime["inference"], "intra_op_threads": int(env["OMO_ORT_THREADS"])}
                 fds = ()
                 if not physical:
@@ -1183,6 +1191,9 @@ class Keeper:
                         page_fd, channel_fd = link
                         fds = (page_fd, channel_fd)
                         command = [*command, "--local-fd", str(channel_fd), "--page-fd", str(page_fd)]
+                if not physical:
+                    # Pinned in the child before it execs the controller; the service keeps its own affinity.
+                    command = controller_command(command, cpus)
                 process = subprocess.Popen(
                     command,
                     pass_fds=fds,
@@ -1223,7 +1234,10 @@ class Keeper:
             "pid": process.pid,
             "started_at": time.time(),
         }
-        return _Run(record, process, log, workspace, idle_marker)
+        run = _Run(record, process, log, workspace, idle_marker)
+        if note:
+            run.feed(note)
+        return run
 
     def _next_run_number(self) -> int:
         numbers = [0]

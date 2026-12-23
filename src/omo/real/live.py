@@ -463,7 +463,7 @@ def _drive(folder, manifest, device, options, alive, log=None):
             policy = None
             if sine is None:
                 with startup.phase("policy"):
-                    policy = stack.enter_context(open_policy(folder, alive, guard))
+                    policy = stack.enter_context(open_policy(folder, alive, guard, options.get("policy_cpus")))
             with startup.phase("ros"):
                 port = stack.enter_context(RosPort(manifest, device, output=True))
             with startup.phase("gc"):

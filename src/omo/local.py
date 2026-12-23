@@ -55,14 +55,12 @@ import select
 import selectors
 import socket
 import struct
-import sys
 import threading
 import time
 from collections.abc import Callable
 from concurrent.futures import Future
 from concurrent.futures import TimeoutError as FutureTimeout
 from contextlib import contextmanager, suppress
-from pathlib import Path
 
 from botlab.hil.protocol import MAX_FRAME_BYTES
 
@@ -98,41 +96,6 @@ _DRAIN_READS = 64
 _DRAIN_FRAMES = 4096
 #: How long the management thread waits for the timings a run's controller recorded.
 _SNAPSHOT = 1.0
-
-
-@contextmanager
-def hil_cpus():
-    """Keep the service and its controllers on the small cores of asymmetric Linux boards.
-
-    Models run on the NPU, so the big cores stay free for the robot's other software.
-    Start the service under ``taskset`` to choose the cores yourself.
-
-    Only narrow the launching thread's allowed set. New gateway threads and the
-    host inherit that set. Never change priorities, other services or governors.
-    """
-    previous = None
-    if sys.platform == "linux":
-        try:
-            allowed = os.sched_getaffinity(0)
-            capacity = {
-                n: int(Path(f"/sys/devices/system/cpu/cpu{n}/cpu_capacity").read_text())
-                for n in allowed
-            }
-            least = min(capacity.values())
-            # Allow a near-equal small cluster, leave homogeneous or very small
-            # CPU sets alone. Missing topology means no preference.
-            small = {n for n, value in capacity.items() if value * 3 <= least * 4}
-            if least > 0 and 2 <= len(small) < len(allowed):
-                os.sched_setaffinity(0, small)
-                previous = allowed
-        except (AttributeError, OSError, ValueError):
-            pass
-    try:
-        yield
-    finally:
-        if previous is not None:
-            with suppress(OSError):
-                os.sched_setaffinity(0, previous)
 
 
 class _StateReader(pickle.Unpickler):

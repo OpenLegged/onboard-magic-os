@@ -15,6 +15,7 @@ from pathlib import Path
 from botlab.hil.protocol import MAX_FRAME_BYTES
 
 from .._errors import OmoError
+from ..affinity import hil_cpus
 from ..manage import _ORPHAN_GUARD, Keeper, host_duration
 from ..upgrade import installed
 from ..web_sim import WebSimulation
@@ -231,20 +232,16 @@ def run(
             ]
 
         if local:
-            from ..local import hil_cpus
-
-            with hil_cpus():
-                return _run_service(None, wire, root, command=command, **options)
+            with hil_cpus() as clusters:
+                return _run_service(None, wire, root, command=command, cpu_clusters=clusters, **options)
         # Only report a backend after require_ros() succeeded. Offline tools default to 2.
         options.update(ros=os.environ.get("ROS_DISTRO"), ros_version=ros_version())
         if device is not None:
             # The service keeps its ROS context — for the board's robot, its
             # lifecycle and its stop damping — but the HIL controller it starts
             # needs none: the page link is handed to it directly.
-            from ..local import hil_cpus
-
-            with hil_cpus(), ros_session(managed=True):
-                return _run_service(None, wire, root, command=command, **options)
+            with hil_cpus() as clusters, ros_session(managed=True):
+                return _run_service(None, wire, root, command=command, cpu_clusters=clusters, **options)
         with simulation_bus("omo_web_sim", namespace) as bus:
             return _run_service(bus, wire, root, **options)
     finally:
