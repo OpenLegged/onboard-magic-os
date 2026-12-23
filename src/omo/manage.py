@@ -501,13 +501,14 @@ def host_command(folder: Path, seconds: float | None, timeout: float, namespace:
 
 def _gunzip(request: dict) -> bytes:
     """The chunk a ``blob.put`` carries as one gzip member (``encoding`` is
-    ``"gzip"``; ``data`` the member in base64). What the store is given is the
-    chunk itself: ``sha256`` and the progress are of these bytes all along.
+    ``"gzip"``; ``data`` the member in base64), under the rules the SDK's
+    ``dispatch_upload`` keeps for a chunk that travelled raw — base64 within
+    the chunk limit, decoded to bytes that are nonempty and no longer than
+    the chunk limit — so that the store is given the same thing it would be.
 
     The member must be whole and alone — a second member, padding or any other
-    byte after its trailer is refused — and hold a nonempty chunk no longer
-    than the chunk limit. It is decoded to no more than that, so a member
-    that would expand past it costs the limit and not its content."""
+    byte after its trailer is refused. It is decoded to no more than a chunk,
+    so a member that would expand past it costs the limit and not its content."""
     if request["encoding"] != "gzip":
         raise Refused('blob.put encoding must be "gzip"')
     encoded = request.get("data")
@@ -928,9 +929,10 @@ class Keeper:
                 manifest = self._store.staged_manifest(request.get("staging"), self._owner)
                 _check_archive(self._store, _controller(manifest))
             elif op == "blob.put" and "encoding" in request:
-                # The member is decoded here; the dispatch and the store see the chunk itself,
-                # under the same rules as one that travelled raw.
-                request = {**request, "data": base64.b64encode(_gunzip(request)).decode("ascii")}
+                # Decoded here, under the rules dispatch_upload keeps for a chunk, and given to the
+                # store as it is: back through base64 and dispatch_upload it would be decoded again.
+                return self._store.put_blob(request.get("staging"), request.get("sha256"),
+                                            _gunzip(request), self._owner)
             return dispatch_upload(self._store, self._owner, request)
 
     def _load(self, request: dict) -> dict:

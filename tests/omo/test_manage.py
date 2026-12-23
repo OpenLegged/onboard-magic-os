@@ -426,12 +426,17 @@ def test_a_chunk_may_travel_as_one_gzip_member_and_the_store_sees_the_chunk(mana
     # Raw and compressed chunks mix on one blob; the digest and the progress are of the raw bytes.
     reply = put_gzip(ask, staging, data[:1000])
     assert reply["ok"] and (reply["received"], reply["complete"]) == (1000, False), reply
+    # More than the blob holds from here is refused before anything is written, as a raw chunk's is.
+    assert "overflows" in put_gzip(ask, staging, data[1000:] + b"x")["error"]
     reply = put(ask, staging, data[1000:2000])
     assert reply["received"] == 2000
     reply = put_gzip(ask, staging, data[2000:])
     assert reply["ok"] and (reply["received"], reply["complete"]) == (len(data), True), reply
     # The blob is in the store: a compressed put of it to another staging answers as a raw one does.
     other = ask("projects.stage", manifest=MANIFEST)["staging"]
+    # What the store refuses of a chunk, it refuses of a compressed one: undeclared, unknown staging.
+    assert "not declared" in put_gzip(ask, other, b"x", sha256="0" * 64)["error"]
+    assert "staging" in put_gzip(ask, "0" * 32, b"x")["error"]
     again = put_gzip(ask, other, data[:5])
     assert again["ok"] and (again["received"], again["complete"]) == (len(data), True), again
     assert ask("projects.cancel", staging=other)["cancelled"]
