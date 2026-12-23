@@ -345,17 +345,19 @@ torqueSpeed:
 
 1. 每次复位后，控制器用首帧关节角作为过渡起点。仿真取模型初态，设备侧取标定后的实测角。示例中的 `transition_s: 0.4` 在 50 Hz 下对应 20 个策略帧。时长由项目指定，过渡只在控制器中执行一次。
 2. 每个策略帧，Q1 控制器用当前关节角、角速度和增益，把转速与力矩曲线（T-N 曲线）给出的允许力矩区间换算为目标角区间，限制过渡后的目标。其他项目如需这一步，须在自己的控制图中实现。
-3. 设备侧沿用控制图输出的 `q_des`。发送器即使收到更新的速度采样，重发时也保留原帧的 PD 目标、前馈和到期时间。直接力矩指令则按最新转速和预设曲线限矩。
+3. 设备侧沿用指令帧中的 `q_des`。发送器即使收到更新的速度采样，重发时也保留原帧的 PD 目标、前馈和到期时间。直接力矩指令则按最新转速和预设曲线限矩。
 
 **执行端限矩**　OMO 通过 `botlab-python` 的物理子步限幅钩子（`set_substep_limiter`）挂载[限矩实现](https://github.com/OpenLegged/onboard-magic-os/blob/main/src/omo/sim/limits.py)和[仿真适配器](https://github.com/OpenLegged/onboard-magic-os/blob/main/src/omo/sim/mujoco_adapter.py)，在每次 `mj_step` 前根据当前关节速度和[同一条曲线](https://github.com/OpenLegged/onboard-magic-os/blob/main/src/omo/torque_speed.py)计算力矩范围，并保留模型与 PD 静态约束。`botlab-python` 自身的命令行运行不自动施加转速限矩曲线。配置曲线要求直接力矩驱动。网页 HIL 的物理子步由浏览器处理。即使策略帧的目标角一致，仍需单独核实硬件执行端在两个策略帧之间如何限制实际力矩。
 
 **PD 目标角范围**　OMO 仿真与绑定预设的实测回放共用这一开关。预设的 `limitPdTargetToJointRange` 默认为 `true`，要求目标角落在模型关节范围内。允许参考角超出机械行程时，可设为 `false`。项目也可在 `config/runtime.yaml` 顶层覆盖预设值。
 
+在 OMO 仿真、回放和真机策略运行中，OMO 默认在生成指令帧时逐关节裁剪本地控制图的 `q_des`。裁剪范围是当前生效的模型与设备位置范围的交集。例如下限为 `-0.97` 时，`float32` 舍入产生的 `-0.9700000286102295` 和策略给出的 `-1.2` 都会变为 `-0.97`。其他关节、控制图原始输出和实测角保持不变。仅发生裁剪时策略继续运行。若交集为空、目标为 `NaN` 或无穷大，或其他字段校验失败，OMO 仍会拒绝该帧。真机裁剪次数见[板端时序日志](real-ros-port.md)。
+
 ```yaml
 limit_pd_target_to_joint_range: false
 ```
 
-设为 `false` 时，模型关节范围和从预设继承的位置范围不再限制 PD 参考角。MuJoCo 的机械限位、力矩上限和转速限矩继续生效。设备清单中显式填写的 `limits.position` 始终有效，有预设范围时只能保持或收紧。真机关节标定允许零点尚未对齐，无论该开关如何设置，标定过程只使用显式填写的角度范围。设备侧对超限目标[拒绝整帧](https://github.com/OpenLegged/onboard-magic-os/blob/main/src/omo/real/proposals.py)，不会改写目标角。自行裁剪目标的控制图也需读取这一开关，Q1 Boxing 已按该规则处理。
+设为 `false` 时，模型关节范围和从预设继承的位置范围不再限制 PD 参考角。MuJoCo 的机械限位、力矩上限和转速限矩继续生效。设备清单中显式填写的 `limits.position` 始终有效，有预设范围时只能保持或收紧。真机关节标定允许零点尚未对齐，无论该开关如何设置，标定过程只使用显式填写的角度范围。外部指令不经过本地策略裁剪。设备侧仍对收到的超限目标[拒绝整帧](https://github.com/OpenLegged/onboard-magic-os/blob/main/src/omo/real/proposals.py)。自行裁剪目标的控制图也需读取这一开关，Q1 Boxing 已按该规则处理。
 
 **重力偏差检查**　[OMO 的 `CompiledProject`](https://github.com/OpenLegged/onboard-magic-os/blob/main/src/omo/botlab_project.py) 从 `config/runtime.yaml` 读取可选的 [`gravity_guard`](https://github.com/OpenLegged/onboard-magic-os/blob/main/src/omo/gravity_guard.py)，在仿真与实测回放中按策略帧比较重力投影和参考方向。`reference` 是相对工程根目录的 CSV 路径，表头为 `frame_id,gx,gy,gz`，从第 0 帧连续编号，末尾保持最后一行。夹角连续 `count_threshold` 个策略帧超过 `threshold_deg` 时锁定故障。重发不推进参考帧。独立运行的 BotLab 网页和其他驱动不会自动执行该检查。
 

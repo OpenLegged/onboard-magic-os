@@ -93,7 +93,8 @@ def compute_worker(folder, fd, display_fd):
                             session.target, session.generation, session.session):
                         raise AuthorityError("policy session mismatch")
                     result = project.last_result
-                    stats.update(calls=result.calls, inference_ms=result.inference_ms)
+                    stats.update(calls=result.calls, inference_ms=result.inference_ms,
+                                 clipped_joints=project.output.clipped_joints)
                     channel.sendall(b"C" + wire.pack_reply(frame, stats))
                     try:
                         steps.put_nowait((frame.sequence, result))
@@ -239,9 +240,12 @@ class PolicyLink:
         if frame.sequence != self.sequence + 1 or frame.expires_at > min(self.deadline, guard.clock() + guard.ttl):
             raise AuthorityError("invalid policy sequence or deadline")
         self.sequence = frame.sequence
+        clipped = stats.pop("clipped_joints", ())
         if self.log is not None:
             row = self.log.current
             row.response(guard.clock(), start, stats, "received")
+            if clipped:
+                self.log.record_clips(clipped)
             row.budget_ms = (frame.expires_at - self.requested_at) * 1000
             self.log.ready = row
         stats.pop("_worker_start")

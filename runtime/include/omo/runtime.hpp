@@ -19,7 +19,9 @@ struct Feedback {
 };
 
 struct Command {
-    Vector position, velocity, kp, kd, feedforward, effort_limit, effort;
+    // Keep clipped endpoints in the same precision as the configured joint ranges.
+    std::vector<double> position;
+    Vector velocity, kp, kd, feedforward, effort_limit, effort;
     explicit Command(std::size_t joints)
         : position(joints), velocity(joints), kp(joints), kd(joints),
           feedforward(joints), effort_limit(joints), effort(joints) {}

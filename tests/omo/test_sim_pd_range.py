@@ -1,6 +1,7 @@
 """A simulated PD reference can exceed a joint stop without changing the stop."""
 
 from contextlib import closing
+from unittest.mock import patch
 
 import pytest
 import yaml
@@ -68,18 +69,22 @@ def test_replay_uses_simulation_setting_only_for_simulated_coordinates(tmp_path)
         sim = SimAdapter(replay.project.physics.model, replay.project.physics.data)
         assert dict(replay.compute(sim.snapshot()).targets)["joint0"].q_des == 0.75
         replay.reset()
-        with pytest.raises(AdapterError, match="q_des"):
-            replay.compute(sim.state())
+        assert dict(replay.compute(sim.state()).targets)["joint0"].q_des == sim.model.jnt_range[0, 1]
+        assert replay.project.output.clipped_joints == ["joint0"]
+        replay.reset()
+        assert dict(replay.compute(sim.snapshot()).targets)["joint0"].q_des == 0.75
+        assert replay.project.output.clipped_joints == []
     with ReplayController(path, manifest=load_manifest(path)) as replay:
         sim = SimAdapter(replay.project.physics.model, replay.project.physics.data)
         assert dict(replay.compute(sim.state()).targets)["joint0"].q_des == 0.3
 
 
-def test_explicit_check_still_rejects_out_of_range_setpoints(tmp_path):
-    with ControlHost(arm(tmp_path, True)) as host:
-        host.start()
-        assert not host.tick().receipt.accepted
-        assert "q_des" in host.reason
+def test_sim_adapter_still_rejects_external_out_of_range_setpoints(tmp_path):
+    with closing(CompiledProject(arm(tmp_path, True))) as project:
+        adapter = SimNode(MemoryBus(), project).adapter
+        receipt = adapter.command(control(targets=(("joint0", pd(q_des=0.75)), ("joint1", pd()))))
+        assert not receipt.accepted
+        assert "q_des" in receipt.reason
 
 
 @pytest.mark.parametrize("override", [True, False])
@@ -88,7 +93,12 @@ def test_runtime_overrides_preset_for_simulation_only(tmp_path, override):
     (path / "config/runtime.yaml").write_text(yaml.safe_dump({"limit_pd_target_to_joint_range": override}))
     with ControlHost(path) as host:
         host.start()
-        assert host.tick().receipt.accepted is not override
+        expected = host.adapter.model.jnt_range[0, 1] if override else 0.75
+        with patch.object(host.adapter, "command", wraps=host.adapter.command) as send:
+            for _ in range(2):
+                assert host.tick().receipt.accepted
+                frame = send.call_args.args[0]
+                assert dict(frame.targets)["joint0"].q_des == expected
     with ReplayController(path, manifest=load_manifest(path)) as replay:
         sim = SimAdapter(replay.project.physics.model, replay.project.physics.data)
         assert dict(replay.compute(sim.state()).targets)["joint0"].q_des == 0.3

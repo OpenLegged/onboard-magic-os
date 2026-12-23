@@ -1,6 +1,7 @@
 """Board timing without an attached device or a browser."""
 
 import csv
+from dataclasses import replace
 from types import SimpleNamespace
 
 import pytest
@@ -9,6 +10,8 @@ from omo.manage import KEPT_RUNS, Keeper
 from omo.real import timing
 from omo.real.control_log import ControlLog
 from omo.real.timing import StartupTiming
+from tests.omo.test_live_control import _request, _start
+from tests.omo.test_real_supervisor import rig as rig
 
 
 def test_startup_keeps_first_publish_separate_from_feedback_age_and_command_times(monkeypatch):
@@ -64,6 +67,7 @@ def test_steps_are_bounded_and_separate_the_previous_command_from_new_calculatio
     assert following.late_ms == pytest.approx(1)
     assert not list(tmp_path.iterdir())
     summary = log.save(7)
+    assert "q_des_clips" not in summary
     assert summary["last_sent"] == 2 and summary["last_step"] == 3 and summary["state"] == "waiting"
     path = tmp_path / "7.timing.csv"
     assert path.stat().st_mode & 0o077 == 0
@@ -73,6 +77,32 @@ def test_steps_are_bounded_and_separate_the_previous_command_from_new_calculatio
     assert rows[0]["writes"] == "2" and rows[1]["compute_ms"] == ""
     with pytest.raises(FileExistsError):
         log.save(7)
+
+
+def test_clip_counts_survive_eviction_and_ignore_republishes_and_display_drops(rig, tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    guard, policy, channel = _start(rig)
+    policy.log = log = ControlLog(capacity=2)
+    for sequence, names in enumerate((["joint1"], ["joint1", "joint0"], []), 1):
+        _request(rig, policy)
+        frame = replace(rig.frame, sequence=sequence, expires_at=policy.deadline)
+        stats = dict(_worker_start=rig.clock(), compute_ms=1., cpu_ms=.8, inference_ms=.4, calls=1,
+                     clipped_joints=names)
+        channel.recv.return_value = b"C" + policy.wire.pack_reply(frame, stats)
+        assert policy.poll(guard) == frame
+        assert "clipped_joints" not in policy.telemetry and "q_des_clips" not in policy.telemetry
+        assert log.ready.q_des_clips == len(names)
+        log.ready.display_drops += 1
+        for i in range(2):
+            log.ready.wrote(sequence * 2 + i, rig.clock(), rig.clock(), None)
+        rig.clock.sleep(.02)
+    assert not list(tmp_path.iterdir())
+    assert log.save(8)["q_des_clips"] == {"joint0": 1, "joint1": 2}
+    data = (tmp_path / "8.timing.csv").read_text()
+    assert "joint0" not in data and "joint1" not in data
+    rows = csv.DictReader(data.splitlines())
+    assert rows.fieldnames[-1] == "q_des_clips"
+    assert [r["q_des_clips"] for r in rows] == ["2", "0"]
 
 
 def test_no_held_target_deadline_or_false_zero_budget_when_disabled(tmp_path, monkeypatch):

@@ -11,7 +11,6 @@ import pytest
 import yaml
 from botlab.compat import zip
 
-from omo._errors import AdapterError
 from omo.adapter.manifest import load_manifest
 from omo.contract import IDLE, POSITION_PD, ImuSample, InputStatus, JointSample, RobotState, torque
 from omo.replay import ReplayController
@@ -163,19 +162,19 @@ def test_strided_history_of_reordered_and_scaled_joints(tmp_path):
 
 
 @pytest.mark.parametrize("enforce", [True, False])
-def test_pd_position_limits_reject_instead_of_clamping(tmp_path, enforce):
+def test_pd_position_limits_clip_only_when_enabled(tmp_path, enforce):
     path = arm_expression(tmp_path, "constant([2.25, -2.4])", limitPdTargetToJointRange=enforce)
-    sample = feedback("arm")[:1]
-    if enforce:
-        with pytest.raises(AdapterError, match="q_des .* outside"):
-            reference(path, sample)
-        result = run_cli("replay", compile_plan(path), sample)
-        assert result.returncode > 0 and result.stderr
-        assert not result.stdout.strip()
-    else:
-        actual = compare(path, sample)
-        assert actual[0]["position"] == pytest.approx([2.25, -2.4])
-        assert actual[0]["effort"] == [5, -7]
+    actual = compare(path, feedback("arm"))
+    for row in actual:
+        assert row["position"] == pytest.approx([2, -2] if enforce else [2.25, -2.4])
+    assert actual[0]["effort"] == [5, -7]
+
+
+def test_clipped_command_preserves_policy_action_history(tmp_path):
+    path = arm_expression(tmp_path, "concat([constant([-4.0]), robot.last_action().at(0) * 0.25])")
+    actual = compare(path, feedback("arm")[:2])
+    assert actual[0]["position"] == [-2, 0]
+    assert actual[1]["position"] == [-2, -1]
 
 
 @requires_onnx
