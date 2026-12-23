@@ -28,10 +28,14 @@ what it is, then its body:
    ``R`` frames     service → controller  the device's frames for the page, encoded
    ``M`` frames     controller → service  the page's management frames, encoded
    ``Q`` / ``q``    both                  the endpoint's status, asked and answered
+   ``G`` / ``g``    both                  the run's timings as the controller's endpoint recorded
+                                          them, asked and answered (``hil.timing`` rows as
+                                          plain tuples)
    ``X`` / ``A``    both                  a reset asked of the controller; confirmed
    ``X`` / ``N``    both                  ... or refused, with the reason
-   ``B`` state      controller → service  last: the counts and the endpoint's state; the socket
-                                          is the service's again
+   ``B`` state      controller → service  last: the counts, the endpoint's state and what it
+                                           recorded of the run's timings; the socket is the
+                                           service's again
    ===============  ====================  ==========================================================
 
 A controller that dies before ``T`` changed nothing: the service resumes the
@@ -58,6 +62,7 @@ from collections.abc import Callable
 from concurrent.futures import Future
 from concurrent.futures import TimeoutError as FutureTimeout
 from contextlib import contextmanager, suppress
+from dataclasses import astuple
 from pathlib import Path
 
 from botlab.hil.protocol import MAX_FRAME_BYTES
@@ -65,6 +70,7 @@ from botlab.hil.protocol import MAX_FRAME_BYTES
 from . import contract, transport
 from ._errors import AdapterError
 from .bus import INFO, MANAGE_REQUEST, RECEIPT, STATE, MemoryBus
+from .hil.timing import HilTiming, Step
 from .manage import Refused
 from .remote import RemoteAdapter
 from .web_sim import WebSimulation
@@ -85,6 +91,8 @@ _POLL = 0.05
 _TAKE = 2.0
 #: How long the reader of a controller's relay waits before it looks at the page's lease again.
 _LEASE = 0.2
+#: How long the management thread waits for the timings a run's controller recorded.
+_SNAPSHOT = 1.0
 
 
 @contextmanager
@@ -330,9 +338,9 @@ class Relay:
     while the controller has the socket.
 
     ``recv`` hands over the page's management frames and deals with the
-    controller's other packets itself: ``T``, the answers to ``Q`` and ``X``,
-    and ``B`` — the last of which puts the page back under the stream, so
-    ``recv`` ends in a ``TimeoutError`` and the reader finds it."""
+    controller's other packets itself: ``T``, the answers to ``Q``, ``G`` and
+    ``X``, and ``B`` — the last of which puts the page back under the stream,
+    so ``recv`` ends in a ``TimeoutError`` and the reader finds it."""
 
     def __init__(self, sock, stream: PageStream, simulation) -> None:
         self.sock = sock
@@ -344,6 +352,7 @@ class Relay:
         self.closed = False
         self._writing = threading.Lock()
         self._status: Future | None = None
+        self._snapshot: Future | None = None
 
     def send(self, packet: bytes) -> None:
         with self._writing:
@@ -353,10 +362,14 @@ class Relay:
         """The device's frames, for the controller to put on the page as they are."""
         self.send(b"R" + bytes(data))
 
-    def ask(self, packet: bytes, timeout: float):
-        """Ask the controller and wait for its answer: the endpoint's status."""
+    def ask(self, packet: bytes, timeout: float, *, snapshot: bool = False):
+        """Ask the controller and wait for its answer: the endpoint's status
+        (``Q``), or the timings it recorded (``G``). Only the management thread asks."""
         future: Future = Future()
-        self._status = future
+        if snapshot:
+            self._snapshot = future
+        else:
+            self._status = future
         try:
             self.send(packet)
             try:
@@ -366,7 +379,10 @@ class Relay:
         except OSError as error:
             raise Refused(f"the controller is gone: {error}") from error
         finally:
-            self._status = None
+            if snapshot:
+                self._snapshot = None
+            else:
+                self._status = None
 
     def recv(self, timeout):
         # A reader that waits without limit still looks at the page's lease now and then,
@@ -395,6 +411,17 @@ class Relay:
                     if not isinstance(status, dict):
                         raise ValueError("the status is not an object")
                     self._status.set_result(status)
+            elif head == b"g":
+                # An answer to a timing ask that timed out already is dropped, not set on the next.
+                future = self._snapshot
+                if future is not None and not future.done():
+                    snapshot = _unpack(body)
+                    if snapshot is not None:
+                        details, rows = snapshot
+                        if not isinstance(details, dict):
+                            raise ValueError("the timing snapshot has no details")
+                        snapshot = details, [Step(*values) for values in rows]
+                    future.set_result(snapshot)
             elif head in (b"A", b"N"):
                 self.simulation._reset_answered(head == b"A", body.decode("utf-8"))
             elif head == b"B":
@@ -501,7 +528,32 @@ class LocalSimulation(WebSimulation):
             **{key: value for key, value in state.items() if key != "socket"},
             "timeout": self.timeout, "link": self._link,
             "sim": self.export(), "omob": self.page.export_codec(),
+            # The Keeper's run records this run's timings: the controller's endpoint
+            # forwards the controls from here on, so it does the recording.
+            "timing": self._timing is not None,
         }
+
+    def timing_snapshot(self):
+        """The run's timings, as the base endpoint's — except that a run's controls
+        are the controller process's to forward: they are asked of it, for no
+        longer than a control step, so that a controller still loading its model
+        does not hold up a stop for diagnostics."""
+        with self._lock:
+            relay = self._relay if self._host is not None else None
+            relay = relay if relay is not None and relay.taken.is_set() else None
+        if relay is None:
+            return super().timing_snapshot()
+        try:
+            return relay.ask(b"G", _SNAPSHOT, snapshot=True)
+        except Refused:
+            return None
+
+    def _take_timing(self, record: dict) -> None:
+        """(the reader, under the lock) What the controller's endpoint recorded is
+        the run's recording from here; the Keeper saves it once the run has ended."""
+        timing, recorded = self._timing, record.get("timing")
+        if timing is not None and recorded is not None:
+            timing.restore(recorded)
 
     def _give_back(self, state: dict) -> None:
         """The page is this endpoint's again, from ``state`` — as this side
@@ -514,11 +566,14 @@ class LocalSimulation(WebSimulation):
         """(the reader) The controller is done: the endpoint stands as it saw
         it, and the page is read again from where it stopped."""
         if record.get("closed"):
+            with self._lock:
+                self._take_timing(record)  # what was recorded is kept though the link is not
             if self.stream is not None:
                 self.stream.lose("the page disconnected under the controller")
             return
         with self._lock:
             self.restore(record["sim"])
+            self._take_timing(record)
             self.page.seed_codec(record["omob"])
             # The controller let go of its descriptor; the socket is this process's still.
             self._give_back({**record, "socket": self._handed["socket"]})
@@ -718,6 +773,12 @@ class DirectBus(MemoryBus):
             self.link.sendall(body)
         elif head == b"Q":
             self.port.send(b"q" + json.dumps(self.simulation.status()).encode("utf-8"))
+        elif head == b"G":
+            # The endpoint's lock gives references only, and finished rows do not change:
+            # the tuples are made outside it, on this thread and not the page's.
+            snapshot = self.simulation.timing_snapshot()
+            self.port.send(b"g" + _pack(None if snapshot is None else (
+                snapshot[0], [astuple(row) for row in snapshot[1]])))
         elif head == b"X":
             self._asked_reset()
         else:
@@ -793,6 +854,10 @@ def run_direct(project, service_fd: int, page_fd: int, *, timeout: float, second
     sim = DirectSimulation(bus, page, port, timeout=state["timeout"])
     bus.simulation = sim
     sim.restore(state["sim"])
+    # The Keeper's run records this run's timings, and this endpoint forwards the controls.
+    timing = HilTiming() if state.get("timing") else None
+    if timing is not None:
+        sim.set_timing(timing)
     sim.announce()
     try:
         adapter = RemoteAdapter(bus, timeout_s=timeout)
@@ -801,12 +866,12 @@ def run_direct(project, service_fd: int, page_fd: int, *, timeout: float, second
             print(f"adapter: {adapter.target_id} on the page link the service handed over", flush=True)
             return run(host, seconds, terminate=True)
     finally:
-        _hand_back(port, page, sim, link)
+        _hand_back(port, page, sim, link, timing)
         PageLink.release(link.connection.socket)
         port.close()
 
 
-def _hand_back(port: DirectPort, page: WireBus, sim: DirectSimulation, link: PageLink) -> None:
+def _hand_back(port: DirectPort, page: WireBus, sim: DirectSimulation, link: PageLink, timing=None) -> None:
     """The run is over, or never began: the page link goes back to the service
     with the counts and the endpoint's state. From here the socket is not
     touched again."""
@@ -816,6 +881,8 @@ def _hand_back(port: DirectPort, page: WireBus, sim: DirectSimulation, link: Pag
         state["sim"], state["omob"] = sim.export(), page.export_codec()
     except ws.Closed:
         state = {"closed": True}  # the page is gone: the service drops the link
+    if timing is not None:
+        state["timing"] = timing.export()  # the service's run keeps it, link or no link
     try:
         port.send(b"B" + _pack(state))
     except OSError:

@@ -47,6 +47,7 @@ import tempfile
 import threading
 from collections import deque
 from collections.abc import Callable, Iterable
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext, suppress
 from dataclasses import asdict
 from functools import partial
@@ -61,6 +62,7 @@ from ._errors import AuthorityError, OmoError
 from .acceleration.auto import TIMEOUT, converts, prepare_project
 from .adapter.manifest import DEFAULT_ORT_THREADS, MANIFEST_PATH, project_settings
 from .bus import MANAGE_EVENT, MANAGE_REPLY, MANAGE_REQUEST
+from .hil import timing as hil_timing
 from .hil.store import (
     MAX_CONTROLLER_BYTES,
     MAX_CONTROLLER_FILES,
@@ -94,6 +96,7 @@ MAX_PATH = 255
 KEPT_LINES = 200
 #: Runs kept on disk, a record and a log each; the oldest go first.
 KEPT_RUNS = 20
+HIL_LOG_INTERVAL = 5.0
 #: How long a run gets to end on each signal.
 INTERRUPT_S = 5.0
 TERMINATE_S = 2.0
@@ -236,13 +239,49 @@ def unpack_archive(data: bytes, where: Path) -> list[str]:
     return _read_archive(io.BytesIO(data), where)
 
 
-def _read_archive(stream, where: Path | None) -> list[str]:
+def _extract_member(archive: tarfile.TarFile, member: tarfile.TarInfo, where: Path) -> None:
+    """Copy one regular file whose project-relative path and size have been checked."""
+    source = archive.extractfile(member)
+    if source is None:
+        raise Refused(f"{member.name} has no content")
+    target = where / member.name
+    target.parent.mkdir(parents=True, exist_ok=True)
+    left = member.size
+    with source, open(target, "wb") as out:
+        while left > 0:
+            piece = source.read(min(CHUNK, left))
+            if not piece:
+                raise Refused(f"{member.name} is shorter than it says it is")
+            out.write(piece)
+            left -= len(piece)
+    os.chmod(target, 0o644)
+
+
+def _extract_profile(archive: tarfile.TarFile, members: dict, where: Path) -> None:
+    """Resolve only the device profile's inputs, independent of archive order."""
+    from .adapter.manifest import read_yaml
+
+    manifest = members.get(MANIFEST_PATH.as_posix())
+    if manifest is None:
+        return
+    _extract_member(archive, manifest, where)
+    document = read_yaml(where / MANIFEST_PATH)
+    robot = document.get("robot") if isinstance(document, dict) else None
+    preset = robot.get("preset") if isinstance(robot, dict) else None
+    if isinstance(preset, str) and preset.endswith(".preset.yaml"):
+        # Never open an unchecked path from YAML. The manifest loader handles
+        # missing or invalid references, as it does for a full project.
+        for path in (preset, "config/runtime.yaml"):
+            if path in members:
+                _extract_member(archive, members[path], where)
+
+
+def _read_archive(stream, where: Path | None, *, profile_only=False) -> list[str]:
     """Inspect before publishing a release. Unpack only for one private run."""
-    written: list[str] = []
     size = 0
     try:
         with tarfile.open(fileobj=stream, mode="r:") as archive:
-            seen: set[str] = set()
+            seen: dict[str, tarfile.TarInfo] = {}
             directories: set[str] = set()
             # On Python 3.8–3.10, calling archive.next() directly on an empty tar seeks to -1.
             for member in archive:
@@ -255,34 +294,21 @@ def _read_archive(stream, where: Path | None) -> list[str]:
                 if path in directories or any(parent in seen for parent in parents):
                     raise Refused(f"file and directory conflict at {path}")
                 directories.update(parents)
-                seen.add(path)
+                seen[path] = member
                 if len(seen) > MAX_FILES:
                     raise Refused(f"more than {MAX_FILES} files")
                 size += member.size
                 if member.size < 0 or member.issparse() or size > MAX_ARCHIVE:
                     raise Refused("invalid or oversized archive entry")
-                written.append(path)
-                if where is None:
-                    continue
-                source = archive.extractfile(member)
-                if source is None:
-                    raise Refused(f"{path} has no content")
-                target = where / path
-                target.parent.mkdir(parents=True, exist_ok=True)
-                left = member.size
-                with source, open(target, "wb") as out:
-                    while left > 0:
-                        piece = source.read(min(CHUNK, left))
-                        if not piece:
-                            raise Refused(f"{path} is shorter than it says it is")
-                        out.write(piece)
-                        left -= len(piece)
-                os.chmod(target, 0o644)
+                if where is not None and not profile_only:
+                    _extract_member(archive, member, where)
+            if where is not None and profile_only:
+                _extract_profile(archive, seen, where)
     except tarfile.TarError as error:
         raise Refused(f"not an archive: {error}") from error
     except OSError as error:
         raise Refused(f"cannot write the project: {error}") from error
-    return written
+    return list(seen)
 
 
 # -- what is deployed, and what ran ---------------------------------------------
@@ -295,18 +321,18 @@ def _controller(manifest: dict) -> dict:
 
 
 def _check_archive(store: ControllerStore, manifest: dict, where: Path | None = None,
-                   *, target: str = "hil") -> None:
+                   *, target: str = "hil", profile_only=False) -> None:
     entry, = manifest["resources"]
     path = store.object_path(entry["sha256"])
     if not path.is_file() or path.stat().st_size != entry["size"]:
         raise Refused("controller archive is missing or was not fully uploaded")
     with path.open("rb") as stream:
-        files = _read_archive(stream, where)
+        files = _read_archive(stream, where, profile_only=profile_only)
     if len(files) != entry["config"]["files"]:
         raise Refused("controller file count differs from the deployment manifest")
     if not {"main.py", "controller.py"}.issubset(files):
         raise Refused("controller deployment requires main.py and controller.py")
-    if "control-plan.json" in files:
+    if not profile_only and "control-plan.json" in files:
         _check_plan(path, manifest, target)
 
 
@@ -375,6 +401,8 @@ class _Run:
 
     def __init__(self, record: dict, process: subprocess.Popen, log, workspace, idle_marker=None) -> None:
         self.idle_marker = idle_marker
+        self.timing: hil_timing.HilTiming | None = None
+        self.next_timing_at = 0.0
         self.connection = None
         self.workspace = workspace
         self.record = record
@@ -392,8 +420,10 @@ class _Run:
         self.forced = False
         self._lock = threading.Lock()
 
-    def feed(self, line: str) -> None:
+    def feed(self, line: str, *, live=False) -> None:
         with self._lock:
+            if live and self.exited.is_set():
+                return
             self.printed += 1
             self.lines.append(line)
             with suppress(OSError):
@@ -520,8 +550,8 @@ def _why(run: _Run, ended: str, code: int) -> str | None:
 
 class Keeper:
     """Answers management on ``bus`` — the adapter's side of the stream — for
-    the device this runs on. Requests are taken one at a time, on a thread of
-    their own: the bus's spin only hands them over. The control host it starts
+    the device this runs on. The management thread serializes requests but
+    services heartbeats while a worker prepares a project. The control host it starts
     is a process of this device, kept in the root and ended by the page's
     word, by its own time running out, or by the service's end."""
 
@@ -561,6 +591,7 @@ class Keeper:
         self._timeout = timeout
         self._grace = grace
         self._queue: queue.Queue = queue.Queue()
+        self._deferred = deque()  # only the management thread touches this
         self._thread: threading.Thread | None = None
         self._preparation: threading.Thread | None = None
         self._closing = threading.Event()
@@ -656,8 +687,21 @@ class Keeper:
     def _work(self) -> None:
         try:
             while True:
+                run = self._run
+                if (run is not None and run.timing is not None and not run.exited.is_set()
+                        and time.monotonic() >= run.next_timing_at):
+                    run.next_timing_at = time.monotonic() + HIL_LOG_INTERVAL
+                    # No formatting, statistics or file writes on the simulation thread.
+                    with suppress(Exception):
+                        snapshot = self._simulation.timing_snapshot()
+                        if snapshot:
+                            details, rows = snapshot
+                            stats = {**details, **hil_timing.summary(rows)}
+                            run.feed("omo-hil: " + json.dumps(stats, allow_nan=False), live=True)
                 try:
-                    asked = self._queue.get(timeout=0.5)
+                    if self._closing.is_set():
+                        break
+                    asked = self._deferred.popleft() if self._deferred else self._queue.get(timeout=0.5)
                 except queue.Empty:
                     if self._connection is not None and not self._bus.is_current(self._connection):
                         self._drop_link()
@@ -669,10 +713,7 @@ class Keeper:
                 connection, request, arrived = asked
                 if not self._bus.is_current(connection):
                     continue
-                # Backlogged messages cannot renew a lease or initiate a delayed handoff.
-                if (request["op"] == "robot.alive" or request.get("mode") == "real") and time.monotonic() - arrived >= 1:
-                    self._bus.publish(REPLY, json.dumps({"id": request["id"], "ok": False,
-                                       "error": "Expired real session request"}), expected_connection=connection)
+                if self._expired(connection, request, arrived):
                     continue
                 if self._connection != connection:
                     self._drop_link()
@@ -683,6 +724,54 @@ class Keeper:
         finally:
             self._close_monitor()
             self._cancel_uploads()
+
+    def _expired(self, connection, request: dict, arrived: float) -> bool:
+        # Backlogged messages cannot renew a lease or initiate a delayed handoff.
+        if (request["op"] == "robot.alive" or request.get("mode") == "real") and time.monotonic() - arrived >= 1:
+            self._bus.publish(REPLY, json.dumps({"id": request["id"], "ok": False,
+                               "error": "Expired real session request"}), expected_connection=connection)
+            return True
+        return False
+
+    def _prepare(self, work, *, stream=None, cancellable=True):
+        """Run file work off the management thread without handing over the session.
+
+        Only service the original connection's heartbeats and cancellation here.
+        Even status can take the store lock held by the worker. Replay other
+        requests in order, with their original arrival times, after preparation.
+        The completion marker goes through the same FIFO so a close already in
+        the queue wins. Join before the caller can clean up the workspace.
+        """
+        cancelled = False
+        with ThreadPoolExecutor(max_workers=1, thread_name_prefix="omo-project") as worker:
+            result = worker.submit(work)
+            result.add_done_callback(self._queue.put)
+            while True:
+                asked = self._queue.get()
+                if asked is result:
+                    break
+                if asked is None or self._closing.is_set():
+                    raise Refused("Service closing during project preparation")
+                connection, request, arrived = asked
+                if not self._bus.is_current(connection) or self._expired(*asked):
+                    continue
+                op = request["op"]
+                if op in ("start", "robot.observe"):
+                    # Never replay a queued start after a stop, even on reconnect.
+                    self._bus.publish(REPLY, json.dumps({"id": request["id"], "ok": False,
+                                       "error": "Project preparation in progress"}), expected_connection=connection)
+                    continue
+                urgent = op == "robot.alive" or (cancellable and op in ("robot.close", "stop"))
+                if connection != self._connection or not urgent:
+                    self._deferred.append(asked)
+                    continue
+                if ((op == "robot.close" and stream and request.get("stream") == stream)
+                        or (op == "stop" and request.get("user_stop") is not True)):
+                    cancelled = True
+                self._answer(request)
+        if cancelled or self._closing.is_set() or not self._bus.is_current(self._connection):
+            raise Refused("Request cancelled during project preparation")
+        return result.result()
 
     def _cancel_uploads(self) -> None:
         self._store.cancel_stagings(self._owner)
@@ -819,13 +908,15 @@ class Keeper:
         pending, self._approval = self._approval, None
 
         def check():
-            if self._thread is None or not self._bus.paired_browser(self._connection):
+            if self._closing.is_set() or self._thread is None or not self._bus.paired_browser(self._connection):
                 raise Refused("The paired browser disconnected")
 
         check()
         if pending is None or self.running:
             raise Refused("No pending controller review. Click Run again in BotLab.")
-        return pending.confirm(self._store, request, check)
+        # Review verifies the entire archive too. Keep its transaction atomic:
+        # a close or stop cannot undo an approval already saved on disk.
+        return self._prepare(lambda: pending.confirm(self._store, request, check), cancellable=False)
 
     def _paired(self):
         if not self._device or self._thread is None or not self._bus.paired_browser(self._connection):
@@ -872,12 +963,12 @@ class Keeper:
             heartbeat(self._monitor.process)
         return {}
 
-    def _unpack(self, project, build, workspace, *, current=False, target="hil"):
+    def _unpack(self, project, build, workspace, *, current=False, target="hil", profile_only=False):
         with self._store.transaction():
             if current and self._store.summary(project)["current_build_id"] != build:
                 raise Refused("Select the current deployed build before using real hardware")
             deployed = _controller(self._store.manifest(project, build, verify_files=True))
-            _check_archive(self._store, deployed, Path(workspace.name), target=target)
+            _check_archive(self._store, deployed, Path(workspace.name), target=target, profile_only=profile_only)
             return deployed
 
     def _observe(self, request):
@@ -891,7 +982,8 @@ class Keeper:
         self._close_monitor()
         workspace = _Workspace(prefix="observe-", dir=self._runs)
         try:
-            self._unpack(*selection, workspace, current=True)
+            self._prepare(lambda: self._unpack(*selection, workspace, current=True, profile_only=True),
+                          stream=stream)
             self._paired()
             self._monitor = Monitor(workspace, self._device, selection, stream, self._connection,
                                     self._stream_event, _host_environment())
@@ -928,13 +1020,11 @@ class Keeper:
         options = {"confirm_motion": request["confirm_motion"], "stream": monitor.stream,
                    "stop_mode": monitor.stop_mode}
         if calibrating:
-            from .adapter import load_manifest
             from .real.ros_port import require_output
             from .real.sine import Sine
-            manifest = load_manifest(Path(monitor.workspace.name))
             # Refuse an impossible pose while observation is still running, before
             # on_start. The sender rechecks the actual origin after takeover.
-            sine = Sine(require_output(manifest, self._device, calibration=True), request["calibration"])
+            sine = Sine(require_output(monitor.manifest, self._device, calibration=True), request["calibration"])
             sine.check_origin(positions)
             options["calibration"] = request["calibration"]
         return options
@@ -959,26 +1049,47 @@ class Keeper:
             self._simulation.check_ready()
         number = self._next_run_number()
         workspace = _Workspace(prefix="controller-", dir=self._runs)
-        lock = seat = None
+        lock = seat = timing = None
         try:
-            # The release remains immutable. A running project never writes
-            # back to the store, including Python's generated bytecode.
-            deployed = self._unpack(project, build, workspace, current=bool(physical),
-                                    target="real" if physical else "hil")
-            settings = project_settings(Path(workspace.name) / MANIFEST_PATH)
+            calibrating = physical is not None and "calibration" in physical
+            # Capture the verified profile on the management thread. A close
+            # request may detach the monitor while the worker checks the archive.
+            observed = self._monitor.manifest if calibrating else None
+
+            def unpack():
+                # Only the private workspace is writable, never the deployed release.
+                deployed = self._unpack(project, build, workspace, current=bool(physical),
+                                        target="real" if physical else "hil", profile_only=calibrating)
+                # Same build and archive digest. Reuse the settings already
+                # validated at observation, including the bound damping plan.
+                settings = observed.settings if calibrating else project_settings(Path(workspace.name) / MANIFEST_PATH)
+                return deployed, settings
+
+            stream = physical["stream"] if physical else None
+            deployed, settings = self._prepare(unpack, stream=stream)
             lifecycle = settings.lifecycle
             if lifecycle is not None:
                 # Persisted approval never elevates an unpaired client.
                 if self._device:
                     self._paired()
                 require_approved(self._store.root, project, lifecycle)
-            # Before any control authority is taken: a model may still be converting.
-            # The page waits 120 s for a start, so both share one limit.
-            if not physical:
-                control_loop.wait(TIMEOUT + start_at - time.monotonic())
-            control_loop.require()
-            acceleration = prepare_project(Path(workspace.name), wait=not physical,
-                                           timeout=TIMEOUT + start_at - time.monotonic())
+
+            def finish_preparation():
+                # The page waits 120 s for a start, so both share one limit.
+                if not physical:
+                    control_loop.wait(TIMEOUT + start_at - time.monotonic())
+                control_loop.require()
+                # The built-in sine generator never opens a project policy or model.
+                acceleration = []
+                if not calibrating:
+                    acceleration = prepare_project(Path(workspace.name), wait=not physical,
+                                                   timeout=TIMEOUT + start_at - time.monotonic())
+                # Even the final build check can wait for the deployment lock.
+                if physical and self._store.current(project) != build:
+                    raise Refused("Select the current deployed build before using real hardware")
+                return acceleration
+
+            acceleration = self._prepare(finish_preparation, stream=stream)
             if physical:
                 self._physical(request, project, build)
             self._close_monitor()
@@ -996,17 +1107,26 @@ class Keeper:
                 seat = authority.acquire(lifecycle, authority.run_command, check=self._check_connection)
                 self._check_connection()
             with self._lock:
+                # Attach before spawning the host so even its first control is recorded.
+                if not physical and hasattr(self._simulation, "set_timing"):
+                    timing = hil_timing.HilTiming()
+                    self._simulation.set_timing(timing)
                 run = self._launch(deployed, workspace, seconds, timeout, number, physical,
                                    ort_threads=settings.ort_threads)
                 run.connection = self._connection
                 for line in acceleration:
                     run.feed(line)
+                if timing is not None:
+                    run.timing = timing
+                    run.next_timing_at = time.monotonic() + HIL_LOG_INTERVAL
                 if seat is not None:
                     run.handoff, run.device_lock = seat, lock
                     run.record["lifecycle"] = seat.summary()
                 self._run = run
                 self._keep(run.record)
         except BaseException as exc:
+            if timing is not None:
+                self._simulation.set_timing(None)
             try:
                 if seat is not None:
                     report = authority.release(seat, seat.lifecycle, authority.run_command)
@@ -1253,9 +1373,12 @@ class Keeper:
         if self._channel is not None and not physical:
             # The controller is gone: its channel ends here, and the page link is the
             # service's again — from what the controller handed back — before the
-            # page is asked for the idle marker below.
+            # page is asked for the idle marker below. What it recorded of the run's
+            # timings comes back with it.
             with suppress(OSError):
                 self._channel.disconnect()
+        if run.timing is not None:
+            self._simulation.set_timing(None)
         ended = _how_it_ended(run, code)
         result = {"stop_confirmed": None, "released": None}
         for _, line in reversed(run.tail()):
@@ -1325,6 +1448,16 @@ class Keeper:
             if handoff.failed:
                 ended = "failed"
                 reason = (f"{reason}. " if reason else "") + handoff.failed
+        if run.timing is not None and run.timing.count:
+            try:
+                summary = run.timing.save(self._runs / f"{run.record['id']}.timing.csv")
+                line = json.dumps(summary, allow_nan=False)
+            except Exception as error:
+                # Diagnostics must never change a STOP result or block the next run.
+                summary = {"save_error": type(error).__name__}
+                line = json.dumps(summary)
+            result["hil_timing"] = summary
+            run.feed("omo-timing: " + line)
         with suppress(OSError):
             run.log.close()
             run.workspace.cleanup()
