@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import io
 import json
 import os
 import shlex
@@ -15,8 +16,8 @@ from pathlib import Path
 import pytest
 
 from omo._pin import BOTLAB_TAG, REQUIREMENT
+from scripts import board_services, install_release
 from scripts import install_board as board
-from scripts import install_release
 
 LINUX = dict(os="linux", machine="aarch64", implementation="cpython", python=[3, 10],
              free_threaded=False, libc="glibc 2.35")
@@ -290,6 +291,167 @@ def test_pack_is_for_the_board_named_and_never_connects(monkeypatch, tmp_path):
         assert "wheels/pip-25-py3-none-any.whl" in archive.getnames()
     assert info["machine"] == "aarch64" and info["python"] == [3, 10] and info["revision"] == "dev-1"
     assert info["sha256"] == hashlib.sha256(b"omo").hexdigest()
+    # Asked for no accelerator, the package is the format every OMO installs.
+    assert info["format"] == 1 and "npu" not in info
+
+
+def test_pack_keeps_a_wheel_name_past_ustars_name_field(tmp_path):
+    from omo.manage import _read_archive
+
+    # A wheel with several platform tags: 101 bytes on its own, too long for ustar's name field.
+    long = "websockets-16.1.1-cp310-cp310-manylinux2014_aarch64.manylinux_2_17_aarch64.manylinux_2_28_aarch64.whl"
+    assert len(long) == 101
+    folder = tmp_path / "package"
+    (folder / "wheels").mkdir(parents=True)
+    (folder / "onboard_magic_os-0.1-py3-none-any.whl").write_bytes(b"omo")
+    (folder / "wheels" / long).write_bytes(b"pip")
+    for name in ("install_release.py", "board_services.py"):
+        (folder / name).write_text(name)
+    out = tmp_path / "omo.tar"
+    board.write_package(folder, out, dict(LINUX), "dev-1")
+    # What the board's service reads it with.
+    files = _read_archive(io.BytesIO(out.read_bytes()), tmp_path / "unpacked")
+    assert f"wheels/{long}" in files and "omo-upgrade.json" in files
+    assert (tmp_path / "unpacked" / "wheels" / long).read_bytes() == b"pip"
+    with tarfile.open(out) as archive:
+        members = archive.getmembers()
+        # Still regular files only, with nothing of this computer's account or clock.
+        assert len(members) == 5 and all(member.isfile() and member.mtime == 0 and member.uid == 0
+                                         and member.uname == "" for member in members)
+
+
+def test_pack_leaves_no_package_the_board_would_refuse(monkeypatch, tmp_path):
+    from omo.manage import MAX_ARCHIVE
+
+    # The service refuses an upload past MAX_ARCHIVE; the installer says so first, file unmade.
+    assert board.MAX_ARCHIVE == MAX_ARCHIVE
+    folder = tmp_path / "package"
+    (folder / "wheels").mkdir(parents=True)
+    (folder / "onboard_magic_os-0.1-py3-none-any.whl").write_bytes(b"omo")
+    (folder / "wheels/pip-25-py3-none-any.whl").write_bytes(b"pip")
+    for name in ("install_release.py", "board_services.py"):
+        (folder / name).write_text(name)
+    out = tmp_path / "omo.tar"
+    board.write_package(folder, out, dict(LINUX), "dev-1")
+    size = out.stat().st_size
+    out.unlink()
+    monkeypatch.setattr(board, "MAX_ARCHIVE", size - 1)
+    with pytest.raises(ValueError, match="more than the 0 MiB the board accepts"):
+        board.write_package(folder, out, dict(LINUX), "dev-1")
+    assert not out.exists() and not list(tmp_path.glob("*.part"))
+    monkeypatch.setattr(board, "MAX_ARCHIVE", size)
+    board.write_package(folder, out, dict(LINUX), "dev-1")
+    assert out.stat().st_size == size
+
+
+VERSION = "rknn 2.5.0 python 3.10"
+TOOLS = {"compiler/rknn/api/librknnc.so": bytes(range(256)), "compiler/bin/f2py": b"#!/bin/sh\n",
+         "runtime/rknnlite/api/rknn_lite.py": b"import os\n", "lib/librknnrt.so": b"\0so" * 64}
+
+
+def fake_tools(link=False):
+    """download_npu with a small tree in place of the real one's 25 000 files."""
+
+    def download(folder, tags, version):
+        for name, content in TOOLS.items():
+            (folder / name).parent.mkdir(parents=True, exist_ok=True)
+            (folder / name).write_bytes(content)
+        (folder / "compiler/bin/f2py").chmod(0o755)
+        if link:
+            (folder / "runtime/linked").symlink_to("rknnlite")
+        (folder / "version").write_text(version, encoding="ascii")
+
+    return download
+
+
+HELPER = Path(board_services.__file__).read_text(encoding="utf-8")
+
+
+def prepared(helper: str):
+    """prepare() as --pack sees it: the OMO wheel, the wheelhouse and the revision's two helpers."""
+    def prepare(folder, tags, revision):
+        (folder / "wheels").mkdir()
+        (folder / "wheels/pip-25-py3-none-any.whl").write_bytes(b"pip")
+        (folder / "onboard_magic_os-0.1-py3-none-any.whl").write_bytes(b"omo")
+        (folder / "install_release.py").write_text("install_release.py")
+        (folder / "board_services.py").write_text(helper)
+
+    return prepare
+
+
+def test_pack_carries_the_npu_tools_as_one_checked_file(monkeypatch, tmp_path):
+    monkeypatch.setattr(board, "prepare", prepared(HELPER))
+    monkeypatch.setattr(board, "download_npu", fake_tools())
+    monkeypatch.setattr(subprocess, "run", lambda *a, **k: pytest.fail("unexpected SSH"))
+    out = tmp_path / "omo.tar"
+    monkeypatch.setattr(sys, "argv", ["install_board.py", "--pack", str(out), "--platform",
+                                      "aarch64-3.10.12-2.35", "--revision", "dev-1", "--accelerator", "rknn"])
+    assert board.main() == 0
+    with tarfile.open(out) as archive:
+        # The whole tree is one member: a package has a file count and a size limit of its own.
+        assert sorted(archive.getnames()) == sorted([
+            "omo-upgrade.json", board.NPU_ARCHIVE, "install_release.py", "board_services.py",
+            "onboard_magic_os-0.1-py3-none-any.whl", "wheels/pip-25-py3-none-any.whl"])
+        info = json.load(archive.extractfile("omo-upgrade.json"))
+        blob = archive.extractfile(board.NPU_ARCHIVE).read()
+    assert info["format"] == 2 and info["revision"] == "dev-1"
+    assert info["npu"]["version"] == VERSION
+    assert info["npu"]["sha256"] == hashlib.sha256(blob).hexdigest()
+    unpacked = tmp_path / "unpacked"
+    unpacked.mkdir()
+    with tarfile.open(fileobj=io.BytesIO(blob), mode="r:gz") as tools:
+        members = tools.getmembers()
+        assert sorted(member.name for member in members) == sorted([*TOOLS, "version"])
+        assert all(member.isfile() and member.mtime == 0 and member.uname == "" for member in members)
+        tools.extractall(unpacked)
+    assert {name: (unpacked / name).read_bytes() for name in TOOLS} == TOOLS
+    assert (unpacked / "version").read_text(encoding="ascii") == VERSION
+    # Both scripts describe the unpacked tree the same way; the board checks a package against this.
+    assert board_services.tree_sha256(unpacked) == info["npu"]["tree_sha256"] == board.tree_sha256(unpacked)
+    # What the tools ship executable stays executable on the board; nothing else is.
+    assert (unpacked / "compiler/bin/f2py").stat().st_mode & 0o777 == 0o755
+    assert (unpacked / "lib/librknnrt.so").stat().st_mode & 0o777 == 0o644
+
+
+def test_pack_refuses_a_link_among_the_npu_tools(tmp_path):
+    folder = tmp_path / "npu"
+    fake_tools(link=True)(folder, [], VERSION)
+    with pytest.raises(ValueError, match="regular files"):
+        board.pack_npu(folder, tmp_path / "npu.tar.gz", VERSION)
+
+
+@pytest.mark.parametrize("platform", ["x86_64-3.10.12-2.35", "aarch64-3.13.2-2.35"])
+def test_pack_refuses_the_npu_tools_for_a_board_they_are_not_built_for(monkeypatch, platform):
+    monkeypatch.setattr(board, "prepare", lambda *a: pytest.fail("unexpected download"))
+    monkeypatch.setattr(board, "download_npu", lambda *a: pytest.fail("unexpected NPU download"))
+    monkeypatch.setattr(sys, "argv", ["install_board.py", "--pack", "x.tar", "--platform", platform,
+                                      "--accelerator", "rknn"])
+    with pytest.raises(SystemExit) as stopped:
+        board.main()
+    assert stopped.value.code == 1
+
+
+def test_pack_leaves_the_npu_tools_out_of_a_revision_that_cannot_install_them(monkeypatch, tmp_path):
+    # This repository's manager names the archive; a revision from before the tools rode along
+    # would install OMO, drop them, and report success.
+    assert board.installs_npu(Path(board_services.__file__))
+    monkeypatch.setattr(board, "prepare", prepared("import sys\n"))
+    monkeypatch.setattr(board, "download_npu", lambda *a: pytest.fail("unexpected NPU download"))
+    monkeypatch.setattr(sys, "argv", ["install_board.py", "--pack", str(tmp_path / "omo.tar"), "--platform",
+                                      "aarch64-3.10.12-2.35", "--revision", "dev-1", "--accelerator", "rknn"])
+    with pytest.raises(SystemExit) as stopped:
+        board.main()
+    assert stopped.value.code == 1 and not (tmp_path / "omo.tar").exists()
+
+
+@pytest.mark.parametrize("args", [["u@h", "--accelerator", "rknn"],
+                                  ["--pack", "x", "--platform", "aarch64-3.10.12-2.35", "--accelerator", "bpu"]])
+def test_accelerator_names_a_pack_option_only(monkeypatch, args):
+    monkeypatch.setattr(sys, "argv", ["install_board.py", *args])
+    monkeypatch.setattr(subprocess, "check_output", lambda *a, **k: pytest.fail("unexpected SSH"))
+    with pytest.raises(SystemExit) as stopped:
+        board.main()
+    assert stopped.value.code == 2
 
 
 @pytest.mark.parametrize("args", [[], ["--pack", "x"], ["u@h", "--platform", "aarch64-3.10.12-2.35"],
