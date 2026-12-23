@@ -36,7 +36,7 @@ Rockchip 板卡通常无需执行以下步骤，它们适用于 RDK 和需要自
 
 | 硬件 | 编译机 | 板端 Python 环境 | 产物 |
 | --- | --- | --- | --- |
-| Rockchip RKNN | rknn-toolkit2 | rknn-toolkit-lite2 和匹配的 librknnrt，须能查询张量元数据 | `.rknn` |
+| Rockchip RKNN | rknn-toolkit2 | rknn-toolkit-lite2 和匹配的 librknnrt，须能查询张量元数据；带零拷贝接口（rknn_create_mem / rknn_set_io_mem，`install_board.py` 装的 2.5.0 即是）时输入输出内存绑定时一次绑好 | `.rknn` |
 | RDK X5 / S100 | Docker 和匹配目标芯片的 OpenExplorer 工具链镜像 | 提供 `HB_HBMRuntime` 的 hbm_runtime 及对应系统库 | X5 用 `.bin`，S100 用 `.hbm` |
 
 厂商依赖需自行装入对应环境。以下两条命令按目标板选择一条。RKNN 默认 FP16，使用 INT8 时追加 `--quant int8 --calibration calibration.npz`。
@@ -85,7 +85,7 @@ Environment="OMO_ACCELERATORS=/opt/omo/models/vision-rk"
 
 停止控制会话后重启服务，使新配置生效。删除该设置并重启即可取消选择。无需改动连接凭据。运行中不会自动切换硬件。
 
-设备状态的 `runtime.inference.accelerators` 列出已选择的模型摘要和后端。运行日志中的 `omo-inference` 显示实际加载的后端和精度。用 `calls` 和 `inference_ms` 对照开启前后的控制器耗时。若已匹配的加速产物损坏、驱动不可用或推理失败，控制器会报错，不会改用 CPU 重试。需要 CPU 时请显式停用。
+设备状态的 `runtime.inference.accelerators` 列出已选择的模型摘要和后端。运行日志中的 `omo-inference` 显示实际加载的后端和精度。RKNN 模型的输入输出内存在控制器绑定时由 `rknn_create_mem` 分配、`rknn_set_io_mem` 绑定一次，每拍只写输入和 `rknn_run`；输入按 NPU 的原生类型和布局写入（fp16、NCHW、NHWC、5 维 NC1HWC2），输出由 NPU 直接转成 float32。绑定时用真实模型做一次与普通调用（`rknn_inputs_set` / `rknn_outputs_get`）的逐值对照：库没有零拷贝接口、内存绑不上或对照不一致时，该模型改用普通 NPU 调用，运行日志以 `omo-rknn:` 开头写明原因。用 `calls` 和 `inference_ms` 对照开启前后的控制器耗时。若已匹配的加速产物损坏、驱动不可用或推理失败，控制器会报错，不会改用 CPU 重试。需要 CPU 时请显式停用。
 
 ## 扩展厂商支持
 
