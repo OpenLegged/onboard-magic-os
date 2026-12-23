@@ -156,6 +156,11 @@ class Manifest:
     live_device: str | None = None
     live_corrections: DeviceCalibration | None = None
 
+    @property
+    def settings(self) -> ProjectSettings:
+        """Run settings from this validated profile, including the bound damping plan."""
+        return _settings(self.lifecycle, _ort_threads(self.document))
+
     def corrections_for(self, device: str) -> DeviceCalibration:
         """Bind each known correction once without changing the declared values."""
         if self.live_corrections is not None and device == self.live_device:
@@ -425,6 +430,12 @@ def _ort_threads(document: dict) -> int:
     return threads
 
 
+def _settings(plan: Lifecycle | None, threads: int) -> ProjectSettings:
+    if plan is not None and not (plan.on_start or plan.on_stop):
+        plan = None
+    return ProjectSettings(plan, threads)
+
+
 def project_settings(path: Path) -> ProjectSettings:
     """Read the optional run settings before any device handoff.
 
@@ -440,9 +451,7 @@ def project_settings(path: Path) -> ProjectSettings:
     plan = _parse_lifecycle(document)
     if plan is not None and plan.damping is not None:
         plan = validate_manifest(document, path=path).lifecycle
-    if plan is not None and not (plan.on_start or plan.on_stop):
-        plan = None
-    return ProjectSettings(plan, threads)
+    return _settings(plan, threads)
 
 
 def project_lifecycle(path: Path) -> Lifecycle | None:

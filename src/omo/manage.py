@@ -233,13 +233,49 @@ def unpack_archive(data: bytes, where: Path) -> list[str]:
     return _read_archive(io.BytesIO(data), where)
 
 
-def _read_archive(stream, where: Path | None) -> list[str]:
+def _extract_member(archive: tarfile.TarFile, member: tarfile.TarInfo, where: Path) -> None:
+    """Copy one regular file whose project-relative path and size have been checked."""
+    source = archive.extractfile(member)
+    if source is None:
+        raise Refused(f"{member.name} has no content")
+    target = where / member.name
+    target.parent.mkdir(parents=True, exist_ok=True)
+    left = member.size
+    with source, open(target, "wb") as out:
+        while left > 0:
+            piece = source.read(min(CHUNK, left))
+            if not piece:
+                raise Refused(f"{member.name} is shorter than it says it is")
+            out.write(piece)
+            left -= len(piece)
+    os.chmod(target, 0o644)
+
+
+def _extract_profile(archive: tarfile.TarFile, members: dict, where: Path) -> None:
+    """Resolve only the device profile's inputs, independent of archive order."""
+    from .adapter.manifest import read_yaml
+
+    manifest = members.get(MANIFEST_PATH.as_posix())
+    if manifest is None:
+        return
+    _extract_member(archive, manifest, where)
+    document = read_yaml(where / MANIFEST_PATH)
+    robot = document.get("robot") if isinstance(document, dict) else None
+    preset = robot.get("preset") if isinstance(robot, dict) else None
+    if isinstance(preset, str) and preset.endswith(".preset.yaml"):
+        # Never open an unchecked path from YAML. The manifest loader handles
+        # missing or invalid references, as it does for a full project.
+        for path in (preset, "config/runtime.yaml"):
+            if path in members:
+                _extract_member(archive, members[path], where)
+
+
+def _read_archive(stream, where: Path | None, *, profile_only=False) -> list[str]:
     """Inspect before publishing a release. Unpack only for one private run."""
-    written: list[str] = []
     size = 0
     try:
         with tarfile.open(fileobj=stream, mode="r:") as archive:
-            seen: set[str] = set()
+            seen: dict[str, tarfile.TarInfo] = {}
             directories: set[str] = set()
             # On Python 3.8–3.10, calling archive.next() directly on an empty tar seeks to -1.
             for member in archive:
@@ -252,34 +288,21 @@ def _read_archive(stream, where: Path | None) -> list[str]:
                 if path in directories or any(parent in seen for parent in parents):
                     raise Refused(f"file and directory conflict at {path}")
                 directories.update(parents)
-                seen.add(path)
+                seen[path] = member
                 if len(seen) > MAX_FILES:
                     raise Refused(f"more than {MAX_FILES} files")
                 size += member.size
                 if member.size < 0 or member.issparse() or size > MAX_ARCHIVE:
                     raise Refused("invalid or oversized archive entry")
-                written.append(path)
-                if where is None:
-                    continue
-                source = archive.extractfile(member)
-                if source is None:
-                    raise Refused(f"{path} has no content")
-                target = where / path
-                target.parent.mkdir(parents=True, exist_ok=True)
-                left = member.size
-                with source, open(target, "wb") as out:
-                    while left > 0:
-                        piece = source.read(min(CHUNK, left))
-                        if not piece:
-                            raise Refused(f"{path} is shorter than it says it is")
-                        out.write(piece)
-                        left -= len(piece)
-                os.chmod(target, 0o644)
+                if where is not None and not profile_only:
+                    _extract_member(archive, member, where)
+            if where is not None and profile_only:
+                _extract_profile(archive, seen, where)
     except tarfile.TarError as error:
         raise Refused(f"not an archive: {error}") from error
     except OSError as error:
         raise Refused(f"cannot write the project: {error}") from error
-    return written
+    return list(seen)
 
 
 # -- what is deployed, and what ran ---------------------------------------------
@@ -292,18 +315,18 @@ def _controller(manifest: dict) -> dict:
 
 
 def _check_archive(store: ControllerStore, manifest: dict, where: Path | None = None,
-                   *, target: str = "hil") -> None:
+                   *, target: str = "hil", profile_only=False) -> None:
     entry, = manifest["resources"]
     path = store.object_path(entry["sha256"])
     if not path.is_file() or path.stat().st_size != entry["size"]:
         raise Refused("controller archive is missing or was not fully uploaded")
     with path.open("rb") as stream:
-        files = _read_archive(stream, where)
+        files = _read_archive(stream, where, profile_only=profile_only)
     if len(files) != entry["config"]["files"]:
         raise Refused("controller file count differs from the deployment manifest")
     if not {"main.py", "controller.py"}.issubset(files):
         raise Refused("controller deployment requires main.py and controller.py")
-    if "control-plan.json" in files:
+    if not profile_only and "control-plan.json" in files:
         _check_plan(path, manifest, target)
 
 
@@ -933,12 +956,12 @@ class Keeper:
             heartbeat(self._monitor.process)
         return {}
 
-    def _unpack(self, project, build, workspace, *, current=False, target="hil"):
+    def _unpack(self, project, build, workspace, *, current=False, target="hil", profile_only=False):
         with self._store.transaction():
             if current and self._store.summary(project)["current_build_id"] != build:
                 raise Refused("Select the current deployed build before using real hardware")
             deployed = _controller(self._store.manifest(project, build, verify_files=True))
-            _check_archive(self._store, deployed, Path(workspace.name), target=target)
+            _check_archive(self._store, deployed, Path(workspace.name), target=target, profile_only=profile_only)
             return deployed
 
     def _observe(self, request):
@@ -952,7 +975,8 @@ class Keeper:
         self._close_monitor()
         workspace = _Workspace(prefix="observe-", dir=self._runs)
         try:
-            self._prepare(lambda: self._unpack(*selection, workspace, current=True), stream=stream)
+            self._prepare(lambda: self._unpack(*selection, workspace, current=True, profile_only=True),
+                          stream=stream)
             self._paired()
             self._monitor = Monitor(workspace, self._device, selection, stream, self._connection,
                                     self._stream_event, _host_environment())
@@ -989,13 +1013,11 @@ class Keeper:
         options = {"confirm_motion": request["confirm_motion"], "stream": monitor.stream,
                    "stop_mode": monitor.stop_mode}
         if calibrating:
-            from .adapter import load_manifest
             from .real.ros_port import require_output
             from .real.sine import Sine
-            manifest = load_manifest(Path(monitor.workspace.name))
             # Refuse an impossible pose while observation is still running, before
             # on_start. The sender rechecks the actual origin after takeover.
-            sine = Sine(require_output(manifest, self._device, calibration=True), request["calibration"])
+            sine = Sine(require_output(monitor.manifest, self._device, calibration=True), request["calibration"])
             sine.check_origin(positions)
             options["calibration"] = request["calibration"]
         return options
@@ -1022,11 +1044,19 @@ class Keeper:
         workspace = _Workspace(prefix="controller-", dir=self._runs)
         lock = seat = timing = None
         try:
+            calibrating = physical is not None and "calibration" in physical
+            # Capture the verified profile on the management thread. A close
+            # request may detach the monitor while the worker checks the archive.
+            observed = self._monitor.manifest if calibrating else None
+
             def unpack():
                 # Only the private workspace is writable, never the deployed release.
                 deployed = self._unpack(project, build, workspace, current=bool(physical),
-                                        target="real" if physical else "hil")
-                return deployed, project_settings(Path(workspace.name) / MANIFEST_PATH)
+                                        target="real" if physical else "hil", profile_only=calibrating)
+                # Same build and archive digest. Reuse the settings already
+                # validated at observation, including the bound damping plan.
+                settings = observed.settings if calibrating else project_settings(Path(workspace.name) / MANIFEST_PATH)
+                return deployed, settings
 
             stream = physical["stream"] if physical else None
             deployed, settings = self._prepare(unpack, stream=stream)
@@ -1037,18 +1067,22 @@ class Keeper:
                     self._paired()
                 require_approved(self._store.root, project, lifecycle)
 
-            def prepare_models():
+            def finish_preparation():
                 # The page waits 120 s for a start, so both share one limit.
                 if not physical:
                     control_loop.wait(TIMEOUT + start_at - time.monotonic())
                 control_loop.require()
-                acceleration = prepare_project(Path(workspace.name), wait=not physical,
-                                               timeout=TIMEOUT + start_at - time.monotonic())
+                # The built-in sine generator never opens a project policy or model.
+                acceleration = []
+                if not calibrating:
+                    acceleration = prepare_project(Path(workspace.name), wait=not physical,
+                                                   timeout=TIMEOUT + start_at - time.monotonic())
+                # Even the final build check can wait for the deployment lock.
                 if physical and self._store.current(project) != build:
                     raise Refused("Select the current deployed build before using real hardware")
                 return acceleration
 
-            acceleration = self._prepare(prepare_models, stream=stream)
+            acceleration = self._prepare(finish_preparation, stream=stream)
             if physical:
                 self._physical(request, project, build)
             self._close_monitor()

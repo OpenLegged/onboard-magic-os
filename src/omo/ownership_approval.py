@@ -130,7 +130,7 @@ def _selected(store: ControllerStore, project_id: str) -> tuple[str, Lifecycle]:
     manifest = _controller(store.manifest(project_id, verify_files=True))
     with tempfile.TemporaryDirectory(prefix="omo-review-") as workspace:
         folder = Path(workspace)
-        _check_archive(store, manifest, folder)
+        _check_archive(store, manifest, folder, profile_only=True)
         lifecycle = project_lifecycle(folder / MANIFEST_PATH)
     if lifecycle is None:
         raise AuthorityError("No lifecycle steps in config/sim2real.yaml")
