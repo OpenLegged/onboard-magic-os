@@ -36,7 +36,7 @@ Rockchip 板卡通常无需执行以下步骤，它们适用于 RDK 和需要自
 
 | 硬件 | 编译机 | 板端 Python 环境 | 产物 |
 | --- | --- | --- | --- |
-| Rockchip RKNN | rknn-toolkit2 | rknn-toolkit-lite2 和匹配的 librknnrt（须能查询张量属性并带零拷贝接口 rknn_create_mem / rknn_set_io_mem，`install_board.py` 装的 2.5.0 即是） | `.rknn` |
+| Rockchip RKNN | rknn-toolkit2 | rknn-toolkit-lite2 和匹配的 librknnrt，须能查询张量元数据 | `.rknn` |
 | RDK X5 / S100 | Docker 和匹配目标芯片的 OpenExplorer 工具链镜像 | 提供 `HB_HBMRuntime` 的 hbm_runtime 及对应系统库 | X5 用 `.bin`，S100 用 `.hbm` |
 
 厂商依赖需自行装入对应环境。以下两条命令按目标板选择一条。RKNN 默认 FP16，使用 INT8 时追加 `--quant int8 --calibration calibration.npz`。

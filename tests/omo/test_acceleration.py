@@ -71,8 +71,7 @@ def test_only_user_selected_sha_uses_hardware_and_others_use_ort(board, toolkit,
     fast = pool.get("camera", str(MODEL))
     ordinary = pool.get("actor", str(OTHER))
     assert pool.get("camera", str(MODEL)) is fast
-    # A float16 value: the NPU's memory is the model's native type, and 0.25 survives it exactly.
-    inputs = {"obs": np.array([[0.25]], dtype=np.float32)}
+    inputs = {"obs": np.array([[0.2]], dtype=np.float32)}
     for session, expected in ((fast, inputs["obs"]), (ordinary, -inputs["obs"])):
         bound = session.bind({"obs": (1, 1)})
         bound.inputs["obs"][...] = inputs["obs"]
