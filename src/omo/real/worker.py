@@ -19,12 +19,18 @@ from botlab.hil import protocol
 
 from .. import _clock as time
 from .._errors import AuthorityError
+from ..affinity import controller_command
 from ..botlab_project import CompiledProject
 from ..contract import STOP
+from .keyboard import DriveKeys
 from .policy import DevicePolicy
 from .sender import measurement_deadline, measurement_time
 from .step_wire import StepWire
 from .timing import deadline_error
+
+# This runs in the sender, which can still stop even if the policy never
+# returns. It bounds a missing reply, not the age of a published target.
+KEYBOARD_STALL_S = .25
 
 
 @dataclass(frozen=True)
@@ -51,15 +57,18 @@ def _reports(channel, steps):
     """Only this thread can block on a slow consumer. Each step owns its metric snapshot."""
     try:
         while True:
-            sequence, result = steps.get()
+            sequence, result, drive = steps.get()
             report = CompiledProject.step_telemetry(result)
+            if drive is not None:
+                report["drive_keys"], report["drive_tick"] = drive
             protocol.send(channel, {"step": sequence, "report": report})
     except Exception:
         # Signal EOF even if the display serializer failed. The control channel is independent.
         channel.close()
 
 
-def compute_worker(folder, fd, display_fd):
+def compute_worker(folder, fd, display_fd, keyboard_fd=None):
+    from botlab.command_input import restore_input_snapshot
     from botlab.inference import shared_session_pool
 
     with socket.socket(fileno=fd) as channel, socket.socket(fileno=display_fd) as display, channel.makefile("rb") as src:
@@ -70,18 +79,28 @@ def compute_worker(folder, fd, display_fd):
             session = _Session(**json.loads(src.readline()))
             with DevicePolicy(folder, live=True) as policy:
                 project = policy.controller.project
+                keyboard = None
+                if keyboard_fd is not None:
+                    keys = DriveKeys(keyboard_fd, project.session.command_plans())
+                    if keys.keys:
+                        keyboard = keys
                 layout = _layout(policy.controller.manifest)
                 wire = StepWire(mode=project.output.mode, **layout)
                 steps = queue.Queue(maxsize=2)
                 threading.Thread(target=_reports, args=(display, steps), daemon=True).start()
                 gc.collect()  # finish project loading before the first timed step
-                notice({"ready": True, "mode": project.output.mode,
+                notice({"ready": True, "mode": project.output.mode, "keyboard": keyboard is not None,
                         "inference": shared_session_pool().session_info(), **layout})
                 while data := src.read(wire.request_size):
                     requested, state, stamps, age = wire.unpack_request(data, session)
                     start = time.monotonic()
                     cpu = time.thread_time()
-                    frame = policy._propose(session, None, None, requested_at=requested, measured=(state, stamps, age))
+                    previous = keyboard.install(start) if keyboard is not None else None
+                    try:
+                        frame = policy._propose(session, None, None, requested_at=requested, measured=(state, stamps, age))
+                    finally:
+                        if previous is not None:
+                            restore_input_snapshot(previous)
                     stats = dict(_worker_start=start, compute_ms=(time.monotonic() - start) * 1000,
                                  cpu_ms=(time.thread_time() - cpu) * 1000)
                     if frame is None:
@@ -93,10 +112,12 @@ def compute_worker(folder, fd, display_fd):
                             session.target, session.generation, session.session):
                         raise AuthorityError("policy session mismatch")
                     result = project.last_result
-                    stats.update(calls=result.calls, inference_ms=result.inference_ms)
+                    stats.update(calls=result.calls, inference_ms=result.inference_ms,
+                                 clipped_joints=project.output.clipped_joints)
                     channel.sendall(b"C" + wire.pack_reply(frame, stats))
                     try:
-                        steps.put_nowait((frame.sequence, result))
+                        drive = keyboard.report(result.metrics, start) if keyboard is not None else None
+                        steps.put_nowait((frame.sequence, result, drive))
                     except queue.Full:
                         pass
         except Exception as exc:
@@ -104,16 +125,19 @@ def compute_worker(folder, fd, display_fd):
 
 
 @contextmanager
-def open_policy(folder, alive, guard):
+def open_policy(folder, alive, guard, cpus=None, *, keyboard_fd=None):
     """Bind the immutable session and compare joint order before taking control."""
     local, remote = socket.socketpair()
     with local, remote:
         reports, output = socket.socketpair()
+        fds = (remote.fileno(), output.fileno())
+        if keyboard_fd is not None:
+            fds += (keyboard_fd,)
+        command = [sys.executable, "-m", "omo.real.live", "compute", str(folder), *map(str, fds)]
         with reports, output, subprocess.Popen(
-            [sys.executable, "-m", "omo.real.live", "compute", str(folder),
-             str(remote.fileno()), str(output.fileno())],
+            controller_command(command, cpus),
             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-            pass_fds=(remote.fileno(), output.fileno()),
+            pass_fds=fds,
         ) as process:
             try:
                 remote.close()
@@ -149,7 +173,9 @@ def open_policy(folder, alive, guard):
                         print("omo-inference:", json.dumps(reply["inference"]), file=sys.stderr)
                     local.setblocking(False)
                     reports.settimeout(.05)
-                    yield PolicyLink(local, process, session, wire, reports)
+                    link = PolicyLink(local, process, session, wire, reports)
+                    link.keyboard = keyboard_fd is not None and reply.get("keyboard") is True
+                    yield link
                     return
                 raise AuthorityError("policy startup failed or cancelled")
             finally:
@@ -166,6 +192,7 @@ class PolicyLink:
         self.requested_at = self.period_s = self.deadline = None
         self.due = 0.
         self.sequence = 0
+        self.keyboard = False
         self.waiting = False
         self.buffer = bytearray()
         self.telemetry = {}
@@ -204,12 +231,14 @@ class PolicyLink:
         if sampled_at is not None and not guard.manifest.receipt_clock:
             age += now - sampled_at
         sampled = measurement_time(guard.manifest, stamps, age, now)
-        self.deadline = measurement_deadline(guard.manifest, sampled)
+        self.deadline = self._measurement_deadline = measurement_deadline(guard.manifest, sampled)
         if guard.manifest.receipt_clock:
             age = now - sampled
         if self.log is not None:
             budget = self.deadline - now if math.isfinite(self.deadline) else None
             self.log.request(now, self.due, age, budget)
+        if self.keyboard:
+            self.deadline = min(self.deadline, now + max(KEYBOARD_STALL_S, 2 * self.period_s))
         self.channel.sendall(self.wire.pack_request(now, state, stamps, age))
         self.waiting = True
         # Preserve the nominal phase under small jitter. After a missed
@@ -221,7 +250,8 @@ class PolicyLink:
             return None
         now = guard.clock()
         if now >= self.deadline:
-            raise AuthorityError(deadline_error("policy measurement expired", self.requested_at, now, self.deadline))
+            reason = "keyboard policy stalled" if self.deadline < self._measurement_deadline else "policy measurement expired"
+            raise AuthorityError(deadline_error(reason, self.requested_at, now, self.deadline))
         reply = self._read_reply()
         if reply is None:
             return None
@@ -236,12 +266,15 @@ class PolicyLink:
             if not self.end:
                 raise AuthorityError(stats.get("error", "invalid policy response"))
             return None
-        if frame.sequence != self.sequence + 1 or frame.expires_at > min(self.deadline, guard.clock() + guard.ttl):
+        if frame.sequence != self.sequence + 1 or frame.expires_at > min(self._measurement_deadline, guard.clock() + guard.ttl):
             raise AuthorityError("invalid policy sequence or deadline")
         self.sequence = frame.sequence
+        clipped = stats.pop("clipped_joints", ())
         if self.log is not None:
             row = self.log.current
             row.response(guard.clock(), start, stats, "received")
+            if clipped:
+                self.log.record_clips(clipped)
             row.budget_ms = (frame.expires_at - self.requested_at) * 1000
             self.log.ready = row
         stats.pop("_worker_start")

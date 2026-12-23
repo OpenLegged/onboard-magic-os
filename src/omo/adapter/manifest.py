@@ -159,7 +159,7 @@ class Manifest:
     @property
     def settings(self) -> ProjectSettings:
         """Run settings from this validated profile, including the bound damping plan."""
-        return _settings(self.lifecycle, _ort_threads(self.document))
+        return _settings(self.lifecycle, *_inference(self.document))
 
     def corrections_for(self, device: str) -> DeviceCalibration:
         """Bind each known correction once without changing the declared values."""
@@ -417,23 +417,27 @@ class ProjectSettings:
 
     lifecycle: Lifecycle | None = None
     ort_threads: int = DEFAULT_ORT_THREADS
+    cpu_affinity: str = "auto"
 
 
-def _ort_threads(document: dict) -> int:
+def _inference(document: dict) -> tuple[int, str]:
     inference = document.get("inference", {})
     _require(isinstance(inference, dict), "inference", "must be a mapping")
     for key in inference:
-        _require(key == "ort_threads", "inference", f"unknown field {key!r}")
+        _require(key in ("ort_threads", "cpu_affinity"), "inference", f"unknown field {key!r}")
     threads = inference.get("ort_threads", DEFAULT_ORT_THREADS)
     _require(type(threads) is int and 1 <= threads <= 64, "inference.ort_threads",
              "must be an integer between 1 and 64")
-    return threads
+    affinity = inference.get("cpu_affinity", "auto")
+    _require(affinity in ("auto", "big", "little"), "inference.cpu_affinity",
+             "must be auto, big or little")
+    return threads, affinity
 
 
-def _settings(plan: Lifecycle | None, threads: int) -> ProjectSettings:
+def _settings(plan: Lifecycle | None, threads: int, affinity: str) -> ProjectSettings:
     if plan is not None and not (plan.on_start or plan.on_stop):
         plan = None
-    return ProjectSettings(plan, threads)
+    return ProjectSettings(plan, threads, affinity)
 
 
 def project_settings(path: Path) -> ProjectSettings:
@@ -447,11 +451,11 @@ def project_settings(path: Path) -> ProjectSettings:
     if document is None:
         return ProjectSettings()
     _require(isinstance(document, dict), "sim2real", "must be a mapping")
-    threads = _ort_threads(document)
+    threads, affinity = _inference(document)
     plan = _parse_lifecycle(document)
     if plan is not None and plan.damping is not None:
         plan = validate_manifest(document, path=path).lifecycle
-    return _settings(plan, threads)
+    return _settings(plan, threads, affinity)
 
 
 def project_lifecycle(path: Path) -> Lifecycle | None:
@@ -628,7 +632,7 @@ def validate_manifest(document: Any, *, path: Path | None = None) -> Manifest:
     """Check a loaded manifest against the schema and collect its pending fields."""
     _require(isinstance(document, dict), "sim2real", "must be a mapping")
     source = document
-    _ort_threads(document)
+    _inference(document)
     lifecycle = _parse_lifecycle(document)
     control = None
     if isinstance(document.get("robot"), dict) and "preset" in document["robot"]:

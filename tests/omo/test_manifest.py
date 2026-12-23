@@ -85,9 +85,11 @@ def test_adapter_check_ignores_missing_or_pending_stop_settings(legacy):
 def test_inference_only_hil_and_full_device_profile_share_thread_range(tmp_path, threads):
     path = profile_path(tmp_path)
     assert project_settings(path).ort_threads == 1
+    assert project_settings(path).cpu_affinity == "auto"
     inference = {"ort_threads": threads}
     path.write_text(yaml.safe_dump({"inference": inference}))
     assert project_settings(path).ort_threads == threads
+    assert project_settings(path).cpu_affinity == "auto"
     assert project_lifecycle(path) is None
     path.write_text(yaml.safe_dump({**complete_document(), "inference": inference}))
     assert load_manifest(path).ready
@@ -105,8 +107,31 @@ def test_invalid_thread_count_rejected_in_both_paths(tmp_path, value):
         validate_manifest({**complete_document(), **doc})
 
 
+@pytest.mark.parametrize("affinity", ["auto", "big", "little"])
+def test_cpu_affinity_in_hil_settings_and_device_profiles(tmp_path, affinity):
+    path = profile_path(tmp_path)
+    doc = {"inference": {"ort_threads": 3, "cpu_affinity": affinity}}
+    path.write_text(yaml.safe_dump(doc))
+    settings = project_settings(path)
+    assert settings.cpu_affinity == affinity and settings.ort_threads == 3
+    manifest = validate_manifest({**complete_document(), **doc})
+    assert manifest.ready and manifest.document["inference"]["cpu_affinity"] == affinity
+    assert manifest.settings.cpu_affinity == affinity and manifest.settings.ort_threads == 3
+
+
+@pytest.mark.parametrize("value", [None, True, False, 1, [4, 5], {}, "", "all", "AUTO", "Big", "little "])
+def test_invalid_cpu_affinity_rejected_in_both_paths(tmp_path, value):
+    path = profile_path(tmp_path)
+    doc = {"inference": {"cpu_affinity": value}}
+    path.write_text(yaml.safe_dump(doc))
+    with pytest.raises(ManifestError, match=r"inference\.cpu_affinity"):
+        project_settings(path)
+    with pytest.raises(ManifestError, match=r"inference\.cpu_affinity"):
+        validate_manifest({**complete_document(), **doc})
+
+
 @pytest.mark.parametrize("inference", [None, 2, [], {"ort_provider": "other"}, {"ORT_THREADS": 8}])
-def test_project_inference_only_accepts_the_thread_option(inference):
+def test_project_inference_rejects_invalid_mappings_and_unknown_fields(inference):
     with pytest.raises(ManifestError, match="inference"):
         validate_manifest({**complete_document(), "inference": inference})
 

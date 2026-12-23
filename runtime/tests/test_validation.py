@@ -71,11 +71,12 @@ def test_structural_rejection(tmp_path, arm):
 
 def test_joint_range_keeps_double_precision(tmp_path, arm):
     config = arm["manifest"]["resources"][0]["config"]
-    config["jointPositionLimits"]["joint0"] = [-2, 0.1]
-    arm["compiledController"]["plan"]["nodes"][0]["data"]["values"][0] = 0.1
+    config["jointPositionLimits"] = {"joint0": [-2, 0.1], "joint1": [-0.97, 2]}
+    arm["compiledController"]["plan"]["nodes"][0]["data"]["values"] = [0.1, -0.97]
     check(tmp_path, arm, valid=True)
     result = run(tmp_path / "control-plan.json", "replay", samples='{"position":[0,0],"velocity":[0,0]}')
-    assert result.returncode == 1 and "outside joint range" in result.stderr
+    assert result.returncode == 0, result.stderr
+    assert json.loads(result.stdout)["position"] == [0.1, -0.97]
     config["jointPositionLimits"]["joint0"] = [1.00000001, 1]
     assert "inverted joint range" in check(tmp_path, arm).stderr
 

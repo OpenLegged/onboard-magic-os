@@ -31,7 +31,7 @@ Q1-Boxing/
 | BotLab 项目 | 模型、控制器、策略和动作资源，观测来源、历史初始化、动作语义 | 全部 |
 | [`config/runtime.yaml`](https://github.com/OpenLegged/onboard-magic-os/blob/main/examples/arm/config/runtime.yaml) | 项目名、策略频率、物理频率及可选的过渡时长、重力偏差检查和 PD 目标角范围开关 | 项目控制器、OMO 仿真与实测回放 |
 | [`*.preset.yaml`](https://github.com/OpenLegged/onboard-magic-os/blob/main/examples/arm/arm.preset.yaml) | 原生关节名称、策略与电机顺序、默认姿态、动作缩放、增益、位置范围和转速限矩曲线 | 控制器和绑定预设的真机适配 |
-| 项目中的 `config/sim2real.yaml` | 原厂接口、关节与传动映射、能力、硬件限位、控制权、保护、自检和板端推理线程数。其 `calibration` 段记录单机身份、标定版本、关节方向与零位、IMU 安装旋转与零偏 | 真机、录制回放及 HIL 的推理与项目启停 |
+| 项目中的 `config/sim2real.yaml` | 原厂接口、关节与传动映射、能力、硬件限位、控制权、保护、自检、板端推理线程数和 CPU 选核。其 `calibration` 段记录单机身份、标定版本、关节方向与零位、IMU 安装旋转与零偏 | 真机、录制回放及 HIL 的推理与项目启停 |
 | 本次运行选择 | 项目版本、目标设备、场景、连接、命名空间、时钟与调度方式 | 全部 |
 
 **运行参数**　以下为 `config/runtime.yaml` 示例。`_label` 只用于 BotLab 界面显示。`transition_s` 由需要起始过渡的控制器显式使用，单位为秒。
@@ -60,7 +60,20 @@ inference:
 
 `ort_threads` 只接受 1 到 64 的整数，不能写成字符串、浮点数或布尔值。板端服务显式设置的 `OMO_ORT_THREADS` 优先于项目配置。此设置不影响浏览器本地仿真。
 
-修改线程数后重新部署项目并启动新一轮运行，无需重启板端服务。若 `lifecycle.on_stop` 包含阻尼，清单内容参与[启停授权](#板端控制权交接)校验，修改线程数后可能需要重新确认授权。
+### 板端控制器选核
+
+要让板端 HIL 控制器和真机策略计算进程使用大核，在 `config/sim2real.yaml` 中添加以下配置。已有 `inference` 时，只需在同一段添加 `cpu_affinity`。
+
+```yaml
+inference:
+  cpu_affinity: big
+```
+
+`cpu_affinity` 只接受小写的 `auto`（默认，沿用现有调度）、`big`（大核）或 `little`（小核）。选核不改变常驻服务、ROS 指令发送进程或关节标定的 CPU 绑定，也不改变模型的 NPU 加速设置。
+
+在 Linux 上，OMO 按 `cpu_capacity` 区分大小核，只在服务启动时允许的 CPU 范围内选择。若无法区分，例如 systemd 已将服务限制在同一类核心上，显式选择大核或小核时会保留继承的 CPU 绑定。运行日志中的 `omo-affinity` 会列出选定的 CPU 编号或沿用原绑定的原因。
+
+修改线程数或选核设置后，重新部署项目并启动新一轮运行即可，无需重启板端服务。若 `lifecycle.on_stop` 包含阻尼，清单内容参与[启停授权](#板端控制权交接)校验，可能需要重新确认授权。
 
 ## 2. 真机适配
 
@@ -92,7 +105,7 @@ inference:
 | `limits` | `position`、`velocity`、`effort` 和 `gains` 分别限制位置、速度、力矩和增益。可选的 `slew` 限制控制器目标角或直接力矩的变化率 |
 | `behaviors` | `standby`、`stop`、`hold`、`stand` 分别描述待机、停止、保持和站立行为 |
 | `io` | `inputs` 和 `outputs` 描述[话题映射](#按项目名称绑定-ros-话题)，兼容 `joint_state`、`imu` 和 `joint_command`，可选 `services` 列出服务，`rates`、`qos`、`clocks`、`freshness` 描述频率、服务质量、时钟和时效 |
-| `inference` | `ort_threads` 指定[板端推理线程数](#板端推理线程数) |
+| `inference` | `ort_threads` 指定[板端推理线程数](#板端推理线程数)，`cpu_affinity` 用于[板端控制器选核](#板端控制器选核) |
 | `lifecycle` | `on_start`、`on_stop` 分别列出启动和停止步骤。可选 `command_timeout_s` 为单条命令的超时秒数，默认 25 |
 | `protection` | `sender_watchdog` 和 `hal_or_hardware_watchdog` 分别描述发送端超时处理和底层独立保护 |
 | `selfcheck` | 只读自检列表 |
@@ -345,17 +358,19 @@ torqueSpeed:
 
 1. 每次复位后，控制器用首帧关节角作为过渡起点。仿真取模型初态，设备侧取标定后的实测角。示例中的 `transition_s: 0.4` 在 50 Hz 下对应 20 个策略帧。时长由项目指定，过渡只在控制器中执行一次。
 2. 每个策略帧，Q1 控制器用当前关节角、角速度和增益，把转速与力矩曲线（T-N 曲线）给出的允许力矩区间换算为目标角区间，限制过渡后的目标。其他项目如需这一步，须在自己的控制图中实现。
-3. 设备侧沿用控制图输出的 `q_des`。发送器即使收到更新的速度采样，重发时也保留原帧的 PD 目标、前馈和到期时间。直接力矩指令则按最新转速和预设曲线限矩。
+3. 设备侧沿用指令帧中的 `q_des`。发送器即使收到更新的速度采样，重发时也保留原帧的 PD 目标、前馈和到期时间。直接力矩指令则按最新转速和预设曲线限矩。
 
 **执行端限矩**　OMO 通过 `botlab-python` 的物理子步限幅钩子（`set_substep_limiter`）挂载[限矩实现](https://github.com/OpenLegged/onboard-magic-os/blob/main/src/omo/sim/limits.py)和[仿真适配器](https://github.com/OpenLegged/onboard-magic-os/blob/main/src/omo/sim/mujoco_adapter.py)，在每次 `mj_step` 前根据当前关节速度和[同一条曲线](https://github.com/OpenLegged/onboard-magic-os/blob/main/src/omo/torque_speed.py)计算力矩范围，并保留模型与 PD 静态约束。`botlab-python` 自身的命令行运行不自动施加转速限矩曲线。配置曲线要求直接力矩驱动。网页 HIL 的物理子步由浏览器处理。即使策略帧的目标角一致，仍需单独核实硬件执行端在两个策略帧之间如何限制实际力矩。
 
 **PD 目标角范围**　OMO 仿真与绑定预设的实测回放共用这一开关。预设的 `limitPdTargetToJointRange` 默认为 `true`，要求目标角落在模型关节范围内。允许参考角超出机械行程时，可设为 `false`。项目也可在 `config/runtime.yaml` 顶层覆盖预设值。
 
+在 OMO 仿真、回放和真机策略运行中，OMO 默认在生成指令帧时逐关节裁剪本地控制图的 `q_des`。裁剪范围是当前生效的模型与设备位置范围的交集。例如下限为 `-0.97` 时，`float32` 舍入产生的 `-0.9700000286102295` 和策略给出的 `-1.2` 都会变为 `-0.97`。其他关节、控制图原始输出和实测角保持不变。仅发生裁剪时策略继续运行。若交集为空、目标为 `NaN` 或无穷大，或其他字段校验失败，OMO 仍会拒绝该帧。真机裁剪次数见[板端时序日志](real-ros-port.md)。
+
 ```yaml
 limit_pd_target_to_joint_range: false
 ```
 
-设为 `false` 时，模型关节范围和从预设继承的位置范围不再限制 PD 参考角。MuJoCo 的机械限位、力矩上限和转速限矩继续生效。设备清单中显式填写的 `limits.position` 始终有效，有预设范围时只能保持或收紧。真机关节标定允许零点尚未对齐，无论该开关如何设置，标定过程只使用显式填写的角度范围。设备侧对超限目标[拒绝整帧](https://github.com/OpenLegged/onboard-magic-os/blob/main/src/omo/real/proposals.py)，不会改写目标角。自行裁剪目标的控制图也需读取这一开关，Q1 Boxing 已按该规则处理。
+设为 `false` 时，模型关节范围和从预设继承的位置范围不再限制 PD 参考角。MuJoCo 的机械限位、力矩上限和转速限矩继续生效。设备清单中显式填写的 `limits.position` 始终有效，有预设范围时只能保持或收紧。真机关节标定允许零点尚未对齐，无论该开关如何设置，标定过程只使用显式填写的角度范围。外部指令不经过本地策略裁剪。设备侧仍对收到的超限目标[拒绝整帧](https://github.com/OpenLegged/onboard-magic-os/blob/main/src/omo/real/proposals.py)。自行裁剪目标的控制图也需读取这一开关，Q1 Boxing 已按该规则处理。
 
 **重力偏差检查**　[OMO 的 `CompiledProject`](https://github.com/OpenLegged/onboard-magic-os/blob/main/src/omo/botlab_project.py) 从 `config/runtime.yaml` 读取可选的 [`gravity_guard`](https://github.com/OpenLegged/onboard-magic-os/blob/main/src/omo/gravity_guard.py)，在仿真与实测回放中按策略帧比较重力投影和参考方向。`reference` 是相对工程根目录的 CSV 路径，表头为 `frame_id,gx,gy,gz`，从第 0 帧连续编号，末尾保持最后一行。夹角连续 `count_threshold` 个策略帧超过 `threshold_deg` 时锁定故障。重发不推进参考帧。独立运行的 BotLab 网页和其他驱动不会自动执行该检查。
 

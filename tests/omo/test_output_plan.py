@@ -4,6 +4,7 @@ from dataclasses import replace
 from shutil import copytree
 from unittest.mock import Mock
 
+import numpy as np
 import pytest
 import yaml
 
@@ -13,6 +14,101 @@ from omo.adapter import load_manifest
 from omo.contract import MODES, Gate, JointLimits, Range
 from omo.sim import SimAdapter
 from tests.omo.conftest import EXAMPLE, control, pd
+
+
+def _arm_at_limits(tmp_path, targets, *, enabled=True, explicit=False):
+    pytest.importorskip("mujoco")
+    pytest.importorskip("onnxruntime")
+    path = copytree(EXAMPLE, tmp_path / "arm")
+    controller = path / "controller.py"
+    controller.write_text(controller.read_text().replace("[0.9, -1.4]", str(targets)))
+    preset_file = path / "arm.preset.yaml"
+    preset = yaml.safe_load(preset_file.read_text())
+    limits = {"joint0": [-0.97, 1], "joint1": [-1, 0.92]}
+    if explicit:
+        profile_file = path / "config/sim2real.yaml"
+        profile = yaml.safe_load(profile_file.read_text())
+        profile["limits"]["position"] = limits
+        profile_file.write_text(yaml.safe_dump(profile))
+    else:
+        preset["jointPositionLimits"] = limits
+    preset["limitPdTargetToJointRange"] = enabled
+    preset_file.write_text(yaml.safe_dump(preset))
+    return replay.ReplayController(path, manifest=load_manifest(path))
+
+
+@pytest.mark.parametrize(("enabled", "explicit"), [(True, False), (False, False), (False, True)])
+def test_graph_recovers_only_active_float32_position_endpoints(tmp_path, enabled, explicit):
+    endpoints = [-0.97, 0.92]
+    rounded = [float(np.float32(x)) for x in endpoints]
+    assert rounded[0] < endpoints[0] and rounded[1] > endpoints[1]
+    with _arm_at_limits(tmp_path, endpoints, enabled=enabled, explicit=explicit) as policy:
+        physics = policy.project.physics
+        state = SimAdapter(physics.model, physics.data).state()
+        frame = policy.compute(state)
+        assert list(policy.project.last_result.substep_pd["target"]) == rounded
+        expected = endpoints if enabled or explicit else rounded
+        assert [target.q_des for _, target in frame.targets] == expected
+        assert policy.project.output.clipped_joints == (["joint0", "joint1"] if enabled or explicit else [])
+
+
+def test_local_model_clips_finite_targets_and_resets_report_each_frame():
+    import mujoco
+
+    from omo.output import OutputLayout
+    from tests.omo.test_torque_speed_physics import HINGE_XML, make_pd
+
+    model = mujoco.MjModel.from_xml_string(HINGE_XML)
+    model.jnt_limited[0] = True
+    model.jnt_range[0] = [-0.97, 0.7]
+    rounded = float(np.float32(-0.97))
+    columns = make_pd([rounded], [10.0], [1.0], [-1.0], [1.0],
+                      ctrl_indices=[0], qpos_indices=[0], qvel_indices=[0])
+    layout = OutputLayout(model, (None, columns))
+    assert layout.clipped_joints == []
+    assert layout.targets(None, columns)[0][1].q_des == -0.97
+    assert layout.clipped_joints == ["hinge"]
+    unbounded = OutputLayout(model, (None, columns), limit_pd_target_to_joint_range=False)
+    assert unbounded.targets(None, columns)[0][1].q_des == rounded
+    for value, expected in ((np.nextafter(-0.97, -np.inf), -0.97), (17., 0.7)):
+        columns["target"][0] = value
+        assert layout.targets(None, columns)[0][1].q_des == expected
+        assert layout.clipped_joints == ["hinge"]
+    for value in (-0.97, np.float32(0.7), -np.inf, np.inf, np.nan):
+        columns["target"][0] = value
+        result = layout.targets(None, columns)[0][1].q_des
+        assert result == value or (np.isnan(result) and np.isnan(value))
+        assert layout.clipped_joints == []
+
+    # An empty intersection has no valid endpoint. The gate must still reject it.
+    disjoint = {"hinge": JointLimits(position=Range(2, 1))}
+    layout.bind_pd_limits(disjoint)
+    columns["target"][0] = 1.5
+    targets = layout.targets(None, columns)
+    assert targets[0][1].q_des == 1.5 and not layout.clipped_joints
+    assert "q_des" in contract.check_frame(control(targets=targets), Gate("sim", 1, MODES, disjoint), now=0)
+
+
+def test_raw_frame_with_float32_rounding_still_fails_the_gate():
+    gate = Gate("sim", 1, MODES, {"joint0": JointLimits(position=Range(-0.97, 1))})
+    frame = control(targets=(("joint0", pd(q_des=float(np.float32(-0.97)))),))
+    assert "q_des" in contract.check_frame(frame, gate, now=0)
+
+
+@pytest.mark.parametrize(("index", "direction"), [(0, -np.inf), (1, np.inf)])
+def test_graph_clips_past_float32_endpoint_without_changing_other_joint(tmp_path, index, direction):
+    expected = [0.25, -0.125]
+    expected[index] = [-0.97, 0.92][index]
+    targets = expected.copy()
+    targets[index] = float(np.nextafter(np.float32(expected[index]), np.float32(direction)))
+    with _arm_at_limits(tmp_path, targets) as policy:
+        physics = policy.project.physics
+        state = SimAdapter(physics.model, physics.data).state()
+        for step in (0, 1):
+            frame = policy.compute(replace(state, sequence=step, stamp=step * .02))
+            assert [target.q_des for _, target in frame.targets] == expected
+            assert list(policy.project.last_result.substep_pd["target"]) == targets
+            assert policy.project.output.clipped_joints == [f"joint{index}"]
 
 
 def test_policy_checks_each_new_command_once_and_rebinds_after_reset(tmp_path, monkeypatch):
@@ -106,6 +202,11 @@ def test_cached_actuator_plan_reuses_indices_but_reads_current_columns(monkeypat
             columns[key][:] = columns[key][::-1]
         assert layout.targets(None, columns)[0] == ("joint1", targets["joint0"])
         resolve.assert_called_once()
+        layout.bind_pd_limits({"joint1": JointLimits(position=Range(-1, 0))})
+        reordered = dict(layout.targets(None, columns))
+        assert reordered["joint1"] == replace(targets["joint0"], q_des=0.)
+        assert reordered["joint0"] == targets["joint1"]
+        assert layout.clipped_joints == ["joint1"]
         columns["qpos_indices"][0] = 0
         with pytest.raises(AdapterError, match="wrong model indices"):
             layout.targets(None, columns)

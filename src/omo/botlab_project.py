@@ -203,7 +203,10 @@ class CompiledProject:
                 raise ProjectNotSupported("a joint backend requires a static controller output")
             # The first control payload's shape before any step: the layout
             # the joint backend maps.
-            self.output = OutputLayout(model, session.control_payload(), info)
+            self.output = OutputLayout(
+                model, session.control_payload(), info,
+                limit_pd_target_to_joint_range=self.limit_pd_target_to_joint_range,
+            )
         self.observations = Observations(model, self.output, session.observation_bindings(), web=web)
         self.observations.sim_fields.update(session.controller_fields())
 

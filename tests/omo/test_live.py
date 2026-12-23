@@ -120,6 +120,33 @@ def test_real_controller_inherits_resolved_thread_count(local, monkeypatch, thre
     assert f"threads {expected}" in [line for _, line in ended["lines"]]
 
 
+@pytest.mark.parametrize(("affinity", "calibrating"), [("big", False), ("little", False), ("big", True)])
+def test_cpu_affinity_only_reaches_the_real_policy(local, monkeypatch, affinity, calibrating):
+    page, launched = local
+    monkeypatch.setattr(page.bus, "paired_browser", page.bus.is_current)
+    page.keeper._cpu_clusters = {"big": {4, 5}, "little": {0, 1}}
+    doc = _profile().document
+    doc["behaviors"]["hold"] = _first_calibration()["behaviors"]["hold"]
+    doc["inference"] = {"cpu_affinity": affinity}
+    args = deploy(page, doc, True)
+    args.pop("seconds")
+    args["stream"] = STREAM
+    assert page.ask("robot.observe", **args)["ok"]
+    page.hear("robot.sample")
+    assert launched == [None]
+    if calibrating:
+        args["calibration"] = dict(joint="joint1", amplitude=.01, frequency=1, duration=.25)
+    result = page.ask("start", mode="real", device="demo", confirm_motion=True, **args)
+    assert result["ok"], result
+    options = launched[1]
+    if calibrating:
+        assert options["calibration"] == args["calibration"]
+        assert "policy_cpus" not in options
+    else:
+        assert options["policy_cpus"] == ([4, 5] if affinity == "big" else [0, 1])
+    assert page.ask("stop")["run"]["released"]
+
+
 def test_live_request_bound_to_stream_device_build_and_motion_confirmation(local, monkeypatch):
     page, launched = local
     monkeypatch.setattr(page.bus, "paired_browser", lambda conn: page.bus.is_current(conn))
@@ -335,10 +362,23 @@ def test_startup_stops_at_failed_command_without_recording_arguments(ros, tmp_pa
     assert board.calls == [("down", BOTH[0])]
 
 
-def test_policy_process_reuses_real_controller_and_no_actuator_port(project, rig):
-    rig.guard.clock = time.monotonic
+@pytest.mark.parametrize("clip", [False, True])
+def test_policy_process_reuses_real_controller_and_no_actuator_port(project, rig, clip, tmp_path, monkeypatch):
+    import yaml
+
+    from omo.adapter import load_manifest
     from omo.real.sender import latest_sample
+
+    if clip:
+        preset = project / "arm.preset.yaml"
+        doc = yaml.safe_load(preset.read_text())
+        doc["jointPositionLimits"]["joint1"] = [-0.97, 2]
+        preset.write_text(yaml.safe_dump(doc))
+        rig.guard.manifest = load_manifest(project)
+    rig.guard.clock = time.monotonic
+    monkeypatch.chdir(tmp_path)
     with live.open_policy(project, lambda: True, rig.guard) as policy:
+        policy.log = live.ControlLog()
         first = {**rig.report, "samples": rig.report["samples"][:1]}
         until = time.monotonic() + 2
         measured = latest_sample(rig.guard.manifest, "demo", first, stamp(4))
@@ -350,8 +390,12 @@ def test_policy_process_reuses_real_controller_and_no_actuator_port(project, rig
             time.sleep(.001)
         assert frame and frame.kind == CONTROL, policy.end
         assert frame.session == rig.guard.session
+        assert dict(frame.targets)["joint1"].q_des == pytest.approx(-0.97 if clip else -1.4)
+        assert policy.log.current.q_des_clips == int(clip)
+        assert "clipped_joints" not in policy.telemetry
         assert "metrics" not in policy.telemetry and policy.telemetry["compute_ms"] >= 0
         assert "metrics" in policy.report(frame.sequence)
+    assert policy.log.save(1).get("q_des_clips") == ({"joint1": 1} if clip else None)
 
 
 @pytest.mark.parametrize("stop_ok", [False, True])

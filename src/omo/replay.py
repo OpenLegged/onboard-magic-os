@@ -177,12 +177,15 @@ class ReplayController:
                 raise AdapterError("recording changed its source of coordinates")
         if (state.qpos is None) != (state.qvel is None):
             raise AdapterError("recording must provide qpos and qvel together")
+        layout = self.project.output
         if previous is None:
             self._prepare_gates(state)
+            first_gate = self._raw_gate if self._raw_gates else self._gate
+            # Standalone profiles with conditioning already own their position policy.
+            layout.bind_pd_limits(first_gate.joints, clamp=self._conditioner is None)
         result = self.project.compute(
             state, simulation=state.qpos is not None, parameters=parameters, commands=commands, dt=dt,
         )
-        layout = self.project.output
         frame = layout.frame(
             state, result, session=self._session, sequence=self._sequence + 1,
             validity_s=2 / self.control_hz,

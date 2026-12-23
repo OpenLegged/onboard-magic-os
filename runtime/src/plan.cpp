@@ -366,9 +366,12 @@ struct Plan::Impl {
             op.compute(f, op.value);
             for (auto x : op.value) require(std::isfinite(x), "non-finite node output");
         }
-        for (std::size_t i = 0; i < lower.size(); ++i)
-            require((*target)[i] >= lower[i] && (*target)[i] <= upper[i], "PD target outside joint range");
-        copy(*target, cmd.position);
+        // Only the outgoing PD command is bounded. The next step reads the original action.
+        require(cmd.position.size() == n, "buffer size changed");
+        for (std::size_t i = 0; i < n; ++i) {
+            double q = (*target)[i];
+            cmd.position[i] = lower.empty() ? q : std::clamp(q, lower[i], upper[i]);
+        }
         copy(kp, cmd.kp);
         copy(kd, cmd.kd);
         copy(limit, cmd.effort_limit);

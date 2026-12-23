@@ -312,21 +312,52 @@ def test_replay_checks_asset_identity_and_declared_source(project, rig):
         ReplayController(project, manifest=validate_manifest(doc))
 
 
-def test_position_projection_is_opt_in_and_cannot_hide_gain_violations(project, rig):
+@pytest.mark.parametrize("conditioning", [
+    {"position_policy": "reject"},
+    {"transition": {"duration_s": 0.4, "from": "measured", "nominal_positions": {"joint0": 0, "joint1": 0}}},
+])
+def test_legacy_conditioning_preserves_position_rejection(project, rig, conditioning):
     doc = rig.guard.manifest.document
     doc["limits"]["position"]["joint0"] = [-1, 0.15]
+    doc["conditioning"] = conditioning
     state = map_recording(rig.guard.manifest, "demo", rig.report)[0]
     with ReplayController(project, manifest=validate_manifest(doc)) as controller:
         with pytest.raises(AdapterError, match="q_des"):
             controller.compute(state)
         with pytest.raises(AdapterError, match="reset required"):
             controller.compute(state)
-    doc["conditioning"] = {"position_policy": "clamp"}  # legacy standalone profile
+
+
+def test_legacy_reject_still_accepts_outward_float32_rounding(project, rig):
+    source = project / "controller.py"
+    source.write_text(source.read_text().replace("[0.9, -1.4]", "[-0.97, -1.4]"))
+    doc = rig.guard.manifest.document
+    doc["limits"]["position"]["joint0"] = [-0.97, 1]
+    doc["conditioning"] = {"position_policy": "reject"}
+    state = map_recording(rig.guard.manifest, "demo", rig.report)[0]
     with ReplayController(project, manifest=validate_manifest(doc)) as controller:
-        assert dict(controller.compute(state).targets)["joint0"].q_des == 0.15
+        frame = controller.compute(state)
+        assert float(controller.project.last_result.substep_pd["target"][0]) < -0.97
+        assert dict(frame.targets)["joint0"].q_des == -0.97
+
+
+@pytest.mark.parametrize("legacy_clamp", [False, True])
+def test_position_clipping_cannot_hide_gain_violations(project, rig, legacy_clamp):
+    doc = rig.guard.manifest.document
+    doc["limits"]["position"]["joint0"] = [-1, 0.15]
+    if legacy_clamp:
+        doc["conditioning"] = {"position_policy": "clamp"}
+    state = map_recording(rig.guard.manifest, "demo", rig.report)[0]
+    with ReplayController(project, manifest=validate_manifest(doc)) as controller:
+        targets = dict(controller.compute(state).targets)
+        assert targets["joint0"].q_des == 0.15
+        assert targets["joint1"].q_des == pytest.approx(FAR[1])
+        assert controller.project.last_result.substep_pd["target"] == pytest.approx(FAR)
     doc["limits"]["gains"]["kp"]["joint0"] = [0, 1]
     with ReplayController(project, manifest=validate_manifest(doc)) as controller:
         with pytest.raises(AdapterError, match="kp"):
+            controller.compute(state)
+        with pytest.raises(AdapterError, match="reset required"):
             controller.compute(state)
 
 
@@ -336,6 +367,27 @@ def test_command_clock_cannot_be_slower_than_the_policy(rate):
     doc["io"]["rates"]["command_hz"] = rate
     with pytest.raises(ManifestError, match="command_hz"):
         validate_manifest(doc)
+
+
+@pytest.mark.parametrize("value", [np.nan, np.inf, -np.inf])
+def test_nonfinite_graph_position_still_stops_live_policy(project, rig, monkeypatch, value):
+    guard = arm(rig)
+    with DevicePolicy(project, live=True) as policy:
+        guard.manifest = policy.controller.manifest
+        sample = map_recording(guard.manifest, "demo", rig.report)[0]
+        graph = policy.controller.project
+        compute = graph.compute
+
+        def nonfinite_target(*args, **kwargs):
+            result = compute(*args, **kwargs)
+            result.substep_pd["target"][0] = value
+            return result
+
+        monkeypatch.setattr(graph, "compute", nonfinite_target)
+        measured = (sample, (sample.stamp, sample.stamp), 0.0)
+        assert policy._propose(guard, None, None, measured=measured).kind == STOP
+        assert "q_des must be a finite number" in policy.reason
+        assert graph.output.clipped_joints == []
 
 
 @pytest.mark.parametrize("mode", ["zero", "feedforward"])
@@ -370,8 +422,8 @@ def test_command_preview_matches_sender_without_rewriting_the_graphs_pd_targets(
         halt.assert_not_called()
 
 
-@pytest.mark.parametrize(("override", "accept"), [(None, True), (True, False), (False, True)])
-def test_project_reference_gate_and_held_commands_follow_same_controller(project, rig, override, accept):
+@pytest.mark.parametrize("override", [None, True, False])
+def test_project_reference_gate_and_held_commands_follow_same_controller(project, rig, override):
     preset_file = project / "arm.preset.yaml"
     preset = yaml.safe_load(preset_file.read_text())
     preset["limitPdTargetToJointRange"] = False
@@ -380,8 +432,8 @@ def test_project_reference_gate_and_held_commands_follow_same_controller(project
     if override is not None:
         runtime = project / "config/runtime.yaml"
         runtime.write_text(runtime.read_text() + f"\nlimit_pd_target_to_joint_range: {str(override).lower()}\n")
-    # Put the same joint stops in the model. Changing the reference check
-    # must never remove the physical stops or change the PD output.
+    # The model's 17 degree stop is slightly tighter than the preset's 0.3 rad.
+    expected = np.deg2rad(17) if override else FAR[0]
     xml = project / "robot.xml"
     xml.write_text(xml.read_text().replace(
         '<joint name="joint0"', '<joint name="joint0" limited="true" range="-17 17"',
@@ -396,37 +448,46 @@ def test_project_reference_gate_and_held_commands_follow_same_controller(project
         policy.bind(guard)
         first = {**rig.report, "samples": rig.report["samples"][:1]}
         proposal = policy.tick(first, stamp=stamp(4))
-        if not accept:
-            assert proposal.kind == STOP and "q_des" in policy.reason
-            return
         assert proposal.kind == CONTROL
-        assert dict(proposal.targets)["joint0"].q_des == pytest.approx(FAR[0])
+        assert dict(proposal.targets)["joint0"].q_des == pytest.approx(expected)
+        assert policy.controller.project.output.clipped_joints == (["joint0"] if override else [])
         send, halt = Mock(return_value=True), Mock(return_value=True)
         sender = Sender(guard, send=send, stop=halt)
         sent = sender.tick(recording=first, stamp=stamp(4), frame=proposal)
+        assert send.call_args.args[1]["position"] == pytest.approx([-FAR[1], expected + 0.1])
         rig.clock.sleep(sender.period_s)
         rig.report["samples"][-1]["joint_state"]["velocity"][0] = 1.5
         held = sender.tick(recording=rig.report, stamp=stamp(24))
         assert held.sequence == sent.sequence + 1
         assert held.targets == sent.targets == proposal.targets
-        assert send.call_args.args[1]["position"] == pytest.approx([FAR[0] + 0.1, -FAR[1]])
+        assert send.call_args.args[1]["position"] == pytest.approx([expected + 0.1, -FAR[1]])
         halt.assert_not_called()
 
 
-def test_narrow_device_authorization_rejects_instead_of_rewriting(project, rig):
+def test_explicit_device_limits_clip_across_ticks_and_reset_with_preset_check_off(project, rig):
     preset_file = project / "arm.preset.yaml"
     preset = yaml.safe_load(preset_file.read_text())
     preset["limitPdTargetToJointRange"] = False
     preset_file.write_text(yaml.safe_dump(preset))
     path = profile_path(project)
     doc = yaml.safe_load(path.read_text())
-    doc["limits"]["position"] = {"joint0": [-0.5, 0.5], "joint1": [-2, 2]}
+    doc["limits"]["position"] = {"joint0": [-0.5, 0.5], "joint1": [-1, 2]}
     path.write_text(yaml.safe_dump(doc))
     profile = rig.guard.manifest = load_manifest(project)
-    state = map_recording(profile, "demo", rig.report)[0]
+    states = map_recording(profile, "demo", rig.report)
     with ReplayController(project, manifest=profile) as controller:
-        with pytest.raises(AdapterError, match="q_des"):
-            controller.compute(state)
+        first, second = (controller.compute(state) for state in states)
+        assert (first.sequence, second.sequence) == (1, 2)
+        assert set(controller.project.output.clipped_joints) == {"joint0", "joint1"}
+        assert dict(first.targets)["joint0"].q_des == 0.5
+        assert dict(first.targets)["joint1"].q_des == -1
+        controller.reset()
+        restarted = controller.compute(states[0])
+        assert restarted.sequence == 1
+        assert restarted.targets == second.targets == first.targets
+    preview = compute_proposals(profile, states, project, recording=rig.report)
+    assert preview[0]["command_preview"]["position"] == pytest.approx([1, 0.6])
+    assert preview[1]["command_preview"]["position"] == pytest.approx([0.6, 1])
 
 
 def test_live_can_reuse_a_paired_snapshot_without_renewing_its_age(project, rig):
