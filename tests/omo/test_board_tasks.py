@@ -184,7 +184,7 @@ def test_task_opens_and_checks_the_selected_controller_archive(tmp_path):
         assert (folder / name).read_bytes() == data
 
 
-@pytest.mark.parametrize("affinity", ["auto", "little"])
+@pytest.mark.parametrize("affinity", ["auto", "little", "big"])
 def test_local_task_passes_project_settings_to_sender(tmp_path, monkeypatch, affinity):
     from omo import affinity as placement
     from tests.omo.test_hil_store import publish
@@ -199,9 +199,12 @@ def test_local_task_passes_project_settings_to_sender(tmp_path, monkeypatch, aff
     publish(task.store, "owner", manifest, pack_archive(files))
     monkeypatch.delenv("OMO_ORT_THREADS", raising=False)
     monkeypatch.setattr(task, "prepare", lambda: ("driver_stop", time.monotonic()))
+    expected = {"auto": [4], "little": [2, 3], "big": [4]}[affinity]
 
     def launch(folder, device, options):
-        assert options.get("policy_cpus") == ([2, 3] if affinity == "little" else None)
+        assert options.get("policy_cpus") == expected
+        # The default's CPUs are a preference; a project's own choice stays a requirement.
+        assert options.get("policy_prefer") is (True if affinity == "auto" else None)
         return [
             sys.executable, "-I", "-c", "import os; print(os.environ['OMO_ORT_THREADS']); "
             "print('omo-result: ' + __import__('sys').argv[1])",
@@ -210,7 +213,10 @@ def test_local_task_passes_project_settings_to_sender(tmp_path, monkeypatch, aff
 
     monkeypatch.setattr(tasks, "command", launch)
     assert task.run()["phase"] == "ended"
-    assert (task.directory / (task.state["id"] + ".log")).read_text().splitlines()[-1] == "2"
+    lines = (task.directory / (task.state["id"] + ".log")).read_text().splitlines()
+    assert lines[-1] == "2"
+    assert lines[0] == (f"omo-affinity: {affinity} requested, "
+                        f"{'big ' if affinity == 'auto' else ''}CPUs {expected}")
 
 
 def completed_handoff(**changes):

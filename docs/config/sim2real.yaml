@@ -7,7 +7,7 @@
 
 # 板端 HIL 控制器和真机策略计算进程共用以下设置，两项均可省略。
 # ort_threads 为 ONNX Runtime 单算子线程数，整数 1 到 64，默认 1。板端服务的 OMO_ORT_THREADS 优先。
-# cpu_affinity 只接受小写的 auto（默认，沿用现有调度）、big（大核）或 little（小核）。
+# cpu_affinity 只接受小写的 auto（默认，能认出大核时优先大核）、big（大核）或 little（小核）。
 # inference:
 #   ort_threads: 2
 #   cpu_affinity: big

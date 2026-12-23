@@ -3,6 +3,7 @@
 import json
 import os
 import queue
+import subprocess
 import sys
 import threading
 from collections import defaultdict, deque
@@ -49,7 +50,8 @@ def test_clusters_are_captured_before_the_service_narrows_its_mask(monkeypatch):
         assert allowed == {2, 4}
         assert affinity.controller_cpus("big", clusters)[0] == [6, 9]
         assert affinity.controller_cpus("little", clusters)[0] == [2, 4]
-        assert affinity.controller_cpus("auto", clusters) == ([], None)
+        # The default: the big cores, said in the run's log.
+        assert affinity.controller_cpus("auto", clusters) == ([6, 9], "omo-affinity: auto requested, big CPUs [6, 9]")
         assert allowed == {2, 4}
     assert allowed == set(capacities)
 
@@ -57,8 +59,8 @@ def test_clusters_are_captured_before_the_service_narrows_its_mask(monkeypatch):
 def test_hil_selects_again_for_each_project(tmp_path, monkeypatch):
     launches = []
 
-    def capture(command, cpus, clusters=None):
-        launches.append(cpus)
+    def capture(command, cpus, clusters=None, *, prefer=False):
+        launches.append((cpus, prefer))
         return command
 
     monkeypatch.setattr(manage, "controller_command", capture)
@@ -72,11 +74,11 @@ def test_hil_selects_again_for_each_project(tmp_path, monkeypatch):
             run = page.hear("run.ended")["run"]
             assert run["ended"] == "finished"
             notes = [line for _, line in run["lines"] if line.startswith("omo-affinity:")]
-            if launches[-1]:
-                assert len(notes) == 1 and str(launches[-1]) in notes[0]
-            else:
-                assert not notes
-        assert launches == [[3, 5], [1], [], []]
+            cpus, prefer = launches[-1]
+            assert len(notes) == 1 and str(cpus) in notes[0], (notes, cpus)
+            # Only the default's CPUs are a preference, to keep where they are allowed.
+            assert ("auto requested" in notes[0]) == prefer
+        assert launches == [([3, 5], False), ([1], False), ([3, 5], True), ([3, 5], True)]
     finally:
         page.close()
 
@@ -162,7 +164,7 @@ def test_the_services_one_time_project_work_runs_on_every_cpu_it_may_use(tmp_pat
 
 @pytest.mark.skipif(sys.platform != "linux" or len(os.sched_getaffinity(0)) < 3,
                     reason="a board with a slow and a fast core: three CPUs the service may pin")
-def test_a_paired_controller_loads_on_every_cpu_and_controls_on_what_it_inherited(tmp_path, monkeypatch):
+def test_a_paired_auto_controller_is_on_the_big_cpus_from_its_first_control(tmp_path, monkeypatch):
     allowed = sorted(os.sched_getaffinity(0))
     clusters = {"little": set(allowed[:2]), "big": {allowed[2]}}
     monkeypatch.setattr(affinity, "cpu_clusters", lambda: clusters)
@@ -230,11 +232,14 @@ def test_a_paired_controller_loads_on_every_cpu_and_controls_on_what_it_inherite
             project = deploy_as_the_page(
                 ask, [(path.name, path.read_bytes()) for path in sorted(folder.iterdir())])
             state = reset(1)
-            assert ask("start", project_id=project["id"], build_id=project["current_build_id"])["ok"]
+            launch = ask("start", project_id=project["id"], build_id=project["current_build_id"])
+            assert launch["ok"], launch
             generation, _ = transport.decode_web_reset(take(RESET))
             state = reset(generation + 1)
-            # The first control came: the project was opened wide, before the run's own word of it below.
+            # The first control came from the big CPU the service knows of, as every thread of
+            # the controller does: the mask was the controller's before it execed.
             acknowledge(state, CONTROL, 1)
+            assert os.sched_getaffinity(launch["run"]["pid"]) == {allowed[2]}
             number = next(ids)
             page.publish(REQUEST, json.dumps({"id": number, "op": "stop"}))
             acknowledge(state, STOP, 1)
@@ -244,17 +249,62 @@ def test_a_paired_controller_loads_on_every_cpu_and_controls_on_what_it_inherite
         service.join(timeout=10)
         assert not service.is_alive()
     log = (runs / "1.log").read_text()
-    assert (f"omo-affinity: auto, loaded on CPUs {allowed[:3]}, "
-            f"controlling on the inherited CPUs {allowed[:2]}") in log
+    assert f"omo-affinity: auto requested, big CPUs [{allowed[2]}]" in log
+    assert "loaded on" not in log and "not allowed" not in log
 
 
-def test_unknown_topology_explicitly_inherits_and_auto_is_silent(monkeypatch):
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux scheduling API")
+def test_an_auto_launch_keeps_what_it_inherited_where_its_big_cpus_are_not_allowed():
+    inherited = sorted(os.sched_getaffinity(0))
+    wanted = max(inherited) + 1000  # no such CPU
+    placed = subprocess.run(
+        [sys.executable, "-S", "-c", affinity._PREFER, str(wanted),
+         sys.executable, "-c", "import os; print('mask', sorted(os.sched_getaffinity(0)))"],
+        capture_output=True, text=True, timeout=30)
+    assert placed.returncode == 0, placed.stderr
+    assert placed.stdout.strip() == f"mask {inherited}"
+    assert (f"omo-affinity: auto, on the inherited CPUs {inherited}: "
+            f"the big CPUs [{wanted}] are not allowed (") in placed.stderr
+
+
+def test_an_auto_launch_says_when_a_cpuset_keeps_some_of_its_cpus(monkeypatch, capsys):
+    masks = {0: {0, 1, 2, 3}}
+
+    def set_affinity(pid, cpus):
+        masks[pid] = set(cpus) & set(range(6))  # the cpuset allows 0-5 only
+
+    monkeypatch.setattr(os, "sched_getaffinity", lambda pid: set(masks[pid]), raising=False)
+    monkeypatch.setattr(os, "sched_setaffinity", set_affinity, raising=False)
+    monkeypatch.setattr(os, "execvp", lambda *args: None)
+    monkeypatch.setattr(sys, "argv", ["-c", "4,5,6,7", "host"])
+    exec(affinity._PREFER, {})
+    assert masks[0] == {4, 5}
+    assert ("omo-affinity: auto, on the allowed CPUs [4, 5], not all of the big CPUs [4, 5, 6, 7]"
+            in capsys.readouterr().err)
+
+
+def test_unknown_topology_explicitly_inherits_and_auto_says_so(monkeypatch):
     monkeypatch.setattr(affinity, "cpu_clusters", lambda: pytest.fail("re-probed the service mask"))
-    assert affinity.controller_cpus("auto", {}) == ([], None)
+    # Nothing to prefer: the CPUs it inherited, and a line in the log that says so.
+    assert affinity.controller_cpus("auto", {}) == (
+        [], "omo-affinity: auto requested, no distinct CPU clusters available, inheriting affinity")
     command = ["host"]
+    assert affinity.controller_command(command, [], {}, prefer=True) is command
     cpus, note = affinity.controller_cpus("big", {})
     assert affinity.controller_command(command, cpus) is command
     assert "inheriting affinity" in note
+
+
+def test_only_an_auto_launch_prefers_its_cpus(monkeypatch):
+    monkeypatch.setattr(affinity, "cpu_clusters", lambda: {"big": {3, 4}, "little": {1, 2}})
+    for preference in ("auto", "big", "little"):
+        cpus, note = affinity.controller_cpus(preference)
+        expected = [3, 4] if preference != "little" else [1, 2]
+        assert cpus == expected
+        assert f"omo-affinity: {preference} requested, {'big ' if preference == 'auto' else ''}CPUs {expected}" == note
+        pinned = affinity.controller_command(["host"], cpus, prefer=preference == "auto")
+        assert pinned[3] == (affinity._PREFER if preference == "auto" else affinity._BIND)
+        assert pinned[4] == ",".join(map(str, expected)) and pinned[5:] == ["host"]
 
 
 def test_standalone_host_restores_affinity_after_an_error(tmp_path, monkeypatch):
@@ -276,6 +326,41 @@ def test_standalone_host_restores_affinity_after_an_error(tmp_path, monkeypatch)
     assert changes == [{3, 4}, {1, 2, 3, 4}]
 
 
+def test_a_standalone_auto_host_runs_on_the_big_cpus_and_is_quiet_with_none(tmp_path, monkeypatch, capsys):
+    config = tmp_path / "config"
+    config.mkdir()
+    (config / "sim2real.yaml").write_text("inference: {cpu_affinity: auto}")
+    changes = []
+    monkeypatch.setattr(os, "sched_getaffinity", lambda pid: {1, 2, 3, 4}, raising=False)
+    monkeypatch.setattr(os, "sched_setaffinity", lambda pid, cpus: changes.append(set(cpus)), raising=False)
+    monkeypatch.setattr(_cli, "_cmd_wire_host", lambda args: 0)
+    command = ["wire", "host", str(tmp_path), "--seconds", "1", "--to", "127.0.0.1:12345"]
+
+    monkeypatch.setattr(affinity, "cpu_clusters", lambda: {"big": {3, 4}, "little": {1, 2}})
+    assert _cli.main(command) == 0
+    assert changes == [{3, 4}, {1, 2, 3, 4}]
+    assert capsys.readouterr().err == "omo-affinity: auto requested, big CPUs [3, 4]\n"
+    # Nothing to prefer: nothing placed, and — on a console, not in a run log — nothing said.
+    monkeypatch.setattr(affinity, "cpu_clusters", lambda: {})
+    assert _cli.main(command) == 0
+    assert changes == [{3, 4}, {1, 2, 3, 4}] and capsys.readouterr().err == ""
+
+
+def test_a_placement_a_cpuset_narrows_says_the_cpus_it_got(monkeypatch, capsys):
+    cpuset = set(range(6))  # 6 and 7 are not allowed, though the topology names them big
+    masks = {0: set(cpuset)}
+
+    def narrow(pid, cpus):
+        masks[pid] = set(cpus) & cpuset
+
+    monkeypatch.setattr(os, "sched_getaffinity", lambda pid: set(masks[pid]), raising=False)
+    monkeypatch.setattr(os, "sched_setaffinity", narrow, raising=False)
+    with affinity.placement([4, 5, 6, 7]):
+        assert os.sched_getaffinity(0) == {4, 5}
+    assert os.sched_getaffinity(0) == cpuset
+    assert "omo-affinity: on the allowed CPUs [4, 5], not all of [4, 5, 6, 7]" in capsys.readouterr().err
+
+
 @pytest.mark.skipif(sys.platform != "linux", reason="Linux scheduling API")
 def test_compute_child_inherits_fds_but_sender_keeps_its_mask(project, rig):
     from botlab._runtime import _tape
@@ -288,3 +373,23 @@ def test_compute_child_inherits_fds_but_sender_keeps_its_mask(project, rig):
     with open_policy(project, lambda: True, rig.guard, sorted(target)) as policy:
         assert os.sched_getaffinity(policy.process.pid) == target
         assert os.sched_getaffinity(0) == allowed
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux scheduling API")
+def test_a_policy_the_default_placed_elsewhere_than_it_preferred_is_said_to(project, rig, capsys):
+    from botlab._runtime import _tape
+
+    assert _tape.compile_kernels()
+    allowed = os.sched_getaffinity(0)
+    nowhere = [max(allowed) + 1000]  # no such CPU
+    # The default's CPUs are a preference: the worker keeps what it inherited, and the sender
+    # says where it is — the worker has no stderr of its own.
+    with open_policy(project, lambda: True, rig.guard, nowhere, prefer=True) as policy:
+        assert os.sched_getaffinity(policy.process.pid) == allowed
+        assert os.sched_getaffinity(0) == allowed
+    assert (f"omo-affinity: auto, the policy is on CPUs {sorted(allowed)}, not on all of {nowhere}"
+            in capsys.readouterr().err)
+    # Placed as preferred: nothing to say.
+    with open_policy(project, lambda: True, rig.guard, [min(allowed)], prefer=True):
+        pass
+    assert "omo-affinity" not in capsys.readouterr().err
