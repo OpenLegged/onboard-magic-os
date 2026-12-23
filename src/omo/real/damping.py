@@ -14,6 +14,7 @@ from .graph import describe
 from .mapped_outputs import OutputMap
 from .proposals import _limit
 from .samples import _joints, _number, _timestamp
+from .timing import DAMPING_TIMEOUT_S
 
 
 def require_damping(manifest, device):
@@ -50,17 +51,13 @@ def require_damping(manifest, device):
 
 
 def _timing_limits(manifest):
-    # Disabling measurement age does not disable the local sender watchdog.
-    io = manifest.document["io"]
+    # Damping is an independent, bounded shutdown action. Never apply it
+    # from an indefinitely held sample, even when normal driving is untimed.
     watchdog = manifest.document["protection"].get("sender_watchdog") or {}
-    age = (io["freshness"] or {}).get("max_age_s")
-    health = watchdog.get("health_s")
-    if age is not None and _number(age) < 0:
-        raise AdapterError("damping requires nonnegative max_age_s")
-    if health is not None and _number(health) <= 0:
+    health = watchdog.get("health_s", DAMPING_TIMEOUT_S)
+    if _number(health) <= 0:
         raise AdapterError("damping requires positive health_s")
-    limit = min((v for v in (age, health) if v), default=.05)
-    return math.inf if age == 0 else limit, limit
+    return health
 
 
 def validate_damping(manifest):
@@ -130,7 +127,7 @@ def publish_damping(port, step):
         raise AuthorityError("sender is not ending control")
     period = 1 / port.io["rates"]["command_hz"]
     outputs = OutputMap(manifest.document) if "outputs" in port.io else None
-    max_age, health = _timing_limits(manifest)
+    health = _timing_limits(manifest)
     source_clock = (port.io["clocks"] or {}).get("joint_state")
     previous = None
     sequence = (guard.sent_sequence or 0) if guard else 0
@@ -150,8 +147,9 @@ def publish_damping(port, step):
         stamp = dict(sec=sec, nanosec=ns)
         if manifest.receipt_clock or (source_clock is None and "publish_stamp" in port.io["joint_state"]["fields"]):
             latest["joint_state"], joint = port._receipt("joint_state", latest["joint_state"], joint)
-        measured = _timestamp(joint, port.io["joint_state"]["fields"])
-        if source_clock == "ros" and (measured <= 0 or not 0 <= sec + ns * 1e-9 - measured <= max_age):
+        measured = (latest["joint_state"][0] if manifest.receipt_clock
+                    else _timestamp(joint, port.io["joint_state"]["fields"]))
+        if source_clock == "ros" and (measured <= 0 or not 0 <= sec + ns * 1e-9 - measured <= health):
             raise AuthorityError("damping: stale or future measurement")
         if previous is not None and measured < previous:
             raise AuthorityError("damping: out-of-order measurement")
@@ -176,7 +174,7 @@ def publish_damping(port, step):
             def recheck(expires=expires, measured=measured):
                 if time.monotonic() >= expires:
                     raise AuthorityError("damping: missed sender health deadline")
-                if source_clock == "ros" and not 0 <= port._now_ns() * 1e-9 - measured <= max_age:
+                if source_clock == "ros" and not 0 <= port._now_ns() * 1e-9 - measured <= health:
                     raise AuthorityError("damping: stale or future measurement")
 
             port._publisher.publish(message, recheck)

@@ -95,7 +95,7 @@ def test_latest_keys_keep_focus_loss_edge_and_expire_on_board_clock(monkeypatch)
 
 
 def test_reply_timeout_does_not_shorten_accepted_target_lifetime(rig):
-    guard, policy, channel = _start(rig, max_age=0, target_timeout=0)
+    guard, policy, channel = _start(rig, target_timeout=None)
     policy.keyboard = True
     _request(rig, policy)
     rig.clock.sleep(KEYBOARD_STALL_S - .01)
@@ -110,8 +110,7 @@ def test_sender_stops_on_missing_policy_reply_even_when_both_project_timeouts_ar
     guard.manifest = guard.manifest.for_live("demo")
     doc = guard.manifest.document
     doc["io"]["rates"]["command_hz"] = 200
-    doc["io"]["freshness"]["max_age_s"] = 0
-    doc["protection"]["sender_watchdog"]["target_timeout_s"] = 0
+    doc["protection"]["sender_watchdog"].pop("target_timeout_s", None)
     guard.ttl = .04
     guard.acquire_and_arm(managed.inspect, managed.consent, sleep=clock.sleep)
     channel, port = Mock(), Mock()

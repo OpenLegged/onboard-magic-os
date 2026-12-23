@@ -85,7 +85,7 @@ def test_clip_counts_survive_eviction_and_ignore_republishes_and_display_drops(r
     policy.log = log = ControlLog(capacity=2)
     for sequence, names in enumerate((["joint1"], ["joint1", "joint0"], []), 1):
         _request(rig, policy)
-        frame = replace(rig.frame, sequence=sequence, expires_at=policy.deadline)
+        frame = replace(rig.frame, sequence=sequence, expires_at=rig.clock() + guard.ttl)
         stats = dict(_worker_start=rig.clock(), compute_ms=1., cpu_ms=.8, inference_ms=.4, calls=1,
                      clipped_joints=names)
         channel.recv.return_value = b"C" + policy.wire.pack_reply(frame, stats)

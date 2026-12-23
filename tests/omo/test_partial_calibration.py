@@ -7,7 +7,7 @@ from unittest.mock import Mock
 import pytest
 
 from omo._errors import AdapterError
-from omo.adapter import validate_manifest
+from omo.adapter.manifest import _validate_profile
 from omo.real import live
 from omo.real.commands import encode_command
 from omo.real.ros_port import RosPort, require_output
@@ -44,7 +44,7 @@ def test_independent_joint_coordinates_and_inverse_commands(ros, missing, omit, 
     else:
         set_field(doc, missing, None)
     original = deepcopy(doc)
-    profile = validate_manifest(doc)
+    profile = _validate_profile(doc)
     stored = deepcopy(profile.document["calibration"])
     # The wire order B, A is the reverse of the project's joint0, joint1.
     raw = ros.pair["joint_state"]
@@ -85,7 +85,7 @@ def test_imu_applies_each_available_correction_independently(ros, fields, orient
     doc = _document()
     imu = doc["calibration"]["imu"]
     doc["calibration"]["imu"] = {key: fields.get(key) for key in imu}
-    profile = validate_manifest(doc)
+    profile = _validate_profile(doc)
     ros.pair["imu"].update(angular_velocity=[1, 2, 3], linear_acceleration=[4, 5, 6])
     with RosPort(profile, "demo") as port:
         reading = port.read()
@@ -104,7 +104,7 @@ def test_foreign_device_uses_no_joint_or_imu_correction(ros, partial):
     doc["calibration"]["imu"].update(sensor_to_body_wxyz=[0, 1, 0, 0], gyro_bias_rad_s=[1, 2, 3])
     if partial:
         doc["calibration"]["imu"]["accel_bias_m_s2"] = None
-    profile = validate_manifest(doc)
+    profile = _validate_profile(doc)
     with RosPort(profile, "another-device") as port:
         reading = port.read()
     assert not reading.calibrated and reading.joint_coordinates == "sensor"
@@ -118,10 +118,10 @@ def test_foreign_device_uses_no_joint_or_imu_correction(ros, partial):
 
 def test_policy_without_an_imu_still_requires_its_joint_calibration():
     doc = mapped_document()
-    assert require_output(validate_manifest(doc), "demo").input_roles == ("joint_state",)
+    assert require_output(_validate_profile(doc), "demo").input_roles == ("joint_state",)
     doc["calibration"]["joints"]["joint1"]["direction"] = None
     with pytest.raises(AdapterError, match="calibration"):
-        require_output(validate_manifest(doc), "demo")
+        require_output(_validate_profile(doc), "demo")
 
 
 @pytest.mark.parametrize("missing, coordinates", [
@@ -135,7 +135,7 @@ def test_sine_starts_at_measured_position_and_moves_in_corrected_direction(
     doc = _document()
     set_field(doc, missing, None)
     settings = dict(joint="joint1", amplitude=.01, frequency=1, duration=.08)
-    live._drive(tmp_path, validate_manifest(doc), "demo",
+    live._drive(tmp_path, _validate_profile(doc), "demo",
                 dict(confirm_motion=True, generation=1, calibration=settings), Mock(return_value=True))
     packets = [json.loads(line[10:]) for line in capsys.readouterr().out.splitlines()
                if line.startswith("omo-live: ")]

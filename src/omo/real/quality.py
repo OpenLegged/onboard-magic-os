@@ -39,7 +39,7 @@ def _complete_imu(message, fields):
     return True
 
 
-def quality(report, reception, freshness):
+def quality(report, reception):
     """Report callback frequency for each input, and quality of captured pairs.
 
     Age is an apparent difference in ROS seconds. Wrappers that supply no
@@ -48,10 +48,6 @@ def quality(report, reception, freshness):
     pairs = report["samples"]
     summary = {"calibrated": False, "pairs": len(pairs)}
     issues = []
-    max_age = freshness.get("max_age_s")
-    if max_age is not None and (type(max_age) not in (int, float) or not math.isfinite(max_age) or max_age < 0):
-        issues.append("max_age_s must be a finite nonnegative duration")
-        max_age = None
     for role in INPUTS:
         if role not in reception:
             continue
@@ -88,9 +84,18 @@ def quality(report, reception, freshness):
                 else:
                     issues.append("joint_state: invalid or missing joint list")
             result["age_ms"] = None
-            if role == "joint_state" and report.get("receipt_clock"):
+            if report.get("receipt_clock"):
                 # Local arrival is not a measured transport delay.
                 result["clock"] = "receipt"
+                if path := fields.get("publish_stamp"):
+                    try:
+                        marker = _timestamp(msg, {"stamp": path})
+                        if marker <= 0 or (previous is not None and marker <= previous):
+                            raise AdapterError("unset, repeated or out-of-order publication stamp")
+                        previous = marker
+                    except (AdapterError, TypeError, KeyError, AttributeError, OverflowError):
+                        result["invalid_stamps"] += 1
+                        issues.append(f"{role}: invalid or out-of-order publication stamp")
                 continue
             try:
                 stamp = fields.get("stamp") or (
@@ -108,8 +113,6 @@ def quality(report, reception, freshness):
                 previous = measured
                 if age < 0:
                     issues.append(f"{role}: future timestamp or clock mismatch")
-                elif max_age and age > max_age:
-                    issues.append(f"{role}: exceeds max_age_s or clock mismatch")
                 result["age_ms"] = age * 1000
                 if result["max_age_ms"] is None or result["age_ms"] > result["max_age_ms"]:
                     result["max_age_ms"] = result["age_ms"]

@@ -1,10 +1,9 @@
 """The one botlab-python build OMO is built against.
 
 ``botlab`` is not OMO's code: the SDK, the native runtime and the HIL agent
-and gateway all come from ``botlab-python``. OMO depends on a single tag of it
-(``pyproject.toml`` names it; ``REQUIREMENT`` below repeats it and a test keeps
-the two equal). The tag is the name people read; ``BOTLAB_COMMIT`` is the
-commit it named when OMO pinned it, the same commit ``uv.lock`` holds. A bp
+and gateway all come from ``botlab-python``. OMO depends on one Git revision.
+The installation reference can be a release tag or an exact commit during
+cross-repository development. The commit also appears in ``uv.lock``. A bp
 version number alone does not identify a build: bp kept ``0.4.1`` while its
 branch moved, and a wheel built from a git commit carries no commit id at all.
 So the pin is also a digest of the packaged sources, and :func:`verify` checks
@@ -19,17 +18,16 @@ from pathlib import Path
 
 from ._errors import OmoError
 
-#: The repository the dependency is fetched from, the exact tag pinned and the
-#: commit that tag named when it was pinned.
+#: The repository the dependency is fetched from, the installation ref and its commit.
 BOTLAB_URL = "https://github.com/OpenLegged/botlab-python"
-BOTLAB_TAG = "dev-20261222"
-BOTLAB_COMMIT = "017baac45dec95e29fadd5ac165aa34ea991666b"
+BOTLAB_TAG = "7eb3b34962c3e033e771591c2e820ffbec217360"
+BOTLAB_COMMIT = "7eb3b34962c3e033e771591c2e820ffbec217360"
 #: ``botlab.__version__`` of that commit. It is also the version the BotLab
 #: browser runtime release must match; see docs/install-release.md.
 BOTLAB_VERSION = "0.5.0"
 #: SHA-256 over the packaged ``botlab`` sources of that commit (every ``.py``
 #: and ``py.typed`` under ``src/botlab``): sorted path, NUL, content digest.
-BOTLAB_SOURCE_SHA256 = "20980674aab6c8ced9838f261ae3caf0f7c139073fc9e904cf99db07d1813bc9"
+BOTLAB_SOURCE_SHA256 = "7c175157124b0d0d5e9763e51a1f55740c95cd3ffc5ab0c30d0a4e9891b9417a"
 
 #: The dependency as OMO's metadata declares it.
 REQUIREMENT = f"botlab-python @ git+{BOTLAB_URL}@{BOTLAB_TAG}"

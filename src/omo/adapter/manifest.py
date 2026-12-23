@@ -1,11 +1,8 @@
 """BotLab project Sim2Real manifests.
 
-A manifest is the contract between a project's robot adapter and the core. It
-follows the section list in ``docs/sim2real.md`` 2.1. All
-required fields must be present. Omitting the optional joint_command
-effort_mode preserves the original feedforward convention. An unverified
-required value is written ``null``. Pending fields are retained for inspection.
-Live sessions reject missing inputs to their own operation.
+The public, strictly checked YAML is compiled by adapter.config. SCHEMA below
+describes the resolved device layout shared by recording, diagnostics and live
+output. Missing measurements are kept pending for operation-specific checks.
 
 Board sessions share one ordered :class:`Lifecycle`. Read-only discovery and state
 mapping in ``omo.real`` validate their own endpoint and mapping requirements.
@@ -23,10 +20,9 @@ from pathlib import Path
 from typing import Any
 
 import yaml
-from botlab.compat import is_relative_to, zip
 
 from .._errors import AdapterError, ManifestError
-from ..torque_speed import TorqueSpeed, load_simulation_limits
+from ..torque_speed import TorqueSpeed
 
 ADAPTER_INTERFACE_VERSION = 1
 COMMAND_FIELDS = ("effort", "position", "velocity", "kp", "kd")
@@ -187,33 +183,14 @@ class Manifest:
                                  self.calibration is not None)
 
     def for_live(self, device: str, *, calibration=False) -> Manifest:
-        """Derive timing once per session, leaving unconfigured hardware facts unknown."""
+        """Bind device corrections once, with only explicitly configured timeouts."""
         mode = "calibration" if calibration else "policy"
         if self.live_mode:
             if self.live_mode != mode or self.live_device != device:
                 raise AdapterError("live profile belongs to another device or operation")
             return self
         doc = deepcopy(self.document)
-        io = doc["io"]
-        # Old projects may describe a stop RPC and receipt. Only the approved
-        # lifecycle owns shutdown. Never discover or subscribe to legacy gates.
-        if isinstance(io.get("services"), dict):
-            io["services"].pop("stop", None)
-        joint = io.get("joint_state") or {}
-        if isinstance(joint.get("fields"), dict):
-            joint["fields"].pop("stopped", None)
-        for spec in io.get("inputs", {}).values():
-            spec["fields"].pop("stopped", None)
-        hz = (io["rates"] or {}).get("control_hz")
-        if _finite(hz) and hz > 0:
-            period = 1 / hz
-            if io["freshness"] is None:
-                io["freshness"] = {"max_age_s": 2 * period, "max_skew_s": period}
-            watchdog = doc["protection"]["sender_watchdog"]
-            if watchdog is None or set(watchdog) == {"target_timeout_s"}:
-                doc["protection"]["sender_watchdog"] = {
-                    "ttl_s": 2 * period, "health_s": 2 * period, **(watchdog or {}),
-                }
+        doc["protection"]["sender_watchdog"] = doc["protection"].get("sender_watchdog") or {}
         return replace(self, document=doc, live_mode=mode, live_device=device,
                        live_corrections=self.corrections_for(device))
 
@@ -230,7 +207,7 @@ class Manifest:
 
     @property
     def receipt_clock(self) -> bool:
-        return self.live_mode is not None and self.document["io"]["clocks"] is None
+        return self.document["io"]["clocks"] is None
 
     def permits_sensor_coordinates(self, target: str) -> bool:
         return bool(target and self.sensor_coordinates and self.live_device == target
@@ -263,7 +240,7 @@ class Manifest:
     @property
     def unverified_protection(self) -> tuple[str, ...]:
         return tuple(key for key, value in self.required_protection.items()
-                     if not value or value.get("verified", key == "sender_watchdog") is not True)
+                     if (value or {}).get("verified", key == "sender_watchdog") is not True)
 
     @property
     def output_pending(self) -> tuple[str, ...]:
@@ -451,10 +428,18 @@ def project_settings(path: Path) -> ProjectSettings:
     if document is None:
         return ProjectSettings()
     _require(isinstance(document, dict), "sim2real", "must be a mapping")
-    threads, affinity = _inference(document)
-    plan = _parse_lifecycle(document)
-    if plan is not None and plan.damping is not None:
-        plan = validate_manifest(document, path=path).lifecycle
+    from .config import check_keys
+
+    try:
+        if {"io", "sender_watchdog", "calibration"}.intersection(document):
+            return validate_manifest(document, path=path).settings
+        check_keys(document)
+        threads, affinity = _inference(document)
+        plan = _parse_lifecycle(document)
+        if plan is not None and plan.damping is not None:
+            raise ManifestError("io: damping requires a device profile")
+    except ManifestError as exc:
+        raise _located(path, exc) from exc
     return _settings(plan, threads, affinity)
 
 
@@ -470,7 +455,44 @@ def load_manifest(path: Path | str) -> Manifest:
         path = path / MANIFEST_PATH
     elif not path.absolute().match(MANIFEST_PATH.as_posix()):
         raise ManifestError(f"Expected a BotLab project directory or its {MANIFEST_PATH} file: {path}")
-    return validate_manifest(read_yaml(path), path=path)
+    document = read_yaml(path)
+    try:
+        return validate_manifest(document, path=path)
+    except ManifestError as exc:
+        raise _located(path, exc) from exc
+
+
+def _located(path: Path, exc: Exception) -> ManifestError:
+    """Annotate diagnostic paths using YAML parser marks only on errors."""
+    locations = {}
+    seen = set()
+
+    def visit(node, prefix):
+        if id(node) in seen:
+            return
+        seen.add(id(node))
+        if isinstance(node, yaml.MappingNode):
+            for key, child in node.value:
+                name = f"{prefix}.{key.value}" if prefix else str(key.value)
+                locations[name] = key.start_mark.line + 1
+                visit(child, name)
+        elif isinstance(node, yaml.SequenceNode):
+            for i, child in enumerate(node.value):
+                visit(child, f"{prefix}[{i}]")
+
+    try:
+        visit(yaml.compose(path.read_text(encoding="utf-8"), Loader=_UniqueKeyLoader), "")
+    except (OSError, ValueError, yaml.YAMLError, RecursionError):
+        pass
+    errors = []
+    for message in str(exc).splitlines():
+        match = re.search(r"unknown field '([^']+)'|^([\w.\[\]-]+):", message)
+        key = (match.group(1) or match.group(2)) if match else ""
+        while key and key not in locations:
+            key = key.rpartition(".")[0]
+        location = f"{path}:{locations[key]}" if key else str(path)
+        errors.append(f"{location}: {message}")
+    return ManifestError("\n".join(errors))
 
 
 def read_yaml(path: Path) -> Any:
@@ -483,101 +505,6 @@ def read_yaml(path: Path) -> Any:
         return yaml.load(text, Loader=_UniqueKeyLoader)
     except (yaml.YAMLError, RecursionError) as exc:
         raise ManifestError(f"Invalid YAML in {path}: {exc}") from exc
-
-
-def _validate_legacy_simulation(document: dict[str, Any]) -> None:
-    """Accept old device profiles without exposing them to the simulator."""
-    if "simulation" not in document:
-        return
-    spec = document["simulation"]
-    field = "limit_pd_target_to_joint_range"
-    _require(isinstance(spec, dict) and spec.keys() == {field}, "simulation",
-             f"expected only {field}")
-    _require(type(spec[field]) is bool, f"simulation.{field}", "expected true or false")
-
-
-def _project_mapping(root: Path, name: str) -> dict:
-    """Read data only. Adapter inspection must never import project Python."""
-    try:
-        path = (root / name).resolve(strict=True)
-    except (OSError, RuntimeError, ValueError) as exc:
-        raise _fail(name, f"cannot resolve project file: {exc}") from exc
-    _require(is_relative_to(path, root) and path.is_file(), name, "expected a file within the project")
-    data = read_yaml(path)
-    _require(isinstance(data, dict), name, "expected a mapping")
-    return data
-
-
-def _inherit_position_limits(limits, names, preset):
-    ranges = preset.get("jointPositionLimits")
-    if "jointPositionLimits" not in preset:
-        return  # Some devices supply their own limits without a model reference range.
-    _require(isinstance(ranges, dict) and ranges.keys() == set(names),
-             "jointPositionLimits", "must cover exactly jointNames")
-    for name, pair in ranges.items():
-        _require(isinstance(pair, list) and len(pair) == 2 and all(map(_finite, pair))
-                 and pair[0] <= pair[1], f"jointPositionLimits.{name}", "expected [low, high]")
-    if "position" not in limits:
-        limits["position"] = ranges
-    elif limits["position"] is not None:
-        # Explicit device restrictions can narrow the model range, never widen it.
-        device = limits["position"]
-        _require(isinstance(device, dict) and device.keys() == ranges.keys(),
-                 "limits.position", "must cover exactly jointNames")
-        for name, pair in device.items():
-            low, high = ranges[name]
-            _require(isinstance(pair, list) and len(pair) == 2 and all(map(_finite, pair))
-                     and low <= pair[0] <= pair[1] <= high,
-                     f"limits.position.{name}", "expected a range within jointPositionLimits")
-
-
-def _bind_project(document: dict, path: Path | None) -> tuple[dict, ProjectControl]:
-    """Resolve project inputs without installing another controller on the device."""
-    doc = deepcopy(document)
-    ref = doc["robot"].pop("preset")
-    _require(_text(ref) and ref.endswith(".preset.yaml") and not Path(ref).is_absolute()
-             and not any(c in ref for c in ("\\", ":", "\x00"))
-             and all(part not in ("", ".", "..") for part in ref.split("/")),
-             "robot.preset", "expected a project-relative *.preset.yaml path")
-    _require(path is not None, "robot.preset", "requires the project manifest path")
-    root = Path(path).parent.parent.resolve()
-    preset = _project_mapping(root, ref)
-    runtime = _project_mapping(root, "config/runtime.yaml")
-    _require(preset.get("kind") == "robot", "robot.preset", "expected a robot preset")
-    names = preset.get("jointNames")
-    _require(isinstance(names, list) and names and all(map(_text, names))
-             and len(set(names)) == len(names) and type(preset.get("actionDimension")) is int
-             and len(names) == preset["actionDimension"],
-             "jointNames", "expected actionDimension distinct joint names in native order")
-    hz = runtime.get("control_hz")
-    _require(type(hz) is int and hz > 0, "config/runtime.yaml control_hz", "expected a positive integer")
-    for key in ("joints", "io", "limits"):
-        _require(isinstance(doc.get(key), dict), key, "expected a mapping")
-    _require("canonical_order" not in doc["joints"], "joints.canonical_order", "use preset jointNames")
-    doc["joints"]["canonical_order"] = names
-    rates = doc["io"].get("rates")
-    if rates is not None:
-        _require(isinstance(rates, dict), "io.rates", "expected a mapping")
-        _require("control_hz" not in rates, "io.rates.control_hz", "use config/runtime.yaml")
-        rates["control_hz"] = hz
-    explicit_position = "position" in doc["limits"]
-    _inherit_position_limits(doc["limits"], names, preset)
-    _require("simulation" not in doc, "simulation", "use the preset or config/runtime.yaml")
-    _require("conditioning" not in doc, "conditioning",
-             "with robot.preset, use the shared controller, preset torqueSpeed and "
-             "config/runtime.yaml for transition_s and gravity_guard")
-    try:
-        curves, check_range = load_simulation_limits(root, {"": preset})
-    except AdapterError as exc:
-        raise ManifestError(str(exc)) from exc
-    gains = {}
-    for key in ("kp", "kd"):
-        values = preset.get(key)
-        if _finite(values):
-            values = [values] * len(names)
-        if isinstance(values, list) and len(values) == len(names) and all(map(_finite, values)):
-            gains[key] = dict(zip(names, values, strict=True))
-    return doc, ProjectControl(ref, curves, check_range, explicit_position, gains if len(gains) == 2 else None)
 
 
 def _normalize_defaults(document: dict) -> None:
@@ -629,16 +556,19 @@ def _normalize_imu(calibration):
 
 
 def validate_manifest(document: Any, *, path: Path | None = None) -> Manifest:
-    """Check a loaded manifest against the schema and collect its pending fields."""
+    """Compile a public YAML document with the resources adjacent to its path."""
+    from .config import compile_manifest
+
+    return compile_manifest(document, path)
+
+
+def _validate_profile(document: Any, *, path: Path | None = None, control: ProjectControl | None = None) -> Manifest:
+    """Validate a resolved device layout before using it in a transport."""
     _require(isinstance(document, dict), "sim2real", "must be a mapping")
     source = document
     _inference(document)
     lifecycle = _parse_lifecycle(document)
-    control = None
-    if isinstance(document.get("robot"), dict) and "preset" in document["robot"]:
-        document, control = _bind_project(document, path)
-    else:
-        document = deepcopy(document)
+    document = deepcopy(document)
     io = document.get("io")
     if isinstance(io, dict) and ("inputs" in io or "outputs" in io):
         _require(isinstance(document.get("joints"), dict) and isinstance(document.get("capabilities"), dict),
@@ -657,32 +587,21 @@ def validate_manifest(document: Any, *, path: Path | None = None) -> Manifest:
     schema = SCHEMA.copy()
     if isinstance(io, dict) and "inputs" in io and io["imu"] is None:
         schema["calibration"] = "joint_calibration"
-    for section in ("conditioning", "simulation"):
-        if section in document:
-            schema[section] = "map"
     _check_object({key: value for key, value in document.items() if key not in ("lifecycle", "inference")},
                   schema, "", pending)
     fields = (io["joint_command"] or {}).get("fields")
     selected = set(COMMAND_FIELDS).intersection(fields) if isinstance(fields, dict) else set()
     if selected and selected.isdisjoint(("kp", "kd")):
         pending = [key for key in pending if key != "limits.gains"]
-    # Keep legacy settings readable without turning them into requirements
-    # in either adapter check or the live motion preflight.
-    ignored = ("protection.stop_receipt", "io.services.stop", "io.joint_state.fields.stopped")
+    # The internal transport may include status fields which do not gate output.
+    ignored = ("io.freshness", "protection.sender_watchdog", "protection.stop_receipt",
+               "io.services.stop", "io.joint_state.fields.stopped")
     pending = [key for key in pending if not any(key == p or key.startswith(p + ".") for p in ignored)]
     if "inputs" in io and io["imu"] is None:
         pending = [k for k in pending if k not in ("io.imu", "io.qos.imu", "io.clocks.imu")
                    and not k.startswith("calibration.imu.")]
-    _validate_legacy_simulation(document)
     _cross_check(document)
-    if document.get("conditioning") is not None:
-        from ..real.conditioning import validate_conditioning
-
-        try:
-            validate_conditioning(document, path)
-        except AdapterError as exc:
-            raise ManifestError(str(exc)) from exc
-    if lifecycle is not None and lifecycle.damping is not None:
+    if control is None and lifecycle is not None and lifecycle.damping is not None:
         lifecycle = _bind_damping(lifecycle, source, document, control)
     return Manifest(path=path, document=document, pending=tuple(pending), control=control, lifecycle=lifecycle)
 
@@ -701,7 +620,7 @@ def _check(value: Any, schema: Any, path: str, pending: list[str]) -> None:
                  "must be a list of non-empty strings")
     elif schema == "map":
         _require(isinstance(value, dict), path, "must be a mapping")
-        _require(value, path, "empty mapping; use null while unverified")
+        _require(value or path == "protection.sender_watchdog", path, "empty mapping; use null while unverified")
         _collect_nulls(value, path, pending)
     elif schema == "strmap":
         _check_strmap(value, path, pending)

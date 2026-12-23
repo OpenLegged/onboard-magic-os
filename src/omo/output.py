@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import math
-from ctypes import c_float
 from dataclasses import replace
 
 import numpy as np
@@ -23,8 +22,10 @@ from .contract import (
     MujocoCtrl,
     PositionPd,
     RobotState,
+    _outside,
     check_frame,
 )
+from .sim.commands import Slew, endpoint
 
 #: The columns of a step's substep-PD payload (``ControllerOutput.substep_pd``): the values
 #: ``check_output`` reads as "effortMin" and its peers, and where each index column may point.
@@ -42,6 +43,16 @@ def _index_key(values):
     return tuple(map(int, values))
 
 
+def _preset_position(name, value, limits):
+    """Check the requested angle before any clamping to a mechanical stop."""
+    if not math.isfinite(value):
+        raise AdapterError(f"joint {name!r}: q_des must be a finite number")
+    value = endpoint(value, limits.position)
+    if problem := _outside(name, "q_des", value, limits.position):
+        raise AdapterError(problem)
+    return value
+
+
 class BrowserOutput:
     """The web scene can include passive coordinates after the project robots.
 
@@ -53,7 +64,7 @@ class BrowserOutput:
 
     mode = BOTLAB
 
-    def __init__(self, model, info):
+    def __init__(self, model, info, *, preset_limits=None, limit_pd_target_to_joint_range=True):
         # Here, not at import: botlab-python's runtime loads MuJoCo, and a process that only
         # handles frames (never a controller) must not pull that in.
         from botlab._runtime._checks import (
@@ -72,11 +83,59 @@ class BrowserOutput:
             raise AdapterError("the simulation dimensions do not match the project")
         self.dimensions = {"nq": model.nq, "nv": model.nv, "nu": model.nu}
         self._nu = model.nu
+        self._preset = preset_limits
+        self._slew = Slew(preset_limits.slew if preset_limits else None)
+        if preset_limits:
+            import mujoco
+
+            from .sim.mujoco_adapter import read_joints
+
+            joints, modes = read_joints(mujoco, model, names=preset_limits.joints)
+            if EFFORT not in modes or preset_limits.joints.keys() != joints.keys():
+                raise AdapterError("preset limits require direct joint torque actuators for jointNames")
+            self._drives = {
+                entry.actuator: (name, entry, model_limits.position if limit_pd_target_to_joint_range else None)
+                for name, (entry, model_limits) in joints.items()
+            }
         self._nonfinite, self._nonfinite64, self._pd_check = nonfinite(), nonfinite(np.float64), pd_check()
         #: What ``pd_check`` answers, by code: the message's column or kind.
         self._codes = {PD_NONFINITE: "value", PD_BOUNDS: "bounds", PD_DUPLICATE: "duplicate",
                        PD_CTRL_INDEX: PD_INDEX_NAMES[0], PD_QPOS_INDEX: PD_INDEX_NAMES[1],
                        PD_QVEL_INDEX: PD_INDEX_NAMES[2]}
+
+    def reset(self):
+        self._slew.reset()
+
+    def _check_commands(self, output, stamp):
+        """The page executes PD in preference to raw ctrl at each mapped slot.
+
+        Check only the effective requests. Keep the original torque budgets so
+        the remote physics can re-evaluate its motor curve on every substep.
+        """
+        ctrl, pd = output.get("ctrl"), output.get("substepPd")
+        slots = {index: i for i, index in enumerate(pd["ctrlIndices"])} if pd else {}
+        targets = []
+        for index, (name, entry, stop) in self._drives.items():
+            if index in slots:
+                i = slots[index]
+                if (pd["qposIndices"][i], pd["qvelIndices"][i]) != (entry.qpos, entry.dof):
+                    raise AdapterError(f"the plan reads joint {name!r} at the wrong model indices")
+                q = _preset_position(name, pd["target"][i], self._preset.joints[name])
+                if stop is not None:
+                    q = min(max(q, stop.low), stop.high)
+                target = PositionPd(q, 0., pd["kps"][i], pd["kds"][i], 0.,
+                                    pd["effortMin"][i], pd["effortMax"][i])
+                target = self._preset.checked(name, target)
+                # Write only to the wire copy, never the controller's live buffers.
+                pd["target"][i], pd["kps"][i], pd["kds"][i] = target.q_des, target.kp, target.kd
+                pd["effortMin"][i], pd["effortMax"][i] = target.tau_min, target.tau_max
+            elif ctrl is not None:
+                target = self._preset.checked(name, Effort(ctrl[index]))
+                ctrl[index] = target.tau
+            else:
+                continue
+            targets.append((name, target))
+        self._slew.accept(targets, stamp)
 
     def check(self, result):
         """Refuse a step whose action is not whole and finite, naming the column and place."""
@@ -128,6 +187,8 @@ class BrowserOutput:
             raise AdapterError("command validity must be positive and finite")
         self.check(result)
         output = result.action_buffers()
+        if self._preset:
+            self._check_commands(output, state.stamp)
         return CommandFrame(
             state.target_id, state.generation, session, controller, task, sequence,
             state.stamp + validity_s, CONTROL, BOTLAB, output=output,
@@ -137,7 +198,7 @@ class BrowserOutput:
 class OutputLayout:
     """Actuator indices belong to the project, never to a remote authority."""
 
-    def __init__(self, model, payload, info=None, *, limit_pd_target_to_joint_range=True):
+    def __init__(self, model, payload, info=None, *, preset_limits=None, limit_pd_target_to_joint_range=True):
         import mujoco
 
         from .sim.mujoco_adapter import read_joints
@@ -160,6 +221,8 @@ class OutputLayout:
         if info and self.mode not in info.modes:
             raise AdapterError(f"backend does not support {self.mode}")
         self._pd_indices = None
+        self._preset = None  # The initial plan buffers are not a controller step.
+        self._slew = Slew(preset_limits.slew if preset_limits else None)
         self.clipped_joints: list[str] = []
         model_limits = self.limits if limit_pd_target_to_joint_range else None
         self.bind_pd_limits(info.limits if info else model_limits)
@@ -177,11 +240,17 @@ class OutputLayout:
                 problem = check_frame(probe, Gate("check", 0, MODES, limits), now=0.0)
                 if problem:
                     raise AdapterError(problem)
+        if preset_limits and (self.mode == MUJOCO_CTRL or not preset_limits.joints.keys() <= entries.keys()):
+            raise AdapterError("preset limits require direct joint torque actuators for jointNames")
+        self._preset = preset_limits
 
-    def bind_pd_limits(self, limits, *, clamp=True):
+    def reset(self):
+        self._slew.reset()
+        self.clipped_joints.clear()
+
+    def bind_pd_limits(self, limits):
         if self.mode != POSITION_PD:
             return
-        self._clamp_pd = clamp
         # Leave empty intersections to the final gate. No target can satisfy both ranges.
         self._pd_limits = {
             name: span for name, limit in (limits or {}).items()
@@ -189,19 +258,24 @@ class OutputLayout:
         }
 
     def _pd_position(self, name, value):
-        q = float(value)
+        original = q = float(value)
+        if self._preset and name in self._preset.joints:
+            q = _preset_position(name, q, self._preset.joints[name])
         span = self._pd_limits.get(name)
-        if span is None or span.low <= q <= span.high or not math.isfinite(q):
-            return q
-        bound = span.low if q < span.low else span.high
-        # Legacy reject profiles allow only the graph's exact float32 endpoint rounding.
-        if not self._clamp_pd and q != c_float(bound).value:
-            return q
-        self.clipped_joints.append(name)
-        return float(bound)
+        if span is not None and math.isfinite(q):
+            q = min(max(q, span.low), span.high)
+        if q != original and math.isfinite(original):
+            self.clipped_joints.append(name)
+        return q
 
     def targets(self, control, pd):
         self.clipped_joints.clear()
+        targets = self._targets(control, pd)
+        if self._preset:
+            return tuple((name, self._preset.checked(name, target)) for name, target in targets)
+        return targets
+
+    def _targets(self, control, pd):
         if self.mode in (EFFORT, MUJOCO_CTRL):
             if control is None or len(control) != len(self.actuation) or pd is not None:
                 raise AdapterError("raw control must provide one value per actuator")
@@ -238,10 +312,12 @@ class OutputLayout:
         return tuple(names)
 
     def frame(self, state: RobotState, result, *, session, sequence, validity_s,
-              controller="omo", task="run") -> CommandFrame:
+              controller="omo", task="run", slew_time=None) -> CommandFrame:
         if not math.isfinite(validity_s) or validity_s <= 0:
             raise AdapterError("command validity must be positive and finite")
+        targets = self.targets(result.control, result.substep_pd)
+        self._slew.accept(targets, state.stamp if slew_time is None else slew_time)
         return CommandFrame(
             state.target_id, state.generation, session, controller, task, sequence,
-            state.stamp + validity_s, CONTROL, self.mode, self.targets(result.control, result.substep_pd),
+            state.stamp + validity_s, CONTROL, self.mode, targets,
         )

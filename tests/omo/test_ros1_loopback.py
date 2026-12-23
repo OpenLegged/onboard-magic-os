@@ -149,7 +149,7 @@ def _end_output(port, sender):
 
 
 def _client(mode):
-    from omo.adapter import validate_manifest
+    from omo.adapter.manifest import _validate_profile
     from omo.real.graph import describe
     from omo.real.reader import read_ros
     from omo.real.ros_port import RosPort
@@ -162,7 +162,7 @@ def _client(mode):
     try:
         if mode == "damping":
             # No IMU, service or policy is needed for HIL damping.
-            profile = validate_manifest(_damping(profile.document))
+            profile = _validate_profile(_damping(profile.document))
             with RosPort(profile, "demo", damping_only=True) as port:
                 port.inspect_health()
                 assert port.damp(profile.lifecycle.damping)

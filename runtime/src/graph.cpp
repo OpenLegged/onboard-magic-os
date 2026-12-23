@@ -28,8 +28,9 @@ struct Vertex {
 
 std::vector<Node> sort_nodes(Value plan, Value runtime) {
     auto output = field(plan, "output");
+    require(!has(output, "kind") || str(output, "kind") == "position-pd",
+            "only position PD is supported, raw and torque control are unsupported");
     only(output, {"kind", "pdNodeId", "policyActionNodeId"});
-    require(!has(output, "kind") || str(output, "kind") == "position-pd", "expected position PD");
     auto pd = str(output, "pdNodeId"), action = str(output, "policyActionNodeId");
 
     std::set<std::string> required, types, edge_ids;
@@ -131,11 +132,12 @@ Graph::Graph(Value document) {
     require(resources.count(robot), "missing robot");
     config = field(resources.at(robot), "config");
     joints = count(field(config, "actionDimension"));
-    require(!has(config, "torqueSpeed"), "torqueSpeed is unsupported");
+    limits = PresetLimits(config, joints);
+    require(!has(config, "torqueSpeed"), "use limits.torqueSpeed instead of top-level torqueSpeed");
     nodes = sort_nodes(plan, runtime);
 }
 
-std::optional<Value> Graph::resolve(Value raw) const {
+std::optional<Parameter> Graph::resolve(Value raw) const {
     if (!raw.is_object()) return raw;
     only(raw, {"$botlab", "resource", "field"});
     auto kind = str(raw, "$botlab");
@@ -143,8 +145,12 @@ std::optional<Value> Graph::resolve(Value raw) const {
             (kind == "resource-config" || kind == "optional-resource-config"),
             "unsupported configuration reference");
     auto name = str(raw, "field");
+    if (name == "effortLimit" && !limits.effort.empty()) return limits.symmetric_effort();
     if (!has(config, name) && kind == "optional-resource-config") return std::nullopt;
-    return field(config, name);
+    auto value = field(config, name);
+    if (!limits.names.empty() && (name == "kp" || name == "kd") && value.is_number())
+        return std::vector<double>(joints, value.get_double().value());
+    return value;
 }
 
 fs::path Graph::model_path(const fs::path& root, const std::string& id) const {

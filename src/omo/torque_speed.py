@@ -141,6 +141,18 @@ def _runtime_range_override(project: str | Path | None) -> bool | None:
     return runtime[field]
 
 
+def preset_limits(config: dict) -> dict:
+    """Use the SDK's expansion rules without rewriting the robot resource."""
+    if "limits" not in config:
+        return {}
+    from botlab.sdk._limits import resolve_limits
+
+    try:
+        return resolve_limits(config)
+    except ValueError as exc:
+        raise AdapterError(str(exc)) from exc
+
+
 def load_simulation_limits(
     project: str | Path | None, presets: Mapping[str, dict],
 ) -> tuple[dict[str, TorqueSpeed] | None, bool]:
@@ -155,8 +167,11 @@ def load_simulation_limits(
         if type(default) is not bool:
             raise AdapterError("limitPdTargetToJointRange: expected true or false")
         defaults.add(default)
-        if "torqueSpeed" in config:
-            local = _curves(config.get("jointNames"), config["torqueSpeed"], "torqueSpeed", "jointNames")
+        limits = preset_limits(config)
+        if "torqueSpeed" in limits or "torqueSpeed" in config:
+            source, field = ((limits, "limits.torqueSpeed") if "torqueSpeed" in limits
+                             else (config, "torqueSpeed"))
+            local = _curves(config.get("jointNames"), source["torqueSpeed"], field, "jointNames")
             if "actionDimension" in config and config["actionDimension"] != len(local):
                 raise AdapterError("jointNames must contain one name per actionDimension")
             for name, curve in local.items():

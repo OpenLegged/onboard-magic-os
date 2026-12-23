@@ -3,6 +3,7 @@
 import copy
 import json
 import math
+import shutil
 from dataclasses import replace
 
 import pytest
@@ -10,7 +11,8 @@ import yaml
 
 from omo._cli import main
 from omo._errors import AdapterError, ManifestError
-from omo.adapter import load_manifest, validate_manifest
+from omo.adapter import load_manifest
+from omo.adapter.manifest import _validate_profile
 from omo.real import describe, map_recording
 from omo.real.proposals import compute_proposals
 from tests.omo.conftest import EXAMPLE, TEMPLATE, profile_path, write_arm_project
@@ -34,13 +36,11 @@ def test_local_listing_has_no_authority_even_with_valid_endpoints(capsys):
     assert main(["adapter", "list-io", str(EXAMPLE), "--json"]) == 0
     report = json.loads(capsys.readouterr().out)
     assert not report["output_enabled"]
-    assert "protection.sender_watchdog" in report["pending"]
+    assert not report["pending"]
     assert [ep["direction"] for ep in report["endpoints"]] == ["read", "read", "write", "call"]
-    assert main(["adapter", "list-io", str(TEMPLATE), "--json"]) == 2
-    template = json.loads(capsys.readouterr().out)
-    assert not template["endpoints"]
-    assert not template["output_enabled"]
-    assert "io.joint_state: unknown" in template["differences"]
+    # The YAML template needs the user's controller and resources.
+    assert main(["adapter", "list-io", str(TEMPLATE), "--json"]) == 1
+    assert "controller.py" in capsys.readouterr().err
 
 
 @pytest.mark.parametrize(("field", "value"), [
@@ -54,21 +54,24 @@ def test_endpoint_errors_are_specific(profile, field, value):
 
 
 def test_empty_io_and_duplicate_vendor_names_rejected(profile):
-    for section in ("io", "limits", "protection"):
-        doc = copy.deepcopy(profile.document)
-        doc[section][next(iter(doc[section]))] = {}
+    from tests.omo.conftest import direct_document
+
+    for section, key in (("io", "rates"), ("limits", "velocity"), ("protection", "hal_or_hardware_watchdog")):
+        doc = direct_document()
+        doc[section][key] = {}
         with pytest.raises(ManifestError, match="empty mapping"):
-            validate_manifest(doc)
+            _validate_profile(doc)
+    profile = _validate_profile(direct_document())
     profile.document["joints"]["vendor_map"]["joint0"] = "B"
     with pytest.raises(ManifestError, match="same vendor name"):
-        validate_manifest(profile.document)
+        _validate_profile(profile.document)
 
 
 def test_bad_yaml_or_missing_input_is_an_error(capsys, tmp_path):
     path = profile_path(tmp_path)
     path.write_text("adapter: null\n")
     assert main(["adapter", "list-io", str(path)]) == 1
-    assert "must be a mapping" in capsys.readouterr().err
+    assert "unknown field 'adapter'" in capsys.readouterr().err
     for args in (["--samples", "2"], ["--timeout", "nan"], ["--samples", "-1"], ["--raw"]):
         assert main(["adapter", "inspect", str(EXAMPLE), *args]) == 1
 
@@ -77,7 +80,7 @@ def test_replay_sample_only_is_offline(capsys):
     assert main(replay_args()) == 0
     report = json.loads(capsys.readouterr().out)
     assert report["output_enabled"] is False
-    assert report["calibration_version"] == "1"
+    assert report["calibration_version"] == load_manifest(EXAMPLE).calibration["version"]
     assert [s["sequence"] for s in report["states"]] == [1, 2]
     assert "proposals" not in report
 
@@ -92,11 +95,14 @@ def test_replay_rejects_another_project_before_running_its_code(tmp_path, capsys
 
 @pytest.mark.parametrize("partial", [False, True])
 def test_replay_requires_complete_project_calibration(profile, recording, tmp_path, capsys, partial):
+    shutil.copytree(EXAMPLE, tmp_path, dirs_exist_ok=True)
+    path = profile_path(tmp_path)
+    doc = yaml.safe_load(path.read_text())
     if partial:
-        profile.document["calibration"]["imu"]["gyro_bias_rad_s"][0] = None
+        doc["calibration"]["imu"]["gyro_bias_rad_s"][0] = None
     else:
-        profile.document["calibration"] = None
-    profile_path(tmp_path).write_text(yaml.safe_dump(profile.document))
+        del doc["calibration"]
+    path.write_text(yaml.safe_dump(doc))
     with pytest.raises(AdapterError, match="calibration"):
         map_recording(load_manifest(tmp_path), "demo", recording)
     assert main(replay_args(tmp_path)) == 2
@@ -121,11 +127,10 @@ def test_joint_order_sign_and_imu_calibration(profile, recording):
 
 
 @pytest.mark.parametrize("receipt", [False, True])
-def test_zero_max_age_still_checks_time_order_and_skew(profile, recording, receipt):
+def test_age_and_skew_are_observations_but_time_order_is_required(profile, recording, receipt):
     if receipt:
         profile.document["io"]["clocks"] = None
         profile = profile.for_live("demo")
-    profile.document["io"]["freshness"]["max_age_s"] = 0
     first, second = recording["samples"]
     for pair in (first, second):
         pair["received_by_role_s"] = dict.fromkeys(("imu", "joint_state"), pair["received_s"])
@@ -136,24 +141,24 @@ def test_zero_max_age_still_checks_time_order_and_skew(profile, recording, recei
     second["received_by_role_s"]["imu"] = 100.09
     if not receipt:
         second["imu"]["header"]["stamp"] = 100.09
-    with pytest.raises(AdapterError, match="sensor skew"):
-        map_recording(profile, "demo", recording)
+    assert len(map_recording(profile, "demo", recording)) == 2
     second["received_by_role_s"]["imu"] = second["received_s"] + .001
     with pytest.raises(AdapterError, match="future stamp"):
         map_recording(profile, "demo", recording)
 
 
 def test_another_profile_maps_nested_rows_and_degrees(profile, recording, tmp_path):
-    doc = profile.document
-    for data in (doc, recording):
-        data["adapter"]["id"] = "another"
-    entry = doc["io"]["joint_state"]
+    shutil.copytree(EXAMPLE, tmp_path, dirs_exist_ok=True)
+    doc = yaml.safe_load(profile_path(tmp_path).read_text())
+    entry = doc["io"]["inputs"]["joints"]
+    entry.update(profile.document["io"]["joint_state"])
     entry["topic"] = "/other/state"
     entry["type"] = "my_driver/msg/JointArray"
     entry["fields"].update(items="body.joints", name="id", position="angle", velocity="rate")
     entry["units"].update(position="deg", velocity="deg/s")
     profile_path(tmp_path).write_text(yaml.safe_dump(doc))
     second = load_manifest(tmp_path)
+    recording["adapter"] = second.document["adapter"]
     for pair in recording["samples"]:
         pair["joint_state"] = {
             "header": pair["joint_state"]["header"],
@@ -181,9 +186,9 @@ def test_another_profile_maps_nested_rows_and_degrees(profile, recording, tmp_pa
     (lambda c, r: r["adapter"].update(interface_version=True), "interface version mismatch"),
     (lambda c, r: c["joints"].pop("joint0"), "cover exactly"),
     (lambda c, r: c["joints"]["joint0"].update(direction=0), "direction"),
-    (lambda c, r: r["samples"][0].update(received_s=200), "stale"),
+    (lambda c, r: r["samples"][0].update(received_s=200), "out-of-order"),
     (lambda c, r: r["samples"].reverse(), "out-of-order"),
-    (lambda c, r: r["samples"][1]["imu"]["header"].update(stamp=100.002), "sensor skew"),
+    (lambda c, r: r["samples"][1]["imu"]["header"].update(stamp=100.029), "future stamp"),
     (lambda c, r: r["samples"][0]["imu"].update(orientation=[0]*4), "unit quaternion"),
     (lambda c, r: r["samples"][0]["imu"].update(orientation_covariance=[-1]), "unavailable"),
     (lambda c, r: r["samples"][0]["joint_state"].update(name=["A", "A"]), "duplicate"),
@@ -202,31 +207,34 @@ def test_replay_records_proposals_and_detects_output_or_frequency_mismatch(
 ):
     pytest.importorskip("mujoco")
     pytest.importorskip("onnxruntime")
-    project = write_arm_project(tmp_path / "project")
+    project = shutil.copytree(EXAMPLE, tmp_path / "project")
     path = profile_path(project)
-    path.write_text(yaml.safe_dump(profile.document))
     args = [*replay_args(project), "--project", str(project)]
     assert main(args) == 0
     report = json.loads(capsys.readouterr().out)
     assert len(report["proposals"]) == len(report["states"]) == 2
     assert report["proposals"][0]["mode"] == "position_pd"
     assert report["output_enabled"] is False
-    for section, value, reason in [
-        ("rates", 100, "50 Hz"), ("fields", {"effort": "effort"}, "not supported"),
-        ("limit", [-1, 1], "effort range"),
-    ]:
-        doc = copy.deepcopy(profile.document)
+    # Replaying a capture against a modified layout or frequency must fail
+    # before the controller can propose a target for the wrong device layout.
+    doc = yaml.safe_load(path.read_text())
+    preset = project / "arm.preset.yaml"
+    config = yaml.safe_load(preset.read_text())
+    for section in ("rates", "fields", "limit"):
         if section == "rates":
-            doc["io"]["rates"]["control_hz"] = value
+            (project / "config/runtime.yaml").write_text("control_hz: 100\nphysics_hz: 200\n")
         elif section == "fields":
-            doc["io"]["joint_command"].update(fields=value, units={"effort": "Nm"})
+            spec = doc["io"]["outputs"]["motors"]
+            spec.update(fields={"effort": "effort"}, units={"effort": "Nm"})
+            path.write_text(yaml.safe_dump(doc))
         else:
-            doc["limits"]["effort"]["joint0"] = value
-        path.write_text(yaml.safe_dump(doc))
+            config["limits"]["effort"]["joint0"] = [-1, 1]
+            preset.write_text(yaml.safe_dump(config))
         assert main(args) == 2
         report = json.loads(capsys.readouterr().out)
-        assert reason in " ".join(report["differences"])
+        assert "version mismatch" in " ".join(report["differences"])
         assert "proposals" not in report
+        shutil.copytree(EXAMPLE, project, dirs_exist_ok=True)
 
 
 def test_proposal_reference_is_comparable_despite_new_session_ids(tmp_path, capsys):

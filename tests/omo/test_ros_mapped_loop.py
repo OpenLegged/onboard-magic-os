@@ -66,7 +66,7 @@ def _native_only_sdk():
 
 
 def _profile(prefix, *, receipt, imu, calibration=False):
-    from omo.adapter import validate_manifest
+    from omo.adapter.manifest import _validate_profile
     from tests.omo.test_ros_port import _profile as device_profile
 
     doc = device_profile().document
@@ -101,8 +101,7 @@ def _profile(prefix, *, receipt, imu, calibration=False):
         io["imu"] = None
     if receipt:
         io["clocks"] = None
-    io["freshness"].update(max_age_s=.2, max_skew_s=.1)
-    return validate_manifest(doc)
+    return _validate_profile(doc)
 
 
 def _feed(api, driver, writers, done):
@@ -182,7 +181,7 @@ def _calibrate(prefix):
 
 
 def _stream_profile(prefix, names, case):
-    from omo.adapter import validate_manifest
+    from omo.adapter.manifest import _validate_profile
     from tests.omo.test_ros_port import _profile as device_profile
 
     doc = device_profile().document
@@ -205,7 +204,6 @@ def _stream_profile(prefix, names, case):
     joint, command = io.pop("joint_state"), io.pop("joint_command")
     io.update(imu=None, clocks={"joint_state": "ros"}, inputs={}, outputs={})
     io["rates"]["command_hz"] = 500
-    io["freshness"].update(max_age_s=.8, max_skew_s=.04)
     driver = "/" + prefix
     # Deliberately use a different binding order and model order.
     for name in reversed(names):
@@ -247,7 +245,7 @@ def _stream_profile(prefix, names, case):
     )
     io["inputs"]["left"] = dict(io["inputs"]["pressure"], sensor="pair", field="vector.x", size=2, indices=[1])
     io["inputs"]["right"] = dict(io["inputs"]["left"], topic=f"{driver}/{names[-1]}", indices=[0])
-    return validate_manifest(doc)
+    return _validate_profile(doc)
 
 
 def _periodic(api, driver, prefix, count, case):
@@ -383,17 +381,19 @@ def _periodic(api, driver, prefix, count, case):
                         advance.set()
                         assert skewed.wait(2.)
                         # Every physical channel advanced for longer than health_s.
-                        # Only the selected observation still has its old timestamp.
+                        # Different sensor clocks must not freeze faster inputs.
                         time.sleep(guard.health_s + .04)
                         _, cached, _ = port.sample()
-                        assert cached["joint_state"]["position"] == initial["joint_state"]["position"]
-                        assert cached.measurements == initial.measurements
+                        assert cached["joint_state"]["position"] == [i/100 + .5 for i in range(count-1)] + [last]
+                        assert cached.measurements["pressure"] == (.75,)
+                        assert cached.measurements["pair"] == (last, .5)
+                        assert port.input_times.skew_ms > 50
                     resume.set()
                     advance.set()
 
                     def aligned():
                         _, sample, _ = port.sample()
-                        return sample if sample.measurements["pressure"] == (.75,) else None
+                        return sample if sample.measurements["pair"] == (last + .5, .5) else None
 
                     updated = _wait(aligned, "re-aligned feedback")
                     assert updated.measurements["probe"] == (.75, .5, .1)

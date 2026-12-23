@@ -1,60 +1,34 @@
-# Fictional two-joint bench, with both read-only topics and a service to inspect.
-adapter: {id: bench, version: 1.0.0, interface_version: 1}
-robot: {model: ExampleArm, hardware_revision: A, model_asset: null, preset: arm.preset.yaml}
-capabilities: {sensors: [joint_state, imu]}
-joints:
-  vendor_map: {joint0: A, joint1: B}
-  groups: {arm: [joint0, joint1]}
-  state_space: joint
-  command_space: joint
-  transmission_plugin: identity
-limits:
-  velocity: {joint0: [-5, 5], joint1: [-5, 5]}
-  effort: {joint0: [-8, 8], joint1: [-8, 8]}
-  gains:
-    kp: {joint0: [0, 25], joint1: [0, 25]}
-    kd: {joint0: [0, 1], joint1: [0, 1]}
-  slew: null
-behaviors: {standby: null, stop: null, hold: null, stand: null}
+# Fictional bench. QoS overrides are optional and checked against the driver.
 io:
-  joint_state:
-    node: /bench/driver
-    topic: /bench/joints
-    type: sensor_msgs/msg/JointState
-    fields: {stamp: header.stamp, name: name, position: position, velocity: velocity, effort: effort}
-    units: {position: rad, velocity: rad/s, effort: Nm}
-  imu:
-    node: /bench/driver
-    topic: /bench/imu
-    type: sensor_msgs/msg/Imu
-    fields: {stamp: header.stamp, orientation: orientation, angular_velocity: angular_velocity, linear_acceleration: linear_acceleration}
-    units: {angular_velocity: rad/s, linear_acceleration: m/s^2}
-  joint_command:
-    # Use effort_mode: zero to suppress the controller's feedforward torque.
-    # Omitting it forwards tau_ff (effort_mode: feedforward).
-    node: /bench/driver
-    topic: /bench/targets
-    type: example_msgs/msg/JointCommand
-    fields: {stamp: header.stamp, sequence: sequence, name: name, position: position, velocity: velocity, effort: effort, kp: stiffness, kd: damping}
-    units: {position: rad, velocity: rad/s, effort: Nm, kp: Nm/rad, kd: Nm/(rad/s)}
+  command_hz: 200
+  vendor_map: {joint0: A, joint1: B}
+  inputs:
+    joints:
+      node: /bench/driver
+      topic: /bench/joints
+      type: sensor_msgs/msg/JointState
+      qos: {reliability: best_effort, durability: volatile, depth: 1}
+    imu:
+      node: /bench/driver
+      topic: /bench/imu
+      type: sensor_msgs/msg/Imu
+      qos: {reliability: best_effort, durability: volatile, depth: 1}
+  outputs:
+    motors:
+      node: /bench/driver
+      topic: /bench/targets
+      type: example_msgs/msg/JointCommand
+      fields: {stamp: header.stamp, sequence: sequence, name: name, position: position, velocity: velocity, effort: effort, kp: stiffness, kd: damping}
+      units: {position: rad, velocity: rad/s, effort: Nm, kp: Nm/rad, kd: Nm/(rad/s)}
+      qos: {reliability: reliable, durability: volatile, depth: 1}
   services:
     status: {node: /bench/driver, service: /bench/status, type: std_srvs/srv/Trigger}
-  rates: {command_hz: 200}
-  qos:
-    joint_state: {reliability: best_effort, durability: volatile, depth: 1}
-    imu: {reliability: best_effort, durability: volatile, depth: 1}
-    joint_command: {reliability: reliable, durability: volatile, depth: 1}
   clocks: {joint_state: ros, imu: ros}
-  freshness: {max_age_s: 0.1, max_skew_s: 0.01}
 lifecycle:
   on_start: []
   on_stop: []
-protection: {sender_watchdog: null, hal_or_hardware_watchdog: null, stop_receipt: null}
-selfcheck: null
 calibration:
-  schema: omo.calibration.v1
   device_id: demo
-  version: '1'
   joints:
     joint0: {direction: 1, zero_rad: 0.1}
     joint1: {direction: -1, zero_rad: 0}

@@ -7,7 +7,8 @@ from threading import Event
 import pytest
 
 from omo._errors import AuthorityError
-from omo.adapter import DampingStep, Lifecycle, validate_manifest
+from omo.adapter import DampingStep, Lifecycle
+from omo.adapter.manifest import _validate_profile
 from omo.authority import CommandResult, ReleaseReport, acquire, release, run_command
 from tests.omo.conftest import complete_document
 
@@ -65,7 +66,7 @@ def give_back(board: Board, declared: Lifecycle, authority, clock: Clock, **kwar
 
 @pytest.fixture
 def plan():
-    return validate_manifest(complete_document()).lifecycle
+    return _validate_profile(complete_document()).lifecycle
 
 
 @pytest.fixture

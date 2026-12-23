@@ -15,7 +15,7 @@ toolchain. The optional ROS 1 and ROS 2 transport extensions are the only C++ pa
 # In a clean Python 3.8+ virtual environment on the computer
 python -m pip install \
   "onboard-magic-os @ https://github.com/OpenLegged/onboard-magic-os/archive/refs/heads/main.zip" \
-  "botlab-python @ git+https://github.com/OpenLegged/botlab-python@dev-20261222"
+  "botlab-python @ git+https://github.com/OpenLegged/botlab-python@7eb3b34962c3e033e771591c2e820ffbec217360"
 # Prepare the matching browser runtime as described under Browser runtime.
 cd my-robot-project
 botlab run
@@ -113,17 +113,20 @@ my-robot-project/
 │   ├── metrics.yaml        # Metrics panel readouts ┘
 │   ├── control.yaml        # optional control_profile for external control
 │   ├── observation.yaml    # optional scene-body observation profile (bodies: [...])
-│   └── robot.preset.yaml   # Joint order, PD gains, initial state, and calibration
+│   └── robot.preset.yaml   # Joint order, working gains, initial state, and limits
 │                            # (one <device>.preset.yaml per calibrated resource)
 └── assets/                 # Project-relative MJCF (+ meshes), ONNX, and scene XML
 ```
 
 See [the project setup guide](project-setup.md) for the step-by-step scaffold:
 write the skeleton, drop assets, calibrate presets, declare resources, then the
-three-section `create_controller` (observation → policy → output). Existing
-root-level presets such as `q1.preset.yaml` remain supported. Use the same
-project-relative path in `Robot(..., preset=...)` and `robot.preset` when sharing
-a preset with the device profile.
+three-section `create_controller` (observation → policy → output). Preset paths
+are relative to the project root. For [Sim2Real](sim2real.md),
+declare one `Robot` in `controller.py` with project-relative model and preset paths.
+The board resolves this binding without executing project code during read-only
+checks. Keep `control_hz` in `config/runtime.yaml` and shared `limits` in the robot
+preset. Use `config/sim2real.yaml` for ROS mappings, `io.command_hz`, lifecycle
+steps and device calibration. Older device profiles must be rewritten.
 
 `main.py` must use the standard four-line entry point required by compiled
 controller releases:
@@ -141,9 +144,10 @@ general-purpose components used by the browser editor. The same source runs in
 both environments:
 
 ```python
-from botlab import Model, PolicyController, Robot, concat, project
+from botlab import Model, PolicyController, Robot, concat, project, read_config
 
-project("My Robot", control_hz=50, physics_hz=200)
+runtime = read_config("config/runtime.yaml")
+project(runtime["name"], control_hz=runtime["control_hz"], physics_hz=runtime["physics_hz"])
 robot = Robot("assets/robot/scene.xml", preset="config/robot.preset.yaml")
 actor = Model("assets/models/policy.onnx")
 
@@ -296,7 +300,7 @@ smoke tests, no runtime archive needed).
 # In a clean Python 3.8+ virtual environment on the computer
 python -m pip install \
   "onboard-magic-os[runtime] @ https://github.com/OpenLegged/onboard-magic-os/archive/refs/heads/main.zip" \
-  "botlab-python[runtime] @ git+https://github.com/OpenLegged/botlab-python@dev-20261222"
+  "botlab-python[runtime] @ git+https://github.com/OpenLegged/botlab-python@7eb3b34962c3e033e771591c2e820ffbec217360"
 BOTLAB_STEPS=500 botlab run my-robot-project --headless
 ```
 

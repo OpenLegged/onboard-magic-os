@@ -2,6 +2,7 @@
 import json
 import os
 import re
+import shutil
 import signal
 import socket
 import subprocess
@@ -14,11 +15,11 @@ import yaml
 
 from omo import manage
 from omo._cli import build_parser, main
+from omo.adapter import load_manifest
 from tests.omo.conftest import (
     EXAMPLE,
     ROOT,
     TEMPLATE,
-    complete_document,
     hide_ros,
     profile_path,
     remove_field,
@@ -64,39 +65,41 @@ def write_manifest(directory, document) -> str:
     return str(directory)
 
 
-def test_check_lists_the_pending_fields_of_a_template(capsys):
-    assert main(["adapter", "check", str(TEMPLATE)]) == 2
+def test_check_lists_the_pending_fields_of_a_template(tmp_path, capsys):
+    shutil.copytree(EXAMPLE, tmp_path, dirs_exist_ok=True)
+    path = write_manifest(tmp_path, yaml.safe_load(TEMPLATE.read_text()))
+    assert main(["adapter", "check", path]) == 2
     out = capsys.readouterr().out
-    assert out.startswith("adapter (pending) (pending) (interface (pending))\nready: no\n")
-    assert "pending: protection.sender_watchdog\n" in out
+    assert "pending: calibration" in out and "sender_watchdog" not in out
 
 
-def test_check_passes_a_complete_manifest(tmp_path, capsys):
-    assert main(["adapter", "check", write_manifest(tmp_path, complete_document())]) == 0
-    assert capsys.readouterr().out == "adapter example 1.0.0 (interface 1)\nready: yes\n"
+def test_check_passes_a_complete_manifest(capsys):
+    assert main(["adapter", "check", str(EXAMPLE)]) == 0
+    profile = load_manifest(EXAMPLE)
+    assert capsys.readouterr().out == f"adapter {profile.id} {profile.version} (interface 1)\nready: yes\n"
 
 
 def test_check_json_names_every_pending_field(tmp_path, capsys):
-    document = complete_document()
-    document["io"]["joint_command"]["topic"] = None
+    shutil.copytree(EXAMPLE, tmp_path, dirs_exist_ok=True)
+    document = yaml.safe_load(profile_path(tmp_path).read_text())
+    del document["io"]["outputs"]
     document["calibration"]["imu"]["sensor_to_body_wxyz"] = None
     assert main(["adapter", "check", write_manifest(tmp_path, document), "--json"]) == 2
     report = json.loads(capsys.readouterr().out)
-    assert report["adapter"] == document["adapter"]
+    assert report["adapter"] == load_manifest(tmp_path).document["adapter"]
     assert report["ready"] is False
-    assert "io.joint_command.topic" in report["pending"]
+    assert "io.outputs" in report["pending"]
     assert "calibration.imu.sensor_to_body_wxyz" in report["pending"]
 
 
 def test_check_fails_naming_the_offending_field(tmp_path, capsys):
-    document = complete_document()
+    shutil.copytree(EXAMPLE, tmp_path, dirs_exist_ok=True)
+    document = yaml.safe_load(profile_path(tmp_path).read_text())
     remove_field(document, "lifecycle.on_start")
     assert main(["adapter", "check", write_manifest(tmp_path, document)]) == 1
     captured = capsys.readouterr()
     assert captured.out == ""
-    assert captured.err == (
-        "omo: error: lifecycle.on_start: missing, use [] for no steps\n"
-    )
+    assert "lifecycle.on_start: missing, use [] for no steps" in captured.err
 
 
 @pytest.mark.parametrize("command", [["wire", "host", "example", "--to", "localhost:1"], ["ros", "host", "example"]])
@@ -114,8 +117,8 @@ def test_module_entry_point_runs_the_cli():
         [sys.executable, "-m", "omo", "adapter", "check", str(EXAMPLE)],
         env=env, capture_output=True, text=True,
     )
-    assert done.returncode == 2
-    assert done.stdout.startswith("adapter bench 1.0.0 (interface 1)\nready: no\n")
+    assert done.returncode == 0
+    assert done.stdout.endswith("(interface 1)\nready: yes\n")
     assert done.stderr == ""
 
 
@@ -132,7 +135,7 @@ def test_replay_uses_the_project_containing_the_named_profile(tmp_path, capsys):
                 "--device-id", "demo", "--json", "--compute"]
         assert main(args) == 0
         report = json.loads(capsys.readouterr().out)
-        assert report["calibration_version"] == "1"
+        assert report["calibration_version"] == load_manifest(project).calibration["version"]
         assert report["proposals"] and not report["output_enabled"]
 
 

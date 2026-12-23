@@ -12,6 +12,7 @@ from ..contract import POSITION_PD
 
 INPUTS = ("joint_state", "imu")
 TOPICS = (*INPUTS, "joint_command")
+_POLICIES = {"reliability": ("best_effort", "reliable"), "durability": ("volatile", "transient_local")}
 _NAME = re.compile(r"(?:/[A-Za-z_][A-Za-z0-9_]*)+")
 _TYPE = re.compile(r"[A-Za-z][A-Za-z0-9_]*/(msg|srv)/[A-Z][A-Za-z0-9_]*")
 
@@ -52,11 +53,10 @@ def _endpoint(role, spec, qos, differences, *, discover_qos=False):
             if not discover_qos:
                 differences.append(f"io.qos.{role}: unknown")
         elif (not isinstance(qos, dict)
-              or qos.get("reliability") not in ("best_effort", "reliable")
-              or qos.get("durability") not in ("volatile", "transient_local")
+              or any(key in qos and qos[key] not in policies for key, policies in _POLICIES.items())
               or type(qos.get("depth")) is not int or qos["depth"] < 1
-              or set(qos) != {"reliability", "durability", "depth"}):
-            raise AdapterError(f"io.qos.{role}: expected reliability, durability and depth")
+              or set(qos) - {"reliability", "durability", "depth"}):
+            raise AdapterError(f"io.qos.{role}: expected valid reliability, durability and positive integer depth")
     return Endpoint(role, direction, name, type_name, node, qos)
 
 
@@ -84,6 +84,8 @@ def describe(manifest: Manifest, *, joints_only=False) -> dict[str, Any]:
                 endpoints.append(_endpoint(key, spec, spec.get("qos"), differences))
             continue
         if io[role] is None:
+            if role == "joint_command" and manifest.control is not None:
+                continue
             differences.append(f"io.{role}: unknown")
             continue
         qos = (io["qos"] or {}).get(role)
@@ -114,10 +116,8 @@ def describe(manifest: Manifest, *, joints_only=False) -> dict[str, Any]:
         "effort_mode": effort,
         "pending": list(manifest.pending),
         "endpoints": endpoint_data,
-        **({"vendor_map": doc["joints"]["vendor_map"], "receipt_clock": io["clocks"] is None}
-           if bindings else {}),
-        "freshness": {key: (io["freshness"] or {}).get(key)
-                      for key in ("max_age_s", "max_skew_s")},
+        "receipt_clock": manifest.receipt_clock,
+        **({"vendor_map": doc["joints"]["vendor_map"]} if bindings else {}),
         "graph_checked": False,
         "differences": differences,
         "output_enabled": False,
@@ -186,6 +186,8 @@ def inspect_graph(node, report: dict) -> None:
                 # DDS discovery frequently returns depth 0 (unknown). Depth on
                 # the local reader controls buffering, not endpoint matching.
                 for key in ("reliability", "durability"):
-                    if ep["qos"][key] != peer[key]:
+                    if peer[key] not in _POLICIES[key]:
+                        differences.append(f"{role}: unrecognized ROS QoS {key} {peer[key]}")
+                    elif key in ep["qos"] and ep["qos"][key] != peer[key]:
                         differences.append(f"{role}: {key} {peer[key]} != {ep['qos'][key]}")
     report["graph_checked"] = True

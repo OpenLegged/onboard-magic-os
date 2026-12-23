@@ -18,8 +18,9 @@ struct Operation {
     Compute compute;
 };
 
-Indices indices(Value raw, std::size_t size) {
-    auto array = raw.get_array().value();
+Indices indices(const Parameter& raw, std::size_t size) {
+    require(std::holds_alternative<Value>(raw), "expected array of indices");
+    auto array = std::get<Value>(raw).get_array().value();
     require(array.size() > 0 && array.size() <= 65536, "invalid gather length");
     Indices result;
     for (auto item : array) {
@@ -30,7 +31,13 @@ Indices indices(Value raw, std::size_t size) {
     return result;
 }
 
-Vector operand(Value raw, std::size_t size, bool broadcast_single = false) {
+Vector operand(const Parameter& parameter, std::size_t size, bool broadcast_single = false) {
+    if (auto values = std::get_if<std::vector<double>>(&parameter)) {
+        require(values->size() == size, "wrong array dimension");
+        for (auto x : *values) require(std::abs(x) <= std::numeric_limits<float>::max(), "expected a finite float");
+        return Vector(values->begin(), values->end());
+    }
+    auto raw = std::get<Value>(parameter);
     if (broadcast_single && raw.is_array() && raw.get_array().value().size() == 1)
         raw = raw.at(0).value();
     if (raw.is_number()) return Vector(size, number(raw));
@@ -41,7 +48,12 @@ Vector operand(Value raw, std::size_t size, bool broadcast_single = false) {
 
 // Bound comparisons happen in double precision. A float target can lie just
 // beyond a decimal limit even when converting the limit to float hides it.
-std::vector<double> bounds(Value raw, std::size_t size) {
+std::vector<double> bounds(const Parameter& parameter, std::size_t size) {
+    if (auto values = std::get_if<std::vector<double>>(&parameter)) {
+        require(values->size() == size, "wrong bound dimension");
+        return *values;
+    }
+    auto raw = std::get<Value>(parameter);
     if (raw.is_number()) return std::vector<double>(size, raw.get_double().value());
     auto array = raw.get_array().value();
     require(array.size() == size, "wrong bound dimension");
@@ -50,7 +62,8 @@ std::vector<double> bounds(Value raw, std::size_t size) {
     return values;
 }
 
-void copy(const Vector& from, Vector& to) {
+template<class T>
+void copy(const std::vector<T>& from, std::vector<T>& to) {
     require(from.size() == to.size(), "buffer size changed");
     std::copy(from.begin(), from.end(), to.begin());
 }
@@ -72,8 +85,9 @@ struct Plan::Impl {
     const std::size_t n;
     const double hz;
     bool orientation = false, gyro = false, first = true, failed = false;
-    Vector kp, kd, limit, previous;
-    std::vector<double> lower, upper;
+    Vector previous;
+    std::vector<double> kp, kd, limit, lower, upper, last_position;
+    PresetLimits limits;
     // Calls are serialized. Each use copies the result into a distinct signal.
     std::map<fs::path, Model> models;
     std::vector<Operation> ops;
@@ -81,8 +95,12 @@ struct Plan::Impl {
     const Vector* target = nullptr;
     std::size_t budget = 4 * 1024 * 1024;
 
-    Impl(const Graph& graph, const fs::path& directory) : n(graph.joints), hz(graph.hz) {
-        configure_limits(graph.config);
+    Impl(Graph graph, const fs::path& directory) : n(graph.joints), hz(graph.hz) {
+        auto config = graph.config;
+        if (has(config, "limitPdTargetToJointRange") && !field(config, "limitPdTargetToJointRange").get_bool().value())
+            graph.limits.position.clear();
+        else if (has(config, "jointPositionLimits"))
+            configure_legacy_ranges(config);
         ops.reserve(graph.nodes.size());  // input pointers remain stable
         for (auto& node : graph.nodes) {
             try {
@@ -94,20 +112,20 @@ struct Plan::Impl {
         }
         require(action && target, "missing controller output");
         if (!previous.empty()) require(previous.size() == action->size(), "action width mismatch");
+        limits = std::move(graph.limits);
+        limits.check_pd(kp, kd, limit);
+        if (!limits.slew.empty()) last_position.resize(n);
     }
 
-    void configure_limits(Value config) {
-        bool enforce = !has(config, "limitPdTargetToJointRange") ||
-                       field(config, "limitPdTargetToJointRange").get_bool().value();
-        if (!has(config, "jointPositionLimits") || !enforce) return;
+    void configure_legacy_ranges(Value config) {
         auto names = field(config, "jointNames").get_array().value();
-        auto limits = field(config, "jointPositionLimits");
-        require(names.size() == n && limits.get_object().value().size() == n, "wrong range count");
+        auto ranges = field(config, "jointPositionLimits");
+        require(names.size() == n && ranges.get_object().value().size() == n, "wrong range count");
         std::set<std::string> seen;
         for (auto item : names) {
             auto name = string(item);
             require(seen.insert(name).second, "duplicate joint name");
-            auto pair = field(limits, name);
+            auto pair = field(ranges, name);
             require(pair.is_array(), "expected joint range pair");
             auto range = bounds(pair, 2);
             require(range[0] <= range[1], "inverted joint range");
@@ -181,23 +199,27 @@ struct Plan::Impl {
     void configure_pd(const Graph& g, const Node& node) {
         auto data = node.data;
         only(data, {"pdType", "kps", "kds", "effortLimit", "ctrlIndices"});
-        require(str(data, "pdType") == "position", "expected position control");
         auto& pos = g.nodes[node.inputs[1]];
         auto& vel = g.nodes[node.inputs[2]];
         require(pos.type == "obs-dof-pos" && vel.type == "obs-dof-vel", "PD needs raw feedback");
         only(pos.data, {"dim"});
         only(vel.data, {"dim"});
+        auto native_order = [&](const Parameter& raw) {
+            auto order = indices(raw, n);
+            require(order.size() == n, "wrong actuator count");
+            for (std::size_t i = 0; i < n; ++i)
+                require(order[i] == i, "nonidentity actuator mapping is unsupported");
+        };
+        // Do not let a literal ctrlIndices override hide a different preset mapping.
+        if (!g.limits.names.empty() && has(g.config, "actuatorJointOrder"))
+            native_order(field(g.config, "actuatorJointOrder"));
         if (has(data, "ctrlIndices")) {
-            if (auto raw = g.resolve(field(data, "ctrlIndices"))) {
-                auto order = indices(*raw, n);
-                require(order.size() == n, "wrong actuator count");
-                for (std::size_t i = 0; i < n; ++i)
-                    require(order[i] == i, "nonidentity actuator mapping is unsupported");
-            }
+            if (auto raw = g.resolve(field(data, "ctrlIndices"))) native_order(*raw);
         }
         auto parameter = [&](Key key) {
-            auto value = operand(g.resolve(field(data, key)).value(), n);
-            for (float x : value) require(x >= 0, "negative gain or effort limit");
+            auto value = bounds(g.resolve(field(data, key)).value(), n);
+            for (double x : value)
+                require(x >= 0 && x <= std::numeric_limits<float>::max(), "invalid gain or effort limit");
             return value;
         };
         kp = parameter("kps");
@@ -216,6 +238,9 @@ struct Plan::Impl {
         auto resolve = [&](Key key) { return g.resolve(field(data, key)).value(); };
         auto dim = [&] { return count(field(data, "dim")); };
         if (type == "proc-pd") {
+            require(str(data, "pdType") == "position", "only position PD is supported");
+            require(!has(data, "kpsInputSlot") && !has(data, "kdsInputSlot"),
+                    "dynamic PD gains are unsupported");
             arity(3);
             configure_pd(g, node);
             return {};
@@ -229,7 +254,9 @@ struct Plan::Impl {
         if (type == "obs-constant") {
             only(data, {"dim", "values"});
             auto values = buffer(dim());
-            read_vector(resolve("values"), values);
+            auto raw = resolve("values");
+            if (auto item = std::get_if<Value>(&raw)) read_vector(*item, values);
+            else copy(operand(raw, values.size()), values);
             return {std::move(values), {}};
         }
         if (type == "obs-dof-pos" || type == "obs-dof-vel") {
@@ -366,19 +393,28 @@ struct Plan::Impl {
             op.compute(f, op.value);
             for (auto x : op.value) require(std::isfinite(x), "non-finite node output");
         }
-        // Only the outgoing PD command is bounded. The next step reads the original action.
+        // Old plans may clip to a model range. New preset limits reject invalid
+        // commands and always check q_des after all graph operations.
         require(cmd.position.size() == n, "buffer size changed");
         for (std::size_t i = 0; i < n; ++i) {
             double q = (*target)[i];
-            cmd.position[i] = lower.empty() ? q : std::clamp(q, lower[i], upper[i]);
+            if (!lower.empty()) q = std::clamp(q, lower[i], upper[i]);
+            if (!limits.position.empty()) q = limits.position[i].position_target(q, limits.names[i]);
+            if (!first && !limits.slew.empty()) {
+                double rate = std::abs(q - last_position[i]) * hz;
+                Range{0, limits.slew[i]}.check(rate, limits.names[i], "q_des slew");
+            }
+            cmd.position[i] = q;
         }
         copy(kp, cmd.kp);
         copy(kd, cmd.kd);
         copy(limit, cmd.effort_limit);
+        cmd.torque_speed = limits.torque_speed;
         std::fill(cmd.velocity.begin(), cmd.velocity.end(), 0);
         std::fill(cmd.feedforward.begin(), cmd.feedforward.end(), 0);
         update_effort(f, cmd);
         if (!previous.empty()) copy(*action, previous);
+        if (!last_position.empty()) copy(cmd.position, last_position);
         first = failed = false;
     }
 };

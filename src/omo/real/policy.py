@@ -12,9 +12,9 @@ from ..adapter import load_manifest
 from ..contract import STOP, CommandFrame
 from ..replay import ReplayController
 from .commands import _command_mapping
-from .sender import latest_sample, measurement_deadline, measurement_time
+from .sender import latest_sample
 from .supervisor import Supervisor
-from .timing import deadline_error
+from .timing import command_deadline, deadline_error
 
 
 class DevicePolicy:
@@ -109,21 +109,16 @@ class DevicePolicy:
             if self._stamps and any(t < prev or (t == prev and not live)
                                     for t, prev in zip(stamps, self._stamps, strict=True)):
                 return self._stop(guard, "policy requires new joint and IMU samples")
-            # Local receipt times and policy requests already share a clock.
-            # Mapping the inputs consumes time but cannot move either deadline.
-            measured = measurement_time(profile, stamps, age, requested_at)
-            fresh_until = measurement_deadline(profile, measured)
             state = replace(state, generation=guard.generation, sequence=self._count + 1)
             proposal = self.controller.compute(state)
             end = guard.clock()
             if not math.isfinite(end) or end < now:
                 return self._stop(guard, "invalid policy clock")
             # There is no live command to deliver until compute() returns.
-            delivery = end + guard.ttl if live else requested_at + min(guard.ttl, 2 * self.period_s)
-            expires = min(fresh_until, delivery)
+            expires = (command_deadline(end, guard.ttl) if live else
+                       min(command_deadline(requested_at, guard.ttl), requested_at + 2 * self.period_s))
             if end >= expires:
-                source = "measurement" if expires == fresh_until else "command"
-                return self._stop(guard, deadline_error(f"policy exceeded {source} lifetime", requested_at, end, expires))
+                return self._stop(guard, deadline_error("policy exceeded command lifetime", requested_at, end, expires))
             self._stamps = stamps
             self._count += 1
             return replace(proposal, session=guard.session, expires_at=expires)

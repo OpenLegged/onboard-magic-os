@@ -268,14 +268,20 @@ def _extract_profile(archive: tarfile.TarFile, members: dict, where: Path) -> No
         return
     _extract_member(archive, manifest, where)
     document = read_yaml(where / MANIFEST_PATH)
-    robot = document.get("robot") if isinstance(document, dict) else None
-    preset = robot.get("preset") if isinstance(robot, dict) else None
-    if isinstance(preset, str) and preset.endswith(".preset.yaml"):
-        # Never open an unchecked path from YAML. The manifest loader handles
-        # missing or invalid references, as it does for a full project.
-        for path in (preset, "config/runtime.yaml"):
-            if path in members:
-                _extract_member(archive, members[path], where)
+    if not isinstance(document, dict) or "io" not in document:
+        return
+    from .adapter.project import ROBOT_METADATA, robot_paths
+
+    # Metadata is emitted by the project compiler. A local static declaration
+    # also works. Neither inspection path runs the deployed controller.
+    declaration = ROBOT_METADATA if ROBOT_METADATA in members else "controller.py"
+    for name in (declaration, "config/runtime.yaml"):
+        if name in members:
+            _extract_member(archive, members[name], where)
+    model, preset, _ = robot_paths(where)
+    for name in {model, preset} - {declaration, "config/runtime.yaml", MANIFEST_PATH.as_posix()}:
+        if name in members:
+            _extract_member(archive, members[name], where)
 
 
 def _read_archive(stream, where: Path | None, *, profile_only=False) -> list[str]:
@@ -835,6 +841,7 @@ class Keeper:
                 "pause": self._simulation is not None,
                 "inspect": self._inspection is not None,
                 "hardware_output": False,
+                "hal_or_hardware_watchdog": "unknown",
                 **({"robot_debug": 1} if paired else {}),
                 **({"upgrade": self._upgrade.capability()} if paired and self._upgrade else {}),
                 **({"direct_link": DIRECT_LINK} if self._simulation is not None and self._channel is not None else {}),
@@ -1009,6 +1016,7 @@ class Keeper:
                                     self._stream_event, _host_environment())
             heartbeat(self._monitor.process)
             return {"stream": stream, "blocked": self._monitor.blocked, "motion": self._monitor.motion,
+                    "sender_watchdog": self._monitor.manifest.document["protection"]["sender_watchdog"],
                     "calibration_motion": self._monitor.calibration_motion,
                     "calibration_blocked": self._monitor.calibration_blocked,
                     "calibration_coordinates": self._monitor.calibration_coordinates,
@@ -1033,8 +1041,8 @@ class Keeper:
             last, positions = monitor.last_joint or (None, None)
         else:
             last = monitor.last
-        if last is None or time.monotonic() - last > 1:
-            raise Refused("Fresh joint measurements required" if calibrating else "Fresh calibrated measurements required")
+        if last is None:
+            raise Refused("Joint measurements required" if calibrating else "Calibrated measurements required")
         if request.get("confirm_motion") is not True or "checks" in request:
             raise Refused("Motion was not confirmed for this session")
         options = {"confirm_motion": request["confirm_motion"], "stream": monitor.stream,

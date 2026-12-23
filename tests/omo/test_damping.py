@@ -7,11 +7,12 @@ import pytest
 import yaml
 
 from omo import authority
-from omo._errors import AdapterError, AuthorityError
-from omo.adapter import load_manifest, validate_manifest
+from omo._errors import AdapterError, AuthorityError, ManifestError
+from omo.adapter.manifest import _validate_profile
 from omo.real import damping
 from omo.real.ros_port import require_output
 from tests.omo.conftest import profile_path
+from tests.omo.deployment_fixture import write_deployment
 from tests.omo.test_authority import BOTH, START, Board
 from tests.omo.test_live import _damping
 from tests.omo.test_manage import Managed, a_host
@@ -28,20 +29,22 @@ def example():
     return doc
 
 
-def test_dedicated_damping_does_not_raise_policy_gain_limits():
+def test_dedicated_damping_does_not_raise_policy_gain_limits(tmp_path):
     doc = example()
-    profile = validate_manifest(doc)
+    profile = write_deployment(tmp_path, doc)
     require_output(profile, "demo")
     assert profile.document["limits"]["gains"]["kd"]["joint0"] == [0, 1]
     doc["limits"]["gains"]["safe_damping"] = 4.
     with pytest.raises(AdapterError, match="safe_damping"):
-        require_output(validate_manifest(doc), "demo")
+        require_output(write_deployment(tmp_path, doc), "demo")
     del doc["limits"]["gains"]["safe_damping"]
     with pytest.raises(AdapterError, match="limits.gains.kd"):
-        require_output(validate_manifest(doc), "demo")
+        require_output(write_deployment(tmp_path, doc), "demo")
 
 
-@pytest.mark.parametrize("case", ["complete", "no_receipt", "changed", "manual", "failed", "cancelled", "lost"])
+@pytest.mark.parametrize("case", [
+    "complete", "no_receipt", "changed", "preset_changed", "model_changed", "manual", "failed", "cancelled", "lost",
+])
 def test_hil_damping_sequence_and_failures(tmp_path, monkeypatch, ros, case):
     monkeypatch.setenv("HOME", str(tmp_path))
     board = Board()
@@ -65,8 +68,16 @@ print('omo-result: {"released":false,"stop_confirmed":true}')
         if case == "changed":
             path = profile_path(folder)
             changed = yaml.safe_load(path.read_text())
-            changed["io"]["rates"]["command_hz"] *= 2
+            changed["io"]["command_hz"] *= 2
             path.write_text(yaml.safe_dump(changed))
+        elif case == "preset_changed":
+            path = folder / "arm.preset.yaml"
+            changed = yaml.safe_load(path.read_text())
+            changed["kp"][0] += 1
+            path.write_text(yaml.safe_dump(changed))
+        elif case == "model_changed":
+            path = folder / "assets/robot.xml"
+            path.write_bytes(path.read_bytes() + b"\n")
         ros.manual = case == "manual"
         if case == "failed":
             return False
@@ -94,8 +105,8 @@ print('omo-result: {"released":false,"stop_confirmed":true}')
             assert board.calls == [*START, ("up", BOTH[1])] and board.running == {BOTH[1]}
             assert len(frames) >= 2 and len(attempts) == 1
             for frame in frames:
-                assert frame["name"] == ["B", "A"]
-                assert frame["position"] == pytest.approx([-.3, .2])
+                assert frame["name"] == ["A", "B"]
+                assert frame["position"] == pytest.approx([.2, -.3])
                 assert frame["velocity"] == frame["stiffness"] == frame["effort"] == [0., 0.]
                 assert frame["damping"] == [5., 5.]
         else:
@@ -104,6 +115,8 @@ print('omo-result: {"released":false,"stop_confirmed":true}')
             assert result["lifecycle"]["failed"].startswith("on_stop[0]")
             if case in ("lost", "no_receipt"):
                 assert not attempts
+            elif case in ("changed", "preset_changed", "model_changed"):
+                assert len(attempts) == 1 and "Damping profile changed since approval" in result["lifecycle"]["failed"]
     finally:
         page.close()
 
@@ -118,28 +131,30 @@ def test_no_publish_on_invalid_feedback_or_configuration(tmp_path, ros, change):
     elif change == "rate":
         doc["lifecycle"]["on_stop"][0]["duration_s"] = .001
     elif change == "timing":
-        doc["io"]["freshness"]["max_age_s"] = -.1
+        doc["protection"]["sender_watchdog"]["health_s"] = 1e-9
     else:
         doc["limits"]["gains"]["safe_damping"] = True
-    profile_path(tmp_path).write_text(yaml.safe_dump(doc))
-    digest = load_manifest(tmp_path).lifecycle.damping_profile_sha256
-    with pytest.raises((AuthorityError, AdapterError)):
-        damping._finish_hil(tmp_path, "demo", digest)
+    if change == "gain":
+        with pytest.raises(ManifestError, match="safe_damping"):
+            write_deployment(tmp_path, doc)
+    else:
+        digest = write_deployment(tmp_path, doc).lifecycle.damping_profile_sha256
+        with pytest.raises((AuthorityError, AdapterError)):
+            damping._finish_hil(tmp_path, "demo", digest)
     assert not any(isinstance(frame, dict) for frame in ros.calls)
 
 
 @pytest.mark.parametrize("status", ["old_source", "future_source", "stale_health", "invalid_health"])
-def test_zero_measurement_age_keeps_independent_damping_health_checks(ros, monkeypatch, status):
+def test_damping_has_independent_health_checks(ros, monkeypatch, status):
     from omo.real.ros_port import RosPort
 
     doc = example()
-    doc["io"]["freshness"]["max_age_s"] = 0
     if status == "invalid_health":
         doc["protection"]["sender_watchdog"]["health_s"] = 0
         with pytest.raises(AdapterError, match="health_s"):
-            damping.require_damping(validate_manifest(doc), "demo")
+            damping.require_damping(_validate_profile(doc), "demo")
         return
-    profile = validate_manifest(doc)
+    profile = _validate_profile(doc)
     with RosPort(profile, "demo", damping_only=True) as port:
         port.inspect_health()
         snapshot = port._snapshot
@@ -154,10 +169,6 @@ def test_zero_measurement_age_keeps_independent_damping_health_checks(ros, monke
             return latest, raw
 
         monkeypatch.setattr(port, "_snapshot", read)
-        if status == "old_source":
-            assert port.damp(profile.lifecycle.damping)
-            assert sum(isinstance(frame, dict) for frame in ros.calls) >= 2
-            return
         with pytest.raises(AuthorityError, match="future measurement|sender health deadline"):
             port.damp(profile.lifecycle.damping)
         assert not any(isinstance(frame, dict) for frame in ros.calls)
@@ -171,7 +182,7 @@ def test_damping_uses_only_mapped_joint_feedback(tmp_path, ros, status):
     doc["io"]["qos"]["imu"] = None
     doc["protection"]["sender_watchdog"] = None
     doc["protection"]["hal_or_hardware_watchdog"] = None
-    doc["calibration"]["version"] = None
+    doc["calibration"] = {"device_id": "demo"}
     fields = doc["io"]["joint_state"]["fields"]
     del fields["device_ok"], fields["manual_takeover"]
     if status in ("fault", "invalid", "missing"):
@@ -181,8 +192,11 @@ def test_damping_uses_only_mapped_joint_feedback(tmp_path, ros, status):
     elif status == "takeover":
         fields["manual_takeover"] = "manual"
         ros.manual = True
-    profile_path(tmp_path).write_text(yaml.safe_dump(doc))
-    digest = load_manifest(tmp_path).lifecycle.damping_profile_sha256
+    profile = write_deployment(tmp_path, doc)
+    assert profile.calibration is None
+    with pytest.raises(AdapterError, match="does not match the paired device"):
+        damping.require_damping(profile, "other")
+    digest = profile.lifecycle.damping_profile_sha256
     if status == "none":
         damping._finish_hil(tmp_path, "demo", digest)
         assert "/bench/imu" not in ros.callbacks
@@ -200,7 +214,8 @@ def test_stream_handoff_keeps_original_joint_receipt_during_damping(ros, monkeyp
 
     doc = example()
     doc["io"]["clocks"] = None
-    profile = validate_manifest(doc).for_live("demo")
+    doc["io"]["joint_state"]["fields"]["publish_stamp"] = "header.stamp"
+    profile = _validate_profile(doc).for_live("demo")
     with RosPort(profile, "demo", damping_only=True) as port:
         port.inspect_health()
         latest, raw = port._snapshot(joints_only=True)

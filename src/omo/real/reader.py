@@ -7,7 +7,7 @@ from .._errors import AdapterError, OmoError
 from ..ros.bus import require_ros
 from ..ros.native import NativeNode, open_node
 from ..ros.runtime import include_system_packages, ros_version
-from .graph import INPUTS, inspect_graph
+from .graph import _POLICIES, INPUTS, inspect_graph
 from .quality import quality
 
 
@@ -49,6 +49,7 @@ def _sample(node, ros, report, count, timeout):
         mapping = InputMap(inputs, report["vendor_map"])
     reception = {ep["role"]: [0, 0.0, 0.0] for ep in inputs}
     received = {}
+    progress = {}
 
     def receive(endpoint):
         role = endpoint["role"]
@@ -67,13 +68,16 @@ def _sample(node, ros, report, count, timeout):
                 stamp = node.get_clock().now().nanoseconds
             count, first, _ = reception[role]
             reception[role] = [count + 1, first if count else arrival, arrival]
-            received[role] = stamp * 1e-9
+            received[role] = arrival if report.get("receipt_clock") else stamp * 1e-9
             pending[role] = message
             if len(pending) == len(inputs):
                 messages = {k: v if native else convert(v) for k, v in pending.items()}
                 if mapping:
-                    sample, _, _ = mapping.snapshot(messages, received, receipt=report["receipt_clock"],
-                                                    max_skew=report["freshness"]["max_skew_s"])
+                    sample, _, markers = mapping.snapshot(messages, received, receipt=report["receipt_clock"],
+                                                          previous=progress)
+                    if any(stamp <= progress.get(key, 0) for key, stamp in markers.items()):
+                        raise AdapterError("repeated or out-of-order mapped stamp")
+                    progress.update(markers)
                 else:
                     sample = {"received_s": received[role], "received_by_role_s": received.copy(), **messages}
                 pairs.append(sample)
@@ -86,7 +90,8 @@ def _sample(node, ros, report, count, timeout):
         peers = ep["observed"]
         if (len(peers) != 1 or not ep["qos"] or peers[0]["type"] != ep["type"]
                 or (ep["node"] is not None and ep["node"] != peers[0]["node"])
-                or (not ros1 and any(peers[0][key] != ep["qos"][key] for key in ("reliability", "durability")))):
+                or (not ros1 and any(peers[0][k] not in values or ep["qos"].get(k, peers[0][k]) != peers[0][k]
+                                     for k, values in _POLICIES.items()))):
             report["differences"].append(f"{ep['role']}: cannot bind reader")
             return
     if not mapping and len(inputs) != len(INPUTS):
@@ -95,7 +100,8 @@ def _sample(node, ros, report, count, timeout):
     for ep in inputs:
         subscriptions[ep["role"]] = node.create_subscription(
             ep["type"] if native else get_message(ep["type"]), ep["name"], receive(ep),
-            ros_qos(ep["qos"], ros1=ros1),
+            ros_qos({**{k: ep["observed"][0][k] for k in ("reliability", "durability")},
+                     **ep["qos"]}, ros1=ros1),
         )
         if native and ros1:
             node.bind_input(subscriptions[ep["role"]], ep, ep["observed"][0]["node"])
@@ -116,7 +122,7 @@ def _sample(node, ros, report, count, timeout):
     if mapping:
         arrivals = [p["received_by_role_s"]["joint_state"] for p in pairs]
         reception["joint_state"] = [len(pairs), arrivals[0] if pairs else 0., arrivals[-1] if pairs else 0.]
-    report["quality"] = quality(report, reception, report["freshness"])
+    report["quality"] = quality(report, reception)
     if mapping:
         report["quality"]["sources"] = {
             role: {"count": n, "hz": (n - 1) / (end - start) if end > start else None}

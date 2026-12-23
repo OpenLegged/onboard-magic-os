@@ -5,13 +5,13 @@ from types import SimpleNamespace
 import pytest
 
 from omo._errors import AdapterError, AuthorityError
-from omo.adapter import load_manifest, validate_manifest
-from omo.adapter.manifest import read_yaml
+from omo.adapter import load_manifest
+from omo.adapter.manifest import _validate_profile
 from omo.contract import IDLE, POSITION_PD, InputStatus, JointSample, RobotState
 from omo.real.proposals import output_gate
 from omo.real.samples import map_recording
 from omo.real.sine import Sine, calibration_gains
-from tests.omo.conftest import EXAMPLE, profile_path
+from tests.omo.conftest import EXAMPLE
 from tests.omo.test_real_supervisor import arm
 from tests.omo.test_real_supervisor import rig as rig
 
@@ -64,7 +64,7 @@ def _calibration_guard(bench):
 
 
 def test_calibration_starts_at_first_write_not_arming_or_preparation(bench):
-    bench.guard.manifest.document["protection"]["sender_watchdog"]["target_timeout_s"] = 0
+    bench.guard.manifest.document["protection"]["sender_watchdog"]["target_timeout_s"] = .04
     guard = _calibration_guard(bench)
     sine = Sine(guard.manifest, SETTINGS)
     bench.clock.now = .1
@@ -117,11 +117,12 @@ def test_sine_uses_preset_and_joint_feedback_without_imu_or_final_calibration():
 
 @pytest.mark.parametrize("explicit", [False, True])
 def test_calibration_and_policy_distinguish_device_bounds_from_preset(bench, explicit):
-    path = profile_path(EXAMPLE)
-    raw = read_yaml(path)
+    manifest = load_manifest(EXAMPLE)
     if explicit:
-        raw["limits"]["position"] = {"joint0": [-1, 1], "joint1": [-1, 1]}
-    manifest = validate_manifest(raw, path=path)
+        # The internal contract distinguishes an explicit device constraint
+        # from a preset range, whose zero is not known during calibration.
+        manifest = replace(manifest, control=replace(manifest.control, explicit_position_limits=True))
+        manifest.document["limits"]["position"] = {"joint0": [-1, 1], "joint1": [-1, 1]}
     profile = manifest.for_live("demo", calibration=True)
     policy = manifest.for_live("demo")
     for joint in output_gate(policy, bench.first).joints.values():
@@ -210,7 +211,7 @@ def test_sine_requires_position_even_for_a_valid_command_layout(bench, field, un
     doc = bench.guard.manifest.document
     doc["io"]["joint_command"].update(fields={field: field}, units={field: unit})
     with pytest.raises(AdapterError, match="position output"):
-        Sine(validate_manifest(doc), SETTINGS)
+        Sine(_validate_profile(doc), SETTINGS)
 
 
 def test_sine_requires_position_for_the_held_joint_too(bench):
@@ -221,12 +222,12 @@ def test_sine_requires_position_for_the_held_joint_too(bench):
         "moving": dict(spec, joint="joint1", fields={"position": "q"}),
         "held": dict(spec, joint="joint0", topic="/bench/hold", fields={"velocity": "dq"}),
     }
-    profile = validate_manifest(doc)
+    profile = _validate_profile(doc)
     assert profile.controller_modes == (POSITION_PD,)
     with pytest.raises(AdapterError, match="position output"):
         Sine(profile, SETTINGS)
     doc["io"]["outputs"]["held"]["fields"]["position"] = "q"
-    Sine(validate_manifest(doc), SETTINGS)
+    Sine(_validate_profile(doc), SETTINGS)
 
 
 @pytest.mark.parametrize("defect", [

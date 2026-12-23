@@ -8,6 +8,7 @@ from .._errors import AdapterError, AuthorityError
 from ..contract import POSITION_PD, CommandFrame, PositionPd, RobotState, _number
 from .proposals import _gain_limits, _limit, _position_limit
 from .supervisor import Supervisor
+from .timing import command_deadline
 
 
 def _require(condition, message):
@@ -140,4 +141,4 @@ class Sine:
             targets.append((name, PositionPd(q, 0., kp, kd, 0., effort.low, effort.high)))
         self._sequence += 1
         return CommandFrame(guard.target, guard.generation, guard.session, "omo", "calibration",
-                            self._sequence, now + guard.ttl, mode=POSITION_PD, targets=tuple(targets))
+                            self._sequence, command_deadline(now, guard.ttl), mode=POSITION_PD, targets=tuple(targets))

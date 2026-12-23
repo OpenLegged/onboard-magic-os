@@ -15,7 +15,6 @@ from omo.replay import ReplayController
 from omo.sim import SimAdapter
 from omo.sim.node import SimNode
 from tests.omo.conftest import (
-    ARM_CONFIG,
     ARM_CONTROLLER,
     EXAMPLE,
     control,
@@ -31,16 +30,15 @@ pytest.importorskip("onnxruntime")
 def arm(tmp_path, check_range):
     controller = ARM_CONTROLLER.replace("config={config!r}", 'preset="arm.preset.yaml"')
     path = write_arm_project(tmp_path / "arm", target=(0.75, 0.0), controller=controller)
-    preset = {"kind": "robot", **ARM_CONFIG, "limitPdTargetToJointRange": check_range}
+    preset = yaml.safe_load((EXAMPLE / "arm.preset.yaml").read_text())
+    preset["limitPdTargetToJointRange"] = check_range
     (path / "arm.preset.yaml").write_text(yaml.safe_dump(preset))
     model = path / "robot.xml"
     model.write_text(model.read_text().replace(
         '<joint name="joint0"', '<joint name="joint0" limited="true" range="-20 20"',
     ))
-    doc = load_manifest(EXAMPLE).document
-    doc["limits"]["position"]["joint0"] = [-0.3, 0.3]
-    doc["conditioning"] = {"position_policy": "clamp"}
-    profile_path(path).write_text(yaml.safe_dump(doc))
+    profile_path(path).write_bytes((EXAMPLE / "config/sim2real.yaml").read_bytes())
+    (path / "config/runtime.yaml").write_text("control_hz: 50\n")
     return path
 
 
@@ -63,7 +61,7 @@ def test_simulation_only_setting_keeps_joint_stops_and_torque_checks(tmp_path):
         ))).accepted
 
 
-def test_replay_uses_simulation_setting_only_for_simulated_coordinates(tmp_path):
+def test_replay_uses_shared_range_setting_for_simulation_and_preset_bound_device(tmp_path):
     path = arm(tmp_path, False)
     with ReplayController(path) as replay:
         sim = SimAdapter(replay.project.physics.model, replay.project.physics.data)
@@ -76,7 +74,7 @@ def test_replay_uses_simulation_setting_only_for_simulated_coordinates(tmp_path)
         assert replay.project.output.clipped_joints == []
     with ReplayController(path, manifest=load_manifest(path)) as replay:
         sim = SimAdapter(replay.project.physics.model, replay.project.physics.data)
-        assert dict(replay.compute(sim.state()).targets)["joint0"].q_des == 0.3
+        assert dict(replay.compute(sim.state()).targets)["joint0"].q_des == 0.75
 
 
 def test_sim_adapter_still_rejects_external_out_of_range_setpoints(tmp_path):
@@ -88,9 +86,11 @@ def test_sim_adapter_still_rejects_external_out_of_range_setpoints(tmp_path):
 
 
 @pytest.mark.parametrize("override", [True, False])
-def test_runtime_overrides_preset_for_simulation_only(tmp_path, override):
+def test_runtime_overrides_preset_for_simulation_and_device(tmp_path, override):
     path = arm(tmp_path, not override)
-    (path / "config/runtime.yaml").write_text(yaml.safe_dump({"limit_pd_target_to_joint_range": override}))
+    (path / "config/runtime.yaml").write_text(yaml.safe_dump({
+        "control_hz": 50, "limit_pd_target_to_joint_range": override,
+    }))
     with ControlHost(path) as host:
         host.start()
         expected = host.adapter.model.jnt_range[0, 1] if override else 0.75
@@ -101,7 +101,7 @@ def test_runtime_overrides_preset_for_simulation_only(tmp_path, override):
                 assert dict(frame.targets)["joint0"].q_des == expected
     with ReplayController(path, manifest=load_manifest(path)) as replay:
         sim = SimAdapter(replay.project.physics.model, replay.project.physics.data)
-        assert dict(replay.compute(sim.state()).targets)["joint0"].q_des == 0.3
+        assert dict(replay.compute(sim.state()).targets)["joint0"].q_des == expected
 
 
 @pytest.mark.parametrize("value", [None, "false", 0, 1, {}])

@@ -116,7 +116,7 @@ flowchart TB
 
 Python 负责项目加载、依赖排序、会话与资源管理，也执行控制图、观测填充和网页通信的编解码。OMO 的安装包是纯 Python，没有编译的计算内核；[ROS 1 收发扩展](https://github.com/OpenLegged/onboard-magic-os/blob/main/src/omo/native/ros1.cpp)和 [ROS 2 收发扩展](https://github.com/OpenLegged/onboard-magic-os/blob/main/src/omo/native/ros.cpp) `omo._ros_native` 是唯一的 C++ 部分，且为可选组件。两者都在使用它们的进程内加载，运行时无需编译。核对方法见[执行内核](install-release.md#执行内核)。
 
-- **真机消息映射**　ROS 1 从 `genpy` 生成的消息类[动态读取字段布局](https://github.com/OpenLegged/onboard-magic-os/blob/main/src/omo/ros/ros1_fields.py)，ROS 2 通过[类型内省](https://github.com/OpenLegged/onboard-magic-os/blob/main/src/omo/native/ros_fields.hpp)取得字段描述。两者使用同一套 YAML 映射规则。[关节反馈](https://github.com/OpenLegged/onboard-magic-os/blob/main/src/omo/native/joint_state.cpp)按项目顺序还原单位、方向和零偏。[指令组装](https://github.com/OpenLegged/onboard-magic-os/blob/main/src/omo/native/joints.cpp)按设备顺序写入逐关节记录或并列数组。
+- **真机消息映射**　ROS 1 从 `genpy` 生成的消息类[动态读取字段布局](https://github.com/OpenLegged/onboard-magic-os/blob/main/src/omo/ros/ros1_fields.py)，ROS 2 通过[类型内省](https://github.com/OpenLegged/onboard-magic-os/blob/main/src/omo/native/ros_fields.hpp)取得字段描述。两者使用同一套 YAML 映射规则。[关节反馈](https://github.com/OpenLegged/onboard-magic-os/blob/main/src/omo/native/joint_state.cpp)按项目顺序还原单位、方向和零偏。[指令组装](https://github.com/OpenLegged/onboard-magic-os/blob/main/src/omo/native/joints.cpp)按各输出的 `joints` 或预设顺序写入数组，用 `joint` 绑定单关节标量。
 - **真机周期发送**　两个原生扩展共用 C++ [反馈缓存](https://github.com/OpenLegged/onboard-magic-os/blob/main/src/omo/native/ros_feedback.hpp)、[周期调度](https://github.com/OpenLegged/onboard-magic-os/blob/main/src/omo/native/ros_stream.hpp)和[首发确认](https://github.com/OpenLegged/onboard-magic-os/blob/main/src/omo/real/stream.py)。只读采集、关节标定和策略运行共用接收端，按物理话题独立计时。采集不创建指令发布者。标定和策略把校验过的目标交给发送线程，按板端单调时钟调度并更新映射的序号和时间戳。需要逐次重算限矩的异步策略仍由 Python 调度。ROS 1 在后台核对 Master 的注册信息，检测有时间窗口，详见[真机输出的时钟与超时](real-ros-port.md#真机输出的时钟与超时)。
 - **控制图**　[算子描述](https://github.com/OpenLegged/botlab-python/blob/main/src/botlab/_runtime/_plan_description.py)标识内置处理器、参数和运行前提。控制图由 botlab-python 的执行器运行：编译时把同一依赖层级的同类小节点（motion 采样、模式选择、条件选择、空间数学、仿射、向量算术、比较、纯观测）合并成批量 NumPy 计算，输出共用一块连续数组，结果与逐节点执行按位一致。模型节点沿用原处理器、ONNX Runtime 会话、控制分频和推理统计。
 - **观测**　关节量、基座高度与速度、投影重力、IMU 和上一拍动作由 botlab-python 的编译观测程序（`_runtime/_observe.py`）一次调用填好：状态进入时的坐标与单位四元数检查、各行计算、结果检查都在这一次调用里，输出直接是各节点的缓冲区。配置在程序建立时读一次；绑定列表、处理器或输出缓冲被替换、或 reset 时重建，运行中原地改配置不再生效（reset 后生效）。命令、相机、扫描、查询和实测 IMU 样本仍逐项处理。网页传来的传感器样本始终优先。
@@ -139,11 +139,12 @@ Python 负责项目加载、依赖排序、会话与资源管理，也执行控�
 
 | 文件 | 负责的内容 |
 | --- | --- |
+| [`controller.py`](https://github.com/OpenLegged/onboard-magic-os/blob/main/examples/arm/controller.py) | Sim2Real 项目用唯一的 `Robot` 绑定模型和机器人预设。板端只读检查静态识别这项绑定，不运行项目控制器 |
 | [`config/runtime.yaml`](https://github.com/OpenLegged/onboard-magic-os/blob/main/examples/arm/config/runtime.yaml) | 项目、控制频率和物理频率。项目可读取起始过渡等选项，OMO 的 `CompiledProject` 还可执行 `gravity_guard` |
-| [`*.preset.yaml`](https://github.com/OpenLegged/onboard-magic-os/blob/main/examples/arm/arm.preset.yaml) | 关节名称、顺序、默认姿态、增益、动作缩放、位置范围和转速限矩曲线 |
-| [`config/sim2real.yaml`](https://github.com/OpenLegged/onboard-magic-os/blob/main/examples/arm/config/sim2real.yaml) | 项目启停步骤、原厂 ROS 接口、映射、设备限制与单机标定。通过 `robot.preset` 显式复用预设 |
+| [`*.preset.yaml`](https://github.com/OpenLegged/onboard-magic-os/blob/main/examples/arm/arm.preset.yaml) | 关节名称、顺序、默认姿态、工作增益、动作缩放和[仿真与真机共用的 `limits`](sim2real.md#23-预设中的控制限制) |
+| [`config/sim2real.yaml`](https://github.com/OpenLegged/onboard-magic-os/blob/main/examples/arm/config/sim2real.yaml) | 原厂 ROS 映射和发送频率、项目启停步骤、单机标定，以及可选的板端推理和[发送超时](sim2real.md#43-真机输出保护) |
 
-配置的校验顺序和兼容范围以 [Sim2Real](sim2real.md) 为准。设备连接地址和内部凭据由部署环境管理。
+新版 [Sim2Real](sim2real.md) 清单不兼容旧项目。设备连接地址和内部凭据由部署环境管理。部署时核对目标设备的接口和独立保护能力。
 
 `onboard-magic-os` 只提供 `src/omo`。`botlab` 包（SDK、原生运行时、HIL Agent 与 Gateway）由 [botlab-python](https://github.com/OpenLegged/botlab-python) 提供，OMO 在 `pyproject.toml` 和 `src/omo/_pin.py` 中固定其 Git 提交，并由 `omo._pin.verify()` 核对安装版本与打包源码摘要。升级步骤见[安装与发行](install-release.md#升级-botlab-python-版本)，开发约定见 [SDK 开发说明](sdk-cli.md#development)。旧版 [model-service](archive/model-service.md) 只把模型推理放到设备，验收完整控制器时请使用[网页 HIL](hil.md)。
 控制计划的 SDK 版本与运行时依赖分别记录，详见[控制计划](control-plan.md)。
