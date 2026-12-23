@@ -41,8 +41,10 @@ from omo.contract import (
     Receipt,
     RobotState,
 )
-from omo.wire import WireBus, omob
+from omo.wire import WireBus, omob, ws
 from omo.wire.bus import encode
+from omo.wire.page import MAX_RECORD, PageLink
+from tests.omo.test_ws import mask_frame
 
 # Not a skip: OMO supports Python 3.8+, and the pinned botlab-python imports its codec on every one
 # of them. A codec that does not import is a broken pin or install, and skipping here hid that.
@@ -335,6 +337,44 @@ def test_sensors_are_kept_for_their_generation_and_their_state_is_told_with_them
     )
     assert (stale.generation, stale.sensors) == (5, None)
     assert state.sensors == {"scan": (floats(9,),)}
+
+
+def test_a_state_keeps_its_arrays_once_the_next_state_is_read_after_it():
+    """Through the real link: a record's frames are read as views of it, and the framer unmasks
+    the next record in the buffer the last one was read into. What a state hands on — its
+    sensor slots, its columns — is its own, and is as it was once the next state has come."""
+    ours, theirs = socket.socketpair()
+    page = WireBus(page_wire=True)
+    page.attach(PageLink(ws.Connection.attached(ours, b"", MAX_RECORD), None))
+    page.seed_codec({"samples": {}, "generation": 1, "parameters": None, "seq": 0})
+    seen = []
+    page.subscribe(STATE, seen.append)
+    peer = ws.Connection.attached(theirs, b"", MAX_RECORD)
+    writer = omob.OmobLink(omob.load())
+    depth = np.arange(6, dtype="<u2") * 9000
+    try:
+        records = []
+        for step in (1, 2):
+            pixels = depth * step
+            state = page_state(sequence=step, qpos=(0.1 * step, -0.25, 1e-7),
+                               sensors={"front": ({"kind": "depth16", "width": 3, "height": 2, "data": pixels,
+                                                   "channel": 2, "depth_scale": 10.0},)})
+            records.append(mask_frame(0x2, b"".join(bytes(frame) for frame in writer.encode(STATE, state))))
+        theirs.sendall(b"".join(records))  # both records in one read: the second waits in the framer
+        page.spin(1)
+        page.spin(1)
+        assert len(seen) == 2
+        first, second = seen
+        read = lambda pixels: (pixels.astype("<f4") / np.float32(65535)).tobytes()  # noqa: E731
+        assert first.sensors == {"front": (read(depth),)}
+        assert second.sensors == {"front": (read(depth * 2),)}
+        assert first.sensors["front"] != second.sensors["front"]
+        assert first.qpos == (f32(0.1), -0.25, f32(1e-7)) and second.qpos == (f32(0.2), -0.25, f32(1e-7))
+        assert first.sim_data is None and second.sim_data is None
+        assert (first.sequence, second.sequence) == (1, 2)
+    finally:
+        page.close()
+        peer.finish()
 
 
 def test_a_state_with_a_number_that_is_not_finite_says_so_with_an_invalid_input():

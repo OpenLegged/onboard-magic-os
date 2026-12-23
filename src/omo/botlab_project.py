@@ -28,8 +28,6 @@ if TYPE_CHECKING:
 #: periods cover one computation and its delivery with headroom, while a
 #: command the page has not acknowledged cannot keep driving it long after.
 COMMAND_TIMEOUT_PERIODS = 5
-#: Telemetry without pending scene events is sent at most this often (10 Hz).
-TELEMETRY_MIN_INTERVAL_S = 0.1
 
 
 class ProjectNotSupported(OmoError):
@@ -172,12 +170,6 @@ class CompiledProject:
     def command_timeout_s(self) -> float:
         """How long a realtime command stays valid after its state."""
         return COMMAND_TIMEOUT_PERIODS / self.control_hz
-
-    @property
-    def has_unsent_scene_events(self) -> bool:
-        """Whether the latest computed step carries scene events not yet sent."""
-        return (self._result is not None and bool(self._result.scene_events)
-                and not self._events_sent)
 
     def snapshot_fields(self):
         """Extra arrays selected by the simulation project's own queries."""

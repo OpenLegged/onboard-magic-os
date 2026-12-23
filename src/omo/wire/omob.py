@@ -112,10 +112,14 @@ def _count(value) -> bool:
 
 def _floats(values):
     """A section's values as the contract's tuple of floats — ``None`` without one, or with a
-    value that is not finite."""
-    if values is None or not np.isfinite(values).all():
+    value that is not finite. The check is the column's sum: a NaN or an infinity reaches it
+    whatever else the column holds, and float32 values cannot overflow it."""
+    if values is None:
         return None
-    return tuple(values.tolist())
+    column = values.tolist()
+    if not math.isfinite(sum(column)):
+        return None
+    return tuple(column)
 
 
 def _broken(detail: str) -> ValueError:
@@ -133,6 +137,15 @@ def _float32(values) -> bytes:
     return np.ascontiguousarray(values, dtype="<f4").tobytes()
 
 
+_F32 = np.dtype("<f4")
+
+
+def _normalized(values, scale: int) -> bytes:
+    """Whole-number pixels as float32 in [0, 1]: one pass, the conversion and the division
+    together, where a cast and then a division each go over the image once."""
+    return np.divide(values, scale, dtype=_F32).tobytes()
+
+
 def _image(entry) -> bytes:
     """A camera image as the controller reads it: RGB and depth as float32 normalized to [0, 1]."""
     size = entry.height * entry.width
@@ -142,28 +155,29 @@ def _image(entry) -> bytes:
         pixels = load().frames.decode_rgb_jpeg(entry.data) if kind == "jpeg" else entry.data
         if pixels.size != size * 3:
             raise ValueError(f"[omo] a {kind} frame of {pixels.size} bytes is not {entry.width}x{entry.height}")
-        return (pixels.astype("<f4") / np.float32(255)).tobytes()
+        return _normalized(pixels, 255)
     data = entry.data
     if data.size != size:
         raise ValueError(f"[omo] a {kind} frame of {data.size} values is not {entry.width}x{entry.height}")
     if kind == "depth16":
-        return (data.astype("<f4") / np.float32(65535)).tobytes()
+        return _normalized(data, 65535)
     return _float32(data)
 
 
 class _Samples:
     """The latest sample of each of one sensor's slots, in the order the controller reads them: a
     float sensor's slots by index; a camera's images by channel, then the frame's age, then its
-    gimbal angles. Kept as an immutable snapshot: a new sample copies the old slot table rather
-    than mutating a state's snapshot in place."""
+    gimbal angles. The order is found again only when a slot the sensor never had arrives. In
+    realtime a new sample goes into a copy: a state that waits keeps the table it came with."""
 
-    __slots__ = ("floats", "images", "age", "angles")
+    __slots__ = ("floats", "images", "age", "angles", "order")
 
     def __init__(self) -> None:
         self.floats = {}
         self.images = {}
         self.age = None
         self.angles = None
+        self.order = None  # (the floats' channels, the images'), in order
 
     def copied(self) -> _Samples:
         other = _Samples()
@@ -171,14 +185,19 @@ class _Samples:
         other.images = dict(self.images)
         other.age = self.age
         other.angles = self.angles
+        other.order = self.order
         return other
 
     def keep(self, entry) -> None:
         # An image is 2-D, whatever carries it: a camera's depth goes out as 16-bit or as the floats
         # the renderer read. A float sensor's slot is 1-D, whatever its index.
         if entry.kind != "float" or len(entry.dims) == 2:
+            if self.order is not None and entry.channel not in self.images:
+                self.order = None
             self.images[entry.channel] = _image(entry)
         else:
+            if self.order is not None and entry.channel not in self.floats:
+                self.order = None
             self.floats[entry.channel] = _float32(entry.data)
         if entry.age_steps is not None:
             self.age = _float32(np.array([entry.age_steps]))
@@ -186,8 +205,11 @@ class _Samples:
             self.angles = _float32(np.array([entry.gimbal["pan"], entry.gimbal["tilt"]]))
 
     def slots(self) -> tuple:
-        slots = [self.floats[index] for index in sorted(self.floats)]
-        slots += [self.images[channel] for channel in sorted(self.images)]
+        if self.order is None:
+            self.order = (sorted(self.floats), sorted(self.images))
+        floats, images = self.order
+        slots = [self.floats[index] for index in floats]
+        slots += [self.images[channel] for channel in images]
         if self.age is not None:
             slots.append(self.age)
         if self.angles is not None:
@@ -196,6 +218,8 @@ class _Samples:
 
 
 def _inputs(items, bad: bool):
+    if not bad and len(items) == 1 and items[0].name == "simulation" and items[0].valid:
+        return SIMULATION_INPUTS  # the one descriptor a valid browser sample has, made once
     parsed = tuple(InputStatus(item.name, item.valid) for item in items)
     if bad:
         parsed += (InputStatus(transport.UNREADABLE, False),)
@@ -287,7 +311,11 @@ class OmobLink:
     """One peer's OMOB link: what came off it, decoded; what goes onto it, encoded."""
 
     def __init__(self, frames: Frames):
-        self._omob = frames.frames
+        codec = frames.frames
+        self._omob = codec
+        self._header = codec.HEADER_STRUCT  # the 32-byte head, as the codec reads it
+        self._magic = codec.OMOB_MAGIC
+        self._max_payload = codec.OMOB_MAX_PAYLOAD_BYTES
         self._topics = frames.topics  # control frame type -> topic
         self._types = {topic: kind for kind, topic in frames.topics.items()}  # topic -> control frame type
         self._samples = {}  # sensor id -> its latest samples
@@ -304,44 +332,64 @@ class OmobLink:
 
     # -- what the peer sent ----------------------------------------------------
 
-    def receive(self, buffer: bytearray, arrived: list) -> None:
+    def receive(self, buffer, arrived: list) -> bytes:
         """Take the whole frames off the start of ``buffer`` — cut and glued
         anywhere — and append ``(topic, payload, keep)`` to ``arrived`` for
         each one that is a message. A sensor frame is not one: it is kept for
-        the state it names. What is not a frame this wire defines raises
+        the state it names. What is left does not form a whole frame yet: it
+        is returned for the caller to keep with what comes next — unless
+        ``buffer`` is a ``bytearray``, whose frames are cut off it, and
+        nothing is returned. What is not a frame this wire defines raises
         :class:`OmoError`: it ends the link."""
         try:
-            self._receive(buffer, arrived)
+            return self._receive(buffer, arrived)
         except ValueError as error:  # the codec's every refusal
             raise OmoError(str(error)) from error
         except ImportError as error:  # no JPEG decoder on this board
             raise OmoError(str(error)) from error
 
-    def _receive(self, buffer: bytearray, arrived: list) -> None:
-        omob = self._omob
-        while len(buffer) >= HEADER_BYTES:
-            # Copies, never views of the buffer: a refusal keeps the frame it was raised in alive
-            # in its traceback, and a view held there would keep the bus from clearing the buffer.
-            header = omob.read_omo_wire_header(bytes(memoryview(buffer)[:HEADER_BYTES]))
-            size = HEADER_BYTES + header.payload_size
-            if len(buffer) < size:
-                return
-            message = self._take(bytes(memoryview(buffer)[:size]), header)
-            del buffer[:size]
+    def _receive(self, buffer, arrived: list) -> bytes:
+        """The frames of an immutable ``buffer`` are read through views of it:
+        nothing they leave behind keeps the record alive or the caller from
+        letting it go. Those of a ``bytearray`` are copied out before it is
+        cut: a refusal keeps the frame it was raised in alive in its
+        traceback, and a view held there would keep the caller from clearing
+        the buffer. Each frame's head is read once here, for what frames it;
+        the codec reads it again, whole, when it decodes the frame."""
+        cut = isinstance(buffer, bytearray)
+        view = None if cut else memoryview(buffer)
+        at, size = 0, len(buffer)
+        while size - at >= HEADER_BYTES:
+            magic, _, flags, kind, _, seq, payload, _, generation, _ = self._header.unpack_from(buffer, at)
+            if magic != self._magic:
+                raise OmoError("[omo] what came from the peer is not an OMOB v1 frame")
+            if payload > self._max_payload:
+                raise OmoError(
+                    f"[omo] a frame of {HEADER_BYTES + payload} bytes is past the "
+                    f"{HEADER_BYTES + self._max_payload} byte gateway limit"
+                )
+            end = at + HEADER_BYTES + payload
+            if end > size:
+                break
+            message = self._take(bytes(buffer[at:end]) if cut else view[at:end], kind, seq, generation, flags)
+            at = end
             if message is not None:
                 arrived.append(message)
+        if cut:
+            del buffer[:at]
+            return b""
+        return bytes(view[at:])
 
-    def _take(self, frame: bytes, header):
+    def _take(self, frame, kind: int, seq: int, generation: int, flags: int):
         omob = self._omob
-        kind = header.type
         if kind == omob.OMO_SENSOR:
-            self._sensor(frame, header.generation)
+            self._sensor(frame, generation)
             return None
         if kind == omob.OMO_STATE:
             if self._awaiting is not None:
                 raise OmoError(_PROMISED)
             if self._realtime:
-                return STATE, self._read_pending(frame, header), False
+                return STATE, self._read_pending(frame, seq, generation), False
             return STATE, self._read_state(frame), False
         if kind == omob.OMO_RECEIPT:
             return RECEIPT, _receipt(omob.decode_omo_receipt_frame(frame)), False
@@ -350,12 +398,12 @@ class OmobLink:
                 raise OmoError(_PROMISED)
             command = omob.decode_omo_command_frame(frame)
             if command.telemetry_follows:
-                self._awaiting = (command, header.seq, header.generation)
+                self._awaiting = (command, seq, generation)
                 return None
             return COMMAND, _command_text(command), False
         if kind == omob.OMO_TELEMETRY:
             waiting = self._awaiting
-            if waiting is None or (header.seq, header.generation) != waiting[1:]:
+            if waiting is None or (seq, generation) != waiting[1:]:
                 raise OmoError(_STRAY)
             self._awaiting = None
             telemetry = omob.decode_omo_control_frame(frame).document
@@ -369,7 +417,7 @@ class OmobLink:
             if request is None:
                 raise ValueError("[omo] the reset request is not understood")
             self._parameters = _declared(request[1])
-        return topic, text, bool(header.flags & omob.OMOB_FLAG_KEEP)
+        return topic, text, bool(flags & omob.OMOB_FLAG_KEEP)
 
     def _read_state(self, frame: bytes) -> RobotState:
         """The state, with the sensors read for it. What in it cannot be read
@@ -420,16 +468,18 @@ class OmobLink:
             view.last_applied_command_seq,
         )
 
-    def _read_pending(self, frame: bytes, header) -> PendingState:
+    def _read_pending(self, frame: bytes, seq: int, generation: int) -> PendingState:
         """Read a realtime state's fixed meta and keep the frame for a later full decode."""
         omob = self._omob
         mv = memoryview(frame)
         if len(mv) < _STATE_INPUTS_AT:
             raise _broken("STATE is shorter than its fixed meta")
+        head = self._header.unpack_from(mv)
+        stamp, meta_size = head[7], head[9]
         meta_flags, desc_count, str_off, str_len, desc_off = struct.unpack_from("<HHIII", mv, _STATE_STRING_TABLE)
         input_count = struct.unpack_from("<H", mv, _STATE_FIXED_AT + 2)[0]
         fixed_end = _STATE_INPUTS_AT + input_count * _STATE_STR_REF.size
-        meta_end = HEADER_BYTES + header.meta_size
+        meta_end = HEADER_BYTES + meta_size
         if meta_end < fixed_end:
             raise _broken("the meta block ends before the fixed meta does")
         if meta_flags != 0:
@@ -468,13 +518,12 @@ class OmobLink:
             raise _broken("STATE flags and string references disagree on its reason or session")
         last_applied = (_STATE_TAIL.unpack_from(mv, _STATE_TAIL_AT)[0]
                         if flags & 0x02 else None)
-        generation = header.generation
         samples = dict(self._samples) if self._generation == generation else None
         if self._generation is None or generation > self._generation:
             self._samples.clear()
             self._generation = generation
         return PendingState(
-            self, frame, target_id, generation, header.seq, header.stamp,
+            self, frame, target_id, generation, seq, stamp,
             omob.STATUS_NAMES[status_code], bool(flags & 0x01), reason, session,
             last_applied, samples, self._parameters,
         )
@@ -495,16 +544,14 @@ class OmobLink:
             self._generation = generation
         elif generation < self._generation:
             return  # of a generation the robot has left
+        samples = self._samples
         for entry in omob.decode_omo_sensor_frame(frame):
-            samples = self._samples.get(entry.id)
-            if samples is None:
-                samples = _Samples()
+            kept = samples.get(entry.id)
+            if kept is None:
+                kept = samples[entry.id] = _Samples()
             elif self._realtime:
-                # Copy on write: a pending state that holds the old table keeps it. The table's
-                # own references move to the copy; a pending state holds references of its own.
-                samples = samples.copied()
-            samples.keep(entry)
-            self._samples[entry.id] = samples
+                kept = samples[entry.id] = kept.copied()
+            kept.keep(entry)
 
     def _sensors(self):
         """Every sensor's slots in the order the controller reads them, or ``None`` with no sample."""

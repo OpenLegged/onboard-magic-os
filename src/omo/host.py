@@ -14,11 +14,10 @@ from __future__ import annotations
 import itertools
 import math
 import secrets
-import time
 from dataclasses import dataclass
 
 from ._errors import AdapterError, HostError
-from .botlab_project import TELEMETRY_MIN_INTERVAL_S, CompiledProject, ProjectNotSupported
+from .botlab_project import CompiledProject, ProjectNotSupported
 from .contract import (
     ACTIVE,
     IDLE,
@@ -37,6 +36,9 @@ STANDBY = "standby"
 RUNNING = "running"
 STOPPING = "stopping"
 FAULT = "fault"
+
+#: How often a page is told the numbers it only displays.
+DISPLAY_HZ = 10
 
 
 @dataclass(frozen=True)
@@ -137,7 +139,6 @@ class ControlHost:
             self._skipped = 0
             self._began: float | None = None  # the adapter's clock when the run began
             self._timings: Timings | None = None  # the run's, on this host's clock
-            self._last_telemetry_at: float | None = None
             if self._state == STANDBY:
                 self._reset_all()
         except BaseException:
@@ -196,7 +197,7 @@ class ControlHost:
         self._began = self.adapter.time
         self._advanced = 0
         self._skipped = 0
-        self._last_telemetry_at = None
+        self._told = None  # the states and keys the page last heard of
         self._timings = Timings(1 / self._project.control_hz, history=record_timings and not self._web_hil)
         self._state = RUNNING
         return self._session
@@ -242,9 +243,7 @@ class ControlHost:
         self._timings.computed()
         self._sequence = frame.sequence
         if self._web_hil:
-            telemetry = (self._realtime_telemetry() if self._realtime
-                         else self._web_hil_telemetry())
-            receipt = adapter.command(frame, telemetry=telemetry)
+            receipt = adapter.command(frame, telemetry=self._telemetry(result))
         else:
             receipt = adapter.command(frame)
         self._timings.answered()
@@ -277,6 +276,22 @@ class ControlHost:
         return TickReport(
             self.steps, state.stamp, frame.sequence, receipt, period, ended
         )
+
+    def _telemetry(self, result) -> dict | None:
+        """What goes to the page beside this step's command, or ``None``.
+
+        Numbers it only displays go at ``DISPLAY_HZ``. What it acts on or
+        counts goes with the step it happened in: a scene event, a state
+        machine's switch, a change of the keys claimed, a compute past its
+        period. A step that says nothing was therefore on time."""
+        told = ([item["stateCode"] for item in result.decisions], result.claimed_keys)
+        timings = self._timings.latest_ms()
+        every = max(1, round(self._project.control_hz / DISPLAY_HZ))
+        if (self._advanced % every and told == self._told and not result.scene_events
+                and timings["compute_ms"] <= 1000 / self._project.control_hz):
+            return None
+        self._told = told
+        return {**self._project.telemetry(), **timings, "receipt_ms": self.adapter.receipt_ms}
 
     def stop(self) -> Receipt:
         """End the run, recording stop acknowledgement separately from release."""
@@ -367,22 +382,6 @@ class ControlHost:
         self.close()
 
     # -- internals ----------------------------------------------------------
-
-    def _web_hil_telemetry(self) -> dict:
-        telemetry = {**self._project.telemetry(), **self._timings.latest_ms()}
-        telemetry["receipt_ms"] = self.adapter.receipt_ms
-        return telemetry
-
-    def _realtime_telemetry(self) -> dict | None:
-        """Telemetry at most 10 Hz, except when the step carries scene events."""
-        now = time.monotonic()
-        if (not self._project.has_unsent_scene_events
-                and self._last_telemetry_at is not None
-                and now - self._last_telemetry_at < TELEMETRY_MIN_INTERVAL_S):
-            return None
-        telemetry = self._web_hil_telemetry()
-        self._last_telemetry_at = now
-        return telemetry
 
     def _grid(self, stamp: float) -> int:
         """The control-period grid point ``t0 + k*T`` a stamp belongs to."""

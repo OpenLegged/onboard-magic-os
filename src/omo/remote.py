@@ -74,6 +74,8 @@ class RemoteAdapter:
         self._last: RobotState  # the last state the host went by: what the next one must be after
         self._realtime = False
         self._unanswered: dict[tuple, tuple[CommandFrame, float]] = {}
+        # A bus to an endpoint in this process carries a command as it is (omo.local).
+        self._encode_command = getattr(bus, "encode_command", transport.encode_frame)
         bus.subscribe(INFO, self._on_info, keep=True)
         bus.subscribe(STATE, self._on_state)
         bus.subscribe(RECEIPT, self._on_receipt)
@@ -186,7 +188,7 @@ class RemoteAdapter:
             self._step = None
         self._in_flight = frame
         try:
-            text = transport.encode_frame(frame, telemetry=telemetry)
+            text = self._encode_command(frame, telemetry=telemetry)
             self._checkpoint()
             self._sent_at = self._bus.now
             self._bus.publish(COMMAND, text)
@@ -222,7 +224,7 @@ class RemoteAdapter:
         if frame.kind == CONTROL:
             self._session = frame.session
         try:
-            text = transport.encode_frame(frame, telemetry=telemetry)
+            text = self._encode_command(frame, telemetry=telemetry)
             self._checkpoint()
             self._bus.publish(COMMAND, text)
         except BaseException:

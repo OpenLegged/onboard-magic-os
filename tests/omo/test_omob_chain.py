@@ -183,8 +183,12 @@ def test_a_camera_policy_runs_in_lockstep_over_the_page_wire(tmp_path, monkeypat
     assert [frame.sequence for frame, _ in page.frames] == list(range(1, STEPS + 1))
     assert [frame.expires_at for frame, _ in page.frames] == pytest.approx(
         [page.initial.stamp + PERIOD * index for index in range(2, STEPS + 2)])
-    assert all(telemetry is not None for _, telemetry in page.frames)
-    first, *rest = [telemetry["receipt_ms"] for _, telemetry in page.frames]
+    told = [telemetry for _, telemetry in page.frames]
+    every = round(1 / PERIOD / 10)
+    assert all(telemetry is not None for telemetry in told[::every])
+    assert all(telemetry is None or telemetry["compute_ms"] > PERIOD * 1000
+               for index, telemetry in enumerate(told) if index % every)
+    first, *rest = [telemetry["receipt_ms"] for telemetry in told if telemetry is not None]
     assert first is None and all(isinstance(ms, float) for ms in rest)
     [stop] = page.stops
     assert (stop.sequence, stop.kind) == (STEPS, STOP)

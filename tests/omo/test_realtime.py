@@ -5,12 +5,10 @@ import json
 import timeit
 from contextlib import closing
 from dataclasses import replace
-from types import SimpleNamespace
 
 import numpy as np
 import pytest
 
-from omo import host as host_module
 from omo import local, transport
 from omo._errors import AdapterError
 from omo.botlab_project import CompiledProject
@@ -586,56 +584,6 @@ def test_reconnect_and_old_pages_do_not_inherit_realtime_or_change_reset_bytes(t
             assert "clock" not in document["project"]
             # Lockstep subscriptions carry neither the realtime clock nor rate_hz.
             assert "rate_hz" not in json.dumps(document["project"])
-
-
-def test_realtime_telemetry_is_throttled_but_scene_events_always_go(monkeypatch):
-    clock = [0.0]
-    monkeypatch.setattr(host_module.time, "monotonic", lambda: clock[0])
-
-    class Project:
-        def __init__(self):
-            self.events = False
-            self.sent = 0
-
-        @property
-        def has_unsent_scene_events(self):
-            return self.events
-
-        def telemetry(self):
-            self.sent += 1
-            result = {"metrics": {}, "readback": {}, "calls": 0, "inference_ms": 0.0}
-            if self.events:
-                result["sceneEvents"] = [{"name": "scored", "data": [1.0]}]
-                self.events = False
-            return result
-
-    project = Project()
-    def web_hil_telemetry():
-        return {**project.telemetry(), "compute_ms": 0.0, "receipt_ms": None}
-
-    fake = SimpleNamespace(
-        _project=project,
-        _web_hil_telemetry=web_hil_telemetry,
-        _last_telemetry_at=None,
-    )
-    def send():
-        return ControlHost._realtime_telemetry(fake)
-
-    assert send() is not None and project.sent == 1
-    clock[0] = 0.02
-    assert send() is None and project.sent == 1  # throttled before 10 Hz
-    project.events = True
-    clock[0] = 0.03
-    mandatory = send()
-    assert mandatory is not None and mandatory["sceneEvents"] == [{"name": "scored", "data": [1.0]}]
-    assert project.sent == 2
-    clock[0] = 0.05
-    assert send() is None and project.sent == 2
-    clock[0] = 0.13
-    assert send() is not None and project.sent == 3
-    # Calls are at 0, .03 (scene event), .13: never more than 10 Hz otherwise.
-    clock[0] = 0.131
-    assert send() is None
 
 
 def test_state_hz_defaults_to_physics_rate_and_rejects_invalid_values(tmp_path):
