@@ -62,7 +62,6 @@ from collections.abc import Callable
 from concurrent.futures import Future
 from concurrent.futures import TimeoutError as FutureTimeout
 from contextlib import contextmanager, suppress
-from dataclasses import astuple
 from pathlib import Path
 
 from botlab.hil.protocol import MAX_FRAME_BYTES
@@ -70,7 +69,7 @@ from botlab.hil.protocol import MAX_FRAME_BYTES
 from . import contract, transport
 from ._errors import AdapterError
 from .bus import INFO, MANAGE_REQUEST, RECEIPT, STATE, MemoryBus
-from .hil.timing import HilTiming, Step
+from .hil.timing import HilTiming, Step, as_row
 from .manage import Refused
 from .remote import RemoteAdapter
 from .web_sim import WebSimulation
@@ -778,7 +777,7 @@ class DirectBus(MemoryBus):
             # the tuples are made outside it, on this thread and not the page's.
             snapshot = self.simulation.timing_snapshot()
             self.port.send(b"g" + _pack(None if snapshot is None else (
-                snapshot[0], [astuple(row) for row in snapshot[1]])))
+                snapshot[0], [as_row(row) for row in snapshot[1]])))
         elif head == b"X":
             self._asked_reset()
         else:

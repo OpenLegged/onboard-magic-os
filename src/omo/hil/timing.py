@@ -5,8 +5,9 @@ from __future__ import annotations
 import csv
 import os
 from collections import deque
-from dataclasses import astuple, dataclass, fields
+from dataclasses import dataclass, fields
 from itertools import islice
+from operator import attrgetter
 
 from botlab.compat import SLOTS
 
@@ -31,6 +32,10 @@ class Step:
     period_ms: float | None = None
     paused: bool = False
     status: str = "pending"
+
+
+#: A row's values as a plain tuple. ``astuple`` copies each value deeply, which the control thread cannot afford.
+as_row = attrgetter(*(field.name for field in fields(Step)))
 
 
 def summary(rows):
@@ -124,7 +129,7 @@ class HilTiming:
         class of OMO's but the contract's. The last row is still the one
         pending unless it ended."""
         current = self._current
-        return dict(count=self.count, rows=[astuple(row) for row in self.rows], pending=current is not None,
+        return dict(count=self.count, rows=[as_row(row) for row in self.rows], pending=current is not None,
                     origin=getattr(self, "_origin", None), sent_at=self._sent_at if current is not None else None,
                     state_at=self._state_at)
 
