@@ -44,7 +44,7 @@ import sys
 import threading
 from pathlib import Path
 
-from . import __version__
+from . import __version__, affinity
 from ._errors import OmoError
 from .acceleration import cli as acceleration
 
@@ -246,6 +246,14 @@ def _cmd_wire_sim(args: argparse.Namespace) -> int:
 
 
 def _cmd_wire_host(args: argparse.Namespace) -> int:
+    # Behind the paired service, a controller that chose no CPUs of its own loads on every CPU the
+    # service may use and goes back to what it inherited before its first control period. This is
+    # before the imports below, which are the first of that loading.
+    loading = None
+    if args.load_cpus is not None:
+        if args.local_fd is None:
+            raise OmoError("--load-cpus is given by the paired service, with --local-fd")
+        loading = affinity.Loading(args.load_cpus)
     from .host import ControlHost
     from .remote import RemoteAdapter
     from .wire.bus import WireBus
@@ -260,7 +268,7 @@ def _cmd_wire_host(args: argparse.Namespace) -> int:
             if args.page_fd is None:
                 raise OmoError("a controller behind the paired service is given the page link too (--page-fd)")
             return run_direct(args.project, args.local_fd, args.page_fd, timeout=args.timeout,
-                              seconds=args.seconds, describe=_describe, run=_run_remote)
+                              seconds=args.seconds, describe=_describe, run=_run_remote, loading=loading)
         address = _address(args.to)
         bus = WireBus()
         bus.dial(*address)
@@ -496,6 +504,7 @@ def build_parser() -> argparse.ArgumentParser:
     endpoint.add_argument("--to", help="the adapter's address, host:port")
     endpoint.add_argument("--local-fd", type=int, help=argparse.SUPPRESS)
     wire_host.add_argument("--page-fd", type=int, help=argparse.SUPPRESS)
+    wire_host.add_argument("--load-cpus", help=argparse.SUPPRESS)
     acceleration.add_selection(wire_host)
     _host_duration(wire_host)
     wire_host.add_argument(
