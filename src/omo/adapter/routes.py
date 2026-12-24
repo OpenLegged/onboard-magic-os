@@ -54,7 +54,8 @@ def expand_groups(document):
                 continue
             key = alias + "_imu"
             _require(key not in specs, path, f"IMU binding conflicts with {key}")
-            ep = {k: deepcopy(spec[k]) for k in ("node", "type", "topic", "qos") if k in spec}
+            # Preserve the physical publisher exactly, including the absence of a node.
+            ep = {k: deepcopy(spec[k]) for k in ("node", "source", "type", "topic", "qos") if k in spec}
             specs[key] = dict(ep, role="imu", fields={**stamp, **imu})
             clocks = io.get("clocks")
             if isinstance(clocks, dict) and alias in clocks:

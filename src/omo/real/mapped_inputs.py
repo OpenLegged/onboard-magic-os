@@ -215,7 +215,7 @@ def input_endpoints(io, joints_only=False):
     topic = imu.get("topic") if isinstance(imu, dict) else None
     if not joints_only and isinstance(topic, str) and topic in by_topic:
         ep = endpoints[by_topic[topic]]
-        _require(all(ep[k] == imu.get(k) for k in ("node", "type"))
+        _require(all(ep.get(k) == imu.get(k) for k in ("node", "source", "type"))
                  and ep["qos"] == io["qos"].get("imu"), "imu", "conflicting shared topic")
         ep["shared_imu"] = imu
     return endpoints

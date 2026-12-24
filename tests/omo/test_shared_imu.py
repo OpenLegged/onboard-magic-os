@@ -8,8 +8,9 @@ from omo import _clock as time
 from omo._errors import AdapterError, ManifestError
 from omo.adapter import MANIFEST_PATH, validate_manifest
 from omo.adapter.manifest import _validate_profile, read_yaml
+from omo.adapter.routes import expand_groups
 from omo.real import describe, inspect_graph, reader
-from omo.real.mapped_inputs import InputMap
+from omo.real.mapped_inputs import InputMap, input_endpoints
 from omo.real.ros_port import RosPort
 from omo.real.samples import map_recording
 from tests.omo.conftest import EXAMPLE
@@ -19,6 +20,22 @@ from tests.omo.test_ros_port import ros as ros
 
 TOPIC = "/bench/joints"
 KIND = "example_msgs/msg/LowState"
+
+
+@pytest.mark.parametrize("identity", [{"node": "/bench/driver"}, {"source": "bare_dds"}])
+def test_grouped_imu_inherits_the_declared_publisher(identity):
+    endpoint = dict(identity, topic=TOPIC, type=KIND, qos={"depth": 2})
+    fields = dict(stamp="header.stamp", joints={"items": "motors", "position": "q"},
+                  imu={"orientation": "base.quaternion", "angular_velocity": "base.gyro",
+                       "linear_acceleration": "base.acc"})
+    doc = {"io": {"inputs": {"lowstate": dict(endpoint, fields=fields)}, "clocks": {"lowstate": "ros"}}}
+    expand_groups(doc)
+    joint, imu = doc["io"]["inputs"].values()
+    for binding in (joint, imu):
+        assert {k: v for k, v in binding.items() if k not in ("fields", "role")} == endpoint
+        assert binding["fields"]["stamp"] == "header.stamp"
+    assert imu["role"] == "imu"
+    assert doc["io"]["clocks"] == {"lowstate": "ros", "lowstate_imu": "ros"}
 
 
 @pytest.mark.parametrize("receipt", [True, False])
@@ -180,3 +197,10 @@ def test_imu_on_same_topic_requires_identical_publisher(field, value):
     doc["io"]["inputs"]["motion"][field] = value
     with pytest.raises(ManifestError, match="conflicting shared topic"):
         _validate_profile(doc)
+
+
+def test_shared_imu_cannot_add_a_second_source_to_a_named_input():
+    io = _validate_profile(_document()).document["io"]
+    io["imu"]["source"] = "bare_dds"
+    with pytest.raises(ManifestError, match="conflicting shared topic"):
+        input_endpoints(io)

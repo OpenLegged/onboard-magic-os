@@ -80,8 +80,6 @@ def describe(manifest: Manifest, *, joints_only=False) -> dict[str, Any]:
                 if "shared_imu" in spec:
                     shared_imu[key] = spec["shared_imu"]
             continue
-        if role == "imu" and shared_imu:
-            continue
         if role == "joint_command" and "outputs" in io:
             from .mapped_outputs import output_endpoints
 
@@ -94,8 +92,11 @@ def describe(manifest: Manifest, *, joints_only=False) -> dict[str, Any]:
             differences.append(f"io.{role}: unknown")
             continue
         qos = (io["qos"] or {}).get(role)
-        endpoints.append(_endpoint(role, io[role], qos, differences,
-                                   discover_qos=bool(manifest.live_mode and role in INPUTS)))
+        endpoint = _endpoint(role, io[role], qos, differences,
+                             discover_qos=bool(manifest.live_mode and role in INPUTS))
+        # Validate both logical sources even when they share a single subscription.
+        if role != "imu" or not shared_imu:
+            endpoints.append(endpoint)
     services = {} if joints_only else io.get("services") or {}
     for key, spec in services.items():
         endpoints.append(_endpoint(f"services.{key}", spec, None, differences))

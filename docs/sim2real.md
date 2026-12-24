@@ -91,41 +91,6 @@ io:
 
 [多话题示例](config/sim2real-mapped.yaml)可替换 [`examples/arm`](https://github.com/OpenLegged/onboard-magic-os/tree/main/examples/arm) **副本**中的 `config/sim2real.yaml`。`q1` 和 `q2` 分别订阅 `/q1` 和 `/q2`。`pressure` 从 `/q1` 的同一条消息读取 `foot.pressure`，控制器可用 `robot.sensor_data("pressure", size=1)` 访问。`motor0` 向 `/target0` 发送五个数值字段，`motor1` 向 `/target1` 只发送目标角。该示例用于离线校验。
 
-#### 分别指定反馈和指令中的电机
-
-在同一份 `vendor_map` 里，可以混用名称简写和按方向指定的路径。`input` 引用 `io.inputs` 下的别名，`output` 引用 `io.outputs` 下的别名。只写一个方向时，另一侧保留项目同名和原有数组顺序规则。
-
-```yaml
-io:
-  vendor_map:
-    joint_a:
-      input: lowstate.joints[3]
-      output: lowcmd.joints[0]
-    joint_b:
-      input: lowstate.joints[id=12]
-      output: lowcmd.joints[id=12]
-    joint_c: motor_c
-    joint_d:
-      input: lowstate.joints[name=L_Ankle]
-      output: lowcmd.joints[name=Motor_14]
-```
-
-| 选择方式 | 反馈 | 指令 |
-| --- | --- | --- |
-| `joints[3]` | 取收到的原始数组第 4 个元素，保留前面的空槽 | 写入发送数组第 4 个元素。收发两侧的下标都从 0 开始，与预设中的关节序号无关 |
-| `joints[id=12]` | 每帧查找整数 ID 为 12 的元素 | 在该元素的 ID 字段写入整数 12。ID 要在 0 到 2⁶³−1 之间且符合 ROS 字段位宽 |
-| `joints[name=X]` | 每帧按名称精确查找 | 写入名称 `X`。字符串简写 `joint_c: motor_c` 对收发两侧使用同一名称，`"12"` 也始终按名称处理 |
-
-在 `fields.joints` 中用 `items` 指定实际数组，如 `motor_state`，用 `position`、`velocity` 等指定元素内的字段。并列数组可省略 `items`，也可沿用旧版平铺的 `fields`。路径中的 `joints` 指这组映射。名称和 ID 选择器默认使用 `name` 和 `id` 字段，原厂字段名不同可写 `name: label` 或 `id: motor_id`。使用 `fields.joints` 且未指定数组顺序时，仅有名称简写也会默认读写 `name`。旧版平铺字段未声明 `name` 时仍沿用原有顺序。
-
-同一个输入的 `fields.imu` 可从消息根路径读取姿态、角速度和线加速度，和关节共用一次订阅、同一帧消息和外层时间戳。仅需关节反馈时可以省略 IMU。
-
-- 反馈允许有未用槽位。下标越界、找不到指定名称或 ID、重复命中、两个关节选中同一个槽位都会拒绝该帧。同一数组的路径集中写在一个别名下。多组数组无法唯一确定归属时，请显式写出路径。
-- 发送时先保留指定下标，其余元素按预设顺序填入空位。显式 `joints` 顺序必须与下标一致。重复地址、冲突顺序和需要额外占位指令的下标会在加载时被拒绝。标定、策略和停机阻尼使用相同的发送映射。
-- 并列 ID 数组要求每个发送元素都指定 ID。结构体列表混用 ID 和其他选择器时，未指定 ID 的元素保留消息默认值，此时不允许显式 ID 0。若驱动按 ID 分发全部指令，请为每个电机显式指定 ID。
-
-[完整的单话题反馈示例](config/sim2real-routes.yaml)可用 `examples/arm` 副本离线校验。它从 `motor_state[3]` 读取 `joint0`，按名称查找 `joint1`，发送顺序为 `[joint1, joint0]`。使用新路径或共享 IMU 前，请同步更新 OMO 的原生 ROS 扩展。
-
 #### 按字段定义发送内容
 
 输出必须手写 `fields`，包括使用标准消息时。把下面的 `outputs` 和 `command_hz` 合并到上文已有的 `io` 中。驱动按关节名接收绝对目标角，自行设置增益。
@@ -157,6 +122,43 @@ io:
 当所有输出只选择 `effort` 这一种数值字段时，控制器提供直接力矩 `Effort.tau`。其余组合使用 `PositionPd`，其中 `effort` 默认发送前馈 `tau_ff`，即使力矩单独占用一个话题也是如此。可在对应输出的 `fields` 同级写 `effort_mode: zero` 固定前馈为零，默认是 `feedforward`。该选项不改变直接力矩。
 
 `limits.gains` 可省略。声明了某项增益范围时，工作值和实际下发值都须在该范围内。请核对驱动怎样处理未赋值字段和周期重发。若驱动把目标当成相对增量，每次重发都可能累加。正弦标定要求每个关节都映射 `position`，停止阻尼要求每个关节五个数值字段齐全。
+
+#### 分别指定反馈和指令中的电机
+
+在同一份 `vendor_map` 里，可以混用名称简写和按方向指定的路径。`input` 引用 `io.inputs` 下的别名，`output` 引用 `io.outputs` 下的别名。只写一个方向时，另一侧保留项目同名和原有数组顺序规则。
+
+```yaml
+io:
+  vendor_map:
+    joint_a:
+      input: lowstate.joints[3]
+      output: lowcmd.joints[0]
+    joint_b:
+      input: lowstate.joints[id=12]
+      output: lowcmd.joints[id=12]
+    joint_c: motor_c
+    joint_d:
+      input: lowstate.joints[name=L_Ankle]
+      output: lowcmd.joints[name=Motor_14]
+```
+
+| 选择方式 | 反馈 | 指令 |
+| --- | --- | --- |
+| `joints[3]` | 取收到的原始数组第 4 个元素，保留前面的空槽 | 写入发送数组第 4 个元素。收发两侧的下标都从 0 开始，与预设中的关节序号无关 |
+| `joints[id=12]` | 每帧查找整数 ID 为 12 的元素 | 在该元素的 ID 字段写入整数 12。ID 要在 0 到 2⁶³−1 之间且符合 ROS 字段位宽 |
+| `joints[name=X]` | 每帧按名称精确查找 | 写入名称 `X`。字符串简写 `joint_c: motor_c` 对收发两侧使用同一名称，`"12"` 也始终按名称处理 |
+
+在 `fields.joints` 中用 `items` 指定实际数组，如 `motor_state`，用 `position`、`velocity` 等指定元素内的字段。并列数组可省略 `items`，也可沿用旧版平铺的 `fields`。路径中的 `joints` 指这组映射。名称和 ID 选择器默认使用 `name` 和 `id` 字段，原厂字段名不同可写 `name: label` 或 `id: motor_id`。使用 `fields.joints` 且未指定数组顺序时，仅有名称简写也会默认读写 `name`。旧版平铺字段未声明 `name` 时仍沿用原有顺序。
+
+同一个输入的 `fields.imu` 可从消息根路径读取姿态、角速度和线加速度，和关节共用一次订阅、同一帧消息和外层时间戳。仅需关节反馈时可以省略 IMU。
+
+在支持原生 DDS 只读输入的版本中，使用 `source: bare_dds` 时只需在输入别名下声明一次，与 `topic` 同级。关节和 IMU 继承同一来源，不填写 `node`。这一配置可用于采集和监控，不能用于真机控制、标定输出或停机阻尼。
+
+- 反馈允许有未用槽位。下标越界、找不到指定名称或 ID、重复命中、两个关节选中同一个槽位都会拒绝该帧。同一数组的路径集中写在一个别名下。多组数组无法唯一确定归属时，请显式写出路径。
+- 发送时先保留指定下标，其余元素按预设顺序填入空位。显式 `joints` 顺序必须与下标一致。重复地址、冲突顺序和需要额外占位指令的下标会在加载时被拒绝。标定、策略和停机阻尼使用相同的发送映射。
+- 并列 ID 数组要求每个发送元素都指定 ID。结构体列表混用 ID 和其他选择器时，未指定 ID 的元素保留消息默认值，此时不允许显式 ID 0。若驱动按 ID 分发全部指令，请为每个电机显式指定 ID。
+
+[完整的单话题反馈示例](config/sim2real-routes.yaml)可用 `examples/arm` 副本离线校验。它从 `motor_state[3]` 读取 `joint0`，按名称查找 `joint1`，发送顺序为 `[joint1, joint0]`。使用新路径或共享 IMU 前，请同步更新 OMO 的原生 ROS 扩展。
 
 #### QoS、服务与时钟
 
