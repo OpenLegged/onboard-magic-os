@@ -1,19 +1,23 @@
 """Exercise board installation with a fake systemd manager and local files only."""
 from __future__ import annotations
 
+import gzip
 import hashlib
+import io
 import json
 import os
 import shutil
 import stat
 import subprocess
 import sys
+import tarfile
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 
 from scripts import board_services as board
+from scripts import install_board
 
 INSTALL = ["install", "--device", "omo-lab"]
 PREFLIGHT = ["preflight", "--device", "omo-lab", "--sha256", "a" * 64,
@@ -1266,6 +1270,178 @@ def test_upgrade_restarts_on_the_new_release_or_restores_the_old_one(rig, monkey
         assert steps[3:] == [("install_release.py", "rollback"), ("previous_services.py", "install"),
                              ("board_services.py", "start")]
         assert state["error"] == "not ready" and len(stops) == 2
+
+
+VERSION = "rknn 2.5.0 python 3.10"
+
+
+def npu_tools(tmp_path, name="tools"):
+    """NPU tools as install_board.py packs them: what the manifest says of them, and the archive."""
+    folder = tmp_path / name
+    (folder / "compiler").mkdir(parents=True)
+    (folder / "compiler/librknn.so").write_bytes(b"\0rknn")
+    (folder / "version").write_text(VERSION, encoding="ascii")
+    archive = tmp_path / f"{name}.tar.gz"
+    return install_board.pack_npu(folder, archive, VERSION), archive.read_bytes()
+
+
+def installed_tools(home, version=None):
+    """What an earlier installation left under ~/.omo/npu, and a conversion it gave up on."""
+    if version is not None:
+        npu = home / ".omo/npu"
+        (npu / "compiler").mkdir(parents=True)
+        (npu / "compiler/librknn.so").write_bytes(b"\0old")
+        (npu / "version").write_text(version, encoding="ascii")
+    failed = home / ".omo/accelerators/rk3588/abc.failed"
+    failed.parent.mkdir(parents=True, exist_ok=True)
+    failed.touch()
+    return failed
+
+
+def upgrade_with_tools(rig, monkeypatch, *, fails=None, npu=None, blob=None):
+    """The package the service leaves for the unit, and a recording stand-in for the release switch."""
+    package = rig.root / "upgrade/package"
+    (package / "wheels").mkdir(parents=True)
+    (package / "wheels/pip-25-py3-none-any.whl").touch()
+    info = {"revision": "dev-2", "wheel": "omo.whl", "sha256": "a" * 64, "wheelhouse_sha256": "b" * 64}
+    if npu is not None:
+        info["npu"] = npu
+        (package / board.NPU_ARCHIVE).write_bytes(blob)
+    (package / "omo-upgrade.json").write_text(json.dumps(info))
+    (rig.root / "upgrade.json").write_text('{"state": "installing"}')
+    rig.entry.write_text(board.HEADER + "old")
+    new = rig.root / "releases/new"
+    (new / "bin").mkdir(parents=True, exist_ok=True)
+    (new / "bin/omo").touch(mode=0o700)
+    (new / "release.json").write_text("{}")
+    events = []
+
+    def point(release):
+        (rig.root / "current").unlink()
+        (rig.root / "current").symlink_to(release)
+
+    def run_step(command, timeout=None):
+        script, words = Path(command[2]).name, [str(item) for item in command[3:]]
+        op = next(word for word in ("rollback", "install", "start") if word in words)
+        events.append(op)
+        if script == "install_release.py":
+            if op == "install" and fails == "install":
+                raise ValueError("no compiler")
+            point(new if op == "install" else rig.release)
+        elif op == "start":
+            assert Path(command[0]) == board.installed_release(rig.root) / "bin/python"
+            if fails == "start" and board.installed_release(rig.root) == new:
+                raise ValueError("not ready")
+
+    monkeypatch.setattr(board, "run_step", run_step)
+    monkeypatch.setattr(board, "systemctl", lambda *args, **kw: events.append("stop"))
+    switch = board.NpuTools.switch
+
+    def switching(self):
+        # The upgrade calls switch() either way; it switches only once the tools were checked.
+        if self._checked:
+            events.append("switch")
+        switch(self)
+
+    monkeypatch.setattr(board.NpuTools, "switch", switching)
+    code = None
+    try:
+        code = board.main(["upgrade", "--root", str(rig.root), "--package", str(package), "--id", "f" * 64])
+    except SystemExit as exit_:
+        code = exit_.code
+    state = json.loads((rig.root / "upgrade.json").read_text())
+    home = Path.home() / ".omo"
+    return SimpleNamespace(code=code, state=state, events=events, home=home, npu=home / "npu")
+
+
+@pytest.mark.parametrize("previous", [None, "rknn 2.4.0 python 3.10"])
+def test_upgrade_installs_the_npu_tools_before_the_new_release_starts(rig, monkeypatch, tmp_path, previous):
+    failed = installed_tools(rig.home, previous)
+    info, blob = npu_tools(tmp_path)
+    done = upgrade_with_tools(rig, monkeypatch, npu=info, blob=blob)
+    assert done.code == 0 and done.state["state"] == "done"
+    assert board.installed_release(rig.root).name == "new"
+    # In place before the service stops, so that no release starts with half of either set.
+    assert done.events == ["install", "switch", "stop", "install", "start"]
+    assert (done.npu / "version").read_text(encoding="ascii") == VERSION
+    assert (done.npu / "compiler/librknn.so").read_bytes() == b"\0rknn"
+    assert not (done.home / "npu.new").exists() and not (done.home / "npu.old").exists()
+    assert not (rig.root / "upgrade").exists()
+    if previous:  # What they replaced is gone, and with it the conversion failures it caused.
+        assert not failed.exists()
+        assert sorted(path.name for path in done.npu.iterdir()) == ["compiler", "version"]
+
+
+@pytest.mark.parametrize("previous", ["rknn 2.4.0 python 3.10", None])
+@pytest.mark.parametrize("fails", ["install", "start"])
+def test_upgrade_puts_the_previous_npu_tools_back_with_the_previous_release(
+        rig, monkeypatch, tmp_path, fails, previous):
+    failed = installed_tools(rig.home, previous)
+    info, blob = npu_tools(tmp_path)
+    done = upgrade_with_tools(rig, monkeypatch, fails=fails, npu=info, blob=blob)
+    assert done.code and done.state["state"] == "failed" and done.state["restored"]
+    assert board.installed_release(rig.root) == rig.release
+    assert not (done.home / "npu.new").exists() and not (done.home / "npu.old").exists()
+    assert not (rig.root / "upgrade").exists()
+    if fails == "install":  # The new release never became current: the running one was never touched.
+        assert done.events == ["install"]
+    else:
+        assert done.events == ["install", "switch", "stop", "install", "start", "rollback", "stop", "install", "start"]
+    if previous:
+        assert (done.npu / "version").read_text(encoding="ascii") == previous
+        assert (done.npu / "compiler/librknn.so").read_bytes() == b"\0old" and failed.exists()
+    else:
+        assert not done.npu.exists()
+
+
+def test_upgrade_leaves_npu_tools_of_the_same_version_alone(rig, monkeypatch, tmp_path):
+    failed = installed_tools(rig.home, VERSION)
+    (rig.home / ".omo/npu/stray").touch()
+    info, blob = npu_tools(tmp_path)
+    done = upgrade_with_tools(rig, monkeypatch, npu=info, blob=blob)
+    assert done.code == 0 and done.state["state"] == "done"
+    assert done.events == ["install", "stop", "install", "start"]
+    assert (done.npu / "compiler/librknn.so").read_bytes() == b"\0old" and (done.npu / "stray").exists()
+    assert failed.exists()
+
+
+def test_upgrade_refuses_npu_tools_that_are_not_what_the_package_says(rig, monkeypatch, tmp_path):
+    failed = installed_tools(rig.home, "rknn 2.4.0 python 3.10")
+    info, blob = npu_tools(tmp_path)
+
+    def signed(entry, content=b""):
+        """The tools' archive around one entry, and the digest the package would give it."""
+        out = io.BytesIO()
+        with gzip.GzipFile(fileobj=out, mode="wb", mtime=0) as packed, \
+                tarfile.open(fileobj=packed, mode="w|") as files:
+            entry.size = len(content)
+            files.addfile(entry, io.BytesIO(content) if content else None)
+        return {**info, "sha256": hashlib.sha256(out.getvalue()).hexdigest()}, out.getvalue()
+
+    outside = tarfile.TarInfo("../outside")
+    link = tarfile.TarInfo("compiler/link")
+    link.type, link.linkname = tarfile.SYMTYPE, "/etc"
+    cases = [
+        ({**info, "sha256": "0" * 64}, blob, "damaged"),
+        ({**info, "sha256": hashlib.sha256(b"not an archive").hexdigest()}, b"not an archive", "damaged"),
+        ({**info, "tree_sha256": "0" * 64}, blob, "differ from their manifest"),
+        ({**info, "version": "rknn 2.5.0 python 3.11"}, blob, "differ from their manifest"),
+        (*signed(outside, b"evil"), "Unexpected entry"),
+        (*signed(link), "Unexpected entry"),
+        ({"version": VERSION}, blob, "does not say"),
+    ]
+    for npu, blob, reason in cases:
+        done = upgrade_with_tools(rig, monkeypatch, npu=npu, blob=blob)
+        assert done.code and done.state["state"] == "failed", done.state
+        assert reason in done.state["error"], done.state
+        # Nothing was put in place or stopped: the running release keeps the tools it started with.
+        assert "switch" not in done.events and "stop" not in done.events
+        assert (done.npu / "version").read_text(encoding="ascii") == "rknn 2.4.0 python 3.10"
+        assert (done.npu / "compiler/librknn.so").read_bytes() == b"\0old" and failed.exists()
+        assert not (done.home / "npu.new").exists() and not (done.home / "npu.old").exists()
+        assert not (rig.root / "upgrade").exists()
+        assert board.installed_release(rig.root) == rig.release
+    assert not (rig.home / "outside").exists()
 
 
 def test_step_failure_keeps_the_last_line_as_the_reason():

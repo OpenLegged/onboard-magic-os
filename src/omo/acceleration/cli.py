@@ -73,7 +73,8 @@ def selection(folders, *, host_project=None):
 
         settings = project_settings(Path(host_project) / MANIFEST_PATH)
         cpus, note = controller_cpus(settings.cpu_affinity)
-        if note:
+        # The console is no run log: the default is said where it had something to place.
+        if note and (cpus or settings.cpu_affinity != "auto"):
             print(note, file=sys.stderr)
         if "OMO_ORT_THREADS" not in os.environ:
             overrides["OMO_ORT_THREADS"] = str(settings.ort_threads)

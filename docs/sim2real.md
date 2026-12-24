@@ -62,16 +62,16 @@ inference:
 
 ### 板端控制器选核
 
-要让板端 HIL 控制器和真机策略计算进程使用大核，在 `config/sim2real.yaml` 中添加以下配置。已有 `inference` 时，只需在同一段添加 `cpu_affinity`。
+板端 HIL 控制器和真机策略计算进程默认优先大核。要把某个项目固定在大核或小核上，在 `config/sim2real.yaml` 中添加以下配置。已有 `inference` 时，只需在同一段添加 `cpu_affinity`。
 
 ```yaml
 inference:
-  cpu_affinity: big
+  cpu_affinity: little
 ```
 
-`cpu_affinity` 只接受小写的 `auto`（默认，沿用现有调度）、`big`（大核）或 `little`（小核）。选核不改变常驻服务、ROS 指令发送进程或关节标定的 CPU 绑定，也不改变模型的 NPU 加速设置。
+`cpu_affinity` 只接受小写的 `auto`（默认，优先大核）、`big`（大核）或 `little`（小核）。选核不改变常驻服务、ROS 指令发送进程或关节标定的 CPU 绑定，也不改变模型的 NPU 加速设置。
 
-`auto` 下，板端 HIL 控制器只把一次性加载放在服务启动时允许的全部核心上：解释器启动后的导入、项目模型与控制图的编译、推理会话的建立。项目打开后、首个控制周期之前，进程的全部线程回到启动时沿用的 CPU 集合（服务绑在小核时即小核），运行日志写一行 `omo-affinity: auto, loaded on CPUs [...], controlling on the inherited CPUs [...]`。控制周期内的调度与原先相同。显式选择 `big` 或 `little` 时控制器从头到尾只在所选核心上。服务自己解包、校验项目的一次性工作同样可用这组核心，服务线程本身仍留在小核。
+`auto` 下，服务启动时允许的 CPU 里认得出大核时，控制器在解释器启动之前就绑到大核：导入、项目模型与控制图的编译、推理会话的建立和控制周期都在大核上，进程之后建立的线程（含推理与数值库线程）继承同一份 CPU 掩码。运行日志写一行 `omo-affinity: auto requested, big CPUs [...]`。认不出大核时——拓扑未知（例如 systemd 或 `taskset` 已把服务限制在同一类核心上）、没有大核，或 cgroup cpuset / CPU 掩码不允许使用这些核心——控制器沿用启动时继承的 CPU 集合，同样写一行 `omo-affinity`（如 `omo-affinity: auto requested, no distinct CPU clusters available, inheriting affinity`）。显式选择 `big` 或 `little` 时控制器从头到尾只在所选核心上。服务自己解包、校验项目的一次性工作用服务启动时允许的全部核心，服务线程本身仍留在小核。
 
 在 Linux 上，OMO 按 `cpu_capacity` 区分大小核，只在服务启动时允许的 CPU 范围内选择。若无法区分，例如 systemd 已将服务限制在同一类核心上，显式选择大核或小核时会保留继承的 CPU 绑定。运行日志中的 `omo-affinity` 会列出选定的 CPU 编号或沿用原绑定的原因。
 

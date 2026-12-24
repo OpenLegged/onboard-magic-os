@@ -592,10 +592,12 @@ def test_a_run_is_started_on_what_is_deployed_and_its_end_is_told(managed):
     refused = managed.ask("start", **START, seconds=1)
     assert refused["ok"] is False and "a run is going (run 1)" in refused["error"]
 
-    # What it printed is read from a line on.
-    soon(lambda: len(managed.ask("log")["lines"]) >= 2)
-    log = managed.ask("log", after=1, max=1)
-    assert log["run"] == 1 and log["lines"][0][0] == 1
+    # Where the default placed the controller is the run's first line; what the host printed is
+    # read from a line on.
+    soon(lambda: len(managed.ask("log")["lines"]) >= 3)
+    assert managed.ask("log", max=1)["lines"][0][1].startswith("omo-affinity: auto requested, ")
+    log = managed.ask("log", after=2, max=1)
+    assert log["run"] == 1 and log["lines"][0][0] == 2
     assert log["lines"][0][1].startswith("adapter: ")
 
     told = managed.hear("run.ended")
@@ -605,14 +607,14 @@ def test_a_run_is_started_on_what_is_deployed_and_its_end_is_told(managed):
     assert ended["runtime"] == managed.ask("status")["runtime"]
     assert ended["reason"] == "standby" and 0.3 <= ended["wall"] < 3
     assert [line[1].split(":")[0] for line in ended["lines"]] == [
-        "OMO arm", "adapter", "ran 0.3 s", "host", "joints",
+        "omo-affinity", "OMO arm", "adapter", "ran 0.3 s", "host", "joints",
     ]
     assert managed.ask("status")["run"] == ended
 
     # On disk, as the page that comes back reads it.
     root = Path(managed.ask("status")["root"])
     assert json.loads((root / "runs" / "1.json").read_text(encoding="utf-8")) == ended
-    assert (root / "runs" / "1.log").read_text(encoding="utf-8").count("\n") == 5
+    assert (root / "runs" / "1.log").read_text(encoding="utf-8").count("\n") == 6
 
 
 def test_a_run_that_faults_or_cannot_open_is_failed_with_its_own_words(tmp_path, monkeypatch):
@@ -762,8 +764,8 @@ def test_omitting_duration_starts_no_deadline_timer_and_allows_stop_after_reconn
         held.deploy()
         run = held.ask("start", **START, timeout=2.5)["run"]
         assert run["state"] == "running" and run["seconds"] is None
-        soon(lambda: held.ask("log")["printed"] > 0)
-        assert held.ask("log")["lines"][0][1] == "['None', '2.5']"
+        soon(lambda: held.ask("log")["printed"] > 1)  # the placement's line, then the host's
+        assert held.ask("log")["lines"][-1][1] == "['None', '2.5']"
         assert not timers
         held.disconnect()
         held.connect()
@@ -801,9 +803,10 @@ def test_a_run_outlives_the_link_and_the_page_that_comes_back_reads_how_it_ended
     assert status["run"]["ended"] == "finished" and status["run"]["lines"][-1][1] == "joints: joint0=+0.000000"
     assert held.notices == []  # nothing of the run is told again to a page that was not there
     log = held.ask("log")
-    assert log["printed"] == 5 and len(log["lines"]) == 5
-    assert held.ask("log", after=4)["lines"] == [[4, "joints: joint0=+0.000000"]]
-    assert held.ask("log", after=4, max=1)["lines"][-1][0] == 4
+    assert log["printed"] == 6 and len(log["lines"]) == 6  # the placement's line, then the host's five
+    assert log["lines"][0][1].startswith("omo-affinity: auto requested, ")
+    assert held.ask("log", after=5)["lines"] == [[5, "joints: joint0=+0.000000"]]
+    assert held.ask("log", after=5, max=1)["lines"][-1][0] == 5
     # A stop for a run that is long over says so, and starts nothing.
     assert held.ask("stop")["run"]["ended"] == "finished"
     assert held.ask("projects.stage", manifest=MANIFEST)["already_deployed"]

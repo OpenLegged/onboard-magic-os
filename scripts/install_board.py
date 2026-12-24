@@ -32,6 +32,14 @@ RKNN = "2.5.0"
 RKNN_RUNTIME = (f"https://raw.githubusercontent.com/airockchip/rknn-toolkit2/v{RKNN}/rknpu2/runtime/Linux/"
                 "librknn_api/aarch64/librknnrt.so")
 RKNN_RUNTIME_SHA256 = "4b6cc575bedf8952b13db4b1190fa3b3d2ac213f00be774ff6ccd19d651970c0"
+# The package manifest's format. 2 is 1 plus the NPU tools in one compressed file, which
+# an OMO that knows only format 1 refuses by name instead of installing without them.
+FORMAT = 1
+NPU_FORMAT = 2
+NPU_ARCHIVE = "npu.tar.gz"
+# What the board's service accepts in one upload (omo.manage.MAX_ARCHIVE). Keep in step with it.
+MAX_ARCHIVE = 512 * 1024 * 1024
+ACCELERATORS = {"rknn": "the Rockchip NPU tools (rknn-toolkit2, rknn-toolkit-lite2 and librknnrt.so)"}
 UNPACK_NPU = """
 import os, pathlib, shutil, sys, tarfile
 home = pathlib.Path.home() / ".omo"
@@ -170,8 +178,8 @@ def npu_version(board: dict) -> str:
     return f"rknn {RKNN} python {major}.{minor}"
 
 
-def install_npu(ssh: list[str], folder: Path, tags: list[str], version: str) -> None:
-    """Download the converter and runtime here, then unpack them under ~/.omo/npu on the board."""
+def download_npu(folder: Path, tags: list[str], version: str) -> None:
+    """Fetch the converter and runtime into ``folder``, laid out as the board keeps ~/.omo/npu."""
     folder.mkdir()
     pip = [sys.executable, "-m", "pip", "--disable-pip-version-check", "--no-input", "install",
            "--quiet", "--no-compile", "--only-binary=:all:", *tags]
@@ -184,6 +192,11 @@ def install_npu(ssh: list[str], folder: Path, tags: list[str], version: str) -> 
     if sha256(library) != RKNN_RUNTIME_SHA256:
         raise ValueError("Unexpected librknnrt.so contents")
     (folder / "version").write_text(version, encoding="ascii")
+
+
+def install_npu(ssh: list[str], folder: Path, tags: list[str], version: str) -> None:
+    """Download the converter and runtime here, then unpack them under ~/.omo/npu on the board."""
+    download_npu(folder, tags, version)
     unpack = subprocess.Popen([*ssh, shlex.join(["python3", "-I", "-c", UNPACK_NPU])], stdin=subprocess.PIPE)
     try:
         with unpack.stdin, gzip.GzipFile(fileobj=unpack.stdin, mode="wb", compresslevel=1) as packed, \
@@ -193,6 +206,41 @@ def install_npu(ssh: list[str], folder: Path, tags: list[str], version: str) -> 
         code = unpack.wait()
     if code:
         raise subprocess.CalledProcessError(code, ["ssh"])
+
+
+def tree_sha256(folder: Path) -> str:
+    """One digest for a tree of regular files: each file's digest and path, in path order.
+
+    board_services.py computes the same from what it unpacked."""
+    files = sorted((path.relative_to(folder).as_posix(), path)
+                   for path in folder.rglob("*") if path.is_file())
+    manifest = "".join(f"{sha256(path)}  {name}\n" for name, path in files)
+    return hashlib.sha256(manifest.encode()).hexdigest()
+
+
+def installs_npu(helper: Path) -> bool:
+    """Whether a revision's board_services.py puts a package's NPU tools in place: it names
+    their archive. One from before the tools rode along would install OMO and drop them."""
+    return f'NPU_ARCHIVE = "{NPU_ARCHIVE}"'.encode() in helper.read_bytes()
+
+
+def pack_npu(folder: Path, archive: Path, version: str) -> dict:
+    """The NPU tools as one compressed file of regular files, and what the board checks them against."""
+    files = sorted((path.relative_to(folder).as_posix(), path) for path in folder.rglob("*"))
+    if any(path.is_symlink() or not (path.is_dir() or path.is_file()) for _, path in files):
+        raise ValueError(f"Expected only regular files and folders in {folder}")
+    with archive.open("wb") as raw, \
+            gzip.GzipFile(fileobj=raw, mode="wb", compresslevel=6, mtime=0) as packed, \
+            tarfile.open(fileobj=packed, mode="w|", format=tarfile.PAX_FORMAT) as tar:
+        for name, path in files:
+            if path.is_file():
+                # Nothing of this computer's account or clock, only the permissions the board needs.
+                entry = tarfile.TarInfo(name)
+                entry.size = path.stat().st_size
+                entry.mode = 0o755 if path.stat().st_mode & 0o111 else 0o644
+                with path.open("rb") as source:
+                    tar.addfile(entry, source)
+    return {"version": version, "sha256": sha256(archive), "tree_sha256": tree_sha256(folder)}
 
 
 def wheelhouse_sha256(wheels: Path) -> str:
@@ -235,28 +283,51 @@ def platform_spec(value: str) -> dict:
                 patch=int(match[3]), free_threaded=False, libc="glibc " + match[4])
 
 
-def pack(output: Path, board: dict, revision: str | None = None) -> None:
-    """Write the package that BotLab uploads to a board already running OMO."""
+def pack(output: Path, board: dict, revision: str | None = None,
+         accelerator: str | None = None) -> None:
+    """Write the package that BotLab uploads to a board already running OMO.
+
+    ``accelerator`` names the board's inference tools the package carries besides OMO."""
     if revision is not None and not re.fullmatch(GIT_REF, revision):
         raise ValueError("OMO revision must be a complete commit SHA or a tag name")
     tags = wheel_tags(board)
+    # The tools are asked for by name: what npu_version would give a Rockchip board of this platform.
+    version = npu_version({**board, "rknpu": True}) if accelerator is not None else ""
+    if accelerator is not None and not version:
+        raise ValueError(f"The Rockchip NPU tools are built for aarch64 with Python 3.8 to 3.12, "
+                         f"not for {board['machine']} with Python {'.'.join(map(str, board['python']))}")
     print(f"Preparing OMO {revision or 'main'} for {board['machine']} {board['python']}…", flush=True)
     with tempfile.TemporaryDirectory(prefix="omo-board-") as tmp:
         folder = Path(tmp) / "package"
         folder.mkdir()
         prepare(folder, tags, revision)
-        write_package(folder, output, board, revision or "main")
+        npu = None
+        if accelerator is not None:
+            # The package's own board_services.py installs the tools, from the same revision as OMO.
+            if not installs_npu(folder / "board_services.py"):
+                raise ValueError(f"OMO {revision or 'main'} cannot install NPU tools from an upgrade "
+                                 "package. Name a revision that carries them, or pack without --accelerator.")
+            print("Downloading the Rockchip NPU tools for the package…", flush=True)
+            tools = Path(tmp) / "npu"
+            download_npu(tools, tags, version)
+            npu = pack_npu(tools, folder / NPU_ARCHIVE, version)
+        write_package(folder, output, board, revision or "main", npu)
     print(f"Saved {output} ({output.stat().st_size / 1e6:.0f} MB). Open the device details in BotLab and choose this file.")
 
 
-def write_package(folder: Path, output: Path, board: dict, revision: str) -> None:
+def write_package(folder: Path, output: Path, board: dict, revision: str, npu: dict | None = None) -> None:
+    """The manifest and the package: every regular file, with nothing of this computer."""
     wheel = single(folder, "onboard_magic_os-*.whl")
     (folder / "omo-upgrade.json").write_text(json.dumps({
-        "format": 1, "revision": revision, "machine": board["machine"], "python": board["python"],
+        "format": NPU_FORMAT if npu is not None else FORMAT, "revision": revision,
+        "machine": board["machine"], "python": board["python"],
         "wheel": wheel.name, "sha256": sha256(wheel), "wheelhouse_sha256": wheelhouse_sha256(folder / "wheels"),
+        **({"npu": npu} if npu is not None else {}),
     }), encoding="utf-8")
     staged = output.with_name(output.name + ".part")
     try:
+        # pax adds a header only for a name past ustar's 100 bytes, which wheels with several
+        # platform tags reach. Every other entry is the same ustar record; the board reads both.
         with tarfile.open(staged, "w", format=tarfile.PAX_FORMAT) as archive:
             for path in sorted(folder.rglob("*")):
                 if path.is_file():
@@ -265,6 +336,11 @@ def write_package(folder: Path, output: Path, board: dict, revision: str) -> Non
                     entry.size = path.stat().st_size
                     with path.open("rb") as source:
                         archive.addfile(entry, source)
+        if staged.stat().st_size > MAX_ARCHIVE:
+            # Said here, with the file left unmade, rather than by the board after the upload.
+            raise ValueError(f"The package takes {staged.stat().st_size / 1e6:.0f} MB, more than the "
+                             f"{MAX_ARCHIVE / 2**20:.0f} MiB the board accepts. Pack without "
+                             "--accelerator to upgrade OMO alone.")
         os.replace(staged, output)
     finally:
         staged.unlink(missing_ok=True)
@@ -325,6 +401,10 @@ def main() -> int:
                         help="the board --pack is for, as BotLab shows it")
     parser.add_argument("--device", help="Device ID. Keep the stored ID or generate one if omitted.")
     parser.add_argument("--revision", help="install the OMO tag or commit tested with the browser")
+    parser.add_argument("--accelerator", choices=list(ACCELERATORS), metavar="NAME",
+                        help="with --pack: also put the board's inference tools in the package, as the "
+                             "device details in BotLab name them ("
+                             + "; ".join(f"{name}: {tools}" for name, tools in ACCELERATORS.items()) + ")")
     parser.add_argument("--ros-setup", help="ROS environment for the board's OMO service: the absolute "
                                             "path of the setup.bash the robot's software loads. Pass it "
                                             "whenever the board has ROS; web HIL works without it. Omit to "
@@ -344,9 +424,11 @@ def main() -> int:
         parser.error("name the board to install on, or use --pack FILE with --platform")
     if args.pack is not None and (args.host is not None or args.device is not None or args.platform is None):
         parser.error("--pack needs --platform and takes no board or --device")
+    if args.accelerator is not None and args.pack is None:
+        parser.error("--accelerator is an option of --pack; a first installation fetches the tools itself")
     try:
         if args.pack is not None:
-            pack(args.pack, args.platform, args.revision)
+            pack(args.pack, args.platform, args.revision, args.accelerator)
         else:
             install(args.host, args.device, args.revision, args.ros_setup, args.token)
     except (ValueError, OSError, KeyError, zipfile.BadZipFile, subprocess.CalledProcessError) as exc:

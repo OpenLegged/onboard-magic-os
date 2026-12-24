@@ -1,6 +1,6 @@
 # 控制器模型加速
 
-**模型默认在板卡的 NPU 或 BPU 上运行，控制服务默认绑在小核（如 RK3588 的 A55）上。** 无需设置，项目继续声明原始 ONNX，部署归档、构建 ID、网页协议和控制计划保持不变。
+**模型默认在板卡的 NPU 或 BPU 上运行，控制服务默认绑在小核（如 RK3588 的 A55）上，控制器默认优先大核（如 A76）。** 无需设置，项目继续声明原始 ONNX，部署归档、构建 ID、网页协议和控制计划保持不变。
 
 | 板卡 | 默认行为 |
 | --- | --- |
@@ -12,9 +12,9 @@
 - **自动对照的范围**　使用固定种子的随机输入，余弦相似度至少为 0.99，相对误差至多为 0.10，不能替代闭环仿真与真机验收。
 - **真机启动**　不等待转换。尚未转换的模型本次使用 CPU，先在仿真中运行一次即可。
 - **小模型**　1.5 MB 左右的策略网络在 RK3588 的 NPU 上每次约 0.3 ms，与小核 CPU 相当。模型越大，NPU 的优势越明显。
-- **转换工具**　由 `install_board.py` 装入 `~/.omo/npu`，约占 1 GB。驱动已加载但推理失败时，控制器会报错，不会改用 CPU 重试。
+- **转换工具**　由 `install_board.py` 装入 `~/.omo/npu`，约占 1 GB：首次安装经 SSH 传入；板卡不联网时，网页上传的升级包带上 `--accelerator rknn` 也会一并装入或更新，见[升级与回退](install-release.md#由板卡安装器管理的服务)。驱动已加载但推理失败时，控制器会报错，不会改用 CPU 重试。
 - **启动时准备**　服务启动后在后台编译控制图的执行循环（每次安装一次，RK3588 上约 20 到 45 秒），再转换所有已部署项目当前版本中尚未转换的模型。仿真启动会等待正在进行的准备，与模型转换合计最多 80 秒。真机启动不等待。循环没有编译好时不启动控制器，直接说明原因（仍在编译，或编译失败的报错）。
-- **自选 CPU 核心**　可用 `taskset` 限定服务启动时允许的 CPU 范围。单个项目可通过 [`inference.cpu_affinity`](sim2real.md#板端控制器选核) 在此范围内为 HIL 控制器和真机策略计算进程选择大核或小核。
+- **自选 CPU 核心**　可用 `taskset` 限定服务启动时允许的 CPU 范围。控制器在这个范围内默认优先大核；单个项目可通过 [`inference.cpu_affinity`](sim2real.md#板端控制器选核) 为 HIL 控制器和真机策略计算进程显式选择大核或小核。
 
 ## 选择或关闭
 
@@ -36,7 +36,7 @@ Rockchip 板卡通常无需执行以下步骤，它们适用于 RDK 和需要自
 
 | 硬件 | 编译机 | 板端 Python 环境 | 产物 |
 | --- | --- | --- | --- |
-| Rockchip RKNN | rknn-toolkit2 | rknn-toolkit-lite2 和匹配的 librknnrt，须能查询张量元数据 | `.rknn` |
+| Rockchip RKNN | rknn-toolkit2 | rknn-toolkit-lite2 和匹配的 librknnrt，须能查询张量元数据；带零拷贝接口（rknn_create_mem / rknn_set_io_mem，`install_board.py` 装的 2.5.0 即是）时输入输出内存绑定时一次绑好 | `.rknn` |
 | RDK X5 / S100 | Docker 和匹配目标芯片的 OpenExplorer 工具链镜像 | 提供 `HB_HBMRuntime` 的 hbm_runtime 及对应系统库 | X5 用 `.bin`，S100 用 `.hbm` |
 
 厂商依赖需自行装入对应环境。以下两条命令按目标板选择一条。RKNN 默认 FP16，使用 INT8 时追加 `--quant int8 --calibration calibration.npz`。
@@ -85,7 +85,7 @@ Environment="OMO_ACCELERATORS=/opt/omo/models/vision-rk"
 
 停止控制会话后重启服务，使新配置生效。删除该设置并重启即可取消选择。无需改动连接凭据。运行中不会自动切换硬件。
 
-设备状态的 `runtime.inference.accelerators` 列出已选择的模型摘要和后端。运行日志中的 `omo-inference` 显示实际加载的后端和精度。用 `calls` 和 `inference_ms` 对照开启前后的控制器耗时。若已匹配的加速产物损坏、驱动不可用或推理失败，控制器会报错，不会改用 CPU 重试。需要 CPU 时请显式停用。
+设备状态的 `runtime.inference.accelerators` 列出已选择的模型摘要和后端。运行日志中的 `omo-inference` 显示实际加载的后端和精度。RKNN 模型的输入输出内存在控制器绑定时由 `rknn_create_mem` 分配、`rknn_set_io_mem` 绑定一次，每拍只写输入和 `rknn_run`；输入按 NPU 的原生类型和布局写入（fp16、NCHW、NHWC、5 维 NC1HWC2），输出由 NPU 直接转成 float32。绑定时用真实模型做一次与普通调用（`rknn_inputs_set` / `rknn_outputs_get`）的逐值对照：库没有零拷贝接口、内存绑不上或对照不一致时，该模型改用普通 NPU 调用，运行日志以 `omo-rknn:` 开头写明原因。用 `calls` 和 `inference_ms` 对照开启前后的控制器耗时。若已匹配的加速产物损坏、驱动不可用或推理失败，控制器会报错，不会改用 CPU 重试。需要 CPU 时请显式停用。
 
 ## 扩展厂商支持
 

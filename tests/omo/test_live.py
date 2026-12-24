@@ -123,7 +123,8 @@ def test_real_controller_inherits_resolved_thread_count(local, monkeypatch, thre
     assert f"threads {expected}" in [line for _, line in ended["lines"]]
 
 
-@pytest.mark.parametrize(("affinity", "calibrating"), [("big", False), ("little", False), ("big", True)])
+@pytest.mark.parametrize(("affinity", "calibrating"),
+                         [("big", False), ("little", False), ("big", True), ("auto", False), ("auto", True)])
 def test_cpu_affinity_only_reaches_the_real_policy(local, monkeypatch, affinity, calibrating):
     page, launched = local
     monkeypatch.setattr(page.bus, "paired_browser", page.bus.is_current)
@@ -144,10 +145,19 @@ def test_cpu_affinity_only_reaches_the_real_policy(local, monkeypatch, affinity,
     options = launched[1]
     if calibrating:
         assert options["calibration"] == args["calibration"]
-        assert "policy_cpus" not in options
+        assert "policy_cpus" not in options and "policy_prefer" not in options
     else:
-        assert options["policy_cpus"] == ([4, 5] if affinity == "big" else [0, 1])
-    assert page.ask("stop")["run"]["released"]
+        assert options["policy_cpus"] == ([0, 1] if affinity == "little" else [4, 5])
+        # The default's CPUs are a preference; a project's own choice stays a requirement.
+        assert options.get("policy_prefer") is (True if affinity == "auto" else None)
+    ended = page.ask("stop")["run"]
+    assert ended["released"]
+    notes = [line for _, line in ended["lines"] if line.startswith("omo-affinity:")]
+    if calibrating:  # the sender's own sine: no policy process was placed, and nothing claims one
+        assert not notes
+    else:
+        assert notes == [f"omo-affinity: {affinity} requested, "
+                         f"{'big ' if affinity == 'auto' else ''}CPUs {options['policy_cpus']}"]
 
 
 def test_live_request_bound_to_stream_device_build_and_motion_confirmation(local, monkeypatch):
@@ -970,7 +980,7 @@ def test_first_control_failure_preserves_cause_without_fault_damping(ros, tmp_pa
                            expires_at=policy.requested_at + .040)
 
         policy.poll.side_effect = late_frame
-        monkeypatch.setattr(live, "open_policy", lambda *_: nullcontext(policy))
+        monkeypatch.setattr(live, "open_policy", lambda *_, **__: nullcontext(policy))
         reason = "policy expired before send"
     elif problem == "publish":
         create = ros.create_publisher

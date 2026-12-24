@@ -201,6 +201,8 @@ class BoardTask:
                 print(note, file=log, flush=True)
             if cpus:
                 options["policy_cpus"] = cpus
+                if settings.cpu_affinity == "auto":
+                    options["policy_prefer"] = True
             process = subprocess.Popen(command(folder, self.device, options), cwd=self.directory,
                                        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                                        text=True, errors="replace", env=_host_environment(ort_threads=settings.ort_threads))
