@@ -6,6 +6,7 @@ import hashlib
 import json
 import math
 import warnings
+from importlib.util import find_spec
 from pathlib import Path
 
 from botlab.compat import is_relative_to
@@ -168,11 +169,11 @@ def verify_deployment(root, robots, session):
 
 
 def needs_model(preset):
-    """Fully specified legacy profiles remain inspectable without MuJoCo."""
+    """Verify declared layouts too, but keep complete profiles readable without MuJoCo."""
     limits = preset.get("limits") or {}
     if not isinstance(limits, dict):
         return False  # the SDK reports the malformed mapping
-    return (preset.get("presetVersion") == 2
+    return (find_spec("mujoco") is not None
             or any(key not in preset for key in ("actionDimension", "jointNames", "jointQposOffset", "jointQvelOffset"))
             or ("position" not in limits and "jointPositionLimits" not in preset)
             or ("effort" not in limits and "effortLimit" not in preset))
@@ -186,8 +187,10 @@ def _device_preset(root, model, ref, preset, digest, runtime):
     config = {key: value for key, value in preset.items() if key != "kind"}
     try:
         if snapshots or needs_model(config):
+            # Read-only monitoring may inspect incomplete bounds. Missing effort
+            # stays pending and blocks output. The SDK still checks the layout.
             result = resolve_preset_path(
-                config, _file(root, model), root=root, strict=config.get("presetVersion") == 2, runtime=runtime,
+                config, _file(root, model), root=root, strict=False, runtime=runtime,
             )
         else:
             result = resolve_preset(config, strict=False, runtime=runtime)

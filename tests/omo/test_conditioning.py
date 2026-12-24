@@ -306,20 +306,27 @@ def test_conflicting_presets_require_a_common_choice_and_ignore_passive_robots(t
     assert load_simulation_limits(tmp_path, presets) == (None, True)
 
 
-@pytest.mark.parametrize(("version", "default"), [(1, True), (2, False)])
-def test_only_legacy_position_limits_enable_clamping_implicitly(tmp_path, version, default):
-    preset = {"presetVersion": version, "jointNames": ["joint"], "actionDimension": 1,
-              "limits": {"position": {"joint": [-1, 1]}}}
-    assert load_simulation_limits(tmp_path, {"": preset}) == (None, default)
+def test_only_declared_nested_position_limits_enable_legacy_implicit_check(tmp_path):
+    preset = {"jointNames": ["joint"], "actionDimension": 1}
+    positions = {"joint": [-1, 1]}
+    assert load_simulation_limits(tmp_path, {"": preset}) == (None, False)
+    assert load_simulation_limits(tmp_path, {"": {**preset, "jointPositionLimits": positions}}) == (None, False)
+    preset["limits"] = {"position": positions}
+    assert load_simulation_limits(tmp_path, {"": preset}) == (None, True)
+    preset["limitPdTargetToJointRange"] = False
+    assert load_simulation_limits(tmp_path, {"": preset}) == (None, False)
 
 
-def test_legacy_runtime_flag_only_fills_an_omitted_legacy_preset_choice(tmp_path):
+def test_legacy_runtime_flag_only_fills_an_omitted_preset_choice(tmp_path):
     (tmp_path / "config").mkdir()
     (tmp_path / "config/runtime.yaml").write_text("limit_pd_target_to_joint_range: true\n")
     with pytest.warns(UserWarning, match="deprecated"):
         assert load_simulation_limits(tmp_path, {"": {}}) == (None, True)
         assert load_simulation_limits(tmp_path, {"": {"limitPdTargetToJointRange": False}}) == (None, False)
-        assert load_simulation_limits(tmp_path, {"": {"presetVersion": 2}}) == (None, False)
+    (tmp_path / "config/runtime.yaml").write_text("limit_pd_target_to_joint_range: false\n")
+    preset = {"jointNames": ["joint"], "actionDimension": 1, "limits": {"position": [-1, 1]}}
+    with pytest.warns(UserWarning, match="deprecated"):
+        assert load_simulation_limits(tmp_path, {"": preset}) == (None, False)
 
 
 @pytest.mark.parametrize("arguments", [

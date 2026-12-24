@@ -165,16 +165,16 @@ def load_simulation_limits(
     defaults = set()
     curves = {}
     for prefix, config in presets.items():
-        legacy = config.get("presetVersion", 1) == 1
-        default = config.get("limitPdTargetToJointRange", legacy and (
-            legacy_check if legacy_check is not None else "position" in (config.get("limits") or {})
-        ))
+        default = config.get(
+            "limitPdTargetToJointRange",
+            legacy_check if legacy_check is not None else "position" in (config.get("limits") or {}),
+        )
         if type(default) is not bool:
             raise AdapterError("limitPdTargetToJointRange: expected true or false")
         if config.get("actionDimension") != 0:
             defaults.add(default)
         limits = preset_limits(config)
-        if "torqueSpeed" in limits or (legacy and "torqueSpeed" in config):
+        if "torqueSpeed" in limits or "torqueSpeed" in config:
             source, field = ((limits, "limits.torqueSpeed") if "torqueSpeed" in limits
                              else (config, "torqueSpeed"))
             local = _curves(config.get("jointNames"), source["torqueSpeed"], field, "jointNames")

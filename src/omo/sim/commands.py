@@ -23,12 +23,12 @@ from ..contract import (
 from ..torque_speed import preset_limits
 
 
-def control_units(mujoco, model, slot, version):
+def control_units(mujoco, model, slot):
     """Use the SDK's per-actuator conversion for both graph and wire checks."""
     from botlab._runtime._limits import _control_units
 
     try:
-        return _control_units(model, mujoco, slot, version)
+        return _control_units(model, mujoco, slot)
     except ValueError as exc:
         raise AdapterError(f"actuator {slot}: expected a direct joint torque motor or supported native servo") from exc
 
@@ -105,9 +105,7 @@ def bind_limits(physics, robots, check_range):
                 raise AdapterError(f"limits: duplicate simulated joint {joint!r}")
             if joint not in entries:
                 raise AdapterError(f"limits: no actuator for simulated joint {joint!r}")
-            units[joint] = control_units(
-                mujoco, physics.model, entries[joint][0].actuator, config.get("presetVersion", 1),
-            )
+            units[joint] = control_units(mujoco, physics.model, entries[joint][0].actuator)
             joints[joint] = JointLimits(**{
                 key: Range(*values[name]) for key, values in ranges.items() if values[name] is not None
             })

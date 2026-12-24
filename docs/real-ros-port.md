@@ -72,7 +72,7 @@ BotLab 和 OMO 都更新后，在「真机运行」中使用项目已有的 `rob
 
 [阻尼检查](https://github.com/OpenLegged/onboard-magic-os/blob/main/src/omo/real/damping.py)要求 `duration_s` 至少覆盖两个发送周期且不超过 `command_timeout_s`。各关节的力矩范围和已配置的 `limits.gains.kp` 范围都须包含零。每次发送还会检查 `|kd × 实测速度|` 是否在正反两个方向允许的力矩范围内。
 
-在 `lifecycle.on_stop[0].kd` 填写停止阻尼增益，随设备、接口和启停步骤单独授权。策略的 `limits.gains.kd` 只约束工作增益。旧[机器人预设](sim2real.md#23-预设中的控制限制)中的 `limits.gains.safe_damping` 仍须与停止阻尼增益相等。迁移到 `presetVersion: 2` 时请移除该旧字段。升级后，未声明该旧字段的阻尼配置需要重新授权。修改停止增益、持续时间或设备配置也需要重新授权。
+在 `lifecycle.on_stop[0].kd` 填写停止阻尼增益，随设备、接口和启停步骤单独授权。策略的 `limits.gains.kd` 只约束工作增益。旧[机器人预设](sim2real.md#23-预设中的控制限制)中的 `limits.gains.safe_damping` 仍须与停止阻尼增益相等。该旧字段会触发迁移提示。确认生命周期中的停止增益后即可移除旧字段。升级后，未声明该旧字段的阻尼配置需要重新授权。修改停止增益、持续时间或设备配置也需要重新授权。
 
 **异常中断**　页面断连、超时或策略报错时，发送进程保留故障原因。即使停止步骤成功，本次运行仍按故障记录。
 

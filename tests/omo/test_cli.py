@@ -1,4 +1,5 @@
 """``python -m omo``: the check and sim commands and their exit statuses."""
+import importlib.util
 import json
 import os
 import re
@@ -119,7 +120,15 @@ def test_module_entry_point_runs_the_cli():
     )
     assert done.returncode == 0
     assert done.stdout.endswith("(interface 1)\nready: yes\n")
-    assert done.stderr == ""
+    # The arm preset deliberately bounds both joints even though the MJCF
+    # has no mechanical stops. This diagnostic must not affect CLI output.
+    if importlib.util.find_spec("mujoco") is None:
+        assert done.stderr == ""
+    else:
+        assert re.fullmatch(
+            r"[^\n]+: UserWarning: arm\.preset\.yaml: limits\.position differs from MJCF for joint0, joint1, "
+            r"using preset\. MJCF constraints still apply\.\n  [^\n]+\n", done.stderr,
+        )
 
 
 def test_replay_uses_the_project_containing_the_named_profile(tmp_path, capsys):

@@ -123,8 +123,6 @@ double Range::position_target(double value, const std::string& joint) const {
 
 PresetLimits::PresetLimits(Value config, std::size_t joints) try {
     const bool nested = has(config, "limits");
-    const bool legacy = !has(config, "presetVersion") || field(config, "presetVersion").get_uint64().value() == 1;
-    if (!legacy) require(field(config, "presetVersion").get_uint64().value() == 2, "invalid presetVersion");
     if (!nested && !has(config, "torqueSpeed")) return;
     auto raw = nested ? field(config, "limits") : config;
     if (nested) {
@@ -142,18 +140,17 @@ PresetLimits::PresetLimits(Value config, std::size_t joints) try {
                 "jointNames must contain unique native joint names without surrounding whitespace");
         names.push_back(std::move(name));
     }
-    if (has(config, "torqueSpeed") && (!nested || !has(raw, "torqueSpeed"))) {
-        auto curves = expand(config, "torqueSpeed", names, curve);
-        if (legacy) torque_speed = std::make_shared<const std::vector<TorqueSpeed>>(std::move(curves));
-    }
+    // Keep top-level motor curves active for existing OMO plans. A nested
+    // declaration replaces the old curve rather than applying both.
+    auto source = has(raw, "torqueSpeed") ? raw : config;
+    if (has(source, "torqueSpeed"))
+        torque_speed = std::make_shared<const std::vector<TorqueSpeed>>(expand(source, "torqueSpeed", names, curve));
     if (!nested) return;
     if (has(raw, "position")) require(!field(raw, "position").is_null(), "set unbounded joints individually");
     position = expand(raw, "position", names, position_range);
     velocity = expand(raw, "velocity", names, range);
     effort = expand(raw, "effort", names, range);
     slew = expand(raw, "slew", names, positive);
-    if (has(raw, "torqueSpeed"))
-        torque_speed = std::make_shared<const std::vector<TorqueSpeed>>(expand(raw, "torqueSpeed", names, curve));
     if (has(raw, "gains")) {
         auto gains = field(raw, "gains");
         only(gains, {"kp", "kd", "safe_damping"});
@@ -161,10 +158,7 @@ PresetLimits::PresetLimits(Value config, std::size_t joints) try {
         kp = expand(gains, "kp", names, gain_range);
         kd = expand(gains, "kd", names, gain_range);
         // Only the device's stop path may select this gain.
-        if (has(gains, "safe_damping")) {
-            require(legacy, "configure damping in lifecycle.on_stop");
-            positive_field(gains, "safe_damping");
-        }
+        if (has(gains, "safe_damping")) positive_field(gains, "safe_damping");
     }
     working_gain(config, "kp", names, kp);
     working_gain(config, "kd", names, kd);

@@ -123,7 +123,7 @@ class SimAdapter:
                     if units is None:
                         # Legacy curves without nested limits still require a
                         # known motor or servo transmission.
-                        units = control_units(mujoco, model, read[name][0].actuator, 1)
+                        units = control_units(mujoco, model, read[name][0].actuator)
                     if units[0] == "effort":
                         self._raw_effort_scales[name] = units[1]
         self._curves = dict(torque_speed) if torque_speed is not None else None

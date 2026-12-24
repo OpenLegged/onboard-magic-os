@@ -169,9 +169,14 @@ def sample(q=0, v=0):
     return {"position": [q, -q], "velocity": [v, -v]}
 
 
-def test_named_limits_resolve_native_order_and_derate_only_motoring(tmp_path, limited):
+@pytest.mark.parametrize("top_level", [False, True])
+def test_named_limits_resolve_native_order_and_derate_only_motoring(tmp_path, limited, top_level):
     arm, config, _ = limited
-    config["limits"]["torqueSpeed"] = {
+    if not top_level:
+        # A stale top-level value must not override or invalidate the nested curves.
+        config["torqueSpeed"] = {}
+    source = config if top_level else config["limits"]
+    source["torqueSpeed"] = {
         "joint1": {"max_effort": 6, "rated_speed": 1, "no_load_speed": 5},
         "joint0": {"max_effort": 8, "rated_speed": 2, "no_load_speed": 4},
     }
@@ -264,7 +269,7 @@ def test_invalid_torque_speed(tmp_path, limited, invalid):
 @pytest.mark.parametrize(("key", "value"), [
     ("limits", {}), ("limits", None), ("jointNames", ["joint0", "joint0"]),
     ("jointNames", [" joint0", "joint1"]), ("jointNames", ["joint0"]), ("kp", [-1, 20]),
-    ("kd", 0.9), ("kd", [0.5]), ("presetVersion", 3),
+    ("kd", 0.9), ("kd", [0.5]),
     ("torqueSpeed", {}), ("limitPdTargetToJointRange", 1),
 ])
 def test_conflicts_and_invalid_preset_even_with_pd_overrides(tmp_path, limited, key, value):
@@ -301,33 +306,46 @@ def test_unsupported_pd_modes_are_explicit(tmp_path, limited):
     assert "nonidentity actuator mapping" in check(tmp_path, arm).stderr
 
 
-def test_v2_range_check_is_opt_in_and_allows_unbounded_wheels(tmp_path, limited):
+def test_nested_ranges_preserve_implicit_check_and_allow_unbounded_wheels(tmp_path, limited):
     arm, config, graph = limited
-    config["presetVersion"] = 2
-    del config["limits"]["gains"]["safe_damping"]
     del config["limitPdTargetToJointRange"]
     config["limits"]["position"]["joint1"] = None
     config["jointPositionLimits"] = {"joint1": [-1, 1], "joint0": [-0.5, 0.5]}
     config["effortLimit"] = [1, 2]
     values = graph["nodes"][0]["data"]["values"] = [1.25, -20]
+    assert "joint0" in replay(tmp_path, arm, sample()).stderr
+    config["limitPdTargetToJointRange"] = False
     result = replay(tmp_path, arm, sample())
-    assert json.loads(result.stdout)["position"] == values
+    row = json.loads(result.stdout)
+    assert row["position"] == values
+    assert row["effort_limit"] == [5, 7]
     config["limitPdTargetToJointRange"] = True
     assert "joint0" in replay(tmp_path, arm, sample()).stderr
     values[0] = 0.75
     assert json.loads(replay(tmp_path, arm, sample()).stdout)["position"] == values
 
 
-def test_default_joint_positions_reference_is_explicit_in_v2(tmp_path, arm):
+def test_top_level_joint_range_requires_explicit_switch(tmp_path, limited):
+    arm, config, graph = limited
+    del config["limitPdTargetToJointRange"]
+    config["jointPositionLimits"] = config["limits"].pop("position")
+    values = graph["nodes"][0]["data"]["values"] = [1.25, -2]
+    assert json.loads(replay(tmp_path, arm, sample()).stdout)["position"] == values
+    config["limitPdTargetToJointRange"] = True
+    assert json.loads(replay(tmp_path, arm, sample()).stdout)["position"] == [1, -1.5]
+
+
+def test_default_joint_positions_reference_prefers_explicit_angles_then_initial_qpos(tmp_path, arm):
     robot = arm["manifest"]["resources"][0]
     config = robot["config"]
     arm["compiledController"]["plan"]["nodes"][0]["data"]["values"] = {
         "$botlab": "default-joint-positions", "resource": robot["id"],
     }
     config.pop("defaultJointPositions", None)
-    config.update(initialQpos=[3, 0.25, 0.5], jointQposOffset=1)
-    assert json.loads(replay(tmp_path, arm, sample()).stdout)["position"] == [0.25, 0.5]
-    config["presetVersion"] = 2
     assert "defaultJointPositions" in check(tmp_path, arm).stderr
+    config.update(initialQpos=[3, 0.25], jointQposOffset=1)
+    assert "initialQpos too short" in check(tmp_path, arm).stderr
+    config["initialQpos"].append(0.5)
+    assert json.loads(replay(tmp_path, arm, sample()).stdout)["position"] == [0.25, 0.5]
     config["defaultJointPositions"] = [0, -0.25]
     assert json.loads(replay(tmp_path, arm, sample()).stdout)["position"] == [0, -0.25]

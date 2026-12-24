@@ -62,17 +62,16 @@ def test_legacy_damping_cap_still_has_to_match_lifecycle(tmp_path):
         require_output(write_deployment(tmp_path, doc), "demo")
 
 
-def test_version_two_deployment_only_takes_damping_from_lifecycle(tmp_path):
+def test_legacy_damping_annotation_does_not_change_lifecycle_step(tmp_path):
     write_deployment(tmp_path, example())
     path = tmp_path / "arm.preset.yaml"
     preset = yaml.safe_load(path.read_text())
-    preset["presetVersion"] = 2
-    path.write_text(yaml.safe_dump(preset))
-    assert require_output(load_manifest(tmp_path), "demo").lifecycle.damping.kd == 5.
+    step = require_output(load_manifest(tmp_path), "demo").lifecycle.damping
+    assert step.kd == 5.
     preset["limits"]["gains"]["safe_damping"] = 5.
     path.write_text(yaml.safe_dump(preset))
-    with pytest.raises(ManifestError, match="safe_damping.*lifecycle"):
-        load_manifest(tmp_path)
+    with pytest.warns(UserWarning, match="safe_damping.*lifecycle"):
+        assert require_output(load_manifest(tmp_path), "demo").lifecycle.damping == step
 
 
 @pytest.mark.parametrize("legacy", [True, False])

@@ -207,7 +207,7 @@ def test_transmitted_gain_limits_are_independently_optional(project, gain):
 
 @pytest.mark.parametrize(("config", "fields", "error"), [
     ("arm.preset.yaml", {"jointNames": ["joint1", "joint1"]}, "jointNames"),
-    ("arm.preset.yaml", {"actionDimension": 3}, "jointNames"),
+    ("arm.preset.yaml", {"actionDimension": 3}, "actionDimension"),
     ("arm.preset.yaml", {"kind": "sensor"}, "robot.preset"),
     ("arm.preset.yaml", {"limits": {"position": [2, -2]}}, "limits.position"),
     ("arm.preset.yaml", {"limits": {"effort": {"joint0": [-3, 3]}}}, "jointNames"),
@@ -314,7 +314,7 @@ def _model_bound_preset(project):
     for key in ("jointNames", "actionDimension", "jointQposOffset", "jointQvelOffset",
                 "limits", "limitPdTargetToJointRange"):
         del raw[key]
-    raw.update(presetVersion=2, initialQpos=[1e-7, 0])
+    raw["initialQpos"] = [1e-7, 0]
     path.write_text(yaml.safe_dump(raw))
     raw.pop("kind")
     result = resolve_preset_path(raw, xml, root=project)
@@ -399,9 +399,21 @@ def test_legacy_limits_fill_device_bounds_without_widening_explicit_effort(proje
         assert load_manifest(project).document["limits"]["effort"]["joint0"] == [-1, 1]
 
 
-def test_v2_checks_even_a_fully_specified_layout_before_device_output(project):
+def test_complete_profile_stays_inspectable_without_mujoco(project, monkeypatch):
+    from omo.adapter.project import needs_model
+
+    config = read_yaml(project / ROBOT["preset"])
+    monkeypatch.setattr("omo.adapter.project.find_spec", lambda name: None)
+    assert not needs_model(config)
+    assert load_manifest(project).ready
+    del config["limits"]["effort"]
+    assert needs_model(config)
+
+
+def test_checks_even_a_fully_specified_layout_before_device_output(project):
+    pytest.importorskip("mujoco")
     path = project / ROBOT["preset"]
-    edit(path, presetVersion=2, jointNames=["joint1", "joint0"])
+    edit(path, jointNames=["joint1", "joint0"])
     with pytest.raises(ManifestError, match="jointNames"):
         load_manifest(project)
     edit(path, jointNames=["joint0", "joint1"], actuatorJointOrder=[1, 0])
@@ -409,8 +421,10 @@ def test_v2_checks_even_a_fully_specified_layout_before_device_output(project):
         load_manifest(project)
 
 
-def test_v2_unknown_effort_never_enables_device_output(project):
+def test_unknown_effort_allows_inspection_but_never_enables_device_output(project):
     path = project / ROBOT["preset"]
-    edit(path, presetVersion=2, limits={"position": [-1, 1]})
-    with pytest.raises(ManifestError, match="limits.effort"):
-        load_manifest(project)
+    edit(path, limits={"position": [-1, 1]})
+    with pytest.warns(UserWarning, match="limits.effort"):
+        manifest = load_manifest(project)
+    assert "limits.effort" in manifest.output_pending
+    assert not manifest.ready

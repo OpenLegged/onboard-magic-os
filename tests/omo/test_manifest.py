@@ -342,6 +342,10 @@ def test_damping_approval_binds_real_output_and_inherited_joint_layout(tmp_path)
     config = read_yaml(preset)
     config["jointNames"].reverse()
     preset.write_text(yaml.safe_dump(config))
+    # The native order is now checked even for a fully declared layout.
+    # Reorder the corresponding joints and actuator references in the model.
+    model = tmp_path / "assets/robot.xml"
+    model.write_text(re.sub(r'joint([01])', lambda m: config["jointNames"][int(m[1])], model.read_text()))
     reordered = load_manifest(path).lifecycle
     assert reordered == project_lifecycle(path)
     assert reordered.damping_profile_sha256 != revised.damping_profile_sha256

@@ -97,10 +97,11 @@ struct Plan::Impl {
 
     Impl(Graph graph, const fs::path& directory) : n(graph.joints), hz(graph.hz) {
         auto config = graph.config;
-        const bool legacy = !has(config, "presetVersion") || field(config, "presetVersion").get_uint64().value() == 1;
+        // Plans with an explicit limits.position historically checked targets
+        // when the switch was omitted. The old top-level alias never opted in.
         const bool check = has(config, "limitPdTargetToJointRange")
             ? field(config, "limitPdTargetToJointRange").get_bool().value()
-            : legacy && !graph.limits.position.empty();
+            : !graph.limits.position.empty();
         if (!check)
             graph.limits.position.clear();
         else if (graph.limits.position.empty() && has(config, "jointPositionLimits"))

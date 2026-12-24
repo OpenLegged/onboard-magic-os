@@ -172,7 +172,7 @@ lifecycle:
 3. 启动步骤完成后，真机发送进程检查 ROS 端点、独占写入权和接管后的新反馈。HIL 启动仿真宿主，暂停、继续和原地重置都不重复执行交接命令。
 4. 正常结束时先停发周期指令，再按 `on_stop` 的顺序执行。外部命令前先移除指令发布者。某一步失败即中止后续步骤。空停止列表表示停发后没有额外动作。
 
-`action: damping` 只能作为 `on_stop` 首项，需提供正数 `kd` 和 `duration_s`，并单独核对设备和接口要求。停止增益直接写在生命周期中。旧预设包含 `limits.gains.safe_damping` 时仍须与此值一致，升级到版本 2 时移除旧字段。未声明旧字段的阻尼步骤需要重新授权。写法如 `- {action: damping, kd: 1.0, duration_s: 0.25}`，示例数值不能直接用于真机。HIL 发阻尼还需确认仿真停止、配对仍有效等条件。首帧前撤销、接管失败和异常中断的处理见[正常结束与故障停机](real-ros-port.md#正常结束与故障停机)。命令成功或阻尼已发布都不能证明真机已停稳。
+`action: damping` 只能作为 `on_stop` 首项，需提供正数 `kd` 和 `duration_s`，并单独核对设备和接口要求。停止增益直接写在生命周期中。旧预设中的 `limits.gains.safe_damping` 会触发迁移提示。保留该字段时，数值须与停止步骤的 `kd` 一致。未声明旧字段的阻尼步骤需要重新授权。写法如 `- {action: damping, kd: 1.0, duration_s: 0.25}`，示例数值不能直接用于真机。HIL 发阻尼还需确认仿真停止、配对仍有效等条件。首帧前撤销、接管失败和异常中断的处理见[正常结束与故障停机](real-ros-port.md#正常结束与故障停机)。命令成功或阻尼已发布都不能证明真机已停稳。
 
 ### 2.2 只读发现、采样与回放
 
@@ -202,11 +202,11 @@ omo adapter inspect "$PROJECT" --samples 10 --device-id "$DEVICE_ID" --raw --jso
 
 ```yaml
 kind: robot
-presetVersion: 2
 actionDimension: 2
 jointQposOffset: 0
 jointQvelOffset: 0
 jointNames: [joint0, joint1]
+limitPdTargetToJointRange: false
 kp: [10, 20]
 kd: [0.5, 0.8]
 limits:
@@ -224,7 +224,7 @@ limits:
 
 `jointNames` 按模型原生顺序列出 `actionDimension` 个唯一名称。逐关节映射须恰好覆盖全部名称。主动机器人的维度、名称、状态偏移、位置和力矩范围可由模型补全。解析会提示缺项、旧字段和同义范围差异，不会回写用户文件。映射错误或无法可靠推导必需值时须补正。已完整声明旧布局的工程可保留仅仿真的兼容路径。真机输出前必须确定位置和力矩边界。
 
-`initialQpos` 和 `initialQvel` 控制仿真初态。新版仅在策略调用 `robot.default_angles` 时要求 `defaultJointPositions`。旧工程可继续从 `initialQpos` 的关节段读取默认角，使用时会收到迁移提示。
+`initialQpos` 和 `initialQvel` 控制仿真初态。策略读取默认角时优先取 `defaultJointPositions`。缺省时会尝试截取 `initialQpos` 的关节段，首次使用会收到迁移提示。两者都无法提供所需数据时才报错。
 
 | 预设中的字段 | 格式和含义 |
 | --- | --- |
@@ -237,8 +237,8 @@ limits:
 例如 `slew: 2` 限制目标角每秒变化 2 rad。相邻新目标相隔 20 ms 时，允许变化 0.04 rad，目标速度写成零也须满足这项限制。转速限矩曲线从额定转速到空载转速线性降低驱动方向的允许力矩，制动方向仍受峰值和静态力矩范围约束。
 
 - **数值来源**　显式 `limits.position`、`limits.effort` 和 `limits.torqueSpeed` 优先于旧的 `jointPositionLimits`、`effortLimit` 和顶层 `torqueSpeed`。旧力矩幅值转换为对称范围。缺失的位置和力矩才从 MJCF 补全。原生位置或速度执行器的控制范围不能当作力矩范围。对称 PD 预算取 `min(-min, max)`，须为正数。
-- **位置**　`position: {hip: [-1, 1], wheel: null}` 表示轮关节明确无界。模型未启用机械限位时，仿真可按无界运行。真机需显式确认无界关节。新版 `limitPdTargetToJointRange` 默认关闭，仅控制 PD 目标角检查。旧工程显式声明 `limits.position` 时保留原默认检查。旧 `runtime.yaml` 的 `limit_pd_target_to_joint_range` 仅在旧预设未指定开关时生效。
-- **主动检查**　自动补全供策略读取，不会为仿真追加限幅。显式配置的速度、增益和变化率范围才参与相应校验。新版顶层 `torqueSpeed` 仅提供策略参数，使用 `limits.torqueSpeed` 才启用平台曲线。旧版 OMO 保留顶层曲线行为。模型的物理约束、真机输出校验和独立设备保护仍有效。
+- **位置**　`position: {hip: [-1, 1], wheel: null}` 表示轮关节明确无界。模型未启用机械限位时，仿真可按无界运行。真机需显式确认无界关节。`limitPdTargetToJointRange` 只控制 PD 目标角检查。生成工具显式写入 `false`。省略开关时优先兼容 `runtime.yaml` 的 `limit_pd_target_to_joint_range` 并提示迁移。两处都省略时，手写 `limits.position` 会保留原来的检查并告警。旧顶层 `jointPositionLimits` 和从 MJCF 补齐的范围不会自动开启检查。
+- **主动检查**　自动补全供策略读取，不会为仿真追加限幅。显式配置的速度、增益和变化率范围才参与相应校验。需要平台按转速限矩时写 `limits.torqueSpeed`。旧顶层 `torqueSpeed` 会提示迁移，浏览器和 Python SDK 仿真仍把它当作策略数据，OMO 仍对直接力矩电机执行原有限矩。两者同时存在时只启用嵌套曲线。模型的物理约束、真机输出校验和独立设备保护仍有效。
 - **正弦标定**　速度和增益范围均可省略。标定时须有匹配 `calibration.device_id` 的 `calibration.sine_max_velocity`（统一正数或逐关节正数，rad/s），或提供 `limits.velocity`。两者都有时取交集。振幅 A 和频率 f 须满足双向峰值速度 `2πfA`、幅度的 PD 力矩预算以及 `2f < command_hz`，运行中继续检查反馈。详见[关节标定](real-ros-port.md#关节标定)。
 - **部署**　网页把每个机器人解析后的值、参数来源及模型和预设文件的 SHA-256 放入归档中的 `.omo/robot.json`。板端用实际文件复核。旧归档仍可读取，检查设备配置时不会执行控制器。
 

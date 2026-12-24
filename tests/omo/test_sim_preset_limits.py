@@ -76,8 +76,6 @@ def test_pd_budget_is_checked_against_the_preset_before_motor_clipping(tmp_path,
 @pytest.mark.parametrize(("servo", "field"), [('position kp="10"', "position"), ('velocity kv="10"', "velocity")])
 def test_native_servo_bounds_and_slew_are_in_joint_units(tmp_path, web, servo, field):
     path = arm(tmp_path, raw=True, position=[-.5, .5], velocity=[-.5, .5], effort=[-.1, .1], slew=1.)
-    preset = path / "arm.preset.yaml"
-    preset.write_text(yaml.safe_dump({**yaml.safe_load(preset.read_text()), "presetVersion": 2}))
     xml = path / "assets/robot.xml"
     xml.write_text(xml.read_text().replace("<motor ", f'<{servo} gear="-2" '))
     with closing(CompiledProject(path)) as project:
@@ -126,8 +124,6 @@ def test_mixed_motor_curve_leaves_servo_targets_untouched(tmp_path, legacy):
 
 def test_geared_motor_curve_uses_signed_joint_units_on_each_substep(tmp_path):
     path = arm(tmp_path, raw=True, torqueSpeed={"joint0": CURVE, "joint1": CURVE})
-    preset = path / "arm.preset.yaml"
-    preset.write_text(yaml.safe_dump({**yaml.safe_load(preset.read_text()), "presetVersion": 2}))
     xml = path / "assets/robot.xml"
     xml.write_text(xml.read_text().replace('<motor joint="joint0"', '<motor gear="-2" joint="joint0"'))
     with closing(CompiledProject(path)) as project:

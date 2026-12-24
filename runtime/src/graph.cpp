@@ -143,8 +143,7 @@ std::optional<Parameter> Graph::resolve(Value raw) const {
     require(str(raw, "resource") == robot, "unknown robot reference");
     if (kind == "default-joint-positions") {
         if (has(config, "defaultJointPositions")) return field(config, "defaultJointPositions");
-        require(!has(config, "presetVersion") || field(config, "presetVersion").get_uint64().value() == 1,
-                "defaultJointPositions required by controller");
+        require(has(config, "initialQpos"), "defaultJointPositions required by controller");
         const auto offset = field(config, "jointQposOffset").get_uint64().value();
         auto qpos = field(config, "initialQpos").get_array().value();
         require(offset <= qpos.size() && joints <= qpos.size() - offset, "initialQpos too short for joint positions");

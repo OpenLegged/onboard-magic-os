@@ -78,9 +78,15 @@ def _drives(physics, curves, mujoco):
     drives = [None] * model.nu
     for name, curve in curves.items():
         entry, limits = joints[name]
-        if control_units(mujoco, model, entry.actuator, 1)[0] != "effort":
+        mode, scale = control_units(mujoco, model, entry.actuator)
+        if mode != "effort":
             warnings.warn(f"{name}: native servos do not apply legacy torqueSpeed", stacklevel=2)
             continue
+        # The original hook clips raw ctrl as joint torque. Geared motors use
+        # the SDK's unit conversion via the explicitly nested curve instead.
+        if scale != 1:
+            raise AdapterError(f"{name}: legacy torqueSpeed requires a direct joint torque motor, "
+                               "use limits.torqueSpeed for a geared motor")
         low, high = curve.bounds(0.0) if limits.effort is None else curve.bounds(
             0.0, limits.effort.low, limits.effort.high
         )
@@ -105,7 +111,7 @@ def install(physics, project, robots) -> tuple[dict | None, bool]:
     if any("limits" in config for config in presets.values()):
         physics.set_pd_target_range_check(check_range)
     legacy = {prefix + name: curves[prefix + name] for prefix, config in presets.items()
-              if "torqueSpeed" in config and config.get("presetVersion", 1) == 1
+              if "torqueSpeed" in config and "torqueSpeed" not in config.get("limits", {})
               for name in config["jointNames"]}
     if legacy:
         drives = _drives(physics, legacy, mujoco)
