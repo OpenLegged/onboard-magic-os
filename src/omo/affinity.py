@@ -53,7 +53,7 @@ def loading_cpus(clusters: dict[str, set[int]] | None) -> list[int]:
 def placement(cpus):
     """Temporarily pin the calling thread and any threads it starts."""
     previous = None
-    if cpus:
+    if cpus and hasattr(os, "sched_getaffinity"):
         try:
             allowed = os.sched_getaffinity(0)
             os.sched_setaffinity(0, cpus)
@@ -116,6 +116,8 @@ def controller_command(command: list[str], cpus: list[int] | None,
     than that, the controller is told to load there (``--load-cpus``) and goes back to what it
     inherited before its first control period (:class:`Loading`). ``prefer``: the CPUs are what
     ``auto`` found, not a project's choice — kept where allowed, and said over where not."""
+    if not hasattr(os, "sched_getaffinity"):
+        return command
     if cpus:
         return [sys.executable, "-S", "-c", _PREFER if prefer else _BIND,
                 ",".join(map(str, cpus)), *command]

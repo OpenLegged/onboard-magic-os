@@ -296,6 +296,7 @@ def test_unknown_topology_explicitly_inherits_and_auto_says_so(monkeypatch):
 
 
 def test_only_an_auto_launch_prefers_its_cpus(monkeypatch):
+    monkeypatch.setattr(os, "sched_getaffinity", lambda pid: {1, 2, 3, 4}, raising=False)
     monkeypatch.setattr(affinity, "cpu_clusters", lambda: {"big": {3, 4}, "little": {1, 2}})
     for preference in ("auto", "big", "little"):
         cpus, note = affinity.controller_cpus(preference)
@@ -393,3 +394,9 @@ def test_a_policy_the_default_placed_elsewhere_than_it_preferred_is_said_to(proj
     with open_policy(project, lambda: True, rig.guard, [min(allowed)], prefer=True):
         pass
     assert "omo-affinity" not in capsys.readouterr().err
+
+
+def test_no_affinity_api_keeps_inherited_placement(monkeypatch):
+    monkeypatch.delattr(os, "sched_getaffinity", raising=False)
+    with affinity.placement([1, 2]):
+        assert affinity.controller_command(["host"], []) == ["host"]

@@ -464,7 +464,7 @@ def _drive(folder, manifest, device, options, alive, log=None):
             policy = None
             if sine is None:
                 with startup.phase("policy"):
-                    kwargs = {"keyboard_fd": options["keyboard_fd"]} if "keyboard_fd" in options else {}
+                    kwargs = {key: options[key] for key in ("keyboard_fd", "warm_policy") if key in options}
                     policy = stack.enter_context(
                         open_policy(folder, alive, guard, options.get("policy_cpus"),
                                      prefer=options.get("policy_prefer") is True, **kwargs))

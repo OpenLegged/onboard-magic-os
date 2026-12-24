@@ -95,9 +95,13 @@ def _check_preset(project, manifest):
 class ReplayController:
     """One recording per reset. Simulation recordings include complete coordinates."""
 
-    def __init__(self, directory, *, manifest=None):
+    def __init__(self, directory, *, manifest=None, prepared=None):
         self.manifest = _bind_profile(directory, manifest) if manifest is not None else None
-        self.project = CompiledProject(directory)
+        # The warm worker owns its opened project even if profile checks fail here.
+        self._owns_project = prepared is None
+        if prepared is not None and Path(prepared._directory).resolve() != Path(directory).resolve():
+            raise AdapterError("prepared project does not match the device profile directory")
+        self.project = CompiledProject(directory) if prepared is None else prepared
         try:
             self.project.prepare()
             self.control_hz = self.project.control_hz
@@ -207,7 +211,8 @@ class ReplayController:
         return frame
 
     def close(self):
-        self.project.close()
+        if self._owns_project:
+            self.project.close()
 
     def __enter__(self):
         return self

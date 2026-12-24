@@ -857,6 +857,9 @@ def test_only_policy_start_needs_the_plan_and_models(local, monkeypatch, calibra
     review.pop("lifecycle")
     if calibrating:
         check.assert_not_called()
+    else:
+        check.assert_called_once()
+        assert check.call_args.args[-1] == "real"
     check.reset_mock()
     assert page.ask("ownership.approve", **review)["ok"]
     check.assert_not_called()
@@ -878,8 +881,9 @@ def test_only_policy_start_needs_the_plan_and_models(local, monkeypatch, calibra
         prepare.assert_not_called()
     else:
         assert actual == {name for name, _ in files}
-        check.assert_called_once()
-        assert check.call_args.args[-1] == "real"
+        # The first start checked this exact build for real hardware before
+        # requesting approval. A fresh workspace need not repeat the plan check.
+        check.assert_not_called()
         prepare.assert_called_once()
     page.ask("stop")
 
