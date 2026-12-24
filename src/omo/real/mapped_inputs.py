@@ -133,7 +133,7 @@ def normalize_inputs(doc):
                 _require(isinstance(field, str) and _component(field), alias, "expected a sensor field")
             _require(not fields.keys() - {"stamp", "publish_stamp"}, alias, "invalid sensor fields")
         else:
-            allowed = _COMMON | {"joint", "joints", "units", "index", "selectors"}
+            allowed = _COMMON | {"joint", "joints", "units", "index", "selectors", "unused"}
             if alias in names and "joints" not in spec and "joint" not in spec and role is None:
                 spec["joint"] = alias
             single = "joint" in spec
@@ -147,6 +147,11 @@ def normalize_inputs(doc):
             if "index" in spec:
                 _require(single and type(spec["index"]) is int and spec["index"] >= 0,
                          alias, "index requires one joint and a nonnegative index")
+            if "unused" in spec:
+                unused = spec["unused"]
+                _require(not single and "selectors" in spec and isinstance(unused, list) and unused
+                         and all(type(i) is int and i >= 0 for i in unused)
+                         and unused == sorted(set(unused)), alias, "invalid unused input slots")
             if not single and spec.get("type") == "sensor_msgs/msg/JointState" and not fields:
                 fields.update(name="name", stamp="header.stamp", **{k: k for k in _COLUMNS})
                 spec.setdefault("units", dict(_UNITS))
@@ -241,17 +246,27 @@ def _vector(message, spec, alias):
     return tuple(_number(v) for v in values)
 
 
-def _selected_slots(selectors, read, size, alias):
+def _selected_slots(spec, message, rows, size, alias):
     """Resolve identities against this packet. Never compact or cache physical indices."""
+    selectors, fields = spec["selectors"], spec["fields"]
+    unused = spec.get("unused", ())
+    if unused:
+        if unused[-1] >= size:
+            raise AdapterError(f"{alias}: unused input slot out of range")
+        unused = set(unused)
     by_key = {}
     for key in ("name", "id"):
         wanted = {s[key] for s in selectors if key in s}
         if not wanted:
             continue
-        values = read(key)
+        values = rows if rows is not None else _field(message, fields[key])
         if not isinstance(values, list) or len(values) != size:
             raise AdapterError(f"{alias}: {key} length mismatch")
         for i, value in enumerate(values):
+            if i in unused:
+                continue
+            if rows is not None:
+                value = _field(value, fields[key])
             if key == "id":
                 if type(value) is not int or not 0 <= value < 2**63:
                     raise AdapterError(f"{alias}: expected non-negative integer joint ID")
@@ -266,7 +281,7 @@ def _selected_slots(selectors, read, size, alias):
     for selector in selectors:
         key, value = next(iter(selector.items()))
         slot = value if key == "index" else by_key.get((key, value))
-        if slot is None or not 0 <= slot < size:
+        if slot is None or not 0 <= slot < size or slot in unused:
             raise AdapterError(f"{alias}: missing joint or out-of-range {key} {value!r}")
         slots.append(slot)
     if len(set(slots)) != len(slots):
@@ -367,6 +382,7 @@ class InputMap:
     @staticmethod
     def _joint(columns, message, spec, alias, order, factors):
         fields = spec["fields"]
+        rows = None
         if "items" in fields:
             rows = _field(message, fields["items"])
             if not isinstance(rows, list) or ("selectors" not in spec and len(rows) != len(order)):
@@ -388,7 +404,7 @@ class InputMap:
                     if not isinstance(values, list) or (size is not None and len(values) != size):
                         raise AdapterError(f"{alias}: inconsistent joint column size")
                     size = len(values)
-            slots = _selected_slots(spec["selectors"], read, size, alias)
+            slots = _selected_slots(spec, message, rows, size, alias)
             for key, factor in factors.items():
                 for i, slot in enumerate(slots):
                     value = _field(rows[slot], fields[key]) if "items" in fields else data[key][slot]

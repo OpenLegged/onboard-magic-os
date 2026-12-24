@@ -77,7 +77,7 @@ io:
     status: {node: /bench/driver, service: /bench/status, type: std_srvs/srv/Trigger}
 ```
 
-`io.vendor_map` 的键是项目关节名。字符串值沿用原来的名称映射，输入和输出共用，省略的关节按同名处理，补齐后原厂名必须唯一。`joint`、`joints`、限位和标定始终使用预设的 `jointNames`。例如预设顺序为 `[joint0, joint1]`，反馈名为 `[joint1, A]` 时，按名称重排反馈，默认输出名仍为 `[A, joint1]`。
+`io.vendor_map` 用项目关节名作为键，保留键 `$unused` 用于声明空槽。字符串值沿用原来的名称映射，输入和输出共用，省略的关节按同名处理，补齐后原厂名必须唯一。`joint`、`joints`、限位和标定始终使用预设的 `jointNames`。例如预设顺序为 `[joint0, joint1]`，反馈名为 `[joint1, A]` 时，按名称重排反馈，默认输出名仍为 `[A, joint1]`。
 
 | 输入形式 | 写法 |
 | --- | --- |
@@ -93,7 +93,7 @@ io:
 
 #### 按字段定义发送内容
 
-输出必须手写 `fields`，包括使用标准消息时。把下面的 `outputs` 和 `command_hz` 合并到上文已有的 `io` 中。驱动按关节名接收绝对目标角，自行设置增益。
+普通输出需要手写 `fields`，包括使用标准消息时。选择提供默认字段的协议编码器后可省略 `fields`。把下面的 `outputs` 和 `command_hz` 合并到上文已有的 `io` 中。驱动按关节名接收绝对目标角，自行设置增益。
 
 ```yaml
 io:
@@ -107,7 +107,7 @@ io:
 ```
 
 - 声明输出时必须填写 `io.command_hz`，发送频率须大于或等于 `config/runtime.yaml` 中的 `control_hz`。
-- `joint` 发送单关节标量。`joints` 选择并排列数组。没有指定选择项或发送路径时按预设 `jointNames` 发送全部关节。数组顺序独立于反馈到达顺序和消息中的关节顺序。
+- `joint` 发送单关节标量。`joints` 选择并排列数组。普通输出没有指定选择项或发送路径时按预设 `jointNames` 发送全部关节。带 `encoder` 的数组必须显式指定顺序。数组顺序独立于反馈到达顺序和消息中的关节顺序。
 - 每项至少映射一个数值字段，可另选 `name`、`id`、`stamp`、`sequence`、`meas_stamp` 和 `frame_id`。每个关节至少覆盖一个数值字段，同一关节的同一字段只可指定一次。可按关节或字段拆分话题。共用输出话题时，载荷路径不能冲突，消息头路径要一致。
 - 输入和输出的 `units` 都可省略，默认采用 SI 单位。显式填写时按映射的数值字段列出单位，如 `units: {position: deg, velocity: deg/s}`。具名传感器按项目约定的单位提供原值。
 
@@ -155,10 +155,73 @@ io:
 在支持原生 DDS 只读输入的版本中，使用 `source: bare_dds` 时只需在输入别名下声明一次，与 `topic` 同级。关节和 IMU 继承同一来源，不填写 `node`。这一配置可用于采集和监控，不能用于真机控制、标定输出或停机阻尼。
 
 - 反馈允许有未用槽位。下标越界、找不到指定名称或 ID、重复命中、两个关节选中同一个槽位都会拒绝该帧。同一数组的路径集中写在一个别名下。多组数组无法唯一确定归属时，请显式写出路径。
-- 发送时先保留指定下标，其余元素按预设顺序填入空位。显式 `joints` 顺序必须与下标一致。重复地址、冲突顺序和需要额外占位指令的下标会在加载时被拒绝。标定、策略和停机阻尼使用相同的发送映射。
+- 发送时先保留指定下标，其余元素按预设顺序填入空位。显式 `joints` 顺序必须与下标一致。重复地址、冲突顺序和没有明确定义占位值的空槽会在加载时被拒绝。标定、策略和停机阻尼使用相同的发送映射。
 - 并列 ID 数组要求每个发送元素都指定 ID。结构体列表混用 ID 和其他选择器时，未指定 ID 的元素保留消息默认值，此时不允许显式 ID 0。若驱动按 ID 分发全部指令，请为每个电机显式指定 ID。
 
 [完整的单话题反馈示例](config/sim2real-routes.yaml)可用 `examples/arm` 副本离线校验。它从 `motor_state[3]` 读取 `joint0`，按名称查找 `joint1`，发送顺序为 `[joint1, joint0]`。使用新路径或共享 IMU 前，请同步更新 OMO 的原生 ROS 扩展。
+
+#### 固定字段、补位与报文编码
+
+用 `vendor_map` 指定关节与空槽的位置，用 `fields` 定义数据和常量，用 `encoder` 选择厂商协议。以下摘自 [Go2 离线示例](config/sim2real-go2.yaml)。完整示例从同一条 `LowState` 读取 12 个关节和 IMU，按实际电机顺序写入 `LowCmd`。
+
+```yaml
+io:
+  outputs:
+    lowcmd:
+      node: /bench/go2_driver
+      topic: /lowcmd
+      type: unitree_go/msg/LowCmd
+      encoder: unitree_go.lowcmd.v1
+  vendor_map:
+    FR_hip:
+      input: lowstate.joints[0]
+      output: lowcmd.joints[0]
+    # 其余 11 个关节见完整示例
+    $unused:
+      input: lowstate.joints[12:20]
+      output: lowcmd.joints[12:20]
+```
+
+`$unused` 只描述物理数组，永远不参与预设、标定、限位或控制维度。可以只写一个方向。下标从 0 开始，`[12:20]` 包含 12、不含 20。不连续的空槽可用路径列表，例如 `input: ["state.joints[1]", "state.joints[4:6]"]`。下标必须小于 4096。重叠、空范围、与活动关节下标冲突都会阻止加载。
+
+- 反馈在查找名称或 ID 前跳过空槽，保留原始下标。显式空槽超出实际消息长度时拒绝该帧。使用输入端 `$unused` 前须更新板端原生 ROS 扩展。
+- 输出先排除空槽，再按指定下标和顺序放入关节。显式 `joints` 列表只列活动关节。空槽只可用于 `items` 数组，必须由编码器提供完整的单行占位值。指令中有未声明的空缺或协议没有定义占位值时，加载失败。
+- Go2 的 `unitree_go.lowcmd.v1` 要求按 SI 单位写入前 12 项，显式保留 12 到 19 号发送槽。OMO 将协议规定的停止值写入这 8 项，最后按[宇树的原始结构布局](https://github.com/unitreerobotics/unitree_ros2/blob/668d1ec5a05d1c38d3306bdca7d59f2ba3581a88/example/src/src/common/motor_crc.cpp)计算 CRC。示例未声明设备标定或控制权交接流程，节点名只作示范。现场仍须通过 ROS 端点身份和独占发送检查。
+
+**常量写在对应字段下。** `fields` 中的常量从消息根赋值，`fields.joints` 中的常量写入每个活动元素。常量键使用实际 ROS 字段路径，值可为标量或标量数组。常量可独立使用，不能覆盖动态目标、重复赋值或用下标指定位置。下例展示了 Go2 编码器提供的完整默认字段，项目可以省略这段。若显式填写，协议会核对全部字段和常量。
+
+```yaml
+fields:
+  head: {constant: [0xFE, 0xEF]}
+  level_flag: {constant: 0xFF}
+  gpio: {constant: 0}
+  joints:
+    items: motor_cmd
+    position: q
+    velocity: dq
+    effort: tau
+    kp: kp
+    kd: kd
+    mode: {constant: 1}
+```
+
+每个物理话题最多使用一个编码器。已编码的报文可周期重发，因此该话题不能同时映射发布时刷新的 `stamp`、`sequence` 或 `meas_stamp`。只使用字段常量的话题仍可使用这些字段。常量、空槽位置与占位值、编码器版本和解析后的字段均计入设备配置指纹。
+
+#### 新增厂商编码器
+
+在 OMO 仓库的 `src/omo/encoders/` 下增加一个 `<vendor>.py` 文件。文件名是厂商名，模块导出 `ENCODERS = {"packet.v1": PacketV1()}`，对应项目选择器 `vendor.packet.v1`。一个文件可导出多个报文和版本。安装包含该文件的 OMO 后即可按名称发现，无需修改注册表。项目 YAML 只能选择已安装的编码器，不能指定文件路径或导入项目代码。
+
+每个编码器对象按以下约定实现。可参考同目录的 `unitree_go.py`。
+
+| 成员 | 约定 |
+| --- | --- |
+| `message_type` | 匹配的 ROS 消息类型，如 `example_msgs/msg/Targets` |
+| `fields` | 可选。与项目 `fields` 使用相同的语法，项目省略时生效 |
+| `unused` | 可选。以相对元素的物理字段路径为键，给出单个空槽的完整值，包含所有动态字段和行常量。位置只由项目的 `$unused` 指定 |
+| `validate(bindings)` | 加载时检查同一话题的全部绑定。参数是按声明顺序组成的元组。动态字段已平铺到 `fields`，常量按 `constants.packet` 和 `constants.joints` 分组，`unused` 是按升序排列的物理空槽下标。遇到不支持的组合抛出 `ValueError` |
+| `encode(packet)` | 接收已完成关节映射、常量赋值和补位的字典，就地写入 CRC 等派生字段。不能改写已通过检查的目标值或依赖上次调用的状态。失败时抛出 `ValueError`，本批报文不会提交 |
+
+协议布局或编码语义不兼容时，保留原版本并在同一文件增加新版本。提交前请用厂商提供的报文向量核对结果。
 
 #### QoS、服务与时钟
 

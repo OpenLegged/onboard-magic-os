@@ -99,7 +99,7 @@ def _bindings(io, group, errors):
             _keys(spec, path, {"node", "type", "service"}, errors)
             continue
         if group == "outputs":
-            keys = _BINDING | {"joint", "joints", "units", "effort_mode"}
+            keys = _BINDING | {"joint", "joints", "units", "effort_mode", "constants", "encoder"}
             fields = {*COMMAND_FIELDS, "stamp", "name", "id", "items", "sequence", "frame_id", "meas_stamp"}
             units = set(COMMAND_FIELDS)
         elif "sensor" in spec:

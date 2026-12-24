@@ -5,12 +5,15 @@ from __future__ import annotations
 import re
 
 from .._errors import AdapterError, ManifestError
+from ..adapter.constants import compile_constants
 from ..adapter.manifest import COMMAND_FIELDS, PD_EFFORT_MODES
+from ..encoders import resolve
 from .commands import _HEADER, _SI, _check_paths, _header, _mapping, _pack_rows, _put
 
 _ID = re.compile(r"[a-zA-Z_][a-zA-Z0-9_-]*")
 _ENDPOINT = ("node", "topic", "type", "qos")
-_KEYS = {*_ENDPOINT, "joint", "joints", "fields", "units", "effort_mode", "selectors"}
+_KEYS = {*_ENDPOINT, "joint", "joints", "fields", "units", "effort_mode", "selectors",
+         "constants", "encoder", "unused", "padding"}
 
 
 def _require(ok, key, problem):
@@ -57,6 +60,36 @@ def output_endpoints(io):
         ep["fields"] = (bindings[first]["fields"] if len(bindings) == 1
                         else _packet_fields(first, bindings))
     return endpoints
+
+
+def _packet_transform(ep):
+    """Compile once per physical topic, after combining all joint bindings."""
+    bindings = tuple(ep["bindings"].values())
+    codec = padding = None
+    for spec in bindings:
+        if "encoder" in spec:
+            if codec is not None:
+                raise ValueError("only one encoder per topic")
+            codec = resolve(spec["encoder"])
+            padding = spec.get("padding")
+            if ep["type"] != codec.message_type:
+                raise ValueError(f"encoder requires type {codec.message_type}")
+    if codec is not None:
+        # The periodic writer refreshes these after staging. A checksum over
+        # such a packet would be invalid on the very first publish.
+        if ep["fields"].keys() & {"stamp", "sequence", "meas_stamp"}:
+            raise ValueError("encoder cannot cover headers refreshed at publish time")
+        codec.validate(bindings)
+    if codec is None and not any("constants" in spec or "unused" in spec for spec in bindings):
+        return None
+    apply = compile_constants(bindings, unused=padding)
+
+    def transform(packet):
+        apply(packet)
+        if codec is not None:
+            codec.encode(packet)
+
+    return transform
 
 
 def normalize_outputs(document):
@@ -115,6 +148,11 @@ def normalize_outputs(document):
     _require(not missing, "", f"missing project joints {', '.join(missing)}")
 
     endpoints = output_endpoints(io)
+    for role, ep in endpoints.items():
+        try:
+            _packet_transform(ep)
+        except ValueError as exc:
+            raise ManifestError(f"io.{role}: {exc}") from exc
     # The supervisor, replay and approval code operate on one logical command.
     # Physical topic names and message schemas come only from output_endpoints.
     units = {k: v for k, v in _SI.items() if k in columns}
@@ -173,9 +211,13 @@ class OutputMap:
         io = document["io"]
         self.source = dict(io["joint_state"]["fields"])
         self.packets = {}
+        self.transforms = {}
         for role, ep in output_endpoints(io).items():
             parts = [_Part(spec) for spec in ep["bindings"].values()]
             self.packets[role] = dict(ep["fields"]), parts
+            transform = _packet_transform(ep)
+            if transform is not None:
+                self.transforms[role] = transform
 
     def encode(self, state, stamp, sequence, row):
         result = {}
@@ -183,5 +225,10 @@ class OutputMap:
             packet = _header(header, self.source, state, stamp, sequence)
             for part in parts:
                 part.encode(packet, row)
+            if role in self.transforms:
+                try:
+                    self.transforms[role](packet)
+                except (ValueError, TypeError, OverflowError, KeyError) as exc:
+                    raise AdapterError(f"io.{role}: cannot encode packet: {exc}") from exc
             result[role] = packet
         return result

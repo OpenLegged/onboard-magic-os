@@ -105,6 +105,9 @@ def _print(report):
     for ep in report["endpoints"]:
         print(f"{ep['role']} {ep['direction']} {ep['name']} {ep['type']} @ {ep['node']} "
               f"qos={ep['qos']}")
+        for binding in ep.get("bindings", {}).values():
+            if "encoder" in binding:
+                print(f"  encoder={binding['encoder']}")
         for peer in ep.get("observed", ()):
             print(f"  observed {peer}")
     for key in ("samples", "states", "proposals"):

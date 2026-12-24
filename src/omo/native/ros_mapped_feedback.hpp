@@ -87,13 +87,26 @@ struct MappedInputs {
         // afresh on each packet because a driver can reorder its rows.
         struct Selectors {
             std::vector<std::pair<size_t, size_t>> slots;
+            std::vector<size_t> unused;
             std::vector<std::pair<int64_t, size_t>> ids;
             std::vector<std::pair<std::string, size_t>> names;
             std::optional<Value> id, name;
 
-            Selectors(PyObject* entries, size_t count, const Members& row, PyObject* paths, bool array) {
+            Selectors(PyObject* entries, PyObject* skipped, size_t count, const Members& row,
+                      PyObject* paths, bool array) {
                 require(PyList_Check(entries) && static_cast<size_t>(PyList_GET_SIZE(entries)) == count,
                         "invalid joint selector count");
+                if (skipped) {
+                    require(PyList_Check(skipped) && PyList_GET_SIZE(skipped), "invalid unused input slots");
+                    for (Py_ssize_t i = 0; i < PyList_GET_SIZE(skipped); ++i) {
+                        auto* value = PyList_GET_ITEM(skipped, i);
+                        require(PyLong_CheckExact(value), "invalid unused input slot");
+                        const auto slot = PyLong_AsSize_t(value);
+                        require(!PyErr_Occurred() && (unused.empty() || unused.back() < slot),
+                                "invalid unused input slot");
+                        unused.push_back(slot);
+                    }
+                }
                 for (size_t dest = 0; dest < count; ++dest) {
                     auto* entry = PyList_GET_ITEM(entries, dest);
                     require(PyDict_Check(entry) && PyDict_Size(entry) == 1, "invalid joint selector");
@@ -218,7 +231,7 @@ struct MappedInputs {
             const auto& row = items ? items->nested() : layout;
             if (auto* entries = get(spec, "selectors", true)) {
                 require(!get(spec, "joint", true), "joint selectors require a joint array");
-                selectors.emplace(entries, size, row, paths, array);
+                selectors.emplace(entries, get(spec, "unused", true), size, row, paths, array);
             } else if (auto* path = get(paths, "name", true)) name.emplace(row, text(path), array);
             auto* units = get(spec, "units");
             constexpr const char* si[] = {"rad", "rad/s", "Nm"};
@@ -297,9 +310,16 @@ struct MappedInputs {
                 }
                 require(selectors->slots.empty() || selectors->slots.back().first < count,
                         "joint feedback index out of range");
+                const auto& unused = selectors->unused;
+                require(unused.empty() || unused.back() < count, "unused input slot out of range");
+                auto skip = unused.begin();
                 std::fill(seen.begin(), seen.end(), false);
                 size_t matched = 0;
                 for (size_t i = 0; i < count; ++i) {
+                    if (skip != unused.end() && *skip == i) {
+                        ++skip;
+                        continue;
+                    }
                     const auto* row = items ? items->at(msg, i) : msg;
                     const auto dest = selectors->match(row, i);
                     if (dest == SIZE_MAX) continue;

@@ -4,7 +4,9 @@ from __future__ import annotations
 import re
 from copy import deepcopy
 
-from .manifest import _require, _text
+from .._errors import ManifestError
+from ..encoders import resolve
+from .manifest import COMMAND_FIELDS, _require, _text
 
 # Only the values of input/output objects use this grammar. In particular an old
 # vendor name containing brackets or consisting of digits stays a literal string.
@@ -12,6 +14,36 @@ _ROUTE = re.compile(
     r"(?P<alias>[a-zA-Z_][a-zA-Z0-9_-]*)\.joints\["
     r"(?:(?P<index>[0-9]+)|id=(?P<id>[0-9]+)|name=(?P<name>[^\[\]\r\n]+))\]"
 )
+_UNUSED = re.compile(r"([a-zA-Z_][a-zA-Z0-9_-]*)\.joints\[([0-9]{1,4})(?::([0-9]{1,4}))?\]")
+_MAX_SLOTS = 4096
+
+
+def _output_fields(spec, path):
+    """Separate constant leaves before flattening the two field scopes."""
+    _require("constants" not in spec, path, "unknown field 'constants', use fields.<path>.constant")
+    if "encoder" in spec:
+        try:
+            codec = resolve(spec["encoder"])
+        except ValueError as exc:
+            raise ManifestError(f"{path}.encoder: {exc}") from exc
+        _require(spec.get("type") == codec.message_type, path + ".encoder", f"requires type {codec.message_type}")
+        if "fields" not in spec and hasattr(codec, "fields"):
+            spec["fields"] = deepcopy(codec.fields)
+    fields = spec.get("fields")
+    if not isinstance(fields, dict):
+        return
+    for scope, group in (("packet", fields), ("joints", fields.get("joints"))):
+        if not isinstance(group, dict):
+            continue
+        for key, value in list(group.items()):
+            if not isinstance(value, dict) or (scope == "packet" and key == "joints"):
+                continue
+            field = f"{path}.fields.{'joints.' if scope == 'joints' else ''}{key}"
+            _require(value.keys() == {"constant"}, field, "expected {constant: value}")
+            _require(key not in (*COMMAND_FIELDS, "items", "id", "name"), field,
+                     "constant cannot replace a joint mapping")
+            spec.setdefault("constants", {}).setdefault(scope, {})[key] = value["constant"]
+            del group[key]
 
 
 def expand_groups(document):
@@ -28,6 +60,8 @@ def expand_groups(document):
                 continue
             # YAML anchors may share dictionaries between endpoints.
             spec = specs[alias] = deepcopy(original)
+            if group == "outputs":
+                _output_fields(spec, f"io.outputs.{alias}")
             fields = spec.get("fields")
             if not isinstance(fields, dict):
                 continue
@@ -75,16 +109,51 @@ def _parse(value, path):
     return match["alias"], {kind: token}
 
 
-def _ordered(names, selectors, given, path):
-    """Reserve explicit output slots; fill the remainder in project order."""
+def _unused(io, declaration):
+    """Keep physical holes on the relevant array, never in the project joint table."""
+    path = "io.vendor_map.$unused"
+    _require(isinstance(declaration, dict) and declaration and declaration.keys() <= {"input", "output"},
+             path, "expected input and/or output")
+    for direction, routes in declaration.items():
+        where = f"{path}.{direction}"
+        arrays = io.get(direction + "s", {})
+        occupied = {}
+        routes = routes if isinstance(routes, list) else [routes]
+        _require(routes, where, "expected at least one unused range")
+        for route in routes:
+            match = isinstance(route, str) and _UNUSED.fullmatch(route)
+            _require(match, where, "expected alias.joints[index] or alias.joints[start:stop]")
+            alias, start, stop = match.groups()
+            spec = arrays.get(alias)
+            _require(spec and "joint" not in spec and "sensor" not in spec and spec.get("role") != "imu",
+                     where, f"{alias!r} must identify a joint array in io.{direction}s")
+            start = int(start)
+            end = int(stop) if stop else start + 1
+            _require(start < end <= _MAX_SLOTS, where, f"invalid unused range {route!r}")
+            slots = occupied.setdefault(alias, set())
+            _require(slots.isdisjoint(range(start, end)), where, f"overlapping unused slots for {alias}")
+            slots.update(range(start, end))
+        for alias, slots in occupied.items():
+            arrays[alias]["unused"] = sorted(slots)
+
+
+def _active(count, unused):
+    """Return the first count physical indices available for joint rows."""
+    reserved = set(unused)
+    return [i for i in range(count + len(reserved)) if i not in reserved][:count]
+
+
+def _ordered(names, selectors, given, path, unused):
+    """Reserve holes and explicit destinations before placing named or ID rows."""
     fixed = {sel["index"]: key for key, sel in selectors.items() if "index" in sel}
-    _require(all(i < len(names) for i in fixed), path, "output index would leave an unmapped slot")
+    active = _active(len(names), unused)
+    _require(fixed.keys() <= set(active), path, "output index would leave an unmapped slot")
     if given:
-        _require(all(names[i] == key for i, key in fixed.items()), path,
+        _require(all(fixed.get(i, key) == key for i, key in zip(active, names)), path,
                  "output index conflicts with explicit joints order")
         return names
     remaining = iter(k for k in names if "index" not in selectors[k])
-    return [fixed[i] if i in fixed else next(remaining) for i in range(len(names))]
+    return [fixed[i] if i in fixed else next(remaining) for i in active]
 
 
 def _bind(spec, selections, direction, path):
@@ -100,6 +169,8 @@ def _bind(spec, selections, direction, path):
         _require(isinstance(keys, list) and all(isinstance(k, str) for k in keys)
                  and len(keys) == len(selections) and set(keys) == selections.keys(),
                  path, "joints list conflicts with vendor_map")
+    unused = spec.get("unused", ())
+    active = _active(len(keys), unused) if direction == "input" and given else None
     seen = set()
     for i, key in enumerate(keys):
         selector = selections[key]
@@ -108,10 +179,12 @@ def _bind(spec, selections, direction, path):
         seen.add((kind, value))
         if kind in ("id", "name"):
             fields.setdefault(kind, kind)
-        if direction == "input" and given and kind == "index":
-            _require(value == i, path, "input index conflicts with explicit joints order")
+        if kind == "index":
+            _require(value not in unused, path, f"index {value} conflicts with $unused.{direction}")
+            if active is not None:
+                _require(value == active[i], path, "input index conflicts with explicit joints order")
     if direction == "output":
-        keys = _ordered(keys, selections, given, path)
+        keys = _ordered(keys, selections, given, path, unused)
         if "name" in fields:
             names = {selections[key].get("name", key) for key in keys}
             _require(len(names) == len(keys), path, "duplicate output joint name")
@@ -129,6 +202,20 @@ def _bind(spec, selections, direction, path):
         _require(fields["id"] != fields["name"], path, "id and name must use different paths")
     spec["joints"] = keys
     spec["selectors"] = [selections[k] for k in keys]
+
+
+def _default_input(spec, alias, vendor):
+    """Select the remaining raw rows when only $unused was declared."""
+    keys = spec.get("joints", list(vendor))
+    path = f"io.inputs.{alias}"
+    _require(isinstance(keys, list) and keys and all(isinstance(k, str) and k in vendor for k in keys),
+             path, "expected project joints")
+    fields = spec.get("fields", {})
+    if "name" in fields or (not fields and spec["type"] == "sensor_msgs/msg/JointState"):
+        selected = {k: {"name": vendor[k]} for k in keys}
+    else:
+        selected = {k: {"index": i} for k, i in zip(keys, _active(len(keys), spec["unused"]))}
+    _bind(spec, selected, "input", path)
 
 
 def _direction(io, vendor, routes, direction):
@@ -165,8 +252,6 @@ def _direction(io, vendor, routes, direction):
                 _bind(spec, selected, direction, path)
             elif "joints" not in spec:
                 spec["joints"] = list(selected)
-        if direction == "input":
-            _check_sources(specs)
     for alias, spec in specs.items():
         if "id" in spec.get("fields", {}):
             _require("selectors" in spec, f"io.{group}.{alias}.fields.id",
@@ -197,8 +282,11 @@ def _check_sources(specs):
 def compile_routes(io, names, original):
     """Preserve the canonical name table used by calibration and sample handling."""
     source = io.pop("vendor_map", {})
-    _require(isinstance(source, dict) and set(source) <= set(names), "io.vendor_map",
+    _require("$unused" not in names, "io.vendor_map", "$unused is reserved for unused slots")
+    _require(isinstance(source, dict) and set(source) <= {*names, "$unused"}, "io.vendor_map",
              "expected project joint names mapped to vendor names or paths")
+    if "$unused" in source:
+        _unused(io, source["$unused"])
     routes = {"input": {}, "output": {}}
     vendor = {}
     for name in names:
@@ -217,15 +305,25 @@ def compile_routes(io, names, original):
              "duplicate vendor joint after name expansion")
     for direction, selections in routes.items():
         _direction(io, vendor, selections, direction)
-        # In the grouped syntax a shorthand alone still means a name lookup.
-        # Flat legacy arrays without a name field keep their positional semantics.
         group = direction + "s"
         for alias, binding in original.get(group, {}).items():
             spec = io[group][alias]
-            if ("joints" not in binding.get("fields", {}) or "selectors" in spec
-                    or "joint" in binding or "joints" in binding):
-                continue
-            keys = spec.get("joints", names)
-            if any(isinstance(source.get(key), str) for key in keys):
-                spec["fields"].setdefault("name", "name")
+            if "encoder" in binding:
+                if "joint" not in binding and "joints" not in binding:
+                    _require("selectors" in spec, f"io.outputs.{alias}",
+                             "encoder requires explicit joints order or io.vendor_map output routes")
+                # Include the inactive row in inspection and the device fingerprint.
+                padding = getattr(resolve(binding["encoder"]), "unused", None)
+                if padding is not None:
+                    spec["padding"] = deepcopy(padding)
+            # Grouped shorthand still means a name lookup. Flat legacy arrays
+            # without a name field keep their positional semantics.
+            if ("joints" in binding.get("fields", {}) and "selectors" not in spec
+                    and "joint" not in binding and "joints" not in binding):
+                if any(isinstance(source.get(key), str) for key in spec.get("joints", names)):
+                    spec["fields"].setdefault("name", "name")
+            if direction == "input" and "unused" in spec and "selectors" not in spec:
+                _default_input(spec, alias, vendor)
+        if direction == "input" and any("selectors" in spec for spec in io[group].values()):
+            _check_sources(io[group])
     return vendor

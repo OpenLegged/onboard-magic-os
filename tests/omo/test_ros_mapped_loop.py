@@ -43,6 +43,10 @@ def test_native_mapped_shared_feedback_and_numeric_motor_ids():
     _local_loop("selectors")
 
 
+def test_native_prepared_packets_keep_constants_and_refresh_stamps():
+    _local_loop("constants")
+
+
 def _local_loop(case):
     import pytest
 
@@ -428,7 +432,7 @@ def _periodic(api, driver, prefix, count, case):
             worker.result()
 
 
-def _selectors(api, driver, prefix):
+def _selectors(api, driver, prefix, *, constants=False):
     from omo.adapter import MANIFEST_PATH, validate_manifest
     from omo.adapter.manifest import read_yaml
     from omo.real.ros_port import RosPort
@@ -450,6 +454,8 @@ def _selectors(api, driver, prefix):
     )
     sink = dict(node=f"/{prefix}", topic=f"/{prefix}/command", type="sensor_msgs/msg/Joy",
                 fields=dict(stamp="header.stamp", joints=dict(position="axes", id="buttons")))
+    if constants:
+        sink["fields"]["header.frame_id"] = {"constant": "bench"}
     doc["io"] = dict(command_hz=200, inputs={"lowstate": source}, outputs={"motors": sink},
                      clocks={"lowstate": "ros"}, vendor_map={
                          "joint0": dict(input="lowstate.joints[7]", output="motors.joints[id=641]"),
@@ -489,6 +495,8 @@ def _selectors(api, driver, prefix):
                         assert message["buttons"] == [641, 15]
                         assert all(type(motor_id) is int for motor_id in message["buttons"])
                         assert message["axes"] == [.25, -.5]
+                        if constants:
+                            assert message["header"]["frame_id"] == "bench"
                         stamps.append(message["header"]["stamp"])
                     assert stamps[0] != stamps[1]
                 finally:
@@ -511,8 +519,8 @@ def _run():
     reader.open_node = ros_port.open_node = partial(open_node, local=True)
     prefix = "mapped_" + secrets.token_hex(8)
     driver = api.open_node(prefix, "/", True)
-    if sys.argv[2] == "selectors":
-        _selectors(api, driver, prefix)
+    if sys.argv[2] in ("selectors", "constants"):
+        _selectors(api, driver, prefix, constants=sys.argv[2] == "constants")
         return
     counts = {"stream": 22, "single": 1, "position": 2, "fields": 2}
     if sys.argv[2] in counts:

@@ -1,0 +1,37 @@
+# Go2 离线映射示例。节点、话题、频率和项目关节名需要现场核对。
+# 此处未提供设备标定或控制权交接流程。
+io:
+  command_hz: 500
+  inputs:
+    lowstate:
+      node: /bench/go2_driver
+      topic: /lowstate
+      type: unitree_go/msg/LowState
+      fields:
+        joints: {items: motor_state, position: q, velocity: dq, effort: tau_est}
+        imu:
+          orientation: imu_state.quaternion
+          angular_velocity: imu_state.gyroscope
+          linear_acceleration: imu_state.accelerometer
+  outputs:
+    lowcmd:
+      node: /bench/go2_driver
+      topic: /lowcmd
+      type: unitree_go/msg/LowCmd
+      encoder: unitree_go.lowcmd.v1
+  vendor_map:
+    FR_hip:   {input: "lowstate.joints[0]",  output: "lowcmd.joints[0]"}
+    FR_thigh: {input: "lowstate.joints[1]",  output: "lowcmd.joints[1]"}
+    FR_calf:  {input: "lowstate.joints[2]",  output: "lowcmd.joints[2]"}
+    FL_hip:   {input: "lowstate.joints[3]",  output: "lowcmd.joints[3]"}
+    FL_thigh: {input: "lowstate.joints[4]",  output: "lowcmd.joints[4]"}
+    FL_calf:  {input: "lowstate.joints[5]",  output: "lowcmd.joints[5]"}
+    RR_hip:   {input: "lowstate.joints[6]",  output: "lowcmd.joints[6]"}
+    RR_thigh: {input: "lowstate.joints[7]",  output: "lowcmd.joints[7]"}
+    RR_calf:  {input: "lowstate.joints[8]",  output: "lowcmd.joints[8]"}
+    RL_hip:   {input: "lowstate.joints[9]",  output: "lowcmd.joints[9]"}
+    RL_thigh: {input: "lowstate.joints[10]", output: "lowcmd.joints[10]"}
+    RL_calf:  {input: "lowstate.joints[11]", output: "lowcmd.joints[11]"}
+    $unused:
+      input: lowstate.joints[12:20]
+      output: lowcmd.joints[12:20]

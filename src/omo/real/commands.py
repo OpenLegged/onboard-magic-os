@@ -255,6 +255,10 @@ class CommandEncoder:
                 frame_id = _field(state, self._source.get("frame_id", header["frame_id"]))
             layouts = tuple(part.native_layout(self._by_joint) for part in parts)
             packets.append((header.get("frame_id"), frame_id, layouts))
+        if self._outputs.transforms:
+            # The direct joint layout would omit padding and packet encoders.
+            # Stage the complete batch through the native message builders.
+            return None
         return tuple(packets), TARGET_TYPES[mode], self._attrs
 
     def prepare_checked(self, frame: CommandFrame, *, joint_state, stamp, prepare):

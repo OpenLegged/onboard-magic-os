@@ -85,6 +85,8 @@ def describe(manifest: Manifest, *, joints_only=False) -> dict[str, Any]:
 
             for key, spec in output_endpoints(io).items():
                 endpoints.append(_endpoint(key, spec, spec.get("qos"), differences))
+                if any("encoder" in part or "constants" in part for part in spec["bindings"].values()):
+                    bindings[key] = spec["bindings"]
             continue
         if io[role] is None:
             if role == "joint_command" and manifest.control is not None:
@@ -125,7 +127,7 @@ def describe(manifest: Manifest, *, joints_only=False) -> dict[str, Any]:
         "pending": list(manifest.pending),
         "endpoints": endpoint_data,
         "receipt_clock": manifest.receipt_clock,
-        **({"vendor_map": doc["joints"]["vendor_map"]} if bindings else {}),
+        **({"vendor_map": doc["joints"]["vendor_map"]} if "inputs" in io else {}),
         "graph_checked": False,
         "differences": differences,
         "output_enabled": False,

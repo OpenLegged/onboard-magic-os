@@ -309,7 +309,10 @@ class RosPort:
             from ..ros.ros1_fields import build_message
 
             return command, partial(build_message, command)
-        return command, make_command_builder(command, spec.get("fields"), reuse_rows=True)
+        # Python equality merges +0.0 and -0.0. A checksum can distinguish
+        # those bit patterns, so materialize every row of an encoded packet.
+        encoded = any("encoder" in part for part in spec.get("bindings", {}).values())
+        return command, make_command_builder(command, spec.get("fields"), reuse_rows=not encoded)
 
     def _subscribe(self, get_message):
         deadline = time.monotonic() + self.timeout
