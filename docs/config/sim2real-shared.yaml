@@ -1,0 +1,18 @@
+# 只读示例。可在 examples/arm 副本中用两行 motor_state 的模拟包验证。
+# 实际数组长度和顺序须匹配项目预设。此处未选择子集，也未配置控制输出。
+# 两个绑定的节点、消息类型、话题和 QoS 须一致。未声明时钟时共用接收时间。
+io:
+  inputs:
+    motors:
+      node: /bench/driver
+      topic: /lowstate
+      type: unitree_go/msg/LowState
+      fields: {items: motor_state, position: q, velocity: dq, effort: tau_est}
+    imu:
+      node: /bench/driver
+      topic: /lowstate
+      type: unitree_go/msg/LowState
+      fields:
+        orientation: imu_state.quaternion  # w, x, y, z
+        angular_velocity: imu_state.gyroscope
+        linear_acceleration: imu_state.accelerometer

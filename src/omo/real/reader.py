@@ -120,6 +120,8 @@ def _sample(node, ros, report, count, timeout):
         else:
             ros.spin_once(node, timeout_sec=min(remaining, 0.1))
     if mapping:
+        if mapping.imu_source:
+            reception["imu"] = reception[mapping.imu_source]
         arrivals = [p["received_by_role_s"]["joint_state"] for p in pairs]
         reception["joint_state"] = [len(pairs), arrivals[0] if pairs else 0., arrivals[-1] if pairs else 0.]
     report["quality"] = quality(report, reception)

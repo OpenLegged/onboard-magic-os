@@ -62,6 +62,8 @@ def quality(report, reception):
         else:
             result["complete"] = None
         fields = next((ep["fields"] for ep in report["endpoints"] if ep["role"] == role), None)
+        if role == "imu" and fields is None:
+            fields = next((ep["shared_imu"]["fields"] for ep in report["endpoints"] if "shared_imu" in ep), None)
         fields = fields if isinstance(fields, dict) else {}
         if role == "joint_state" and "vendor_map" in report:
             fields = {"stamp": "stamp"}

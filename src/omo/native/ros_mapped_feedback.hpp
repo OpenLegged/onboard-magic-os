@@ -8,6 +8,7 @@ struct MappedInputs {
     const bool monitoring, wall_receipt;
     const double health_s;
     std::vector<std::string> order;
+    std::optional<size_t> imu_source;
     bool has_ok = false, has_manual = false, has_stopped = false;
     bool has_frame = false, has_measurement = false;
     std::optional<std::string> required_frame;
@@ -56,7 +57,7 @@ struct MappedInputs {
 
     struct Packet {
         Timing time;
-        int64_t newest = 0;
+        int64_t newest = 0, topic_stamp = 0;
         std::optional<int64_t> measured;
         std::string frame;
         bool has_frame = false, stopped = true, device_ok = true, manual_takeover = false;
@@ -257,6 +258,11 @@ struct MappedInputs {
         const MappedInputs& layout;
         std::string role, topic;
         std::vector<Binding> bindings;
+        // Retain the original aligned packet if a later device cycle is incomplete.
+        std::optional<Message> held;
+        std::optional<Imu> validator;
+        std::optional<Stamp> imu_marker;
+        int64_t last_imu = 0;
         // Three fixed slots let us validate duplicates without modifying either
         // the aligned generation or a newer packet waiting for its peers.
         Packet slots[3];
@@ -266,6 +272,15 @@ struct MappedInputs {
         Source(ReaderBuffer& reader, PyObject* ep, PyObject* vendor, MappedInputs& inputs,
                size_t source, bool receipt, std::vector<unsigned>& coverage)
             : reader(reader), layout(inputs), role(text(get(ep, "role"))), topic(topic_name(ep, role)) {
+            if (auto* shared = get(ep, "shared_imu", true)) {
+                require(!inputs.imu_source, "duplicate shared IMU");
+                inputs.imu_source = source;
+                auto* fields = get(shared, "fields");
+                if (!inputs.monitoring) validator.emplace(reader, fields, receipt);
+                if (auto* path = get(fields, receipt ? "publish_stamp" : "stamp", true))
+                    imu_marker.emplace(reader.message.fields, text(path));
+                held.emplace(reader.type_name);
+            }
             auto* specs = get(ep, "bindings");
             require(PyDict_Check(specs) && PyDict_Size(specs), "empty input bindings");
             Py_ssize_t pos = 0;
@@ -299,6 +314,19 @@ struct MappedInputs {
                 advanced |= binding.next > binding.last;
                 duplicate |= binding.next == binding.last;
             }
+            if (validator) validator->check(msg);
+            const auto marker = imu_marker ? imu_marker->read(msg) : 0;
+            packet.topic_stamp = packet.time.stamp;
+            if (imu_marker) {
+                require(marker > 0 && marker >= last_imu && (receipt || marker <= wall),
+                        "invalid shared IMU stamp");
+                advanced |= marker > last_imu;
+                duplicate |= marker == last_imu;
+                if (!receipt) {
+                    packet.topic_stamp = std::min(packet.topic_stamp, marker);
+                    packet.newest = std::max(packet.newest, marker);
+                }
+            }
             require(!packet.has_frame || !layout.required_frame || packet.frame == *layout.required_frame,
                     "feedback frame_id changed");
             if (duplicate) {
@@ -314,9 +342,19 @@ struct MappedInputs {
                 binding.last = binding.next;
                 binding.last_stopped = binding.next_stopped;
             }
+            last_imu = marker;
+            // On advance, staging still holds the outgoing message (also
+            // when start() races an inspection restored into staging).
+            if (held && pending == accepted && slots[accepted].time.sequence)
+                std::swap(held->data, reader.staging->data);
             pending = next;
             expires_at = rx + layout.health_s;
             return true;
+        }
+        PyObject* imu_entry() const {
+            const auto& t = slots[accepted].time;
+            return reader.entry(t.sequence == reader.sequence ? reader.message.data : held->data,
+                                t.received, t.wall, t.sequence);
         }
         bool observe(bool receipt) {
             return push(reader.message.data, reader.received, reader.stamp, reader.sequence, receipt);
@@ -375,6 +413,7 @@ struct MappedInputs {
                     "duplicate feedback reader");
             sources.emplace_back(reader, ep, vendor, *this, sources.size(), receipt, coverage);
         });
+        require(!imu || !imu_source, "duplicate feedback IMU");
         for (auto mask : coverage) require(mask == 7, "missing joint measurement");
         for (const auto& sensor : sensors)
             for (const auto& location : sensor.locations)
@@ -475,7 +514,7 @@ struct MappedInputs {
             const auto& source = sources[i];
             const auto& t = source.slots[source.accepted].time;
             auto* value = Py_BuildValue("(sddK)", source.topic.c_str(), t.received,
-                receipt ? t.received : to_seconds(t.stamp), static_cast<unsigned long long>(t.sequence));
+                receipt ? t.received : to_seconds(source.slots[source.accepted].topic_stamp), static_cast<unsigned long long>(t.sequence));
             if (!value) return nullptr;
             PyTuple_SET_ITEM(times.get(), i, value);
         }

@@ -527,7 +527,9 @@ class RosPort:
         joint = (min(e[0] for e in entries), min(e[1] for e in entries),
                  raw["joint_state"], sum(e[3] for e in entries))
         result = {"joint_state": joint}
-        if "imu" in latest:
+        if mapping.imu_source:
+            result["imu"] = latest[mapping.imu_source]
+        elif "imu" in latest:
             result["imu"] = latest["imu"]
         return result, raw
 
@@ -553,11 +555,18 @@ class RosPort:
 
     def _markers(self, role, message):
         markers = []
-        for spec in self._inputs[role]["bindings"].values():
+        endpoint = self._inputs[role]
+        specs = endpoint["bindings"].values()
+        if "shared_imu" in endpoint:
+            specs = (*specs, endpoint["shared_imu"])
+        for spec in specs:
             fields = spec["fields"]
             path = fields.get("publish_stamp" if self.manifest.receipt_clock else "stamp")
             if path:
-                markers.append(_timestamp(message, {"stamp": path}))
+                marker = _timestamp(message, {"stamp": path})
+                if marker <= 0:
+                    raise AdapterError(f"{role}: unset sensor stamp")
+                markers.append(marker)
         return markers
 
     def _hardware(self, joint):
@@ -578,7 +587,7 @@ class RosPort:
         receipt = self.io["clocks"] is None
         topics = self._mapped_times if self._mapped else ()
         for role, entry in latest.items():
-            if self._mapped and role == "joint_state":
+            if self._mapped and (role == "joint_state" or self._mapped.imu_source):
                 continue
             rx, _, _, sequence = entry
             stamp = rx if receipt else _timestamp(raw[role], self.io[role]["fields"])
@@ -604,7 +613,7 @@ class RosPort:
             warnings.append("Uncalibrated joints in sensor coordinates")
         elif corrections.joint_coordinates == "partial":
             warnings.append("Partial joint calibration. Only configured directions and zero offsets are applied.")
-        if "imu" in self._inputs and not corrections.complete:
+        if ("imu" in self._inputs or (self._mapped and self._mapped.imu_source)) and not corrections.complete:
             if corrections.imu is None:
                 warnings.append("Uncalibrated IMU in sensor coordinates")
             elif any(k.startswith("calibration.imu.") for k in self.manifest.pending):
@@ -763,7 +772,7 @@ class RosPort:
                           if entry is not None}
 
     def _receipt(self, role, entry, message):
-        if self._mapped and role == "joint_state":
+        if self._mapped and (role == "joint_state" or self._mapped.imu_source):
             return entry, message  # checked individually before aggregation
         # A publication stamp may prove progress, never measurement time.
         path = self.io[role]["fields"].get("publish_stamp")
@@ -809,7 +818,7 @@ class RosPort:
                 raw["received_s"] = max(raw["received_s"], max(raw["source_received_s"].values()))
         receipts = self._topic_receipts
         if self._mapped:
-            if "imu" in latest:
+            if "imu" in latest and not self._mapped.imu_source:
                 receipts += ((self._inputs["imu"]["name"], latest["imu"][0]),)
         else:
             receipts = tuple((self._inputs[k]["name"], v[0]) for k, v in latest.items())

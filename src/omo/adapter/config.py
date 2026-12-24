@@ -236,6 +236,8 @@ def _packed(io, raw):
     if not io.get("imu") or len(io["inputs"]) != 1:
         return
     alias, spec = next(iter(io["inputs"].items()))
+    if spec["topic"] == io["imu"]["topic"]:
+        return  # Both logical inputs must stay on the same mapped reader.
     fields = spec["fields"]
     if "name" not in fields or "stamp" not in fields or "joint" in spec or "joints" in raw["inputs"][alias]:
         return

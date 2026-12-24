@@ -67,6 +67,7 @@ def describe(manifest: Manifest, *, joints_only=False) -> dict[str, Any]:
     differences = []
     endpoints = []
     bindings = {}
+    shared = {}
     roles = ("joint_state", "joint_command") if joints_only else (*manifest.input_roles, "joint_command")
     for role in roles:
         if role == "joint_state" and "inputs" in io:
@@ -76,6 +77,8 @@ def describe(manifest: Manifest, *, joints_only=False) -> dict[str, Any]:
                 endpoints.append(_endpoint(key, spec, spec["qos"], differences,
                                            discover_qos=bool(manifest.live_mode)))
                 bindings[key] = spec["bindings"]
+                if "shared_imu" in spec:
+                    shared[key] = spec["shared_imu"]
             continue
         if role == "joint_command" and "outputs" in io:
             from .mapped_outputs import output_endpoints
@@ -89,6 +92,9 @@ def describe(manifest: Manifest, *, joints_only=False) -> dict[str, Any]:
             differences.append(f"io.{role}: unknown")
             continue
         qos = (io["qos"] or {}).get(role)
+        if role == "imu" and shared:
+            _endpoint(role, io[role], qos, differences, discover_qos=bool(manifest.live_mode))
+            continue
         endpoints.append(_endpoint(role, io[role], qos, differences,
                                    discover_qos=bool(manifest.live_mode and role in INPUTS)))
     services = {} if joints_only else io.get("services") or {}
@@ -103,6 +109,8 @@ def describe(manifest: Manifest, *, joints_only=False) -> dict[str, Any]:
             item.update({k: io[ep.role].get(k) for k in ("fields", "units")})
         if ep.role in bindings:
             item["bindings"] = bindings[ep.role]
+        if ep.role in shared:
+            item["shared_imu"] = shared[ep.role]
         endpoint_data.append(item)
     uses_pd = "effort" in manifest.command_fields and POSITION_PD in manifest.controller_modes
     effort = manifest.effort_mode if uses_pd else None

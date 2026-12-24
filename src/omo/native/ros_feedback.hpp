@@ -410,7 +410,8 @@ class RosFeedback {
 
     PyObject* pair(PyObject* joint, const ros_feedback::Timing& accepted) {
         if (!joint) return nullptr;
-        auto* inertial = raw_imu ? raw_imu->latest()
+        auto* inertial = mapped && mapped->imu_source ? mapped->sources[*mapped->imu_source].imu_entry()
+                       : raw_imu ? raw_imu->latest()
                        : accepted.sequence ? imu->entry(accepted) : Py_NewRef(Py_None);
         if (!inertial) {
             Py_DECREF(joint);

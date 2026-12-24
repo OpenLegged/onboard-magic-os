@@ -255,7 +255,8 @@ def _check_capture(recording, io, roles, physical=None):
                 or observed["node"] != expected["node"] or endpoint["direction"] != "read"):
             raise AdapterError(f"{role}: recorded ROS source differs from the profile")
         if "bindings" in expected:
-            if endpoint.get("bindings") != expected["bindings"]:
+            if (endpoint.get("bindings") != expected["bindings"]
+                    or endpoint.get("shared_imu") != expected.get("shared_imu")):
                 raise AdapterError(f"{role}: recorded input bindings differ from the profile")
             continue
         for key in ("fields", "units"):
@@ -322,9 +323,9 @@ def _map(manifest, device_id, recording):
         from .mapped_inputs import InputMap, input_endpoints
 
         physical = input_endpoints(io, manifest.live_mode == "calibration")
-        captured = (*physical, *roles[1:])
         mapping = InputMap([dict(role=k, direction="read", **v) for k, v in physical.items()],
                            layout["vendor_map"])
+        captured = tuple(physical) if mapping.imu_source else (*physical, *roles[1:])
     if "action" in recording:
         if mapping and recording.get("vendor_map") != layout["vendor_map"]:
             raise AdapterError("recorded vendor_map differs from the profile")
@@ -338,6 +339,10 @@ def _map(manifest, device_id, recording):
             received_at = {k: _number(v) for k, v in sample["source_received_s"].items()}
             if set(received_at) != set(physical) or set(sample["sources"]) != set(physical):
                 raise AdapterError("missing or unexpected recorded input")
+            shared = mapping.imu_source
+            if shared and (sample.get("imu") != sample["sources"][shared]
+                           or sample["received_by_role_s"].get("imu") != received_at[shared]):
+                raise AdapterError("inconsistent shared IMU snapshot")
             joint, measurements, markers = mapping.assemble(
                 sample["sources"], received_at, receipt=manifest.receipt_clock,
                 previous=progress,

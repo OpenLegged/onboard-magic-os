@@ -19,6 +19,10 @@ def test_native_mapped_loop():
     _local_loop("sample")
 
 
+def test_native_shared_imu():
+    _local_loop("shared_imu")
+
+
 def test_native_mapped_calibration():
     _local_loop("calibration")
 
@@ -115,6 +119,8 @@ def _feed(api, driver, writers, done):
                 body.update(fluid_pressure=.125)
             else:
                 body.update(orientation={"w": 1.})
+                if sys.argv[2] == "shared_imu":
+                    body.update(angular_velocity={"x": .2, "y": -.4})
             api.publish(driver, writer, api.prepare(driver, writer, body))
 
 
@@ -416,6 +422,34 @@ def _periodic(api, driver, prefix, count, case):
             worker.result()
 
 
+def _shared_imu(prefix):
+    # Use a standard ROS 2 packet as a synthetic combined driver, without
+    # requiring vendor message packages or opening a command endpoint.
+    from omo.adapter.manifest import _validate_profile
+    from omo.real.ros_port import RosPort
+    from tests.omo.test_ros_port import _profile as device_profile
+
+    doc = device_profile().document
+    io = doc["io"]
+    imu = io["imu"]
+    imu.update(node=f"/{prefix}", topic=f"/{prefix}/imu")
+    joint = io.pop("joint_state")
+    io["inputs"] = {
+        axis: dict(node=imu["node"], topic=imu["topic"], type=imu["type"], joint=f"joint{i}",
+                   qos=io["qos"]["imu"], units=joint["units"],
+                   fields=dict(stamp="header.stamp", position=f"angular_velocity.{axis}",
+                               velocity=f"linear_acceleration.{axis}", effort=f"orientation.{axis}"))
+        for i, axis in enumerate("xy")
+    }
+    with RosPort(_validate_profile(doc), "demo") as port:
+        assert port._stream is not None and len(port._subscriptions) == 1
+        state = port.read().state
+        assert state.imu.orientation == (1., 0., 0., 0.)
+        assert [j.position for j in state.joints] == [.1, .4]
+        assert len(port.input_times.topics) == 1
+        assert port.input_times.topics[0][3] == state.sequence
+
+
 def _run():
     import omo
 
@@ -433,14 +467,21 @@ def _run():
         _periodic(api, driver, prefix, counts[sys.argv[2]], sys.argv[2])
         return
     sources = dict(A="JointState", B="JointState", pressure="FluidPressure", imu="Imu")
+    if sys.argv[2] == "shared_imu":
+        sources = {"imu": "Imu"}
     writers = {name: api.endpoint(driver, True, f"sensor_msgs/msg/{kind}", f"/{prefix}/{name}", 1, False, False)
                for name, kind in sources.items()}
-    readers = {api.endpoint(driver, False, "geometry_msgs/msg/TwistStamped", f"/{prefix}/{name}_out",
-                            1, True, False): gain for name, gain in (("A", 10.), ("B", 20.))}
+    readers = {} if sys.argv[2] == "shared_imu" else {
+        api.endpoint(driver, False, "geometry_msgs/msg/TwistStamped", f"/{prefix}/{name}_out",
+                     1, True, False): gain for name, gain in (("A", 10.), ("B", 20.))
+    }
     done = threading.Event()
     with ThreadPoolExecutor(max_workers=1) as executor:
         worker = executor.submit(_feed, api, driver, writers, done)
         try:
+            if sys.argv[2] == "shared_imu":
+                _shared_imu(prefix)
+                return
             if sys.argv[2] == "calibration":
                 _calibrate(prefix)
                 return

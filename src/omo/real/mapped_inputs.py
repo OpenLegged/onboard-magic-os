@@ -211,6 +211,15 @@ def input_endpoints(io, joints_only=False):
         ep = endpoints.setdefault(role, {**source, "bindings": {}})
         _require(all(ep[k] == v for k, v in source.items()), alias, "conflicting shared topic")
         ep["bindings"][alias] = spec
+    imu = io.get("imu")
+    if not joints_only and isinstance(imu, dict) and imu.get("topic") in by_topic:
+        role = by_topic[imu["topic"]]
+        ep = endpoints[role]
+        _require(any("sensor" not in spec for spec in ep["bindings"].values())
+                 and all(ep[k] and ep[k] == imu.get(k) for k in ("node", "type"))
+                 and ep["qos"] == (io.get("qos") or {}).get("imu"),
+                 "imu", "conflicting shared topic")
+        ep["shared_imu"] = imu
     return endpoints
 
 
@@ -239,10 +248,13 @@ class InputMap:
 
     def __init__(self, endpoints, vendor):
         self.sources = {}
+        self.imu_source = None
         self.names = list(vendor.values())
         for ep in endpoints:
             if "bindings" not in ep or ep["direction"] != "read":
                 continue
+            if "shared_imu" in ep:
+                self.imu_source = ep["role"]
             readers = self.sources[ep["role"]] = []
             for alias, spec in ep["bindings"].items():
                 fields = spec["fields"]
@@ -361,7 +373,10 @@ class InputMap:
             "joint_state": joint, "received_s": max(received.values()),
             "received_by_role_s": {"joint_state": min(times.values())},
         }
-        if "imu" in messages:
+        if self.imu_source:
+            result["imu"] = sources[self.imu_source]
+            result["received_by_role_s"]["imu"] = times[self.imu_source]
+        elif "imu" in messages:
             result["imu"] = messages["imu"]
             result["received_by_role_s"]["imu"] = received["imu"]
         return result, measurements, markers
