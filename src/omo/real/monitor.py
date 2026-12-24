@@ -14,6 +14,7 @@ from pathlib import Path
 from .. import _clock as time
 from .._errors import OmoError
 from ..adapter import load_manifest
+from ..wire import robot_sample
 from .ros_port import require_output, ros_command
 
 # An atomic pipe write on the board. Both processes use the same monotonic clock.
@@ -46,10 +47,10 @@ def _eligibility(manifest, device, *, calibration):
 
 
 class Monitor:
-    def __init__(self, workspace, device, selection, stream, connection, publish, env):
+    def __init__(self, workspace, device, selection, stream, connection, publish, env, publish_frame):
         self.workspace = workspace
         self.selection, self.stream, self.connection = selection, stream, connection
-        self._publish = publish
+        self._publish, self._publish_frame = publish, publish_frame
         self.last = self.last_joint = None
         self.closed = False
         folder = Path(workspace.name)
@@ -76,8 +77,10 @@ class Monitor:
             for line in self.process.stdout:
                 if self.closed:
                     break
-                if line.startswith("omo-live: "):
-                    sample = json.loads(line[10:])
+                if line.startswith(robot_sample.PREFIX):
+                    # The head carries every field read here; the positions are read off the values.
+                    body = robot_sample.body(line)
+                    sample, at = robot_sample.head(body)
                     # A backed-up stdout pipe cannot turn an old observation into a fresh one.
                     observed = sample.pop("_observed", None)
                     ready = (sample.get("available", True) is True and sample.get("joints")
@@ -87,17 +90,16 @@ class Monitor:
                     same_coordinates = coordinates == self.calibration_coordinates
                     # Keep the timestamp and positions from the same read-only sample.
                     joints = sample.get("joints")
-                    if ready and same_coordinates and isinstance(joints, dict):
-                        positions = {name: row.get("position") if isinstance(row, dict) else None
-                                     for name, row in joints.items()}
-                        self.last_joint = observed, positions
+                    if ready and same_coordinates:
+                        self.last_joint = observed, robot_sample.positions(body, joints, at)
                     else:
                         self.last_joint = None
                     if not self.imu_required:
                         sample["imu_required"] = False
                     complete = not self.imu_required or sample.get("imu") is not None
                     self.last = observed if ready and calibrated and complete else None
-                    self._publish(self.connection, "robot.sample", stream=self.stream, sample=sample)
+                    self._publish_frame(self.connection, robot_sample.frame(
+                        self.stream, robot_sample.replace_head(body, sample)))
                 elif line.strip():
                     error = line.strip()[:1024]
         finally:

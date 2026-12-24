@@ -75,6 +75,7 @@ from .hil.store import (
     dispatch_upload,
 )
 from .ownership_approval import ApprovalRequired, PendingApproval, require_approved
+from .wire import robot_sample
 
 #: The topic a request travels on, and the two the device answers on.
 REQUEST = MANAGE_REQUEST
@@ -884,7 +885,7 @@ class Keeper:
                 "pause": self._simulation is not None,
                 "inspect": self._inspection is not None,
                 "hardware_output": False,
-                **({"robot_debug": 1} if paired else {}),
+                **({"robot_debug": 1, "robot_sample": robot_sample.ENCODING} if paired else {}),
                 **({"upgrade": self._upgrade.capability()} if paired and self._upgrade else {}),
                 **({"direct_link": DIRECT_LINK} if self._simulation is not None and self._channel is not None else {}),
                 "projects": 1, "deploymentVersions": 1, "stagedDeploy": 1, "gzipUpload": 1,
@@ -987,6 +988,9 @@ class Keeper:
         self._bus.publish(EVENT, json.dumps({"event": event, **payload}, allow_nan=False),
                           expected_connection=connection)
 
+    def _stream_frame(self, connection, frame):
+        self._bus.publish_frame(frame, expected_connection=connection)
+
     def _close_monitor(self):
         monitor, self._monitor = self._monitor, None
         if monitor:
@@ -1053,6 +1057,8 @@ class Keeper:
         self._not_upgrading()
         selection = _build(request)
         stream = _text(request, "stream", re.compile(r"[A-Za-z0-9_-]{16,64}"), "stream")
+        if not self._bus.takes_frames:
+            raise Refused("Real debugging requires a page that speaks OMOB")
         self._close_monitor()
         workspace = _Workspace(prefix="observe-", dir=self._runs)
         try:
@@ -1060,7 +1066,7 @@ class Keeper:
                           stream=stream)
             self._paired()
             self._monitor = Monitor(workspace, self._device, selection, stream, self._connection,
-                                    self._stream_event, _host_environment())
+                                    self._stream_event, _host_environment(), self._stream_frame)
             heartbeat(self._monitor.process)
             return {"stream": stream, "blocked": self._monitor.blocked, "motion": self._monitor.motion,
                     "calibration_motion": self._monitor.calibration_motion,
@@ -1452,10 +1458,10 @@ class Keeper:
         physical = run.record["mode"] == "real"
         with suppress(OSError):
             for line in run.process.stdout:
-                if physical and line.startswith("omo-live: "):
+                if physical and line.startswith(robot_sample.PREFIX):
                     with suppress(Exception):
-                        self._stream_event(run.connection, "robot.sample", stream=run.record["stream"],
-                                           sample=json.loads(line[10:]))
+                        self._stream_frame(run.connection, robot_sample.frame(
+                            run.record["stream"], robot_sample.body(line)))
                     continue
                 if physical and line.strip() == "omo-restoring":
                     run.record = {**run.record, "restoring": True}

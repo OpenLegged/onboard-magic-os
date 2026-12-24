@@ -257,7 +257,7 @@ def write_package(folder: Path, output: Path, board: dict, revision: str) -> Non
     }), encoding="utf-8")
     staged = output.with_name(output.name + ".part")
     try:
-        with tarfile.open(staged, "w", format=tarfile.USTAR_FORMAT) as archive:
+        with tarfile.open(staged, "w", format=tarfile.PAX_FORMAT) as archive:
             for path in sorted(folder.rglob("*")):
                 if path.is_file():
                     # Regular files only, with nothing of this computer's account or clock.

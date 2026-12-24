@@ -167,3 +167,20 @@ def test_only_the_managed_service_offers_upgrades(tmp_path, monkeypatch):
     assert isinstance(module.installed(), Upgrade)
     monkeypatch.delenv("INVOCATION_ID")
     assert module.installed() is None
+
+
+def test_wheel_names_longer_than_a_ustar_field_are_packed(rig, tmp_path):
+    """PyPI's multi-platform aarch64 wheel names exceed the 100 bytes USTAR holds."""
+    folder = tmp_path / "long"
+    (folder / "wheels").mkdir(parents=True)
+    (folder / "onboard_magic_os-0.1-py3-none-any.whl").write_bytes(b"omo")
+    name = ("wheels/websockets-16.1.1-cp310-cp310-manylinux2014_aarch64"
+            ".manylinux_2_17_aarch64.manylinux_2_28_aarch64.whl")
+    (folder / name).write_bytes(b"long")
+    for helper in module.HELPERS:
+        (folder / helper).write_text(helper)
+    out = tmp_path / "long.tar"
+    install_board.write_package(folder, out, HERE, "dev-1")
+    send(rig.upgrade, out.read_bytes())
+    rig.upgrade.install()
+    assert (rig.root / "upgrade/package" / name).read_bytes() == b"long"
