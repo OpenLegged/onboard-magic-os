@@ -17,6 +17,7 @@ from omo.real.ros_port import RosPort
 from omo.real.samples import map_recording
 from omo.real.stream import _feedback_config
 from tests.omo.conftest import EXAMPLE, ROOT, profile_path
+from tests.omo.test_bare_dds import MARK, bare
 from tests.omo.test_real_graph import peer
 from tests.omo.test_ros_port import ros as ros
 
@@ -34,12 +35,27 @@ def packet(n):
                                accelerometer=[0., 0., 9.8]))
 
 
+@pytest.fixture(params=["node", "bare_dds"])
+def lowstate_source(request, ros, project):
+    kind = "unitree_go/msg/LowState"
+    if request.param == "bare_dds":
+        path = profile_path(project)
+        doc = yaml.safe_load(path.read_text())
+        for spec in doc["io"]["inputs"].values():
+            bare(spec)
+        path.write_text(yaml.safe_dump(doc))
+        publisher = peer(MARK, kind, node_namespace=MARK)
+    else:
+        publisher = peer("driver", kind)
+    ros.publishers["/lowstate"] = [publisher]
+
+
+@pytest.mark.usefixtures("lowstate_source")
 def test_shared_read(ros, project):
     profile = load_manifest(project)
     assert profile.input_roles == ("joint_state", "imu")
     assert [ep["name"] for ep in describe(profile)["endpoints"]] == ["/lowstate"]
     assert "shared_imu" not in describe(profile, joints_only=True)["endpoints"][0]
-    ros.publishers["/lowstate"] = [peer("driver", "unitree_go/msg/LowState")]
     ros.create_subscription = Mock(side_effect=lambda msg, name, cb, qos: ros.callbacks.__setitem__(name, cb))
     ros.pause = True
     with RosPort(profile, "demo") as port:
@@ -68,6 +84,23 @@ def test_conflicts(project, change):
     path = profile_path(project)
     doc = yaml.safe_load(path.read_text())
     doc["io"]["inputs"]["imu"].update(change)
+    path.write_text(yaml.safe_dump(doc))
+    with pytest.raises(ManifestError, match="conflicting shared topic"):
+        load_manifest(project)
+
+
+@pytest.mark.parametrize("aliases, change", [
+    (("motors",), {}), (("imu",), {}),
+    (("motors", "imu"), {"type": "other/msg/State"}),
+    (("motors", "imu"), {"qos": {"depth": 2}}),
+])
+def test_shared_dds_conflicts(project, aliases, change):
+    path = profile_path(project)
+    doc = yaml.safe_load(path.read_text())
+    inputs = doc["io"]["inputs"]
+    for alias in aliases:
+        bare(inputs[alias])
+    inputs["imu"].update(change)
     path.write_text(yaml.safe_dump(doc))
     with pytest.raises(ManifestError, match="conflicting shared topic"):
         load_manifest(project)
@@ -125,6 +158,7 @@ def test_native_shared_generation(native, project, monitor):
         assert joint[2]["_input_times"] == (("/lowstate", joint[0], joint[0], seq),)
 
 
+@pytest.mark.usefixtures("lowstate_source")
 def test_inspect_replay_rejects_mixed_packet(ros, project):
     path = profile_path(project)
     doc = yaml.safe_load(path.read_text())
@@ -135,7 +169,6 @@ def test_inspect_replay_rejects_mixed_packet(ros, project):
     path.write_text(yaml.safe_dump(doc))
     profile = load_manifest(project)
     report = describe(profile)
-    ros.publishers["/lowstate"] = [peer("driver", "unitree_go/msg/LowState")]
     ros.create_subscription = Mock(side_effect=lambda msg, name, cb, qos: ros.callbacks.__setitem__(name, cb))
     inspect_graph(ros, report)
     spin = SimpleNamespace(spin_once=lambda *a, **kw: ros.callbacks["/lowstate"](dict(packet(1), cycle=1.)))

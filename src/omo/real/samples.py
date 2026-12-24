@@ -239,6 +239,8 @@ def sample_times(manifest, sample):
 
 def _check_capture(recording, io, roles, physical=None):
     """An inspect snapshot retains its input source and clock-field identity."""
+    from .graph import matches_source
+
     if "action" not in recording:
         return  # bare offline fixture with raw data
     if (recording["action"] != "inspect" or recording.get("output_enabled") is not False
@@ -252,7 +254,7 @@ def _check_capture(recording, io, roles, physical=None):
         endpoint = matches[0]
         observed = endpoint["observed"][0]
         if (endpoint["name"] != expected["topic"] or observed["type"] != expected["type"]
-                or observed["node"] != expected["node"] or endpoint["direction"] != "read"):
+                or not matches_source(expected, observed) or endpoint["direction"] != "read"):
             raise AdapterError(f"{role}: recorded ROS source differs from the profile")
         if "bindings" in expected:
             if (endpoint.get("bindings") != expected["bindings"]

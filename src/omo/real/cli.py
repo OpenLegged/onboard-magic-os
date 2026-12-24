@@ -103,7 +103,7 @@ def _print(report):
     if report.get("effort_mode"):
         print(f"effort_mode={report['effort_mode']}")
     for ep in report["endpoints"]:
-        print(f"{ep['role']} {ep['direction']} {ep['name']} {ep['type']} @ {ep['node']} "
+        print(f"{ep['role']} {ep['direction']} {ep['name']} {ep['type']} @ {ep.get('source') or ep['node']} "
               f"qos={ep['qos']}")
         for peer in ep.get("observed", ()):
             print(f"  observed {peer}")

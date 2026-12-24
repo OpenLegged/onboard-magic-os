@@ -15,7 +15,7 @@ _COLUMNS = ("position", "velocity", "effort")
 _UNITS = dict(position="rad", velocity="rad/s", effort="Nm")
 _STATUS = ("device_ok", "manual_takeover", "stopped")
 _METADATA = ("meas_stamp", "frame_id")
-_COMMON = {"node", "topic", "type", "qos", "fields"}
+_COMMON = {"node", "source", "topic", "type", "qos", "fields"}
 _ID = re.compile(r"[a-zA-Z_][a-zA-Z0-9_-]*")
 _PATH = re.compile(r"[a-zA-Z_][a-zA-Z0-9_]*(?:\.[a-zA-Z_][a-zA-Z0-9_]*)*")
 
@@ -91,7 +91,8 @@ def normalize_inputs(doc):
             io["imu"] = specs.pop(alias)
             continue
         _require(role in (None, "joint_state"), alias, "invalid input role")
-        _require({"topic", "node", "type"} <= spec.keys(), alias, "missing node, topic or type")
+        _require({"topic", "type"} <= spec.keys() and ("node" in spec or "source" in spec),
+                 alias, "missing node or source, topic or type")
         if alias in qos:
             spec.setdefault("qos", qos[alias])
         if "qos" not in spec and defaults is not None:
@@ -198,6 +199,17 @@ def normalize_inputs(doc):
                              f"conflicting status field {path}")
 
 
+def _input_identity(spec):
+    """Keep a named ROS node distinct from an explicitly declared DDS source."""
+    return {key: spec[key] for key in ("node", "source") if key in spec}
+
+
+def _same_input_endpoint(ep, spec, qos):
+    identity = _input_identity(ep)
+    return (len(identity) == 1 and all(identity.values()) and identity == _input_identity(spec)
+            and ep["topic"] == spec["topic"] and ep["type"] == spec["type"] and ep["qos"] == qos)
+
+
 def input_endpoints(io, joints_only=False):
     """Group by physical topic, retaining logical identities in the recording."""
     endpoints = {}
@@ -207,17 +219,17 @@ def input_endpoints(io, joints_only=False):
         role = by_topic.setdefault(topic, f"inputs.{alias}")
         if joints_only and "sensor" in spec:
             continue
-        source = {k: spec.get(k) for k in ("node", "type", "topic", "qos")}
-        ep = endpoints.setdefault(role, {**source, "bindings": {}})
-        _require(all(ep[k] == v for k, v in source.items()), alias, "conflicting shared topic")
+        qos = spec.get("qos")
+        ep = endpoints.setdefault(role, {**_input_identity(spec), "type": spec["type"], "topic": topic,
+                                         "qos": qos, "bindings": {}})
+        _require(_same_input_endpoint(ep, spec, qos), alias, "conflicting shared topic")
         ep["bindings"][alias] = spec
     imu = io.get("imu")
     if not joints_only and isinstance(imu, dict) and imu.get("topic") in by_topic:
         role = by_topic[imu["topic"]]
         ep = endpoints[role]
         _require(any("sensor" not in spec for spec in ep["bindings"].values())
-                 and all(ep[k] and ep[k] == imu.get(k) for k in ("node", "type"))
-                 and ep["qos"] == (io.get("qos") or {}).get("imu"),
+                 and _same_input_endpoint(ep, imu, (io.get("qos") or {}).get("imu")),
                  "imu", "conflicting shared topic")
         ep["shared_imu"] = imu
     return endpoints
