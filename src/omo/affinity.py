@@ -53,7 +53,7 @@ def loading_cpus(clusters: dict[str, set[int]] | None) -> list[int]:
 def placement(cpus):
     """Temporarily pin the calling thread and any threads it starts."""
     previous = None
-    if cpus:
+    if cpus and hasattr(os, "sched_getaffinity") and hasattr(os, "sched_setaffinity"):
         try:
             allowed = os.sched_getaffinity(0)
             os.sched_setaffinity(0, cpus)
@@ -120,7 +120,7 @@ def controller_command(command: list[str], cpus: list[int] | None,
         return [sys.executable, "-S", "-c", _PREFER if prefer else _BIND,
                 ",".join(map(str, cpus)), *command]
     load = loading_cpus(clusters)
-    if set(load) - os.sched_getaffinity(0):  # CPUs the child would not inherit
+    if load and set(load) - os.sched_getaffinity(0):  # CPUs the child would not inherit
         return [*command, "--load-cpus", ",".join(map(str, load))]
     return command
 

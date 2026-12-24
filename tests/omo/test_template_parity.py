@@ -123,7 +123,7 @@ def _scene_inputs(run, patch, shown=None):
     import mujoco
 
     shown = {} if shown is None else shown
-    from botlab._runtime import _observations
+    from botlab._runtime import _observations, _observe
 
     fill = _observations.fill_observation
     scenes = []
@@ -157,6 +157,8 @@ def _scene_inputs(run, patch, shown=None):
         fill(binding, context)
 
     patch.setattr(_observations, "fill_observation", observe)
+    # The SDK's native observation runner imports the fallback by name.
+    patch.setattr(_observe, "fill_observation", observe)
 
 
 def f32(value) -> float:
@@ -175,6 +177,27 @@ def _reference(directory, patch):
     with open_headless(directory) as run:
         # Headless has no scene module; the controller's scene events are
         # still recorded on ControllerOutput and compared below.
+        # Check every slot, including all four robots in the multiplayer
+        # template. Derived bounds must not opt a policy into extra guards.
+        for resource in run.manifest["resources"]:
+            if resource["kind"] != "robot":
+                continue
+            resolved = run.session.preset_resolution(resource["id"])
+            values = resolved.effective
+            if values["actionDimension"] == 0:
+                continue
+            names = values["jointNames"]
+            assert len(set(names)) == len(names) == values["actionDimension"]
+            for field in ("position", "effort"):
+                assert list(values["limits"][field]) == names
+                if resolved.sources["limits." + field] != "preset":
+                    assert field not in resolved.config.get("limits", {}) or (
+                        field == "position" and values["limitPdTargetToJointRange"]
+                    )
+            if directory.name in ("g1-gmtrack", "microduck"):
+                assert resolved.sources["limits.effort"] == "mjcf"
+            if directory.name == "beni-jump":
+                assert all(values["limits"]["position"][wheel] is None for wheel in ("LW", "RW"))
         run.session.register_scene_event_receiver(lambda event: None)
         shown = {}
         _scene_inputs(run, patch, shown)

@@ -13,12 +13,13 @@ from typing import TYPE_CHECKING
 
 import numpy as np
 
-from ._errors import AdapterError, OmoError
+from ._errors import AdapterError, ManifestError, OmoError
 from .gravity_guard import load_gravity_guard, policy_gravity
 from .hil_subscription import simulation_fields
 from .observations import Observations
 from .output import BrowserOutput, OutputLayout
 from .sim import limits as simulation_limits
+from .sim.commands import bind_limits
 from .torque_speed import runtime_with_field
 
 if TYPE_CHECKING:
@@ -70,6 +71,7 @@ class CompiledProject:
         """Open the project for compute-only stepping."""
         from botlab import open_headless
         from botlab._runtime import _tape
+        from botlab.control_plan import BotLabError
 
         # The controller's hot path (the compiled loop, the model nodes' checks) is compiled
         # code; there is no NumPy path to fall back to, so this is settled before anything loads.
@@ -81,16 +83,32 @@ class CompiledProject:
 
         self._directory = directory
         self._gravity_guard = load_gravity_guard(directory)
-        self._run = open_headless(directory)
+        try:
+            self._run = open_headless(directory)
+        except BotLabError as exc:
+            raise AdapterError(str(exc)) from exc
         from botlab._control import ControllerInput
+
+        from .adapter.project import verify_deployment
 
         self._input = ControllerInput  # the step's input, made without importing again
         try:
+            # A static plan exposes the original declarations for digest
+            # checks. The command bindings need each resolved active config.
+            self.robot_resources = tuple(
+                dict(item, config=self._run.session.preset_resolution(item["id"]).config)
+                for item in self._run.manifest["resources"] if item["kind"] == "robot"
+            )
+            try:
+                verify_deployment(self._run.directory, self.robot_resources, self._run.session)
+            except ManifestError as exc:
+                raise AdapterError(str(exc)) from exc
             self._run.session.register_scene_event_receiver(_page_plays_the_scene)
-            # The preset checks and the torque-speed limiter are OMO's, not the
-            # adapter's: they go on the physics botlab-python built.
             self.torque_speed, self.limit_pd_target_to_joint_range = simulation_limits.install(
                 self.physics, directory, self.robot_resources,
+            )
+            self.preset_limits = bind_limits(
+                self.physics, self.robot_resources, self.limit_pd_target_to_joint_range,
             )
         except BaseException:
             self._run.close()
@@ -117,10 +135,6 @@ class CompiledProject:
     @property
     def robot_sources(self) -> tuple[str, ...]:
         return tuple(item["source"] for item in self.robot_resources)
-
-    @property
-    def robot_resources(self) -> tuple[dict, ...]:
-        return tuple(item for item in self._run.manifest["resources"] if item["kind"] == "robot")
 
     @property
     def physics(self):
@@ -197,7 +211,10 @@ class CompiledProject:
                 info.dimensions["nq"] != model.nq or info.dimensions["nv"] != model.nv
             ):
                 raise AdapterError("custom controllers require matching full scene dimensions")
-            self.output = BrowserOutput(model, info)
+            self.output = BrowserOutput(
+                model, info, preset_limits=self.preset_limits,
+                limit_pd_target_to_joint_range=self.limit_pd_target_to_joint_range,
+            )
         else:
             if session.has_custom_controller:
                 raise ProjectNotSupported("a joint backend requires a static controller output")
@@ -205,6 +222,7 @@ class CompiledProject:
             # the joint backend maps.
             self.output = OutputLayout(
                 model, session.control_payload(), info,
+                preset_limits=self.preset_limits,
                 limit_pd_target_to_joint_range=self.limit_pd_target_to_joint_range,
             )
         self.observations = Observations(model, self.output, session.observation_bindings(), web=web)
@@ -326,12 +344,19 @@ class CompiledProject:
             self._measurement_plan.close()
             if not simulation and not self.observations.web:
                 self._prepare_measurements(state)
-        step = session.compute_control(self._input(
-            index=self._step_index, last_action=self._last_action, fill_observations=self._fill,
-            reset=self._reset_scene if reset is not None else None,
-            parameters=self._slider_values() if state.parameters else state.parameters,
-            commands=state.controls,
-        ))
+        try:
+            step = session.compute_control(self._input(
+                index=self._step_index, last_action=self._last_action, fill_observations=self._fill,
+                reset=self._reset_scene if reset is not None else None,
+                parameters=self._slider_values() if state.parameters else state.parameters,
+                commands=state.controls,
+            ))
+        except ValueError as exc:
+            # Velocity PD checks its reference inside the SDK graph, before
+            # reducing it to the direct torque that OMO can inspect.
+            if self.preset_limits is None or "limits.velocity" not in str(exc):
+                raise
+            raise AdapterError(str(exc)) from exc
         guard = self._gravity_guard
         if guard:
             guard.commit(self._deviations)
@@ -354,6 +379,7 @@ class CompiledProject:
         """``ControllerInput.reset``: the scene resets and the step goes on from the new state."""
         reset = self._resetter
         self._state = state = reset(reason, spec)
+        self.output.reset()
         self._check_parameters()
         guard = self._gravity_guard
         if guard:

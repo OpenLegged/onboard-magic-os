@@ -165,10 +165,10 @@ class BoardTask:
                 while not self.stopping():
                     now = time.monotonic()
                     if observer.process.poll() is not None or now >= until:
-                        raise OmoError("Fresh calibrated measurements required")
+                        raise OmoError("Calibrated measurements required")
                     heartbeat(observer.process)
                     stamp = observer.last
-                    if stamp is not None and 0 <= now - stamp < 1:
+                    if stamp is not None and stamp <= now:
                         return observer.stop_mode, stamp
                     self.cancelled.wait(.1)
                 return None
@@ -263,9 +263,9 @@ class BoardTask:
                     ready = self.prepare()
                     if ready is None or self.stopping():
                         break
-                    stop_mode, stamp = ready
-                    if self.store.current(self.project) != self.build or time.monotonic() - stamp > 1:
-                        raise OmoError("Build changed or observation expired before handoff")
+                    stop_mode, _ = ready
+                    if self.store.current(self.project) != self.build:
+                        raise OmoError("Build changed before handoff")
                     if not self.segment(folder, stop_mode, settings, start_at):
                         break
                 self.phase("paused")

@@ -174,7 +174,7 @@ class LiveMapping:
 
     def measured(self, sample, stamp, now):
         """Map the native receiver's verified pair without building a recording."""
-        raw, roles, io, layout, _, _, _ = self.layout
+        raw, roles, io, layout, _ = self.layout
         calibration = self.manifest.calibration
         stamps = sample_times(self.manifest, sample)
         if not self.manifest.receipt_clock:
@@ -294,16 +294,12 @@ def _layout(manifest, device_id):
         raise AdapterError("missing required joint_state or imu capability")
     if not manifest.receipt_clock and any(io["clocks"][role] != "ros" for role in roles):
         raise AdapterError("both inputs require a verified common ROS clock")
-    age = _number(io["freshness"]["max_age_s"])
-    skew = _number(io["freshness"]["max_skew_s"])
-    if age < 0 or skew < 0:
-        raise AdapterError("max_age_s and max_skew_s must be nonnegative")
-    return raw, roles, io, layout, version, age, skew
+    return raw, roles, io, layout, version
 
 
 def _map(manifest, device_id, recording):
     doc, calibration = manifest.document, manifest.calibration
-    raw, roles, io, layout, version, age, skew = _layout(manifest, device_id)
+    raw, roles, io, layout, version = _layout(manifest, device_id)
     if recording["device_id"] != device_id or recording["model"] != doc["robot"]["model"]:
         raise AdapterError("recording: device_id or model mismatch")
     if any(recording["adapter"][k] != doc["adapter"][k] for k in ("id", "version")):
@@ -344,7 +340,7 @@ def _map(manifest, device_id, recording):
                 raise AdapterError("missing or unexpected recorded input")
             joint, measurements, markers = mapping.assemble(
                 sample["sources"], received_at, receipt=manifest.receipt_clock,
-                max_skew=skew, previous=progress,
+                previous=progress,
             )
             if any(v <= progress.get(k, 0) for k, v in markers.items()):
                 raise AdapterError("repeated or out-of-order mapped stamp")
@@ -354,17 +350,21 @@ def _map(manifest, device_id, recording):
                 raise AdapterError("inconsistent mapped input snapshot")
         received = _number(sample["received_s"])
         stamps = sample_times(manifest, sample)
+        publications = []
         for role, stamp in zip(roles, stamps, strict=True):
             arrival = _number(sample["received_by_role_s"][role]) if "received_by_role_s" in sample else received
-            if stamp <= 0 or not stamp <= arrival <= received or (age > 0 and received - stamp > age):
-                field = io[role]["fields"]["stamp"]
-                raise AdapterError(f"sample {index} {role}.{field}: stale, unset or future stamp")
-        current = (*stamps, received)
+            if stamp <= 0 or not stamp <= arrival <= received:
+                field = "receipt" if manifest.receipt_clock else io[role]["fields"]["stamp"]
+                raise AdapterError(f"sample {index} {role}.{field}: unset or future stamp")
+            path = io[role]["fields"].get("publish_stamp")
+            if manifest.receipt_clock and path:
+                published = _timestamp(sample[role], {"stamp": path})
+                if published <= 0:
+                    raise AdapterError(f"sample {index} {role}.{path}: unset publication stamp")
+                publications.append(published)
+        current = (*stamps, *publications, received)
         if previous and any(t <= old for t, old in zip(current, previous, strict=True)):
             raise AdapterError(f"sample {index}: repeated or out-of-order stamp")
-        newest = max(max(stamps), sample["joint_state"]["latest_stamp"]) if "inputs" in io else max(stamps)
-        if newest - min(stamps) > skew:
-            raise AdapterError(f"sample {index}: excessive sensor skew")
         previous = current
         corrections = None if raw else calibration["joints"]
         if isinstance(sample, LiveSample) and sample.cache.manifest is manifest:

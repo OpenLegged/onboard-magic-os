@@ -28,14 +28,12 @@ classifiers = [
   "Topic :: Scientific/Engineering :: Artificial Intelligence",
 ]
 # The `botlab` package (SDK, native runtime, HIL agent and gateway) has one
-# source: botlab-python. OMO ships none of it and depends on one exact tag of
-# it. Tags are names for people; uv.lock holds the commit the tag pointed at.
-# Bump the tag on every line that names it and `BOTLAB_TAG` in
-# src/omo/_pin.py together; docs/install-release.md says how.
+# source: botlab-python. Keep the exact revision aligned with src/omo/_pin.py
+# and uv.lock. See docs/install-release.md for the pinning procedure.
 dependencies = [
   "PyYAML>=6.0",
   "rfc8785>=0.1.4,<0.2",
-  "botlab-python @ git+https://github.com/OpenLegged/botlab-python@dev-20261222",
+  "botlab-python @ git+https://github.com/OpenLegged/botlab-python@62de4b64996e9b4ec2a51caf1ca372cb6bd50117",
 ]
 
 [project.urls]
@@ -74,7 +72,7 @@ dev = [
 ]
 
 [tool.hatch.metadata]
-# The pinned botlab-python tag is a direct reference (PEP 508).
+# The pinned botlab-python revision is a direct reference (PEP 508).
 allow-direct-references = true
 
 [tool.hatch.version]

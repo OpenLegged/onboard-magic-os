@@ -1,6 +1,7 @@
 """Board startup and deadline diagnostics using the same monotonic clock."""
 from __future__ import annotations
 
+import sys
 from contextlib import contextmanager
 
 from .. import _clock as time
@@ -63,6 +64,17 @@ class StartupTiming:
         return result
 
 
+# Both the binary worker protocol and CommandFrame require finite seconds.
+# Reserve the largest finite value for commands without a delivery timeout.
+NO_EXPIRY = sys.float_info.max
+# Bounded shutdown still requires recent feedback when driving has no timers.
+DAMPING_TIMEOUT_S = .05
+
+
+def command_deadline(now: float, ttl: float | None) -> float:
+    return now + ttl if ttl is not None else NO_EXPIRY
+
+
 def deadline_error(reason: str, started: float | None, now: float, deadline: float) -> str:
     overdue = f"overdue {(now - deadline) * 1000:.3f} ms"
     if started is None:
@@ -76,6 +88,6 @@ def topic_timeout(receipts, now, limit, reason="sender health stale"):
     for topic, received in receipts:
         if not 0 < received <= now:
             return f"{topic}: missing or future ROS feedback"
-        if now >= received + limit:
+        if limit is not None and now >= received + limit:
             return deadline_error(f"{reason} on {topic}", received, now, received + limit)
     return None

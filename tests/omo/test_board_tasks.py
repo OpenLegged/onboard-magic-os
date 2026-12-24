@@ -3,6 +3,7 @@ import json
 import sys
 import threading
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 
@@ -11,6 +12,7 @@ from omo import tasks
 from omo._cli import build_parser
 from omo._errors import OmoError
 from omo.adapter.manifest import ProjectSettings
+from tests.omo.deployment_fixture import deployment_files
 
 # Read the same timestamped parent pipe as a physical sender. No browser is paired.
 SENDER = """
@@ -130,6 +132,25 @@ def test_refuses_changed_build_before_sender_launch(task, monkeypatch):
     assert task.state["phase"] == "failed"
 
 
+@pytest.mark.parametrize("observed", [False, True])
+def test_task_preparation_requires_a_calibrated_sample_without_an_age_cutoff(tmp_path, monkeypatch, observed):
+    task = tasks.BoardTask(tasks._directory(tmp_path), args(tmp_path))
+    monkeypatch.setattr(task, "unpack", lambda folder: ProjectSettings())
+    stamp = time.monotonic() - 2 if observed else None
+    observer = Mock(blocked=None, stop_mode="driver_stop", last=stamp)
+    observer.process.poll.side_effect = [None, 1]
+    monkeypatch.setattr(tasks, "Monitor", Mock(return_value=observer))
+    pulse = Mock()
+    monkeypatch.setattr(tasks, "heartbeat", pulse)
+    if observed:
+        assert task.prepare() == ("driver_stop", stamp)
+    else:
+        with pytest.raises(OmoError, match="Calibrated measurements required"):
+            task.prepare()
+    pulse.assert_called_once_with(observer.process)
+    observer.close.assert_called_once_with()
+
+
 def test_deadline_is_enforced_by_the_local_owner(task):
     task.deadline = time.monotonic() + .35
     result = task.run()
@@ -191,8 +212,7 @@ def test_local_task_passes_project_settings_to_sender(tmp_path, monkeypatch, aff
     from tests.omo.test_manage import ARM, controller_manifest, pack_archive
 
     monkeypatch.setattr(placement, "cpu_clusters", lambda: {"little": {2, 3}, "big": {4}})
-    doc = f"inference: {{ort_threads: 2, cpu_affinity: {affinity}}}"
-    files = [*ARM, ("config/sim2real.yaml", doc.encode())]
+    files = deployment_files({"inference": {"ort_threads": 2, "cpu_affinity": affinity}}, ARM)
     manifest = controller_manifest(files)
     options = args(tmp_path, project_id=manifest["project"]["id"], build_id=manifest["build_id"])
     task = tasks.BoardTask(tasks._directory(tmp_path), options)

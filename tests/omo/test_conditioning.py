@@ -103,6 +103,15 @@ def test_position_clamp_intersects_speed_curve_and_rechecks_current_speed():
         conditioner.limit(result, state(q=3))
 
 
+def test_continuous_joint_skips_only_the_position_clamp():
+    profile = manifest({"position_policy": "clamp"})
+    profile.document["limits"]["position"]["joint"] = None
+    frame = command(4, kd=0, tau_min=-12, tau_max=12)
+    assert position(Conditioner(profile).apply(frame, state())) == 4
+    profile.document["conditioning"]["torque_speed"] = {"joint": CURVE}
+    assert position(Conditioner(profile).apply(frame, state(v=4))) == pytest.approx(0.6)
+
+
 def test_clamp_alone_and_transition_before_projection():
     assert position(Conditioner(manifest({"position_policy": "clamp"})).apply(command(-2), state())) == -1
     conditioner = Conditioner(manifest({"position_policy": "clamp", "transition": TRANSITION}))
@@ -262,7 +271,7 @@ def test_simulator_and_device_use_the_same_curves_in_declared_order(tmp_path):
     spec = {"other": other, "joint": CURVE}
     profile_path(tmp_path).write_text("calibration: [broken", encoding="utf-8")
     curves, check = load_simulation_limits(tmp_path, {"": {"jointNames": names, "torqueSpeed": spec}})
-    assert check and list(curves) == names
+    assert not check and list(curves) == names
     assert curves == parse_torque_speed({"joints": {"canonical_order": names},
                                          "conditioning": {"torque_speed": spec}})
     assert curves["joint"].bounds(4) == (-12, 6)
@@ -273,8 +282,8 @@ def test_simulation_never_loads_an_inactive_preset_or_the_device_profile(tmp_pat
     profile_path(tmp_path).write_text("simulation: {limit_pd_target_to_joint_range: false}")
     (tmp_path / "unused.preset.yaml").write_text("kind: robot\ntorqueSpeed: null\n")
     (tmp_path / "config/runtime.yaml").write_text("unrelated: [other format")
-    assert load_simulation_limits(tmp_path, {"": {}}) == (None, True)
-    assert load_simulation_limits(tmp_path, {}) == (None, True)
+    assert load_simulation_limits(tmp_path, {"": {}}) == (None, False)
+    assert load_simulation_limits(tmp_path, {}) == (None, False)
 
 
 @pytest.mark.parametrize("preset", [
@@ -289,13 +298,35 @@ def test_invalid_preset_curves_never_silently_disable_limiting(preset):
         load_simulation_limits(None, {"": preset})
 
 
-def test_conflicting_robot_defaults_require_a_common_runtime_choice(tmp_path):
-    presets = {"": {"limitPdTargetToJointRange": False}, "r1_": {}}
+def test_conflicting_presets_require_a_common_choice_and_ignore_passive_robots(tmp_path):
+    presets = {"": {"limitPdTargetToJointRange": True}, "r1_": {"limitPdTargetToJointRange": False}}
     with pytest.raises(AdapterError, match="conflicting"):
         load_simulation_limits(tmp_path, presets)
+    presets["r1_"]["actionDimension"] = 0
+    assert load_simulation_limits(tmp_path, presets) == (None, True)
+
+
+def test_only_declared_nested_position_limits_enable_legacy_implicit_check(tmp_path):
+    preset = {"jointNames": ["joint"], "actionDimension": 1}
+    positions = {"joint": [-1, 1]}
+    assert load_simulation_limits(tmp_path, {"": preset}) == (None, False)
+    assert load_simulation_limits(tmp_path, {"": {**preset, "jointPositionLimits": positions}}) == (None, False)
+    preset["limits"] = {"position": positions}
+    assert load_simulation_limits(tmp_path, {"": preset}) == (None, True)
+    preset["limitPdTargetToJointRange"] = False
+    assert load_simulation_limits(tmp_path, {"": preset}) == (None, False)
+
+
+def test_legacy_runtime_flag_only_fills_an_omitted_preset_choice(tmp_path):
     (tmp_path / "config").mkdir()
     (tmp_path / "config/runtime.yaml").write_text("limit_pd_target_to_joint_range: true\n")
-    assert load_simulation_limits(tmp_path, presets) == (None, True)
+    with pytest.warns(UserWarning, match="deprecated"):
+        assert load_simulation_limits(tmp_path, {"": {}}) == (None, True)
+        assert load_simulation_limits(tmp_path, {"": {"limitPdTargetToJointRange": False}}) == (None, False)
+    (tmp_path / "config/runtime.yaml").write_text("limit_pd_target_to_joint_range: false\n")
+    preset = {"jointNames": ["joint"], "actionDimension": 1, "limits": {"position": [-1, 1]}}
+    with pytest.warns(UserWarning, match="deprecated"):
+        assert load_simulation_limits(tmp_path, {"": preset}) == (None, False)
 
 
 @pytest.mark.parametrize("arguments", [

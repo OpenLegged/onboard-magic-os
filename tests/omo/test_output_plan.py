@@ -16,7 +16,7 @@ from omo.sim import SimAdapter
 from tests.omo.conftest import EXAMPLE, control, pd
 
 
-def _arm_at_limits(tmp_path, targets, *, enabled=True, explicit=False):
+def _arm_at_limits(tmp_path, targets, *, enabled=True):
     pytest.importorskip("mujoco")
     pytest.importorskip("onnxruntime")
     path = copytree(EXAMPLE, tmp_path / "arm")
@@ -25,31 +25,25 @@ def _arm_at_limits(tmp_path, targets, *, enabled=True, explicit=False):
     preset_file = path / "arm.preset.yaml"
     preset = yaml.safe_load(preset_file.read_text())
     limits = {"joint0": [-0.97, 1], "joint1": [-1, 0.92]}
-    if explicit:
-        profile_file = path / "config/sim2real.yaml"
-        profile = yaml.safe_load(profile_file.read_text())
-        profile["limits"]["position"] = limits
-        profile_file.write_text(yaml.safe_dump(profile))
-    else:
-        preset["jointPositionLimits"] = limits
+    preset["limits"]["position"] = limits
     preset["limitPdTargetToJointRange"] = enabled
     preset_file.write_text(yaml.safe_dump(preset))
     return replay.ReplayController(path, manifest=load_manifest(path))
 
 
-@pytest.mark.parametrize(("enabled", "explicit"), [(True, False), (False, False), (False, True)])
-def test_graph_recovers_only_active_float32_position_endpoints(tmp_path, enabled, explicit):
+@pytest.mark.parametrize("enabled", [True, False])
+def test_graph_recovers_only_active_float32_position_endpoints(tmp_path, enabled):
     endpoints = [-0.97, 0.92]
     rounded = [float(np.float32(x)) for x in endpoints]
     assert rounded[0] < endpoints[0] and rounded[1] > endpoints[1]
-    with _arm_at_limits(tmp_path, endpoints, enabled=enabled, explicit=explicit) as policy:
+    with _arm_at_limits(tmp_path, endpoints, enabled=enabled) as policy:
         physics = policy.project.physics
         state = SimAdapter(physics.model, physics.data).state()
         frame = policy.compute(state)
         assert list(policy.project.last_result.substep_pd["target"]) == rounded
-        expected = endpoints if enabled or explicit else rounded
+        expected = endpoints if enabled else rounded
         assert [target.q_des for _, target in frame.targets] == expected
-        assert policy.project.output.clipped_joints == (["joint0", "joint1"] if enabled or explicit else [])
+        assert policy.project.output.clipped_joints == (["joint0", "joint1"] if enabled else [])
 
 
 def test_local_model_clips_finite_targets_and_resets_report_each_frame():
@@ -96,7 +90,7 @@ def test_raw_frame_with_float32_rounding_still_fails_the_gate():
 
 
 @pytest.mark.parametrize(("index", "direction"), [(0, -np.inf), (1, np.inf)])
-def test_graph_clips_past_float32_endpoint_without_changing_other_joint(tmp_path, index, direction):
+def test_graph_rejects_past_float32_endpoint_and_requires_a_device_reset(tmp_path, index, direction):
     expected = [0.25, -0.125]
     expected[index] = [-0.97, 0.92][index]
     targets = expected.copy()
@@ -104,11 +98,12 @@ def test_graph_clips_past_float32_endpoint_without_changing_other_joint(tmp_path
     with _arm_at_limits(tmp_path, targets) as policy:
         physics = policy.project.physics
         state = SimAdapter(physics.model, physics.data).state()
-        for step in (0, 1):
-            frame = policy.compute(replace(state, sequence=step, stamp=step * .02))
-            assert [target.q_des for _, target in frame.targets] == expected
-            assert list(policy.project.last_result.substep_pd["target"]) == targets
-            assert policy.project.output.clipped_joints == [f"joint{index}"]
+        with pytest.raises(AdapterError, match=rf"joint{index}.*q_des.*outside"):
+            policy.compute(state)
+        assert list(policy.project.last_result.substep_pd["target"]) == targets
+        assert policy.project.output.clipped_joints == []
+        with pytest.raises(AdapterError, match="reset required"):
+            policy.compute(replace(state, sequence=1, stamp=.02))
 
 
 def test_policy_checks_each_new_command_once_and_rebinds_after_reset(tmp_path, monkeypatch):
@@ -200,12 +195,17 @@ def test_cached_actuator_plan_reuses_indices_but_reads_current_columns(monkeypat
         resolve.assert_not_called()
         for key in ("ctrl_indices", "qpos_indices", "qvel_indices"):
             columns[key][:] = columns[key][::-1]
+        # The second row now drives joint0. Its former joint's ±7 budget
+        # cannot follow it to a motor that only permits ±5.
+        with pytest.raises(AdapterError, match="joint0.*effort range"):
+            layout.targets(None, columns)
+        columns["effort_min"][1], columns["effort_max"][1] = -5, 5
         assert layout.targets(None, columns)[0] == ("joint1", targets["joint0"])
         resolve.assert_called_once()
         layout.bind_pd_limits({"joint1": JointLimits(position=Range(-1, 0))})
         reordered = dict(layout.targets(None, columns))
         assert reordered["joint1"] == replace(targets["joint0"], q_des=0.)
-        assert reordered["joint0"] == targets["joint1"]
+        assert reordered["joint0"] == replace(targets["joint1"], tau_min=-5., tau_max=5.)
         assert layout.clipped_joints == ["joint1"]
         columns["qpos_indices"][0] = 0
         with pytest.raises(AdapterError, match="wrong model indices"):

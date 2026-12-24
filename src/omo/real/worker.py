@@ -25,9 +25,9 @@ from ..botlab_project import CompiledProject
 from ..contract import STOP
 from .keyboard import DriveKeys
 from .policy import DevicePolicy
-from .sender import measurement_deadline, measurement_time
+from .sender import measurement_time
 from .step_wire import StepWire
-from .timing import deadline_error
+from .timing import NO_EXPIRY, command_deadline, deadline_error
 
 # This runs in the sender, which can still stop even if the policy never
 # returns. It bounds a missing reply, not the age of a published target.
@@ -40,7 +40,7 @@ class _Session:
     target: str
     generation: int
     session: str
-    ttl: float
+    ttl: float | None
 
     clock = staticmethod(time.monotonic)
 
@@ -240,14 +240,13 @@ class PolicyLink:
         if sampled_at is not None and not guard.manifest.receipt_clock:
             age += now - sampled_at
         sampled = measurement_time(guard.manifest, stamps, age, now)
-        self.deadline = self._measurement_deadline = measurement_deadline(guard.manifest, sampled)
+        self.deadline = math.inf
         if guard.manifest.receipt_clock:
             age = now - sampled
         if self.log is not None:
-            budget = self.deadline - now if math.isfinite(self.deadline) else None
-            self.log.request(now, self.due, age, budget)
+            self.log.request(now, self.due, age, None)
         if self.keyboard:
-            self.deadline = min(self.deadline, now + max(KEYBOARD_STALL_S, 2 * self.period_s))
+            self.deadline = now + max(KEYBOARD_STALL_S, 2 * self.period_s)
         self.channel.sendall(self.wire.pack_request(now, state, stamps, age))
         self.waiting = True
         # Preserve the nominal phase under small jitter. After a missed
@@ -259,8 +258,7 @@ class PolicyLink:
             return None
         now = guard.clock()
         if now >= self.deadline:
-            reason = "keyboard policy stalled" if self.deadline < self._measurement_deadline else "policy measurement expired"
-            raise AuthorityError(deadline_error(reason, self.requested_at, now, self.deadline))
+            raise AuthorityError(deadline_error("keyboard policy stalled", self.requested_at, now, self.deadline))
         reply = self._read_reply()
         if reply is None:
             return None
@@ -275,7 +273,7 @@ class PolicyLink:
             if not self.end:
                 raise AuthorityError(stats.get("error", "invalid policy response"))
             return None
-        if frame.sequence != self.sequence + 1 or frame.expires_at > min(self._measurement_deadline, guard.clock() + guard.ttl):
+        if frame.sequence != self.sequence + 1 or frame.expires_at > command_deadline(guard.clock(), guard.ttl):
             raise AuthorityError("invalid policy sequence or deadline")
         self.sequence = frame.sequence
         clipped = stats.pop("clipped_joints", ())
@@ -284,7 +282,8 @@ class PolicyLink:
             row.response(guard.clock(), start, stats, "received")
             if clipped:
                 self.log.record_clips(clipped)
-            row.budget_ms = (frame.expires_at - self.requested_at) * 1000
+            if frame.expires_at != NO_EXPIRY:
+                row.budget_ms = (frame.expires_at - self.requested_at) * 1000
             self.log.ready = row
         stats.pop("_worker_start")
         stats.pop("cpu_ms")

@@ -13,8 +13,16 @@ import yaml
 from omo import _clock as time
 from omo import authority, manage
 from omo._errors import AuthorityError
+from omo.adapter.manifest import _validate_profile
 from omo.contract import CONTROL
 from omo.real import live, monitor
+from tests.omo.deployment_fixture import (
+    controller_pythonpath,
+    deployment_files,
+    ownership_document,
+    sim2real_document,
+    write_deployment,
+)
 from tests.omo.robot_samples import printed
 from tests.omo.test_authority import BOTH, Board
 from tests.omo.test_manage import ARM, PROJECT, Managed
@@ -49,6 +57,7 @@ print('omo-result: {"stop_confirmed":true,"released":true}')
 @pytest.fixture
 def local(tmp_path, monkeypatch):
     monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("PYTHONPATH", controller_pythonpath())
     monkeypatch.setattr(authority, "run_command", lambda *args: pytest.fail("no controller handoff in keeper"))
     held = Managed(tmp_path, channel=Mock(), device="demo")
     held.connect()
@@ -84,12 +93,12 @@ def test_unsupported_motion_keeps_capture_open_and_never_takes_ownership(local, 
     page, launched = local
     monkeypatch.setattr(page.bus, "paired_browser", lambda conn: page.bus.is_current(conn))
     profile = _profile().document
-    profile["limits"]["velocity"] = None
+    profile["limits"]["effort"] = None
     args = deploy(page, profile)
     args.pop("seconds")
     args.update(stream=STREAM)
     reply = page.ask("robot.observe", **args)
-    assert reply["motion"] == "unsupported" and "limits.velocity" in reply["blocked"]
+    assert reply["motion"] == "unsupported" and "limits.effort" in reply["blocked"]
     page.hear("robot.sample")
     for _ in range(2):
         rejected = page.ask("start", mode="real", confirm_motion=True, device="demo", **args)
@@ -193,6 +202,45 @@ def test_live_request_bound_to_stream_device_build_and_motion_confirmation(local
     assert page.hear("run.ended")["run"]["id"] == run["id"]
     assert not page.ask("start", **args)["ok"]
     assert len(launched) == 2
+
+
+@pytest.mark.parametrize("calibrating", [False, True])
+def test_start_requires_one_observation_without_a_one_second_deadline(local, monkeypatch, calibrating):
+    page, launched = local
+    monkeypatch.setattr(page.bus, "paired_browser", page.bus.is_current)
+    # Wait for the initial heartbeat and one explicit robot.alive. Then send
+    # a single valid observation and keep the observer connected but silent.
+    monkeypatch.setattr(sys.modules[__name__], "OBSERVER", """
+import sys
+from omo import _clock as time
+from omo.wire import robot_sample
+sys.stdin.buffer.read(16)
+joints = {name: dict(position=value, velocity=0., effort=0.) for name, value in (("joint0", .1), ("joint1", .3))}
+sample = dict(calibrated=True, joints=joints, imu={}, warnings=[], _observed=time.monotonic() - 2)
+print(robot_sample.line(sample), flush=True)
+sys.stdin.buffer.read()
+""")
+    args = deploy(page, ownership_document(), True)
+    args.pop("seconds")
+    args.update(stream=STREAM)
+    observed = page.ask("robot.observe", **args)
+    assert observed["ok"] and observed["sender_watchdog"] == {}
+    args.update(mode="real", device="demo", confirm_motion=True)
+    if calibrating:
+        args["calibration"] = dict(joint="joint1", amplitude=.01, frequency=1, duration=.25)
+    refused = page.ask("start", **args)
+    expected = "Joint measurements required" if calibrating else "Calibrated measurements required"
+    assert not refused["ok"] and expected in refused["error"]
+    assert launched == [None] and not page.keeper.running
+    assert page.ask("robot.alive", stream=STREAM)["ok"]
+    page.hear("robot.sample")
+    observer = page.keeper._monitor
+    stamp = observer.last_joint[0] if calibrating else observer.last
+    assert time.monotonic() - stamp > 1
+    result = page.ask("start", **args)
+    assert result["ok"], result
+    assert len(launched) == 2 and launched[1].get("calibration") == args.get("calibration")
+    assert page.ask("stop")["run"]["released"]
 
 
 @pytest.mark.parametrize("step", ["archive", "models", "approval"])
@@ -318,7 +366,7 @@ def test_no_delayed_handoff_after_interrupted_preparation(local, monkeypatch, ca
         assert [r["id"] for r in page.replies] == [501]
     else:
         reply, = page.replies
-        stale = "Fresh joint" if calibrating else "Fresh calibrated"
+        stale = "Joint measurements required" if calibrating else "Calibrated measurements required"
         expected = {"stale": stale, "failure": "project unavailable"}.get(cancel, "cancelled")
         assert reply["id"] == 500 and not reply["ok"] and expected in reply["error"]
 
@@ -353,8 +401,6 @@ def test_manifest_load_failure_keeps_partial_startup_timing(tmp_path, monkeypatc
 
 
 def test_startup_stops_at_failed_command_without_recording_arguments(ros, tmp_path, monkeypatch, capsys):
-    from omo.adapter import validate_manifest
-
     doc = _profile().document
     doc["behaviors"]["hold"] = _first_calibration()["behaviors"]["hold"]
     monkeypatch.setenv("HOME", str(tmp_path))
@@ -364,7 +410,7 @@ def test_startup_stops_at_failed_command_without_recording_arguments(ros, tmp_pa
     options = dict(confirm_motion=True, generation=5,
                    calibration=dict(joint="joint1", amplitude=.01, frequency=1, duration=.09))
     with pytest.raises(AuthorityError, match=r"on_start\[0\]"):
-        live._drive(tmp_path, validate_manifest(doc), "demo", options, Mock(return_value=True),
+        live._drive(tmp_path, _validate_profile(doc), "demo", options, Mock(return_value=True),
                     log=live.ControlLog())
     lines = capsys.readouterr().out.splitlines()
     startup = _startup(lines)
@@ -375,20 +421,27 @@ def test_startup_stops_at_failed_command_without_recording_arguments(ros, tmp_pa
     assert board.calls == [("down", BOTH[0])]
 
 
-@pytest.mark.parametrize("clip", [False, True])
-def test_policy_process_reuses_real_controller_and_no_actuator_port(project, rig, clip, tmp_path, monkeypatch):
-    import yaml
-
-    from omo.adapter import load_manifest
+@pytest.mark.parametrize("limit", ["none", "model", "preset"])
+def test_policy_process_reuses_real_controller_and_no_actuator_port(project, rig, limit, tmp_path, monkeypatch):
     from omo.real.sender import latest_sample
+    from tests.omo.test_real_policy import _project_profile
 
+    clip = limit == "model"
     if clip:
+        # The controller clips against the MuJoCo range. A tighter preset
+        # limit rejects an out-of-range target at the output gate.
+        model = project / "robot.xml"
+        xml = model.read_text().replace("<mujoco>", '<mujoco><compiler angle="radian"/>')
+        model.write_text(xml.replace('<joint name="joint1"', '<joint name="joint1" limited="true" range="-0.97 2"'))
+    elif limit == "preset":
         preset = project / "arm.preset.yaml"
         doc = yaml.safe_load(preset.read_text())
-        doc["jointPositionLimits"]["joint1"] = [-0.97, 2]
+        doc["limits"]["position"] = {"joint0": [-2, 2], "joint1": [-0.97, 2]}
         preset.write_text(yaml.safe_dump(doc))
-        rig.guard.manifest = load_manifest(project)
+    if limit != "none":
+        _project_profile(project, rig)
     rig.guard.clock = time.monotonic
+    monkeypatch.setenv("PYTHONPATH", controller_pythonpath())
     monkeypatch.chdir(tmp_path)
     with live.open_policy(project, lambda: True, rig.guard) as policy:
         policy.log = live.ControlLog()
@@ -401,6 +454,9 @@ def test_policy_process_reuses_real_controller_and_no_actuator_port(project, rig
             if frame or policy.end:
                 break
             time.sleep(.001)
+        if limit == "preset":
+            assert frame is None and "joint 'joint1': q_des -1.4 is outside [-0.97, 2]" in policy.end
+            return
         assert frame and frame.kind == CONTROL, policy.end
         assert frame.session == rig.guard.session
         assert dict(frame.targets)["joint1"].q_des == pytest.approx(-0.97 if clip else -1.4)
@@ -420,10 +476,9 @@ def test_calibration_through_mock_ros_and_project_commands(ros, tmp_path, monkey
     manifest.document["behaviors"]["hold"] = {
         "mode": "position_pd", "kp": {"joint0": 10, "joint1": 20}, "kd": {"joint0": .5, "joint1": .8},
     }
-    from omo.adapter.manifest import validate_manifest
     manifest.document["behaviors"].update(standby=None, stop=None, stand=None)
     manifest.document["selfcheck"] = None
-    manifest = validate_manifest(manifest.document)
+    manifest = _validate_profile(manifest.document)
     assert not manifest.ready and not manifest.output_pending
     options = dict(confirm_motion=True, generation=5,
                    calibration=dict(joint="joint1", amplitude=.01, frequency=1, duration=.09))
@@ -458,22 +513,17 @@ def test_calibration_through_mock_ros_and_project_commands(ros, tmp_path, monkey
 @pytest.mark.parametrize("damp", [True, False])
 def test_project_runs_against_live_mock_ros_until_stop(project, rig, ros, monkeypatch, capsys, tmp_path, damp):
     """A separate real project worker feeds a fictional ROS driver and returns via the same guard."""
-    import yaml
-
     from omo.adapter import load_manifest
     from tests.omo.conftest import profile_path
     board = Board(running=[BOTH[1]])
     monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("PYTHONPATH", controller_pythonpath())
     monkeypatch.setattr(authority, "run_command", board.runner)
     path = profile_path(project)
-    doc = yaml.safe_load(path.read_text())
-    profile = _profile().document
-    doc["io"]["joint_state"] = profile["io"]["joint_state"]
-    doc["io"]["services"] = profile["io"]["services"]
-    doc["protection"] = profile["protection"]
+    doc = _profile().document
     if damp:
         _damping(doc)
-    path.write_text(yaml.safe_dump(doc))
+    path.write_text(yaml.safe_dump(sim2real_document(doc)))
     manifest = load_manifest(project)
     lease = Mock(side_effect=lambda: sum(isinstance(item, dict) for item in ros.calls) < 10)
     lease.user_stop = True
@@ -541,7 +591,6 @@ def _damping(doc, *, backup=False):
 
 @pytest.mark.parametrize("end", ["completed", "user", "early", "disconnect", "initially_off", "restore_failed"])
 def test_sine_position_handoff_without_stop_rpc(ros, tmp_path, monkeypatch, capsys, end):
-    from omo.adapter import validate_manifest
     monkeypatch.setenv("HOME", str(tmp_path))
     monkeypatch.chdir(tmp_path)
     board = Board(running=[] if end == "initially_off" else [BOTH[1]])
@@ -561,7 +610,7 @@ def test_sine_position_handoff_without_stop_rpc(ros, tmp_path, monkeypatch, caps
     doc["behaviors"]["hold"] = {
         "mode": "position_pd", "kp": {"joint0": 10, "joint1": 20}, "kd": {"joint0": .5, "joint1": .8},
     }
-    profile = validate_manifest(doc)
+    profile = _validate_profile(doc)
     options = dict(confirm_motion=True, generation=9,
                    calibration=dict(joint="joint1", amplitude=.01, frequency=1, duration=.05))
     def running():
@@ -639,12 +688,11 @@ print('omo-result: '+json.dumps(dict(damping_sent=True,stop_confirmed=False,rele
 
 @pytest.mark.parametrize("absent", [("device_ok",), ("manual_takeover",), ("device_ok", "manual_takeover")])
 def test_feedback_is_optional_for_damping_and_live_motion(absent, ros):
-    from omo.adapter import validate_manifest
     from omo.real.ros_port import RosPort
     doc = _damping(_profile().document)
     for key in absent:
         del doc["io"]["joint_state"]["fields"][key]
-    with RosPort(validate_manifest(doc), "demo", output=True) as port:
+    with RosPort(_validate_profile(doc), "demo", output=True) as port:
         _, health = port.inspect_health()
         assert health.device_ok is (None if "device_ok" in absent else True)
         assert health.takeover is (None if "manual_takeover" in absent else False)
@@ -654,7 +702,6 @@ def test_feedback_is_optional_for_damping_and_live_motion(absent, ros):
 @pytest.mark.parametrize("invalid", ["effort", "sender_watchdog", "hal_or_hardware_watchdog"])
 def test_damping_requires_full_output_fields_and_verified_protection(invalid):
     from omo._errors import AdapterError, ManifestError
-    from omo.adapter import validate_manifest
     from omo.real.ros_port import require_output
     doc = _damping(_profile().document)
     if invalid == "effort":
@@ -663,7 +710,7 @@ def test_damping_requires_full_output_fields_and_verified_protection(invalid):
         doc["protection"][invalid]["verified"] = False
     with pytest.raises(ManifestError if invalid == "effort" else AdapterError,
                        match="damping requires" if invalid == "effort" else invalid):
-        require_output(validate_manifest(doc), "demo")
+        require_output(_validate_profile(doc), "demo")
 
 
 def _first_calibration():
@@ -696,9 +743,7 @@ def test_calibration_outside_preset_preserves_sensor_targets(ros, tmp_path, monk
     monkeypatch.setattr(authority, "run_command", board.runner)
     path = profile_path(EXAMPLE)
     doc = read_yaml(path)
-    bench = _first_calibration()
-    doc["robot"]["model_asset"] = bench["robot"]["model_asset"]
-    doc["lifecycle"] = bench["lifecycle"]
+    doc["lifecycle"] = _first_calibration()["lifecycle"]
     if not calibrated:
         doc.pop("calibration")
     profile = validate_manifest(doc, path=path)
@@ -713,18 +758,18 @@ def test_calibration_outside_preset_preserves_sensor_targets(ros, tmp_path, monk
     packets = printed(capsys.readouterr().out.splitlines())
     assert len(packets) > 1 and packets[0]["calibrated"] is calibrated
     frames = [item for item in ros.calls if isinstance(item, dict) and any(item["stiffness"])]
-    assert frames[0]["position"] == pytest.approx([-2.3, 2.4])
-    assert all(frame["position"][1] == pytest.approx(2.4) for frame in frames)
+    assert all(frame["name"] == ["A", "B"] for frame in frames)
+    assert frames[0]["position"] == pytest.approx([2.4, -2.3])
+    assert all(frame["position"][0] == pytest.approx(2.4) for frame in frames)
     direction = -1 if calibrated else 1
-    assert 0 < direction * (frames[-1]["position"][0] + 2.3) <= .05
+    assert 0 < direction * (frames[-1]["position"][1] + 2.3) <= .05
     assert board.running == set(BOTH)
 
 
 def test_inline_joint_poll_uses_ready_sample_after_an_empty_spin_and_never_waits(ros):
-    from omo.adapter import validate_manifest
     from omo.real.ros_port import RosPort, require_output
 
-    profile = require_output(validate_manifest(_first_calibration()), "demo", calibration=True)
+    profile = require_output(_validate_profile(_first_calibration()), "demo", calibration=True)
     with RosPort(profile, "demo", output=True) as port:
         assert port._thread is None
         ros.emit()
@@ -748,9 +793,29 @@ def test_inline_joint_poll_uses_ready_sample_after_an_empty_spin_and_never_waits
         assert not ros.calls
 
 
-def test_first_calibration_uses_only_measured_joints_and_no_fake_calibration(ros, tmp_path, monkeypatch, capsys):
+@pytest.mark.parametrize("timers", [
+    {}, {"ttl_s": .08}, {"health_s": .2}, {"target_timeout_s": .1},
+    {"ttl_s": .08, "health_s": .2, "target_timeout_s": .1},
+])
+def test_deployed_sender_enables_only_declared_timeouts(tmp_path, timers):
+    doc = ownership_document()
+    doc["protection"]["sender_watchdog"] = timers
+    profile = write_deployment(tmp_path, doc)
+    options = dict(confirm_motion=True, generation=1)
+    effective, guard, consent, _ = live._prepare(tmp_path, profile, "demo", options)
+    assert effective.document["io"]["freshness"] is None
+    assert effective.document["protection"]["sender_watchdog"] == timers
+    guard._preflight(consent)
+    assert guard.ttl == timers.get("ttl_s")
+    assert guard.health_s == timers.get("health_s")
+    assert guard.target_timeout == timers.get("target_timeout_s", 0)
+
+
+@pytest.mark.parametrize("deployed", [False, True])
+def test_first_calibration_uses_only_measured_joints_and_no_fake_calibration(
+    ros, tmp_path, monkeypatch, capsys, deployed,
+):
     from omo._errors import AdapterError
-    from omo.adapter import validate_manifest
     from omo.real.ros_port import require_output
 
     monkeypatch.setenv("HOME", str(tmp_path))
@@ -762,7 +827,7 @@ def test_first_calibration_uses_only_measured_joints_and_no_fake_calibration(ros
     fields.update(stamp="measured", meas_stamp="measured", publish_stamp="header.stamp")
     doc["io"]["joint_command"]["fields"]["meas_stamp"] = "header.meas_stamp"
     ros.pair["joint_state"]["measured"] = {"sec": 0, "nanosec": 0}
-    profile = validate_manifest(doc)
+    profile = write_deployment(tmp_path, doc) if deployed else _validate_profile(doc)
     assert "calibration" not in doc
     with pytest.raises(AdapterError, match="calibration"):
         require_output(profile, "demo")
@@ -771,8 +836,8 @@ def test_first_calibration_uses_only_measured_joints_and_no_fake_calibration(ros
     assert effective.calibration is None and effective.live_device == "demo"
     assert effective.input_roles == ("joint_state",) and effective.receipt_clock
     assert effective.document["protection"]["hal_or_hardware_watchdog"] is None
-    assert effective.document["io"]["freshness"] == {"max_age_s": .04, "max_skew_s": .02}
-    assert effective.document["protection"]["sender_watchdog"] == {"ttl_s": .04, "health_s": .04}
+    assert effective.document["io"]["freshness"] is None
+    assert effective.document["protection"]["sender_watchdog"] == {}
     assert profile.document["io"]["freshness"] is None
     with pytest.raises(AdapterError, match="operation"):
         require_output(effective, "demo")
@@ -785,11 +850,13 @@ def test_first_calibration_uses_only_measured_joints_and_no_fake_calibration(ros
     assert packets and all(s["imu"] is None and s["calibrated"] is False for s in packets)
     assert set(ros.callbacks) == {"/bench/joints"}
     frames = [x for x in ros.calls if isinstance(x, dict) and any(x["stiffness"])]
-    assert frames[0]["name"] == ["B", "A"]
+    order = ["A", "B"] if deployed else ["B", "A"]
+    assert all(frame["name"] == order for frame in frames)
     assert all(frame["header"]["meas_stamp"] == {"sec": 0, "nanosec": 0} for frame in frames)
-    assert frames[0]["position"] == pytest.approx([-.3, .2])
-    assert all(x["position"][1] == pytest.approx(.2) for x in frames)
-    assert frames[-1]["position"][0] > -.3
+    held, moving = order.index("A"), order.index("B")
+    assert frames[0]["position"][moving] == pytest.approx(-.3)
+    assert all(x["position"][held] == pytest.approx(.2) for x in frames)
+    assert frames[-1]["position"][moving] > -.3
     assert board.running == set(BOTH)
 
 
@@ -808,7 +875,8 @@ def test_monitor_keeps_joint_origin_without_imu_calibration(local, monkeypatch, 
     args.pop("seconds")
     response = page.ask("robot.observe", stream=STREAM, **args)
     assert response["calibration_coordinates"] == coordinates
-    assert response["calibration_version"] == doc["calibration"]["version"]
+    version = page.keeper._monitor.manifest.document["calibration"]["version"]
+    assert response["calibration_version"] == version and version != doc["calibration"]["version"]
     assert response["calibration_motion"] == "ready", response["calibration_blocked"]
     assert response["motion"] == "unsupported"
     sample = page.hear("robot.sample")["sample"]
@@ -824,8 +892,27 @@ def _calibration_and_policy():
     return doc
 
 
+@pytest.mark.parametrize("has_cap", [False, True])
+def test_missing_velocity_limits_only_affect_calibration_readiness(local, monkeypatch, has_cap):
+    page, launched = local
+    monkeypatch.setattr(page.bus, "paired_browser", page.bus.is_current)
+    doc = _calibration_and_policy()
+    del doc["limits"]["velocity"], doc["limits"]["gains"]
+    if has_cap:
+        doc["calibration"]["sine_max_velocity"] = 1.
+    args = deploy(page, doc, True)
+    args.pop("seconds")
+    reply = page.ask("robot.observe", stream=STREAM, **args)
+    assert reply["motion"] == "ready", reply["blocked"]
+    assert reply["calibration_motion"] == ("ready" if has_cap else "unsupported")
+    if not has_cap:
+        assert "sine_max_velocity" in reply["calibration_blocked"]
+    page.hear("robot.sample")
+    assert launched == [None]
+
+
 @pytest.mark.parametrize("calibrating", [True, False])
-def test_only_policy_start_needs_the_plan_and_models(local, monkeypatch, calibrating):
+def test_only_policy_start_needs_the_plan_and_onnx_model(local, monkeypatch, calibrating):
     page, launched = local
     monkeypatch.setattr(page.bus, "paired_browser", lambda conn: page.bus.is_current(conn))
     monkeypatch.setattr(manage, "converts", lambda: False)  # isolate deployment-time prewarming
@@ -833,8 +920,7 @@ def test_only_policy_start_needs_the_plan_and_models(local, monkeypatch, calibra
     monkeypatch.setattr(manage, "_check_plan", check)
     monkeypatch.setattr(manage, "prepare_project", prepare)
     doc = _calibration_and_policy()
-    files = [*ARM, ("control-plan.json", b"{}"), ("assets/policy.onnx", b"model"),
-             ("config/sim2real.yaml", yaml.safe_dump(doc).encode())]
+    files = [*deployment_files(doc, ARM), ("control-plan.json", b"{}"), ("assets/policy.onnx", b"model")]
     ref = page.deploy(files)
     check.assert_called_once()  # Admission still checks the complete controller.
     check.reset_mock()
@@ -846,7 +932,8 @@ def test_only_policy_start_needs_the_plan_and_models(local, monkeypatch, calibra
         folder = Path(workspace.name)
         return {p.relative_to(folder).as_posix() for p in folder.rglob("*") if p.is_file()}
 
-    assert contents(page.keeper._monitor.workspace) == {"config/sim2real.yaml"}
+    profile_files = {"config/sim2real.yaml", ".omo/robot.json", "assets/robot.xml", "arm.preset.yaml"}
+    assert contents(page.keeper._monitor.workspace) == profile_files
     check.assert_not_called()
     args.update(mode="real", device="demo", confirm_motion=True)
     if calibrating:
@@ -873,7 +960,7 @@ def test_only_policy_start_needs_the_plan_and_models(local, monkeypatch, calibra
     assert result["ok"], result
     actual = contents(page.keeper._run.workspace)
     if calibrating:
-        assert actual == {"config/sim2real.yaml"}
+        assert actual == profile_files
         check.assert_not_called()
         prepare.assert_not_called()
     else:
@@ -897,8 +984,8 @@ def test_calibration_rechecks_the_archive_after_observation(local, monkeypatch):
         entry, = store.manifest(args["project_id"], args["build_id"])["resources"]
         archive = store.object_path(entry["sha256"])
         data = archive.read_bytes()
-        assert b"<mujoco/>" in data
-        archive.write_bytes(data.replace(b"<mujoco/>", b"<edited/>"))
+        assert b"<mujoco>" in data
+        archive.write_bytes(data.replace(b"<mujoco>", b"<edited>"))
     reply = page.ask("start", mode="real", device="demo", confirm_motion=True, **args,
                      calibration=dict(joint="joint1", amplitude=.01, frequency=1, duration=.25))
     assert not reply["ok"] and "SHA-256" in reply["error"], reply
@@ -928,20 +1015,28 @@ def test_calibration_confirmation_independent_of_policy_readiness(local, monkeyp
     page.ask("stop")
 
 
-@pytest.mark.parametrize(("joint", "value", "detail"), [
-    ("joint0", 2.3, "joint0: hold position 2.3 rad outside [-2, 2] rad"),
-    ("joint1", 1.99, "joint1: sine range [1.94, 2.04] rad outside [-2, 2] rad"),
+@pytest.mark.parametrize(("problem", "detail"), [
+    ("joint0", "expected all measured joint positions"),
+    ("joint1", "expected all measured joint positions"),
+    ("velocity", "joint1: peak velocity outside [-0.1, 0.1]"),
+    ("slew", "limits.slew.joint1: peak velocity too high"),
 ])
-def test_calibration_range_failure_keeps_observer_before_handoff(local, monkeypatch, joint, value, detail):
+def test_calibration_range_failure_keeps_observer_before_handoff(local, monkeypatch, problem, detail):
     page, launched = local
     monkeypatch.setattr(page.bus, "paired_browser", lambda conn: page.bus.is_current(conn))
     doc = _damping(_profile().document)
     doc["behaviors"]["hold"] = _first_calibration()["behaviors"]["hold"]
+    # A preset's position range assumes a known zero. During calibration
+    # every origin must be measured and velocity and slew still apply.
+    if problem in ("joint0", "joint1"):
+        # Binary samples carry finite triples. Omit the unmeasured joint entirely.
+        fake = OBSERVER.replace("joints = ", f"del positions[{problem!r}]\njoints = ")
+        monkeypatch.setattr(sys.modules[__name__], "OBSERVER", fake)
+    else:
+        doc["limits"][problem]["joint1"] = [-.1, .1] if problem == "velocity" else .1
     args = deploy(page, doc, True)
     args.pop("seconds")
     args.update(stream=STREAM)
-    fake = OBSERVER.replace("joints = ", f"positions[{joint!r}] = {value}\njoints = ")
-    monkeypatch.setattr(sys.modules[__name__], "OBSERVER", fake)
     assert page.ask("robot.observe", **args)["ok"]
     page.hear("robot.sample")
     response = page.ask("start", **args, mode="real", device="demo", confirm_motion=True,
@@ -952,12 +1047,11 @@ def test_calibration_range_failure_keeps_observer_before_handoff(local, monkeypa
     assert page.ask("robot.close", stream=STREAM)["ok"]
 
 
-@pytest.mark.parametrize("problem", ["inspection", "pose", "expired", "publish", "command_failure"])
+@pytest.mark.parametrize("problem", ["inspection", "pose", "sine_range", "expired", "publish", "command_failure"])
 def test_first_control_failure_preserves_cause_without_fault_damping(ros, tmp_path, monkeypatch, capsys, problem):
     from contextlib import nullcontext
 
     from omo._errors import AdapterError
-    from omo.adapter import validate_manifest
     from tests.omo.conftest import control
 
     monkeypatch.setenv("HOME", str(tmp_path))
@@ -992,18 +1086,21 @@ def test_first_control_failure_preserves_cause_without_fault_damping(ros, tmp_pa
 
         monkeypatch.setattr(ros, "create_publisher", fail_first)
         reason = "publish unavailable"
+    elif problem == "sine_range":
+        ros.pair["joint_state"]["position"][0] = -1.99
+        reason = "joint1: sine range [1.94, 2.04] rad outside [-2.0, 2.0] rad"
     else:
         ros.pair["joint_state"]["position"][1] = 2.4
         if problem == "command_failure":
             board.fail[("up", BOTH[1])] = 1
-        reason = "joint0: hold position 2.3 rad outside [-2, 2] rad"
+        reason = "joint0: hold position 2.3 rad outside [-2.0, 2.0] rad"
     options = dict(confirm_motion=True, generation=4, calibration=dict(
         joint="joint1", amplitude=.05, frequency=.5, duration=4))
     if problem == "expired":
         options.pop("calibration")
     with pytest.raises((AdapterError, AuthorityError, OSError)) as exc:
         monkeypatch.chdir(tmp_path)
-        live._drive(tmp_path, validate_manifest(doc), "demo", options, Mock(return_value=True),
+        live._drive(tmp_path, _validate_profile(doc), "demo", options, Mock(return_value=True),
                     log=live.ControlLog())
     text = str(exc.value)
     assert reason in text
@@ -1065,19 +1162,17 @@ raise SystemExit(1)
 
 def test_existing_device_binding_is_not_bypassed_by_first_calibration():
     from omo._errors import AdapterError
-    from omo.adapter import validate_manifest
     from omo.real.ros_port import require_output
     doc = _first_calibration()
     doc["calibration"] = _profile().document["calibration"]
     doc["calibration"]["version"] = None
     with pytest.raises(AdapterError, match="device_id"):
-        require_output(validate_manifest(doc), "other", calibration=True)
+        require_output(_validate_profile(doc), "other", calibration=True)
 
 
 @pytest.mark.parametrize("problem", ["exception", "manual", "writer", "frozen"])
 def test_fault_damping_requires_fresh_owned_joint_feedback(ros, tmp_path, monkeypatch, capsys, problem):
     from omo._errors import AdapterError
-    from omo.adapter import validate_manifest
     from omo.real.sine import Sine
     monkeypatch.setenv("HOME", str(tmp_path))
     board = Board(running=BOTH)
@@ -1085,6 +1180,7 @@ def test_fault_damping_requires_fresh_owned_joint_feedback(ros, tmp_path, monkey
     doc = _damping(_profile().document)
     doc["behaviors"]["hold"] = _first_calibration()["behaviors"]["hold"]
     doc["io"]["clocks"] = None
+    doc["protection"]["sender_watchdog"]["health_s"] = .05
     tick = Sine.tick
 
     def broken(self, guard, state):
@@ -1102,7 +1198,7 @@ def test_fault_damping_requires_fresh_owned_joint_feedback(ros, tmp_path, monkey
 
     monkeypatch.setattr(Sine, "tick", broken)
     with pytest.raises((AdapterError, AuthorityError)):
-        live._drive(tmp_path, validate_manifest(doc), "demo", dict(confirm_motion=True, generation=4,
+        live._drive(tmp_path, _validate_profile(doc), "demo", dict(confirm_motion=True, generation=4,
                     calibration=dict(joint="joint1", amplitude=.01, frequency=1, duration=1)), Mock(return_value=True))
     result = json.loads(capsys.readouterr().out.splitlines()[-1].split(": ", 1)[1])
     assert not result["stop_confirmed"] and not result["released"] and not board.running
@@ -1147,7 +1243,6 @@ print('omo-result: ' + {json.dumps(report)!r})
 
 @pytest.mark.parametrize("case", ["user", "timeout", "setup", "detach", "empty", "disconnected"])
 def test_only_project_commands_run_after_writer_removal(ros, tmp_path, monkeypatch, capsys, case):
-    from omo.adapter import validate_manifest
     from tests.omo.test_authority import START, STOP
 
     monkeypatch.setenv("HOME", str(tmp_path))
@@ -1177,7 +1272,7 @@ def test_only_project_commands_run_after_writer_removal(ros, tmp_path, monkeypat
     options = dict(confirm_motion=True, generation=2, calibration=settings)
 
     def run():
-        live._drive(tmp_path, validate_manifest(doc), "demo", options, lease)
+        live._drive(tmp_path, _validate_profile(doc), "demo", options, lease)
 
     if case in ("timeout", "detach", "setup"):
         with pytest.raises(AuthorityError, match={"timeout": "timed out", "detach": "remove OMO writer",

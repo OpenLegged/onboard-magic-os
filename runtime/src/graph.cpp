@@ -28,8 +28,9 @@ struct Vertex {
 
 std::vector<Node> sort_nodes(Value plan, Value runtime) {
     auto output = field(plan, "output");
+    require(!has(output, "kind") || str(output, "kind") == "position-pd",
+            "only position PD is supported, raw and torque control are unsupported");
     only(output, {"kind", "pdNodeId", "policyActionNodeId"});
-    require(!has(output, "kind") || str(output, "kind") == "position-pd", "expected position PD");
     auto pd = str(output, "pdNodeId"), action = str(output, "policyActionNodeId");
 
     std::set<std::string> required, types, edge_ids;
@@ -131,20 +132,34 @@ Graph::Graph(Value document) {
     require(resources.count(robot), "missing robot");
     config = field(resources.at(robot), "config");
     joints = count(field(config, "actionDimension"));
-    require(!has(config, "torqueSpeed"), "torqueSpeed is unsupported");
+    limits = PresetLimits(config, joints);
     nodes = sort_nodes(plan, runtime);
 }
 
-std::optional<Value> Graph::resolve(Value raw) const {
+std::optional<Parameter> Graph::resolve(Value raw) const {
     if (!raw.is_object()) return raw;
     only(raw, {"$botlab", "resource", "field"});
     auto kind = str(raw, "$botlab");
-    require(str(raw, "resource") == robot &&
-            (kind == "resource-config" || kind == "optional-resource-config"),
+    require(str(raw, "resource") == robot, "unknown robot reference");
+    if (kind == "default-joint-positions") {
+        if (has(config, "defaultJointPositions")) return field(config, "defaultJointPositions");
+        require(has(config, "initialQpos"), "defaultJointPositions required by controller");
+        const auto offset = field(config, "jointQposOffset").get_uint64().value();
+        auto qpos = field(config, "initialQpos").get_array().value();
+        require(offset <= qpos.size() && joints <= qpos.size() - offset, "initialQpos too short for joint positions");
+        std::vector<double> values;
+        for (std::size_t i = 0; i < joints; ++i) values.push_back(qpos.at(offset + i).value().get_double().value());
+        return values;
+    }
+    require(kind == "resource-config" || kind == "optional-resource-config",
             "unsupported configuration reference");
     auto name = str(raw, "field");
+    if (name == "effortLimit" && !limits.effort.empty()) return limits.symmetric_effort();
     if (!has(config, name) && kind == "optional-resource-config") return std::nullopt;
-    return field(config, name);
+    auto value = field(config, name);
+    if (!limits.names.empty() && (name == "kp" || name == "kd") && value.is_number())
+        return std::vector<double>(joints, value.get_double().value());
+    return value;
 }
 
 fs::path Graph::model_path(const fs::path& root, const std::string& id) const {

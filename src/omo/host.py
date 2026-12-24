@@ -122,6 +122,7 @@ class ControlHost:
                     target_id=target_id,
                     decimation=self._project.decimation,
                     torque_speed=self._project.torque_speed,
+                    preset_limits=self._project.preset_limits,
                     limit_pd_target_to_joint_range=self._project.limit_pd_target_to_joint_range,
                 )
             )

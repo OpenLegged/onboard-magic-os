@@ -15,19 +15,16 @@ from .. import _clock as time
 from .._errors import AdapterError, AuthorityError
 from ..contract import STOP, CommandFrame, _malformed, _number
 from .commands import _time, encode_command
-from .conditioning import Conditioner, limit_drive_effort
+from .conditioning import limit_drive_effort
 from .samples import map_recording, sample_times
 from .supervisor import Health, Supervisor
-from .timing import deadline_error
+from .timing import command_deadline, deadline_error
 
 
 def latest_sample(manifest, target, recording, stamp):
     """Read the latest pair, source stamps and age of its older sensor in seconds."""
-    io = manifest.document["io"]
     state = map_recording(manifest, target, recording)[-1]
     sample = recording["samples"][-1]
-    # map_recording checks age at reception. Recheck both sources at the
-    # current ROS time since several command ticks may use the same pair.
     stamp = _time(stamp, "stamp")
     now = time.monotonic() if manifest.receipt_clock else stamp["sec"] + stamp["nanosec"] * 1e-9
     stamps = sample_times(manifest, sample)
@@ -35,36 +32,12 @@ def latest_sample(manifest, target, recording, stamp):
     age_s = now - oldest
     if now < sample["received_s"]:
         raise AdapterError("future measurement at current tick")
-    maximum = io["freshness"]["max_age_s"]
-    if maximum and age_s > maximum:
-        raise AdapterError(deadline_error("stale measurement at current tick", oldest, now, oldest + maximum))
     return state, sample["joint_state"], stamps, age_s
 
 
 def measurement_time(manifest, stamps, age_s, sampled_at):
     """Oldest input on the sender clock. ROS age is relative to the supplied clock reading."""
     return min(stamps) if manifest.receipt_clock else sampled_at - age_s
-
-
-def measurement_deadline(manifest, measured):
-    """A zero age limit disables only the observation deadline."""
-    maximum = manifest.document["io"]["freshness"]["max_age_s"]
-    return measured + maximum if maximum else math.inf
-
-
-def _limiter(manifest):
-    if "conditioning" not in manifest.document:
-        return None
-    # The policy owns both the transition and the gravity reference index.
-    # A command tick may only narrow its result using the current joint state.
-    doc = dict(manifest.document)
-    spec = dict(doc.pop("conditioning", {}))
-    spec.pop("transition", None)
-    spec.pop("gravity_guard", None)
-    if not spec:
-        return None
-    doc["conditioning"] = spec
-    return Conditioner(replace(manifest, document=doc))
 
 
 class Sender:
@@ -88,15 +61,13 @@ class Sender:
         self.guard, self.period_s = guard, 1 / hz
         self._send, self._send_checked, self._stop = send, send_checked, stop
         self._prepared = None
-        self._limiter = _limiter(guard.manifest)
         self._held = self._requested_at = self._start = self._stamps = None
         self._applied_sequence = None
 
     def delegate(self, port, mode, lease, log, *, per_write=False, duration_s=None):
         """A synchronous producer can refresh drive limits at every native slot."""
         control = self.guard.manifest.control
-        conditioning = self.guard.manifest.document.get("conditioning") or {}
-        repeat = "torque_speed" not in conditioning and not (mode == "effort" and control and control.torque_speed)
+        repeat = not (mode == "effort" and control and control.torque_speed)
         if not self.guard.manifest.live_mode or not hasattr(type(port), "start_stream"):
             return None
         if not repeat and not per_write:
@@ -104,8 +75,6 @@ class Sender:
         return port.start_stream(lease, log, mode=mode, duration_s=duration_s, repeat=repeat)
 
     def limit(self, frame, state):
-        if self._limiter is not None:
-            return self._limiter.limit(frame, state)
         return limit_drive_effort(self.guard.manifest, frame, state)
 
     @property
@@ -199,7 +168,7 @@ class Sender:
                 # The live worker starts the delivery TTL once it has computed
                 # a target. The request timestamp is only for diagnostics here.
                 origin = now if requested_at is None or guard.manifest.live_mode == "policy" else requested_at
-                if frame.expires_at > origin + guard.ttl:
+                if guard.ttl is not None and frame.expires_at > origin + guard.ttl:
                     duration = frame.expires_at - origin
                     raise AuthorityError(f"policy lifetime too long ({duration * 1000:.3f} ms, "
                                          f"limit {guard.ttl * 1000:.3f} ms, "
@@ -230,11 +199,9 @@ class Sender:
             # repeat uses the same output deadline and the current measurement.
             limited = self.limit(self._held, state)
             repeat = self._held.sequence == self._applied_sequence
-            # Disabling the target timer never grants an unlimited write. Each
-            # individual re-publication must still use current inputs and a finite TTL.
             deadline = limited.expires_at
             if repeat:
-                deadline = min(guard.output_deadline or math.inf, now + guard.ttl)
+                deadline = min(guard.output_deadline or math.inf, command_deadline(now, guard.ttl))
             command = replace(limited, sequence=index + 1, expires_at=deadline)
             guard.submit(command, retransmission=repeat, requested_at=now if repeat else self._requested_at)
             if self._send_checked is None:
@@ -244,12 +211,9 @@ class Sender:
             if guard.pending is not command:
                 return self._send_stop()
             measured = measurement_time(guard.manifest, stamps, age_s, started)
-            deadline = measurement_deadline(guard.manifest, measured)
             now = guard.clock()
             if now < measured:
                 raise AdapterError("future measurement before send")
-            if now > deadline:
-                raise AdapterError(deadline_error("measurement expired before send", measured, now, deadline))
             sent = self._send_checked(command) if self._send_checked is not None else self._send(command, values)
             if sent is not True:
                 raise AuthorityError("command write not confirmed")

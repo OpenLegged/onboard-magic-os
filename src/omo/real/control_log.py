@@ -11,6 +11,7 @@ from pathlib import Path
 from botlab.compat import SLOTS
 
 from ..contract import _number
+from .timing import NO_EXPIRY
 
 
 @dataclass(**SLOTS)
@@ -22,6 +23,7 @@ class Step:
     late_ms: float
     age_ms: float
     budget_ms: float | None
+    skew_ms: float | None = None
     previous_left_ms: float | None = None
     state: str = "waiting"
     to_worker_ms: float | None = None
@@ -142,7 +144,7 @@ class ControlLog:
         self._clips.update(names)
 
     def sine_result(self, start, now, due, age, expires):
-        row = self.request(start, due or start, age, expires - start)
+        row = self.request(start, due or start, age, None if expires == NO_EXPIRY else expires - start)
         # Sine has no worker process.
         row.response(now, None, {"compute_ms": (now - start) * 1000}, "received")
         self.ready = row

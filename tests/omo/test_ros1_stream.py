@@ -77,11 +77,14 @@ def _controller(case):
     profile.document["io"]["rates"]["command_hz"] = 500
     profile.document["io"]["joint_state"]["fields"]["meas_stamp"] = "stamp"
     profile.document["io"]["joint_command"]["fields"]["meas_stamp"] = "measured"
-    profile.document["io"]["freshness"]["max_age_s"] = .1
     profile.document["protection"]["sender_watchdog"]["target_timeout_s"] = .15 if case == "target" else 2.
     try:
         with RosPort(profile, "demo", output=True) as port:
             sender = _arm(port)
+            if case == "stale":
+                sender.guard.health_s = .1
+            elif case in ("normal", "slow_graph", "lease", "target"):
+                sender.guard.health_s = None
             assert port._transport.native and port._transport.ros1
             # A sender tick, including first-stage authority checks, must never
             # initiate Master discovery after the port has been armed.
