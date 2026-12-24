@@ -4,7 +4,13 @@
 #include <rcl/rcl.h>
 #include <rcl/error_handling.h>
 #include <rcl/graph.h>
+#if __has_include(<rclcpp/typesupport_helpers.hpp>)
 #include <rclcpp/typesupport_helpers.hpp>
+#else
+#include <rcpputils/find_library.hpp>
+#include <rcpputils/shared_library.hpp>
+#endif
+#include <utility>
 #include <rosidl_typesupport_introspection_cpp/message_introspection.hpp>
 #include <chrono>
 #include <array>
@@ -34,6 +40,48 @@ void finish(rcl_ret_t result) noexcept {
     if (result != RCL_RET_OK) rcl_reset_error();
 }
 
+namespace typesupport {
+#if __has_include(<rclcpp/typesupport_helpers.hpp>)
+using rclcpp::get_typesupport_library;
+using rclcpp::get_typesupport_handle;
+#else
+// Older SDKs export the generated ROSIDL entry points without rclcpp helpers.
+std::shared_ptr<rcpputils::SharedLibrary> get_typesupport_library(
+        const std::string& name, const std::string& id) {
+    const auto sep = name.find("/msg/");
+    const std::string letters = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ";
+    const auto valid = [&](const std::string& part) {
+        return !part.empty() && letters.find(part.front()) != std::string::npos &&
+            part.find_first_not_of(letters + "_0123456789") == std::string::npos;
+    };
+    if (sep == std::string::npos || !valid(name.substr(0, sep)) || !valid(name.substr(sep + 5)))
+        throw std::runtime_error("Expected package/msg/Type, got " + name);
+    const auto library = name.substr(0, sep) + "__" + id;
+    const auto path = rcpputils::find_library_path(library);
+    if (path.empty()) throw std::runtime_error("Cannot find ROSIDL library " + library);
+    return std::make_shared<rcpputils::SharedLibrary>(path);
+}
+
+const rosidl_message_type_support_t* get_typesupport_handle(
+        const std::string& name, const std::string& id, rcpputils::SharedLibrary& library) {
+    const auto sep = name.find("/msg/");
+    const auto symbol = id + "__get_message_type_support_handle__" +
+        name.substr(0, sep) + "__msg__" + name.substr(sep + 5);
+    using Getter = const rosidl_message_type_support_t* (*)();
+    auto getter = reinterpret_cast<Getter>(library.get_symbol(symbol));
+    return getter ? getter() : nullptr;
+}
+#endif
+
+const rosidl_message_type_support_t* load(
+        const std::string& name, const std::string& id, rcpputils::SharedLibrary& library) {
+    auto handle = get_typesupport_handle(name, id, library);
+    if (!handle || !handle->typesupport_identifier || id != handle->typesupport_identifier || !handle->data)
+        throw std::runtime_error("Invalid " + id + " handle for " + name);
+    return handle;
+}
+}  // namespace typesupport
+
 // Keep both shared libraries loaded until the endpoint and its message die.
 struct Message {
     std::shared_ptr<rcpputils::SharedLibrary> support, introspection;
@@ -42,10 +90,10 @@ struct Message {
     void* data = nullptr;
 
     explicit Message(const std::string& name)
-        : support(rclcpp::get_typesupport_library(name, "rosidl_typesupport_cpp")),
-          introspection(rclcpp::get_typesupport_library(name, "rosidl_typesupport_introspection_cpp")),
-          type(rclcpp::get_typesupport_handle(name, "rosidl_typesupport_cpp", *support)),
-          fields(*static_cast<const Members*>(rclcpp::get_typesupport_handle(
+        : support(typesupport::get_typesupport_library(name, "rosidl_typesupport_cpp")),
+          introspection(typesupport::get_typesupport_library(name, "rosidl_typesupport_introspection_cpp")),
+          type(typesupport::load(name, "rosidl_typesupport_cpp", *support)),
+          fields(*static_cast<const Members*>(typesupport::load(
               name, "rosidl_typesupport_introspection_cpp", *introspection)->data)) {
         reset();
     }
