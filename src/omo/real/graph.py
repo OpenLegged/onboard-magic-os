@@ -13,6 +13,11 @@ from ..contract import POSITION_PD
 INPUTS = ("joint_state", "imu")
 TOPICS = (*INPUTS, "joint_command")
 _POLICIES = {"reliability": ("best_effort", "reliable"), "durability": ("volatile", "transient_local")}
+# Foxy exposes the full RMW enum names. Match only known members of each policy.
+_FOXY_NAMES = {
+    key: {f"RMW_QOS_POLICY_{key.upper()}_{value.upper()}": value for value in values}
+    for key, values in _POLICIES.items()
+}
 _NAME = re.compile(r"(?:/[A-Za-z_][A-Za-z0-9_]*)+")
 _TYPE = re.compile(r"[A-Za-z][A-Za-z0-9_]*/(msg|srv)/[A-Z][A-Za-z0-9_]*")
 
@@ -129,6 +134,10 @@ def _node_name(info) -> str:
     return f"{info.node_namespace.rstrip('/')}/{info.node_name}"
 
 
+def _policy_name(key: str, name: str) -> str:
+    return _FOXY_NAMES[key].get(name, name.lower())
+
+
 def _describe_peer(peer) -> dict:
     qos = peer.qos_profile
     if qos is None and getattr(peer, "ros_version", None) != 1:
@@ -136,8 +145,8 @@ def _describe_peer(peer) -> dict:
     return {
         "node": _node_name(peer),
         "type": peer.topic_type,
-        "reliability": qos.reliability.name.lower() if qos is not None else None,
-        "durability": qos.durability.name.lower() if qos is not None else None,
+        "reliability": _policy_name("reliability", qos.reliability.name) if qos is not None else None,
+        "durability": _policy_name("durability", qos.durability.name) if qos is not None else None,
         "depth": qos.depth if qos is not None else None,
     }
 
