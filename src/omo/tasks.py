@@ -23,6 +23,7 @@ from .hil.store import ControllerStore
 from .manage import _check_archive, _controller, _host_environment
 from .ownership_approval import require_approved
 from .real.monitor import Monitor, command, heartbeat
+from .wire import robot_sample
 
 
 def register(commands):
@@ -189,7 +190,7 @@ class BoardTask:
                     except (ValueError, RecursionError):
                         report = None
                     result = report if result is None and isinstance(report, dict) else {}
-                elif not line.startswith("omo-live: "):
+                elif not line.startswith(robot_sample.PREFIX):
                     log.write(line)
                     log.flush()
 
@@ -200,6 +201,8 @@ class BoardTask:
                 print(note, file=log, flush=True)
             if cpus:
                 options["policy_cpus"] = cpus
+                if settings.cpu_affinity == "auto":
+                    options["policy_prefer"] = True
             process = subprocess.Popen(command(folder, self.device, options), cwd=self.directory,
                                        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                                        text=True, errors="replace", env=_host_environment(ort_threads=settings.ort_threads))

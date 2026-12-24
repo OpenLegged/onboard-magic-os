@@ -24,6 +24,7 @@ they belong to: a state is complete when it is read.
 
 from __future__ import annotations
 
+import dataclasses
 import json
 import math
 import struct
@@ -305,6 +306,164 @@ class PendingState:
     def decode(self) -> RobotState:
         """The whole state, with references of its own to its images."""
         return self._link._decode_pending(self)
+def _command_document(frame: CommandFrame, telemetry, stamp: float) -> dict:
+    """The document BotLab's codec encodes a command frame from."""
+    return {
+        "kind": frame.kind, "mode": frame.mode, "target_id": frame.target_id,
+        "session": frame.session, "controller": frame.controller, "task": frame.task,
+        "sequence": frame.sequence, "stamp": stamp, "generation": frame.generation,
+        "expires_at": frame.expires_at, "telemetry_follows": telemetry is not None,
+        "output": frame.output,
+        "targets": [(name, {field: getattr(target, field) for field in target.__dataclass_fields__})
+                    for name, target in frame.targets],
+    }
+
+
+def _has_expiry(expires) -> bool:
+    """Whether the codec writes an expiry: a stop frame's infinity is written as none."""
+    return expires is not None and not (isinstance(expires, float) and math.isinf(expires) and expires > 0)
+
+
+def _offsets(spec) -> list:
+    """The byte offset of every field of a ``struct.Struct``, in its order."""
+    offsets, at, count = [], 0, ""
+    for code in spec.format.lstrip("<>=!"):
+        if code.isdigit():
+            count += code
+            continue
+        for _ in range(int(count or 1)):
+            offsets.append(at)
+            at += struct.calcsize(code)
+        count = ""
+    return offsets
+
+
+def _structure(frame: CommandFrame):
+    """What of a command decides the layout of its frame: the keys of its output and the length of
+    every column of it — or ``None`` for a frame the codec keeps to itself: one with joint targets,
+    with numbers of a type the gate would not pass, or with columns that are not lists."""
+    output = frame.output
+    if frame.targets != () or type(frame.sequence) is not int or type(frame.generation) is not int:
+        return None
+    if output is None:
+        return ()
+    if type(output) is not dict or not output or not output.keys() <= {"ctrl", "substepPd", "substep_pd"}:
+        return None
+    ctrl, columns = output.get("ctrl"), output.get("substep_pd", output.get("substepPd"))
+    if ctrl is not None and (type(ctrl) is not list or not ctrl):
+        return None
+    if columns is not None and (type(columns) is not dict or not columns
+                                or any(type(column) is not list for column in columns.values())):
+        return None
+    return (tuple(output), None if ctrl is None else len(ctrl),
+            None if columns is None else (tuple(columns), *(len(column) for column in columns.values())))
+
+
+def _layout(frame: CommandFrame, telemetry):
+    """What of a command decides the layout of its frame, as a key — or ``None`` for a frame the
+    codec keeps to itself: one with numbers of a type the gate would not pass."""
+    structure = _structure(frame)
+    if structure is None or (frame.expires_at is not None and type(frame.expires_at) not in (int, float)):
+        return None
+    return (frame.kind, frame.mode, frame.target_id, frame.session, frame.controller, frame.task,
+            telemetry is not None, _has_expiry(frame.expires_at), structure)
+
+
+_PD_PREFIX = "substepPd."
+
+
+class _CommandShape:
+    """One layout of command frame, as BotLab's codec wrote it once, and what changes per command.
+
+    Of the commands of one layout only the sequence, the stamp, the generation, the expiry and
+    the output's columns change; the strings, the descriptors and every other field are the
+    codec's bytes of the first one, copied. The frame is read with the codec's own structure
+    definitions, and proved against the codec on a second command of the layout before it is used:
+    what it patches is what the codec encodes, byte for byte.
+
+    A link keeps one per layout of the session in hand (``_layout``): a command that carries
+    telemetry is another layout from one that does not, and in a run they alternate — at the
+    telemetry's rate — so one shape for the last command alone would be made again every other beat.
+    """
+
+    __slots__ = ("frame", "structure", "kind", "mode", "target_id", "session", "controller", "task",
+                 "follows", "expiry", "_varying", "_payload", "_at", "_double", "_expiry_at", "_columns",
+                 "_header")
+
+    @classmethod
+    def of(cls, codec, frame: CommandFrame, telemetry, stamp: float, layout: tuple):
+        """The layout ``layout`` (``_layout``), holding the codec's bytes of ``frame`` — or
+        ``None``: a frame the layout does not cover, which the codec keeps."""
+        self = cls(codec, frame, telemetry, stamp, layout[-1])
+        return self if self.frame is not None else None
+
+    def __init__(self, codec, frame: CommandFrame, telemetry, stamp: float, structure):
+        if codec.HEADER_STRUCT.format.lstrip("<>=!")[5:9] != "IIdI":
+            raise OmoError("[omo] the OMOB header does not carry sequence, size, stamp and generation in a row")
+        self._varying, self._double = struct.Struct("<IIdI"), struct.Struct("<d")
+        self._at = _offsets(codec.HEADER_STRUCT)[5]
+        self.structure = structure
+        self.kind, self.mode, self.task = frame.kind, frame.mode, frame.task
+        self.target_id, self.session, self.controller = frame.target_id, frame.session, frame.controller
+        self.follows, self.expiry = telemetry is not None, _has_expiry(frame.expires_at)
+        base = bytearray(codec.encode_omo_command_frame(_command_document(frame, telemetry, stamp)))
+        self.frame = None
+        self._header = codec.HEADER_STRUCT.unpack_from(base)
+        self._payload = self._header[6]
+        self._expiry_at = codec.FIXED_META_AT + _offsets(codec.COMMAND_FIXED_STRUCT)[4]
+        _, count, str_off, str_len, desc_off = codec.COMMON_META_STRUCT.unpack_from(base, codec.META_FLAGS_AT)
+        strings = base[str_off:str_off + str_len]
+        self._columns = []  # (the column of the output, the dtype the codec gave it, where it lies)
+        for index in range(count):
+            fields = codec.DESCRIPTOR_STRUCT.unpack_from(base, desc_off + index * codec.DESCRIPTOR_BYTES)
+            name = bytes(strings[fields[0]:fields[0] + fields[1]]).decode("utf-8")
+            if name == "ctrl" and fields[2] == codec.OMOB_F32LE:
+                self._columns.append(("ctrl", "<f4", fields[8]))
+            elif name.startswith(_PD_PREFIX) and fields[2] in (codec.OMOB_F32LE, codec.OMOB_I32LE):
+                self._columns.append((name[len(_PD_PREFIX):], "<f4" if fields[2] == codec.OMOB_F32LE else "<i4",
+                                      fields[8]))
+            else:
+                return  # a section this does not patch: the codec encodes this layout
+        self.frame = base
+        self._prove(codec, frame, telemetry, stamp)
+
+    def _prove(self, codec, frame: CommandFrame, telemetry, stamp: float):
+        """Patch a second command of this layout and hold it against what the codec makes of it."""
+        output = frame.output or {}
+        probe = dict(output)
+        if "ctrl" in probe:
+            probe["ctrl"] = [-1e30 - i for i in range(len(probe["ctrl"]))]
+        columns = output.get("substep_pd", output.get("substepPd"))
+        if columns is not None:
+            probe["substep_pd" if "substep_pd" in output else "substepPd"] = {
+                field: [3.5 + i for i in range(len(column))] if field in codec.PD_VALUE_FIELDS
+                else [7 + i for i in range(len(column))] for field, column in columns.items()}
+        expires = frame.expires_at
+        other = dataclasses.replace(
+            frame, sequence=(frame.sequence + 1) & 0xFFFFFFFF, generation=(frame.generation + 1) & 0xFFFFFFFF,
+            expires_at=expires + 0.5 if self.expiry and type(expires) is float else expires,
+            output=probe if output else None,
+        )
+        stamp += 0.5
+        if self.encode(other, stamp) != codec.encode_omo_command_frame(_command_document(other, telemetry, stamp)):
+            raise OmoError("[omo] the OMOB command frame of this layout does not patch as the codec encodes it")
+
+    def encode(self, frame: CommandFrame, stamp: float) -> bytearray:
+        """The codec's frame of ``frame``: its first one of this layout with what changed written over."""
+        sequence, generation = frame.sequence, frame.generation
+        if not 0 <= sequence <= 0xFFFFFFFF or not 0 <= generation <= 0xFFFFFFFF:
+            raise ValueError(f"[omo] sequence {sequence!r} or generation {generation!r} is not a u32")
+        out = bytearray(self.frame)
+        self._varying.pack_into(out, self._at, sequence, self._payload, stamp, generation)
+        if self.expiry:
+            self._double.pack_into(out, self._expiry_at, float(frame.expires_at))
+        output = frame.output
+        if output is not None:
+            columns = output.get("substep_pd", output.get("substepPd"))
+            for field, dtype, at in self._columns:
+                values = output["ctrl"] if field == "ctrl" else columns[field]
+                out[at:at + 4 * len(values)] = np.asarray(values, dtype=dtype).tobytes()
+        return out
 
 
 class OmobLink:
@@ -323,6 +482,9 @@ class OmobLink:
         self._parameters = None
         self._awaiting = None  # (command, sequence, generation): one that announced a telemetry frame
         self._sample_seq = 0
+        self._shape = None  # the layout of the last command frame the codec wrote, when it wrote one
+        self._shapes = {}  # the layouts of the session in hand, each as the codec wrote it once
+        self._shape_session = None
         self._realtime = False
 
     def set_realtime(self, enabled: bool) -> None:
@@ -643,16 +805,21 @@ class OmobLink:
             frame, telemetry = transport.decode_web_command(_text(message))
         if not isinstance(frame, CommandFrame):
             raise ValueError("[omo] what was published as a command is not one")
-        document = {
-            "kind": frame.kind, "mode": frame.mode, "target_id": frame.target_id,
-            "session": frame.session, "controller": frame.controller, "task": frame.task,
-            "sequence": frame.sequence, "stamp": time.time(), "generation": frame.generation,
-            "expires_at": frame.expires_at, "telemetry_follows": telemetry is not None,
-            "output": frame.output,
-            "targets": [(name, {field: getattr(target, field) for field in target.__dataclass_fields__})
-                         for name, target in frame.targets],
-        }
-        frames = [omob.encode_omo_command_frame(document)]
+        layout = _layout(frame, telemetry)
+        shape = self._shapes.get(layout) if layout is not None else None
+        if shape is not None:
+            frames = [shape.encode(frame, time.time())]  # the codec's bytes of this layout, patched
+        else:
+            stamp = time.time()
+            shape = _CommandShape.of(omob, frame, telemetry, stamp, layout) if layout is not None else None
+            if layout is not None:
+                if self._shape_session != frame.session:
+                    self._shapes.clear()  # another session: its layouts are not this one's
+                    self._shape_session = frame.session
+                self._shapes[layout] = shape
+            self._shape = shape
+            frames = [shape.frame if shape is not None else
+                      omob.encode_omo_command_frame(_command_document(frame, telemetry, stamp))]
         if telemetry is not None:
             frames.append(omob.encode_omo_control_frame(
                 omob.OMO_TELEMETRY, document=telemetry, seq=frame.sequence, generation=frame.generation,

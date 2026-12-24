@@ -5,6 +5,7 @@ from __future__ import annotations
 import gc
 import json
 import math
+import os
 import queue
 import select
 import socket
@@ -125,8 +126,11 @@ def compute_worker(folder, fd, display_fd, keyboard_fd=None):
 
 
 @contextmanager
-def open_policy(folder, alive, guard, cpus=None, *, keyboard_fd=None):
-    """Bind the immutable session and compare joint order before taking control."""
+def open_policy(folder, alive, guard, cpus=None, *, keyboard_fd=None, prefer=False):
+    """Bind the immutable session and compare joint order before taking control.
+
+    ``prefer``: ``cpus`` are what ``auto`` found. The worker, which has no stderr of its
+    own, keeps what it inherited where they are not allowed; that is said here instead."""
     local, remote = socket.socketpair()
     with local, remote:
         reports, output = socket.socketpair()
@@ -135,7 +139,7 @@ def open_policy(folder, alive, guard, cpus=None, *, keyboard_fd=None):
             fds += (keyboard_fd,)
         command = [sys.executable, "-m", "omo.real.live", "compute", str(folder), *map(str, fds)]
         with reports, output, subprocess.Popen(
-            controller_command(command, cpus),
+            controller_command(command, cpus, prefer=prefer),
             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
             pass_fds=fds,
         ) as process:
@@ -171,6 +175,11 @@ def open_policy(folder, alive, guard, cpus=None, *, keyboard_fd=None):
                     # session metadata before takeover, off the timed step path.
                     if reply.get("inference"):
                         print("omo-inference:", json.dumps(reply["inference"]), file=sys.stderr)
+                    if prefer and cpus:
+                        where = os.sched_getaffinity(process.pid)
+                        if set(cpus) - where:
+                            print(f"omo-affinity: auto, the policy is on CPUs {sorted(where)}, "
+                                  f"not on all of {sorted(cpus)}", file=sys.stderr)
                     local.setblocking(False)
                     reports.settimeout(.05)
                     link = PolicyLink(local, process, session, wire, reports)

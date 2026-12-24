@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import base64
 import functools
+import gzip
 import hashlib
 import io
 import json
@@ -16,10 +17,12 @@ import sys
 import tarfile
 import threading
 import time
+import zlib
 from pathlib import Path
 
 import pytest
 from botlab._project import python_release_project_digest
+from botlab.hil import artifacts
 from botlab.hil.artifacts import build_digest
 
 from omo import manage
@@ -28,6 +31,7 @@ from omo.bus import COMMAND, STATE
 from omo.hil.store import ControllerStore
 from omo.manage import CHUNK, EVENT, REPLY, REQUEST, Keeper, Refused, pack_archive, unpack_archive
 from omo.wire import WireBus
+from tests.omo.robot_samples import decode_frame
 
 PROJECT = {"id": "omo-arm", "name": "OMO arm"}
 ARM = [
@@ -266,13 +270,28 @@ def deploy_as_the_page(ask, arm=ARM, chunk: int = CHUNK) -> dict:
     return loaded["project"]
 
 
+class _FramedBus(WireBus):
+    """The stand-in page speaks the JSON wire; a robot sample's frame is read here and heard as its event."""
+
+    takes_frames = True
+
+    def __init__(self, held):
+        super().__init__()
+        self._held = held
+
+    def publish_frame(self, frame, *, expected_connection):
+        if self.is_current(expected_connection):
+            stream, sample = decode_frame(frame)
+            self._held.notices.append({"event": "robot.sample", "stream": stream, "sample": sample})
+
+
 class Managed:
     """A keeper on a stream and a page at the other end of it, each spun as
     it runs for real. The page can be closed and opened again: the keeper
     takes the next one, as a device does after a reconnect."""
 
     def __init__(self, root: Path, **options) -> None:
-        self.bus = WireBus()
+        self.bus = _FramedBus(self)
         self.bus.listen("127.0.0.1", 0)
         options.setdefault("grace", 3.0)
         self.keeper = Keeper(self.bus, root, ros="humble", **options)
@@ -399,6 +418,110 @@ def test_a_deployment_that_is_not_whole_as_announced_is_refused_and_leaves_nothi
     assert all(not list((root / name).iterdir()) for name in ("staging", "projects", "objects"))
 
 
+def gzipped(data: bytes, *, level=9) -> str:
+    """A chunk as a page sends it with ``encoding: "gzip"``: one member, in base64."""
+    return base64.b64encode(gzip.compress(data, compresslevel=level, mtime=0)).decode()
+
+
+def put_gzip(ask, staging, chunk=None, **extra):
+    """``blob.put`` with its chunk compressed, as a page that was told ``gzipUpload`` sends it;
+    ``data`` and ``encoding`` are given as they are instead."""
+    return ask("blob.put", **{"staging": staging, "sha256": SHA, "encoding": "gzip",
+                              "data": gzipped(chunk) if chunk is not None else "", **extra})
+
+
+def test_a_chunk_may_travel_as_one_gzip_member_and_the_store_sees_the_chunk(managed):
+    ask = managed.ask
+    status = ask("status")
+    capabilities = status["capabilities"]
+    assert (capabilities["stagedDeploy"], capabilities["gzipUpload"]) == (1, 1)
+    assert status["chunk"] == CHUNK  # what a page cuts its chunks to, before it compresses them
+    staging = ask("projects.stage", manifest=MANIFEST)["staging"]
+    data = pack_archive(ARM)
+    assert ask("projects.stage", manifest=MANIFEST)["missing"] == [{"sha256": SHA, "size": len(data)}]
+    # Raw and compressed chunks mix on one blob; the digest and the progress are of the raw bytes.
+    reply = put_gzip(ask, staging, data[:1000])
+    assert reply["ok"] and (reply["received"], reply["complete"]) == (1000, False), reply
+    # More than the blob holds from here is refused before anything is written, as a raw chunk's is.
+    assert "overflows" in put_gzip(ask, staging, data[1000:] + b"x")["error"]
+    reply = put(ask, staging, data[1000:2000])
+    assert reply["received"] == 2000
+    reply = put_gzip(ask, staging, data[2000:])
+    assert reply["ok"] and (reply["received"], reply["complete"]) == (len(data), True), reply
+    # The blob is in the store: a compressed put of it to another staging answers as a raw one does.
+    other = ask("projects.stage", manifest=MANIFEST)["staging"]
+    # What the store refuses of a chunk, it refuses of a compressed one: undeclared, unknown staging.
+    assert "not declared" in put_gzip(ask, other, b"x", sha256="0" * 64)["error"]
+    assert "staging" in put_gzip(ask, "0" * 32, b"x")["error"]
+    again = put_gzip(ask, other, data[:5])
+    assert again["ok"] and (again["received"], again["complete"]) == (len(data), True), again
+    assert ask("projects.cancel", staging=other)["cancelled"]
+    committed = ask("projects.commit", staging=staging)
+    assert committed["ok"], committed
+    root = Path(status["root"])
+    assert (root / "objects" / f"{SHA}.bin").read_bytes() == data
+
+
+def test_a_member_that_is_not_one_whole_gzip_member_of_a_chunk_is_refused_and_changes_nothing(managed):
+    ask = managed.ask
+    staging = ask("projects.stage", manifest=MANIFEST)["staging"]
+    data = pack_archive(ARM)
+    member = gzip.compress(data, mtime=0)
+    encoded = lambda raw: base64.b64encode(raw).decode()  # noqa: E731
+    cases = [
+        # Another encoding, or none at all: never guessed at, never taken as raw.
+        *[(('encoding',), dict(encoding=value)) for value in ("br", "GZIP", None, 1, "identity", "")],
+        # Not base64.
+        (("base64",), dict(data=gzipped(data)[:20] + "!" + gzipped(data)[21:])),
+        # Beyond the chunk limit, from a member far smaller than what it holds.
+        (("beyond the chunk limit",), dict(data=gzipped(b"\0" * (artifacts.MAX_CHUNK_BYTES + 1), level=1))),
+        # A member that holds nothing.
+        (("nonempty",), dict(data=gzipped(b""))),
+        # Not the gzip format: a zlib stream, or a header naming no method it knows.
+        (("corrupt", "header check"), dict(data=encoded(zlib.compress(data)))),
+        (("corrupt", "compression method"), dict(data=encoded(b"\x1f\x8b\x07" + b"\0" * 12))),
+        # Its trailer says otherwise: the checksum, and the length.
+        (("corrupt", "data check"), dict(data=encoded(member[:-8] + bytes([member[-8] ^ 1]) + member[-7:]))),
+        (("corrupt", "length check"), dict(data=encoded(member[:-1] + bytes([member[-1] ^ 1])))),
+    ]
+    for cut in (10, len(member) // 2, len(member) - 9, len(member) - 1):
+        cases.append((("exactly one whole gzip member",), dict(data=encoded(member[:cut]))))
+    cases.append((("exactly one whole gzip member",), dict(data="")))
+    # A second member after the first, or any byte at all.
+    cases += [
+        (("exactly one whole gzip member",), dict(data=encoded(member + gzip.compress(b"x", mtime=0)))),
+        (("exactly one whole gzip member",), dict(data=encoded(member + b"\0"))),
+        (("exactly one whole gzip member",), dict(data=encoded(member + b"x"))),
+    ]
+    for expected, request in cases:
+        reply = put_gzip(ask, staging, **request)
+        assert not reply["ok"] and all(part in reply["error"] for part in expected), (request, reply)
+    assert not ask("projects.commit", staging=staging)["ok"]
+    assert not list(Path(ask("status")["root"], "objects").iterdir())
+    # Nothing of a refused member reached the blob: the upload goes on from where it was.
+    assert put(ask, staging, data[:7])["received"] == 7
+    assert put_gzip(ask, staging, data[7:])["complete"]
+
+
+def test_the_member_may_be_as_long_as_a_chunk_that_did_not_compress(managed, monkeypatch):
+    ask = managed.ask
+    staging = ask("projects.stage", manifest=MANIFEST)["staging"]
+    monkeypatch.setattr(manage, "MAX_CHUNK_BYTES", 1024)
+    # Deflate stores incompressible data in blocks with headers of their own: the member is
+    # longer than its chunk, and is taken as its raw form would be.
+    received = 0
+    for size in (1024, 1023, 1):
+        reply = put_gzip(ask, staging, os.urandom(size))
+        assert reply["ok"], reply
+        received += size
+        assert (reply["received"], reply["complete"]) == (received, False)
+    too_long = base64.b64encode(os.urandom(1024 + manage.GZIP_OVERHEAD + 3)).decode()
+    assert "within the chunk limit" in put_gzip(ask, staging, data=too_long)["error"]
+    assert "beyond the chunk limit" in put_gzip(ask, staging, b"\0" * 1025)["error"]
+    reply = put_gzip(ask, staging, b"\0" * 1024)
+    assert reply["received"] == received + 1024
+
+
 def test_reconnecting_cannot_continue_or_commit_the_previous_pages_upload(managed):
     ask = managed.ask
     staging = ask("projects.stage", manifest=MANIFEST)["staging"]
@@ -469,10 +592,12 @@ def test_a_run_is_started_on_what_is_deployed_and_its_end_is_told(managed):
     refused = managed.ask("start", **START, seconds=1)
     assert refused["ok"] is False and "a run is going (run 1)" in refused["error"]
 
-    # What it printed is read from a line on.
-    soon(lambda: len(managed.ask("log")["lines"]) >= 2)
-    log = managed.ask("log", after=1, max=1)
-    assert log["run"] == 1 and log["lines"][0][0] == 1
+    # Where the default placed the controller is the run's first line; what the host printed is
+    # read from a line on.
+    soon(lambda: len(managed.ask("log")["lines"]) >= 3)
+    assert managed.ask("log", max=1)["lines"][0][1].startswith("omo-affinity: auto requested, ")
+    log = managed.ask("log", after=2, max=1)
+    assert log["run"] == 1 and log["lines"][0][0] == 2
     assert log["lines"][0][1].startswith("adapter: ")
 
     told = managed.hear("run.ended")
@@ -482,14 +607,14 @@ def test_a_run_is_started_on_what_is_deployed_and_its_end_is_told(managed):
     assert ended["runtime"] == managed.ask("status")["runtime"]
     assert ended["reason"] == "standby" and 0.3 <= ended["wall"] < 3
     assert [line[1].split(":")[0] for line in ended["lines"]] == [
-        "OMO arm", "adapter", "ran 0.3 s", "host", "joints",
+        "omo-affinity", "OMO arm", "adapter", "ran 0.3 s", "host", "joints",
     ]
     assert managed.ask("status")["run"] == ended
 
     # On disk, as the page that comes back reads it.
     root = Path(managed.ask("status")["root"])
     assert json.loads((root / "runs" / "1.json").read_text(encoding="utf-8")) == ended
-    assert (root / "runs" / "1.log").read_text(encoding="utf-8").count("\n") == 5
+    assert (root / "runs" / "1.log").read_text(encoding="utf-8").count("\n") == 6
 
 
 def test_a_run_that_faults_or_cannot_open_is_failed_with_its_own_words(tmp_path, monkeypatch):
@@ -639,8 +764,8 @@ def test_omitting_duration_starts_no_deadline_timer_and_allows_stop_after_reconn
         held.deploy()
         run = held.ask("start", **START, timeout=2.5)["run"]
         assert run["state"] == "running" and run["seconds"] is None
-        soon(lambda: held.ask("log")["printed"] > 0)
-        assert held.ask("log")["lines"][0][1] == "['None', '2.5']"
+        soon(lambda: held.ask("log")["printed"] > 1)  # the placement's line, then the host's
+        assert held.ask("log")["lines"][-1][1] == "['None', '2.5']"
         assert not timers
         held.disconnect()
         held.connect()
@@ -678,9 +803,10 @@ def test_a_run_outlives_the_link_and_the_page_that_comes_back_reads_how_it_ended
     assert status["run"]["ended"] == "finished" and status["run"]["lines"][-1][1] == "joints: joint0=+0.000000"
     assert held.notices == []  # nothing of the run is told again to a page that was not there
     log = held.ask("log")
-    assert log["printed"] == 5 and len(log["lines"]) == 5
-    assert held.ask("log", after=4)["lines"] == [[4, "joints: joint0=+0.000000"]]
-    assert held.ask("log", after=4, max=1)["lines"][-1][0] == 4
+    assert log["printed"] == 6 and len(log["lines"]) == 6  # the placement's line, then the host's five
+    assert log["lines"][0][1].startswith("omo-affinity: auto requested, ")
+    assert held.ask("log", after=5)["lines"] == [[5, "joints: joint0=+0.000000"]]
+    assert held.ask("log", after=5, max=1)["lines"][-1][0] == 5
     # A stop for a run that is long over says so, and starts nothing.
     assert held.ask("stop")["run"]["ended"] == "finished"
     assert held.ask("projects.stage", manifest=MANIFEST)["already_deployed"]

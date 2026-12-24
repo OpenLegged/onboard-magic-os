@@ -255,6 +255,39 @@ python3 install_board.py --pack omo.tar --platform aarch64-3.10.12-2.35 --revisi
 
 只有已配对的加密连接能上传。板端核对 SHA-256、架构和 Python 版本后，由独立的 `omo-upgrade.service` 在原版本旁安装，再更新服务绑定的版本并重启。安装或启动失败时恢复原版本。结果写入 `~/.omo/runtime/upgrade.json`，日志用 `journalctl --user -u omo-upgrade` 查看。设备 ID、令牌和 `~/botlab` 保持不变。以下为首次安装或旧版 OMO 使用的 SSH 流程。
 
+**带上板卡的推理库。** 板卡不联网时，网页上传的升级包可以把该板卡的推理库一起装上或更新。板端 `status` 的升级能力 `capabilities.upgrade` 如实声明板卡能用的推理库：设备树里有 Rockchip NPU、架构为 aarch64 且 Python 为 3.8–3.12 的板卡带 `accelerator: "rknn"`（与 SSH 安装器会装推理库的条件相同），网页据此在打包命令里加 `--accelerator rknn`。D-Robotics BPU 用板卡子系统自带的 `hbm_runtime`，其他板卡不用推理库，都不声明，命令与原先相同。
+
+```bash
+python3 install_board.py --pack omo.tar --platform aarch64-3.10.12-2.35 --accelerator rknn --revision 版本标识
+```
+
+安装器在联网电脑上下载与 SSH 安装相同的 rknn-toolkit2 2.5.0、rknn-toolkit-lite2 2.5.0 和 `librknnrt.so`（哈希与 `RKNN_RUNTIME_SHA256` 核对），把解出的约 2.5 万个文件（906 MB）压成一个 `npu.tar.gz`（约 265 MB）放进包里。清单 `omo-upgrade.json` 的 `format` 为 2，`npu` 记录版本号（如 `rknn 2.5.0 python 3.10`，与 `~/.omo/npu/version` 相同）、`npu.tar.gz` 的 SHA-256 和解包后整棵目录的摘要。`--accelerator` 只用于 `--pack`；目标不是 aarch64、Python 不在 3.8–3.12，或 `--revision` 指定的版本还不会安装推理库时，安装器在下载推理库前报错，不会做出缺推理库的包。rknn-toolkit2 的依赖版本由 pip 在打包时解析，包的大小会随之变化；超过板端接受的上传上限 512 MiB 时，安装器报错且不留下文件，不会等到上传才被拒绝。
+
+| 升级包（aarch64、CPython 3.10.12、glibc 2.35，2026-12 实测） | 大小 | 占上传上限 512 MiB（`MAX_ARCHIVE`） |
+| --- | --- | --- |
+| 不带推理库（格式 1） | 143.9 MB（137.2 MiB） | 26.8% |
+| 带 RKNN 推理库（格式 2） | 409.1 MB（390.2 MiB），其中 `npu.tar.gz` 265.3 MB | 76.2%，余 121.8 MiB |
+
+包是不压缩的 tar，上传量等于各文件之和。`npu.tar.gz` 在包里只是一个文件，文件数上限（4096）和收包、解包的内存占用都不受推理库的文件数影响（本机实测服务进程峰值 RSS 44 MiB）。板上另需的磁盘：`upgrade/package.tar` 和解包目录各一份包的大小（解包后即删除 `package.tar`），`~/.omo/npu.new` 解包后约 906 MB，换上新目录到升级结束之间原 `~/.omo/npu` 以 `npu.old` 保留，建议预留 3 GB。解包和核对都逐块进行，内存占用不随文件数增长（本机实测峰值 RSS 68 MiB）。
+
+板端由升级单元里的 `board_services.py` 处理：先在原版本旁安装 OMO，再核对 `npu.tar.gz` 的摘要，把它解到 `~/.omo/npu.new`，解包后核对由每个文件的摘要汇成的整棵目录摘要和 `version` 文件，全部通过后在重启服务前把 `~/.omo/npu` 改名为 `npu.old`、`npu.new` 改名为 `npu`（同一文件系统内的两次改名）。板上 `~/.omo/npu/version` 与包里的版本相同时不重装。新版本安装或启动失败时，回滚 OMO 的同时把 `npu.old` 改回 `npu`；升级成功后才删除 `npu.old`，并清除 `~/.omo/accelerators/*/*.failed`，让之前转换失败的模型重试。推理库损坏、与清单不符或解包失败时整个升级失败并回滚，不会只装 OMO。成功后日志有一行 `OMO: NPU tools rknn 2.5.0 python 3.10 installed`，版本相同时为 `are already installed`。
+
+新旧版本混用时的行为：
+
+- 只认格式 1 的旧版 OMO 收到带推理库的包：上传后明确拒绝 `unsupported upgrade package format 2`，不会只装 OMO 而漏掉推理库。先按 SSH 流程升级一次。
+- 旧网页配新版 OMO：仍读 `version: 1` 的平台，命令不带 `--accelerator`，包是所有版本都能装的格式 1，板上的推理库保持原样。
+- 带推理库的包上传到没有 Rockchip NPU 的板卡，或包里的 `npu` 字段、`npu.tar.gz` 缺失不成样子：板端拒绝，现有安装不动。
+
+**上板验证步骤。** 带推理库的升级需在真板上验收，步骤如下（需要一块已按 SSH 流程装好本版本 OMO 的 Rockchip 板，网页停止任务并断开设备）：
+
+1. 打包前在板上记录现状：`cat ~/.omo/npu/version`、`du -sh ~/.omo/npu`、`df -h ~`，并确认 `~/.omo/runtime/current/bin/python -c 'from omo.upgrade import _accelerator; print(_accelerator())'` 输出 `rknn`。
+2. 在联网电脑上运行网页「升级 OMO → 制作升级包」里的两条命令，确认带 `--accelerator rknn`；包应约 409 MB，`tar -xOf omo.tar omo-upgrade.json` 里 `format` 为 2 且有 `npu`。
+3. 网页选择该文件上传，等连接断开后重新连接。设备详情应显示「上次升级已完成」；板上 `cat ~/.omo/runtime/upgrade.json` 为 `done`，`journalctl --user -u omo-upgrade -n 50` 有 `installed` 一行。
+4. 板上核对：`cat ~/.omo/npu/version` 为 `rknn 2.5.0 python 3.10`（按板卡 Python 版本），`ls ~/.omo` 只有 `npu` 而没有 `npu.new`、`npu.old`，`find ~/.omo/npu -type f | wc -l` 约 25000，`~/.omo/runtime/upgrade` 已删除。部署带 ONNX 的项目（如 `examples/floating-arm`）并启动一次，运行日志里每个模型标 `NPU` 而不是 `CPU (…)`。
+5. 同版本跳过：再次上传同一个包，结果仍是「已完成」，日志为 `are already installed`，`~/.omo/npu` 的内容与修改时间不变。
+6. 损坏的推理库被拒绝：板上已是同版本时推理库根本不解包（见第 5 步），所以先把 `~/.omo/npu/version` 改成 `rknn 2.4.0 python 3.10` 模拟旧版本，再按第 2 步打一个包，解开后改动 `npu.tar.gz` 的任意一个字节，按原文件名重新打成 tar 上传。设备详情应显示失败，原因为 `The NPU tools in the package are damaged`；板上 `~/.omo/npu/version` 仍是改过的值，目录内容不变，服务仍在运行，`omo status` 为 `running`。最后把 `version` 改回 `rknn 2.5.0 python 3.10`。新版本启动失败并回滚到上一版推理库的路径由自动化测试覆盖（`tests/omo/test_board_services.py`），上板不复现。
+7. 旧版拒绝：在一块尚未升级的旧版 OMO 板上上传第 2 步的包，应报 `unsupported upgrade package format 2`，板上的 OMO 与推理库都不变。
+
 安装器在切换发行版本前预检服务配置和运行状态。若需替换运行中服务的配置，预检会提示 `OMO is active` 并中止安装。
 
 先在网页停止项目、核对结果并断开设备，关闭 SSH 隧道。记录设备 ID、项目和构建 ID，保留原有服务配置、设备凭据及项目目录。在电脑上用 `ssh user@board.local 'systemctl --user stop omo-hil.target'` 停止该板的服务，替换为已确认的 SSH 目标。升级时回到[两步安装指南](omo-assistant.md)，从空目录重新安装并连接。省略 `--device` 即可沿用原设备 ID，已记录的 ROS 环境同样沿用，无需再传 `--ros-setup`。板端保留已有内部凭据和直连令牌，旧安装缺少 `direct.token` 时会写入默认令牌 `botworld`；带不同的 `--token` 可替换直连令牌。安装器拒绝覆盖不同的设备 ID。

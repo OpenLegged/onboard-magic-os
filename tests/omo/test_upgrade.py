@@ -3,9 +3,11 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import json
 import platform
 import subprocess
 import sys
+import tarfile
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -15,23 +17,58 @@ import pytest
 from omo import upgrade as module
 from omo.manage import CHUNK, Keeper, Refused
 from omo.upgrade import Upgrade
-from scripts import install_board
+from scripts import board_services, install_board
 
 HERE = {"machine": platform.machine(), "python": list(sys.version_info[:2])}
+VERSION = "rknn 2.5.0 python 3.10"
+HELPER = Path(board_services.__file__).read_text(encoding="utf-8")
 
 
-def package(tmp_path, name="p", *, drop=(), **board) -> bytes:
-    """The archive install_board.py --pack writes, around empty wheels."""
+def package(tmp_path, name="p", *, drop=(), npu=None, blob=None, helper=HELPER, **board) -> bytes:
+    """The archive install_board.py --pack writes, around empty wheels, with or without NPU tools."""
     folder = tmp_path / name
     (folder / "wheels").mkdir(parents=True)
     (folder / "onboard_magic_os-0.1-py3-none-any.whl").write_bytes(b"omo")
     (folder / "wheels/pip-25-py3-none-any.whl").write_bytes(b"pip")
-    for helper in module.HELPERS:
-        if helper not in drop:
-            (folder / helper).write_text(helper)
+    for name in module.HELPERS:
+        if name not in drop:
+            (folder / name).write_text(helper if name == "board_services.py" else name)
+    if blob is not None:
+        (folder / module.NPU_ARCHIVE).write_bytes(blob)
     out = tmp_path / f"{name}.tar"
-    install_board.write_package(folder, out, {**HERE, **board}, "dev-1")
+    install_board.write_package(folder, out, {**HERE, **board}, "dev-1", npu)
     assert not list(tmp_path.glob("*.part"))
+    return out.read_bytes()
+
+
+def npu_tools(tmp_path, name="tools", version=VERSION):
+    """NPU tools as install_board.py packs them: the archive and what the manifest says of it."""
+    folder = tmp_path / name
+    (folder / "compiler").mkdir(parents=True)
+    (folder / "compiler/librknn.so").write_bytes(b"\0rknn")
+    (folder / "version").write_text(version, encoding="ascii")
+    archive = tmp_path / f"{name}.tar.gz"
+    info = install_board.pack_npu(folder, archive, version)
+    return info, archive.read_bytes()
+
+
+def declared(tmp_path, name, manifest: dict, files: dict, helper: str = HELPER) -> bytes:
+    """A package around a manifest written by hand, to say what install_board.py never would."""
+    folder = tmp_path / name
+    (folder / "wheels").mkdir(parents=True)
+    (folder / "onboard_magic_os-0.1-py3-none-any.whl").write_bytes(b"omo")
+    for name in module.HELPERS:
+        (folder / name).write_text(helper if name == "board_services.py" else name)
+    for path, content in {**files, module.MANIFEST: json.dumps(manifest).encode()}.items():
+        (folder / path).write_bytes(content)
+    out = tmp_path / f"{name}.tar"
+    with tarfile.open(out, "w", format=tarfile.USTAR_FORMAT) as archive:
+        for path in sorted(folder.rglob("*")):
+            if path.is_file():
+                entry = tarfile.TarInfo(path.relative_to(folder).as_posix())
+                entry.size = path.stat().st_size
+                with path.open("rb") as source:
+                    archive.addfile(entry, source)
     return out.read_bytes()
 
 
@@ -167,3 +204,97 @@ def test_only_the_managed_service_offers_upgrades(tmp_path, monkeypatch):
     assert isinstance(module.installed(), Upgrade)
     monkeypatch.delenv("INVOCATION_ID")
     assert module.installed() is None
+
+
+@pytest.fixture
+def rockchip(monkeypatch):
+    """An aarch64 board with Python 3.10 whose device tree names a Rockchip NPU."""
+    monkeypatch.setattr(module, "target", lambda: ("rknn", "rk3588"))
+    monkeypatch.setattr(module, "platform", SimpleNamespace(machine=lambda: "aarch64"))
+    monkeypatch.setattr(module, "sys", SimpleNamespace(version_info=(3, 10, 12), executable=sys.executable))
+    return {"machine": "aarch64", "python": [3, 10]}
+
+
+def test_the_capability_names_the_tools_a_package_may_carry(rig, monkeypatch):
+    def board(target, machine, python):
+        monkeypatch.setattr(module, "target", lambda: target)
+        monkeypatch.setattr(module, "platform", SimpleNamespace(machine=lambda: machine))
+        monkeypatch.setattr(module, "sys", SimpleNamespace(version_info=python, executable=sys.executable))
+        return rig.upgrade.capability()
+
+    # The page reads version 1 and the platform as before; only a board that uses the Rockchip
+    # NPU tools is offered them, and only for a Python they are built for.
+    for none in (board(None, "aarch64", (3, 10, 12)), board(("bpu", "bpu"), "aarch64", (3, 10, 12)),
+                 board(("rknn", "rk3588"), "x86_64", (3, 10, 12)), board(("rknn", "rk3588"), "aarch64", (3, 13, 0))):
+        assert "accelerator" not in none
+        assert none["version"] == 1 and none["libc"] == module._libc()
+    rknn = board(("rknn", "rk3588"), "aarch64", (3, 10, 12))
+    assert rknn == {"version": 1, "machine": "aarch64", "python": [3, 10, 12], "libc": module._libc(),
+                    "accelerator": "rknn"}
+    assert board(("rknn", "rk3576"), "aarch64", (3, 8, 20))["accelerator"] == "rknn"
+    # The page shows it to a paired browser only, with the rest of the upgrade capability.
+    bus = Mock()
+    keeper = Keeper(bus, rig.root / "store", channel=Mock(), device="dev", upgrade=rig.upgrade)
+    bus.paired_browser.return_value = False
+    assert "upgrade" not in keeper._status({})["capabilities"]
+    bus.paired_browser.return_value = True
+    monkeypatch.setattr(module, "target", lambda: ("rknn", "rk3588"))
+    monkeypatch.setattr(module, "platform", SimpleNamespace(machine=lambda: "aarch64"))
+    monkeypatch.setattr(module, "sys", SimpleNamespace(version_info=(3, 10, 12), executable=sys.executable))
+    assert keeper._status({})["capabilities"]["upgrade"]["accelerator"] == "rknn"
+
+
+def test_a_package_with_npu_tools_reaches_the_unit_whole(rig, tmp_path, rockchip):
+    info, blob = npu_tools(tmp_path)
+    data = package(tmp_path, "n", npu=info, blob=blob, **rockchip)
+    send(rig.upgrade, data, chunk=1000)
+    assert rig.upgrade.install() == {"upgrade": {"id": hashlib.sha256(data).hexdigest(),
+                                                 "state": "installing", "revision": "dev-1"}}
+    assert (rig.root / "upgrade/package" / module.NPU_ARCHIVE).read_bytes() == blob
+    # The format every OMO installs stays welcome on a board that can carry the tools too.
+    rig.unit.state = "inactive"
+    send(rig.upgrade, package(tmp_path, "plain", **rockchip))
+    assert rig.upgrade.install()["upgrade"]["state"] == "installing"
+
+
+def test_a_package_with_npu_tools_is_refused_unless_whole_and_for_this_board(rig, monkeypatch, tmp_path, rockchip):
+    info, blob = npu_tools(tmp_path)
+    base = {"format": module.NPU_FORMAT, "revision": "dev-1", "wheel": "onboard_magic_os-0.1-py3-none-any.whl",
+            "sha256": "a" * 64, "wheelhouse_sha256": "b" * 64, **rockchip}
+    cases = [
+        (declared(tmp_path, "bare", {**base, "npu": info}, {}), "not described"),
+        (declared(tmp_path, "half", {**base, "npu": {key: info[key] for key in ("version", "sha256")}},
+                  {module.NPU_ARCHIVE: blob}), "not described"),
+        (declared(tmp_path, "digest", {**base, "npu": {**info, "tree_sha256": "not a digest"}},
+                  {module.NPU_ARCHIVE: blob}), "not described"),
+        (declared(tmp_path, "list", {**base, "npu": [info]}, {module.NPU_ARCHIVE: blob}), "not described"),
+        (declared(tmp_path, "novel", {**base, "npu": {**info, "version": 2}}, {module.NPU_ARCHIVE: blob}),
+         "not described"),
+        (declared(tmp_path, "next", {**base, "format": 3, "npu": info}, {module.NPU_ARCHIVE: blob}),
+         r"unsupported upgrade package format 3"),
+        (declared(tmp_path, "flag", {**base, "format": True, "npu": info}, {module.NPU_ARCHIVE: blob}),
+         r"unsupported upgrade package format True"),
+        # Whole, but with the manager of a release from before the tools rode along: it would
+        # install OMO, drop them, and say done.
+        (declared(tmp_path, "old", {**base, "npu": info}, {module.NPU_ARCHIVE: blob},
+                  helper="import sys\n"), "its own installer cannot install"),
+    ]
+    # Whole, but for a board without the NPU the tools are for: refused by name, as a wheel for
+    # another machine is.
+    for index, other in enumerate((None, ("bpu", "bpu"))):
+        rig.unit.state = "inactive"
+        monkeypatch.setattr(module, "target", lambda other=other: other)
+        send(rig.upgrade, package(tmp_path, f"elsewhere{index}", npu=info, blob=blob, **rockchip))
+        with pytest.raises(Refused, match="no Rockchip NPU"):
+            rig.upgrade.install()
+        assert not (rig.root / "upgrade").exists() and rig.upgrade.status() is None
+    monkeypatch.setattr(module, "target", lambda: ("rknn", "rk3588"))
+    for data, reason in cases:
+        rig.unit.state = "inactive"
+        send(rig.upgrade, data)
+        with pytest.raises(Refused, match=reason):
+            rig.upgrade.install()
+        assert not (rig.root / "upgrade").exists() and rig.upgrade.status() is None
+        with pytest.raises(Refused, match="no upgrade upload"):
+            rig.upgrade.install()
+    assert not any(call[0] == "systemd-run" for call in rig.calls)

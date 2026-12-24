@@ -22,6 +22,7 @@ lifecycle:
   on_start: []
   on_stop: []
 
+# 可选的 inference.cpu_affinity 默认为 auto，能区分大小核时优先使用大核。
 # 4. 策略运行前补齐 calibration 的 device_id、关节和所需 IMU 的实测标定。
 # sender_watchdog 的首发、反馈静默、目标换帧时限均无默认值。反馈停更或计算卡住时可能持续重发旧目标。
 # 详见 docs/sim2real.md。多话题示例见同目录的 sim2real-mapped.yaml。

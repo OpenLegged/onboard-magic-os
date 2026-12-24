@@ -23,6 +23,7 @@ from tests.omo.deployment_fixture import (
     sim2real_document,
     write_deployment,
 )
+from tests.omo.robot_samples import printed
 from tests.omo.test_authority import BOTH, Board
 from tests.omo.test_manage import ARM, PROJECT, Managed
 from tests.omo.test_manage_ownership import deploy
@@ -34,17 +35,19 @@ from tests.omo.test_ros_port import ros as ros
 
 STREAM = "read-test-123456789"
 OBSERVER = """
-import json
 from omo import _clock as time
+from omo.wire import robot_sample
 positions = dict(joint0=0.1, joint1=0.3)
-joints = {name: dict(position=value) for name, value in positions.items()}
+joints = {name: dict(position=value, velocity=0.0, effort=0.0) for name, value in positions.items()}
 while True:
-    print('omo-live: '+json.dumps(dict(calibrated=True, joints=joints, imu={}, warnings=[], _observed=time.monotonic())))
+    sample = dict(calibrated=True, joints=joints, imu={}, warnings=[], _observed=time.monotonic())
+    print(robot_sample.line(sample), flush=True)
     time.sleep(.025)
 """
 DRIVE = """
 import sys
-print('omo-live: {"command":{}}')
+from omo.wire import robot_sample
+print(robot_sample.line(dict(joints={}, command={"targets": {}})), flush=True)
 sys.stdin.buffer.read()
 print('omo-restoring')
 print('omo-result: {"stop_confirmed":true,"released":true}')
@@ -129,7 +132,8 @@ def test_real_controller_inherits_resolved_thread_count(local, monkeypatch, thre
     assert f"threads {expected}" in [line for _, line in ended["lines"]]
 
 
-@pytest.mark.parametrize(("affinity", "calibrating"), [("big", False), ("little", False), ("big", True)])
+@pytest.mark.parametrize(("affinity", "calibrating"),
+                         [("big", False), ("little", False), ("big", True), ("auto", False), ("auto", True)])
 def test_cpu_affinity_only_reaches_the_real_policy(local, monkeypatch, affinity, calibrating):
     page, launched = local
     monkeypatch.setattr(page.bus, "paired_browser", page.bus.is_current)
@@ -150,10 +154,19 @@ def test_cpu_affinity_only_reaches_the_real_policy(local, monkeypatch, affinity,
     options = launched[1]
     if calibrating:
         assert options["calibration"] == args["calibration"]
-        assert "policy_cpus" not in options
+        assert "policy_cpus" not in options and "policy_prefer" not in options
     else:
-        assert options["policy_cpus"] == ([4, 5] if affinity == "big" else [0, 1])
-    assert page.ask("stop")["run"]["released"]
+        assert options["policy_cpus"] == ([0, 1] if affinity == "little" else [4, 5])
+        # The default's CPUs are a preference; a project's own choice stays a requirement.
+        assert options.get("policy_prefer") is (True if affinity == "auto" else None)
+    ended = page.ask("stop")["run"]
+    assert ended["released"]
+    notes = [line for _, line in ended["lines"] if line.startswith("omo-affinity:")]
+    if calibrating:  # the sender's own sine: no policy process was placed, and nothing claims one
+        assert not notes
+    else:
+        assert notes == [f"omo-affinity: {affinity} requested, "
+                         f"{'big ' if affinity == 'auto' else ''}CPUs {options['policy_cpus']}"]
 
 
 def test_live_request_bound_to_stream_device_build_and_motion_confirmation(local, monkeypatch):
@@ -198,12 +211,13 @@ def test_start_requires_one_observation_without_a_one_second_deadline(local, mon
     # Wait for the initial heartbeat and one explicit robot.alive. Then send
     # a single valid observation and keep the observer connected but silent.
     monkeypatch.setattr(sys.modules[__name__], "OBSERVER", """
-import json, sys
+import sys
 from omo import _clock as time
+from omo.wire import robot_sample
 sys.stdin.buffer.read(16)
-joints = dict(joint0=dict(position=.1), joint1=dict(position=.3))
+joints = {name: dict(position=value, velocity=0., effort=0.) for name, value in (("joint0", .1), ("joint1", .3))}
 sample = dict(calibrated=True, joints=joints, imu={}, warnings=[], _observed=time.monotonic() - 2)
-print('omo-live: ' + json.dumps(sample), flush=True)
+print(robot_sample.line(sample), flush=True)
 sys.stdin.buffer.read()
 """)
     args = deploy(page, ownership_document(), True)
@@ -479,7 +493,7 @@ def test_calibration_through_mock_ros_and_project_commands(ros, tmp_path, monkey
             live._drive(tmp_path, manifest, "demo", options, lease)
     assert "client" not in ros.calls and "stop" not in ros.calls
     lines = capsys.readouterr().out.splitlines()
-    packets = [json.loads(s[10:]) for s in lines if s.startswith("omo-live: ")]
+    packets = printed(lines)
     assert packets and packets[0]["command"]["targets"]["joint1"]["position"] == pytest.approx(.3)
     assert packets[0]["command"]["time"] == 0
     assert packets[-1]["command"]["time"] > 0
@@ -516,7 +530,7 @@ def test_project_runs_against_live_mock_ros_until_stop(project, rig, ros, monkey
     monkeypatch.chdir(tmp_path)
     live._drive(project, manifest, "demo", {"confirm_motion": True, "generation": 5}, lease, log=live.ControlLog())
     lines = capsys.readouterr().out.splitlines()
-    packets = [json.loads(s[10:]) for s in lines if s.startswith("omo-live: ")]
+    packets = printed(lines)
     assert 2 <= len(packets) < 10 and all("command" in item and "telemetry" in item for item in packets)
     assert not any("_worker_start" in item["telemetry"] for item in packets)
     summary = json.loads(next(s for s in lines if s.startswith("omo-timing: ")).split(": ", 1)[1])
@@ -741,8 +755,7 @@ def test_calibration_outside_preset_preserves_sensor_targets(ros, tmp_path, monk
     ros.pair["joint_state"]["position"] = [-2.3, 2.4]  # vendor order B, A
     live._drive(tmp_path, profile, "demo", dict(confirm_motion=True, generation=4, calibration=settings),
                 Mock(return_value=True))
-    packets = [json.loads(line[10:]) for line in capsys.readouterr().out.splitlines()
-               if line.startswith("omo-live: ")]
+    packets = printed(capsys.readouterr().out.splitlines())
     assert len(packets) > 1 and packets[0]["calibrated"] is calibrated
     frames = [item for item in ros.calls if isinstance(item, dict) and any(item["stiffness"])]
     assert all(frame["name"] == ["A", "B"] for frame in frames)
@@ -833,7 +846,7 @@ def test_first_calibration_uses_only_measured_joints_and_no_fake_calibration(
     live._drive(tmp_path, profile, "demo", dict(confirm_motion=True, generation=4,
                 calibration=dict(joint="joint1", amplitude=.01, frequency=1, duration=.055)), Mock(return_value=True))
     lines = capsys.readouterr().out.splitlines()
-    packets = [json.loads(s[10:]) for s in lines if s.startswith("omo-live: ")]
+    packets = printed(lines)
     assert packets and all(s["imu"] is None and s["calibrated"] is False for s in packets)
     assert set(ros.callbacks) == {"/bench/joints"}
     frames = [x for x in ros.calls if isinstance(x, dict) and any(x["stiffness"])]
@@ -1060,7 +1073,7 @@ def test_first_control_failure_preserves_cause_without_fault_damping(ros, tmp_pa
                            expires_at=policy.requested_at + .040)
 
         policy.poll.side_effect = late_frame
-        monkeypatch.setattr(live, "open_policy", lambda *_: nullcontext(policy))
+        monkeypatch.setattr(live, "open_policy", lambda *_, **__: nullcontext(policy))
         reason = "policy expired before send"
     elif problem == "publish":
         create = ros.create_publisher
@@ -1105,7 +1118,7 @@ def test_first_control_failure_preserves_cause_without_fault_damping(ros, tmp_pa
         assert "to_first_request_ms" not in startup
     elif problem == "publish":
         assert startup["failed_phase"] == "first_publish"
-    assert not any(line.startswith("omo-live: ") for line in lines)
+    assert not printed(lines)
     result = json.loads(lines[-1].partition("omo-result: ")[2])
     assert result["control_output"] == ("unconfirmed" if problem == "publish" else "not_attempted")
     assert not result["stop_confirmed"] and not result["released"] and not board.running

@@ -1,6 +1,5 @@
 """Joint and IMU calibration in the in-memory two-joint ROS bench."""
 
-import json
 from copy import deepcopy
 from unittest.mock import Mock
 
@@ -12,6 +11,7 @@ from omo.real import live
 from omo.real.commands import encode_command
 from omo.real.ros_port import RosPort, require_output
 from tests.omo.conftest import control, pd, remove_field, set_field
+from tests.omo.robot_samples import printed
 from tests.omo.test_mapped_inputs import _doc as mapped_document
 from tests.omo.test_ros_port import _profile
 from tests.omo.test_ros_port import ros as ros
@@ -137,8 +137,7 @@ def test_sine_starts_at_measured_position_and_moves_in_corrected_direction(
     settings = dict(joint="joint1", amplitude=.01, frequency=1, duration=.08)
     live._drive(tmp_path, _validate_profile(doc), "demo",
                 dict(confirm_motion=True, generation=1, calibration=settings), Mock(return_value=True))
-    packets = [json.loads(line[10:]) for line in capsys.readouterr().out.splitlines()
-               if line.startswith("omo-live: ")]
+    packets = printed(capsys.readouterr().out.splitlines())
     first = packets[0]
     assert first["calibrated"] is False and first["joint_coordinates"] == coordinates
     assert first["joints"]["joint1"]["position"] == pytest.approx(.45)

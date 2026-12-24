@@ -34,6 +34,7 @@ keeper sits on the stream's side of any bus.
 
 from __future__ import annotations
 
+import base64
 import io
 import json
 import os
@@ -46,6 +47,7 @@ import sys
 import tarfile
 import tempfile
 import threading
+import zlib
 from collections import deque
 from collections.abc import Callable, Iterable
 from concurrent.futures import ThreadPoolExecutor
@@ -55,14 +57,14 @@ from functools import partial
 from importlib import metadata
 from pathlib import Path
 
-from botlab.hil.protocol import HilError
+from botlab.hil.protocol import MAX_CHUNK_BYTES, HilError
 
 from . import __version__, authority, control_loop, plan_contract
 from . import _clock as time
 from ._errors import AuthorityError, OmoError
 from .acceleration.auto import TIMEOUT, converts, prepare_project
 from .adapter.manifest import DEFAULT_ORT_THREADS, MANIFEST_PATH, ProjectSettings, project_settings
-from .affinity import controller_command, controller_cpus
+from .affinity import controller_command, controller_cpus, loading_cpus, placement
 from .bus import MANAGE_EVENT, MANAGE_REPLY, MANAGE_REQUEST
 from .hil import timing as hil_timing
 from .hil.store import (
@@ -73,6 +75,7 @@ from .hil.store import (
     dispatch_upload,
 )
 from .ownership_approval import ApprovalRequired, PendingApproval, require_approved
+from .wire import robot_sample
 
 #: The topic a request travels on, and the two the device answers on.
 REQUEST = MANAGE_REQUEST
@@ -89,6 +92,13 @@ DIRECT_LINK = {"version": 1}
 #: envelope, a third larger than the bytes — a quarter of the bus's longest
 #: message.
 CHUNK = 256 * 1024
+#: A chunk may travel as one gzip member instead (``blob.put`` with ``encoding``
+#: ``"gzip"``, which ``status`` offers as ``gzipUpload``). What the member may
+#: add to a chunk that did not compress — its header and trailer, and the
+#: headers of the blocks deflate stores such data in — so that no chunk is
+#: refused for its encoding that its raw form takes. What it holds is bounded
+#: by the chunk limit itself, never by what the member says.
+GZIP_OVERHEAD = 1024
 #: What one deployment may hold. The device's disk is the limit beyond this.
 MAX_ARCHIVE = MAX_CONTROLLER_BYTES
 MAX_FILES = MAX_CONTROLLER_FILES
@@ -512,6 +522,40 @@ def host_command(folder: Path, seconds: float | None, timeout: float, namespace:
     return [sys.executable, "-u", "-c", _ORPHAN_GUARD, *host]
 
 
+def _gunzip(request: dict) -> bytes:
+    """The chunk a ``blob.put`` carries as one gzip member (``encoding`` is
+    ``"gzip"``; ``data`` the member in base64), under the rules the SDK's
+    ``dispatch_upload`` keeps for a chunk that travelled raw — base64 within
+    the chunk limit, decoded to bytes that are nonempty and no longer than
+    the chunk limit — so that the store is given the same thing it would be.
+
+    The member must be whole and alone — a second member, padding or any other
+    byte after its trailer is refused. It is decoded to no more than a chunk,
+    so a member that would expand past it costs the limit and not its content."""
+    if request["encoding"] != "gzip":
+        raise Refused('blob.put encoding must be "gzip"')
+    encoded = request.get("data")
+    if not isinstance(encoded, str) or len(encoded) > ((MAX_CHUNK_BYTES + GZIP_OVERHEAD + 2) // 3) * 4:
+        raise Refused("Blob chunk must be base64 within the chunk limit")
+    try:
+        member = base64.b64decode(encoded, validate=True)
+    except ValueError as error:
+        raise Refused("Invalid blob chunk base64") from error
+    # The gzip format, alone: the decoder reads one member and checks its trailer.
+    inflater = zlib.decompressobj(zlib.MAX_WBITS | 16)
+    try:
+        chunk = inflater.decompress(member, MAX_CHUNK_BYTES + 1)
+    except zlib.error as error:
+        raise Refused(f"Blob chunk gzip member is corrupt: {error}") from error
+    if len(chunk) > MAX_CHUNK_BYTES:
+        raise Refused("Blob chunk decompresses beyond the chunk limit")
+    if not inflater.eof or inflater.unused_data:
+        raise Refused("Blob chunk must be exactly one whole gzip member")
+    if not chunk:
+        raise Refused("Blob chunk must be nonempty")
+    return chunk
+
+
 # -- the keeper -----------------------------------------------------------------
 
 
@@ -771,8 +815,14 @@ class Keeper:
         the queue wins. Join before the caller can clean up the workspace.
         """
         cancelled = False
+
+        def one_time():
+            # The service stays on the small cores; this one-time file work may use every core it may.
+            with placement(loading_cpus(self._cpu_clusters)):
+                return work()
+
         with ThreadPoolExecutor(max_workers=1, thread_name_prefix="omo-project") as worker:
-            result = worker.submit(work)
+            result = worker.submit(one_time)
             result.add_done_callback(self._queue.put)
             while True:
                 asked = self._queue.get()
@@ -858,10 +908,10 @@ class Keeper:
                 "inspect": self._inspection is not None,
                 "hardware_output": False,
                 "hal_or_hardware_watchdog": "unknown",
-                **({"robot_debug": 1} if paired else {}),
+                **({"robot_debug": 1, "robot_sample": robot_sample.ENCODING} if paired else {}),
                 **({"upgrade": self._upgrade.capability()} if paired and self._upgrade else {}),
                 **({"direct_link": DIRECT_LINK} if self._simulation is not None and self._channel is not None else {}),
-                "projects": 1, "deploymentVersions": 1, "stagedDeploy": 1,
+                "projects": 1, "deploymentVersions": 1, "stagedDeploy": 1, "gzipUpload": 1,
             },
             "simulation": self._simulation.status() if self._simulation is not None else None,
             "version": _version(),
@@ -902,6 +952,11 @@ class Keeper:
             elif op == "projects.commit":
                 manifest = self._store.staged_manifest(request.get("staging"), self._owner)
                 _check_archive(self._store, _controller(manifest))
+            elif op == "blob.put" and "encoding" in request:
+                # Decoded here, under the rules dispatch_upload keeps for a chunk, and given to the
+                # store as it is: back through base64 and dispatch_upload it would be decoded again.
+                return self._store.put_blob(request.get("staging"), request.get("sha256"),
+                                            _gunzip(request), self._owner)
             return dispatch_upload(self._store, self._owner, request)
 
     def _load(self, request: dict) -> dict:
@@ -955,6 +1010,9 @@ class Keeper:
     def _stream_event(self, connection, event, **payload):
         self._bus.publish(EVENT, json.dumps({"event": event, **payload}, allow_nan=False),
                           expected_connection=connection)
+
+    def _stream_frame(self, connection, frame):
+        self._bus.publish_frame(frame, expected_connection=connection)
 
     def _close_monitor(self):
         monitor, self._monitor = self._monitor, None
@@ -1022,6 +1080,8 @@ class Keeper:
         self._not_upgrading()
         selection = _build(request)
         stream = _text(request, "stream", re.compile(r"[A-Za-z0-9_-]{16,64}"), "stream")
+        if not self._bus.takes_frames:
+            raise Refused("Real debugging requires a page that speaks OMOB")
         self._close_monitor()
         workspace = _Workspace(prefix="observe-", dir=self._runs)
         try:
@@ -1029,7 +1089,7 @@ class Keeper:
                           stream=stream)
             self._paired()
             self._monitor = Monitor(workspace, self._device, selection, stream, self._connection,
-                                    self._stream_event, _host_environment())
+                                    self._stream_event, _host_environment(), self._stream_frame)
             heartbeat(self._monitor.process)
             return {"stream": stream, "blocked": self._monitor.blocked, "motion": self._monitor.motion,
                     "sender_watchdog": self._monitor.manifest.document["protection"]["sender_watchdog"],
@@ -1211,8 +1271,11 @@ class Keeper:
         log = open(self._runs / f"{number}.log", "w", encoding="utf-8")
         keyboard = None
         try:
-            preference = "auto" if physical and "calibration" in physical else settings.cpu_affinity
-            cpus, note = controller_cpus(preference, self._cpu_clusters)
+            if physical and "calibration" in physical:
+                cpus, note = [], None  # the sender's own sine: there is no policy process to place
+            else:
+                cpus, note = controller_cpus(settings.cpu_affinity, self._cpu_clusters)
+            prefer = settings.cpu_affinity == "auto"
             if physical:
                 from .real.keyboard import KeyboardSender
                 from .real.monitor import command as live_command
@@ -1221,6 +1284,8 @@ class Keeper:
                 options = {**physical, "generation": number}
                 if cpus:
                     options["policy_cpus"] = cpus
+                    if prefer:
+                        options["policy_prefer"] = True
                 if "calibration" not in physical:
                     keyboard = KeyboardSender()
                     options["keyboard_fd"] = keyboard.reader.fileno()
@@ -1239,7 +1304,7 @@ class Keeper:
                         command = [*command, "--local-fd", str(channel_fd), "--page-fd", str(page_fd)]
                 if not physical:
                     # Pinned in the child before it execs the controller; the service keeps its own affinity.
-                    command = controller_command(command, cpus)
+                    command = controller_command(command, cpus, self._cpu_clusters, prefer=prefer)
                 process = subprocess.Popen(
                     command,
                     pass_fds=fds,
@@ -1422,10 +1487,10 @@ class Keeper:
         physical = run.record["mode"] == "real"
         with suppress(OSError):
             for line in run.process.stdout:
-                if physical and line.startswith("omo-live: "):
+                if physical and line.startswith(robot_sample.PREFIX):
                     with suppress(Exception):
-                        self._stream_event(run.connection, "robot.sample", stream=run.record["stream"],
-                                           sample=json.loads(line[10:]))
+                        self._stream_frame(run.connection, robot_sample.frame(
+                            run.record["stream"], robot_sample.body(line)))
                     continue
                 if physical and line.strip() == "omo-restoring":
                     run.record = {**run.record, "restoring": True}

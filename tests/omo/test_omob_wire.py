@@ -8,6 +8,7 @@ from __future__ import annotations
 import contextlib
 import io
 import json
+import math
 import os
 import socket
 import threading
@@ -38,6 +39,7 @@ from omo.contract import (
     STOP,
     AdapterInfo,
     CommandFrame,
+    Effort,
     Receipt,
     RobotState,
 )
@@ -517,6 +519,136 @@ def test_a_relayed_command_is_the_frame_its_text_says(monkeypatch, telemetry):
     monkeypatch.setattr(omob.time, "time", lambda: 1.0)
     assert relayed == link.encode(COMMAND, text)
     assert encode(COMMAND, transport.RelayCommand(text, frame, shown)) == encode(COMMAND, text)
+
+
+STAMP = 1797983691.875
+PD = {"target": [0.5, 1.5], "kps": [1.0, 2.0], "kds": [0.1, 0.2], "effortMin": [-1.0, -2.0],
+      "effortMax": [1.0, 2.0], "ctrlIndices": [0, 1], "qposIndices": [0, 2], "qvelIndices": [0, 1]}
+CTRL = [0.125, -0.25, 1e-8, 3.0e30, -7, 0, 0.1 + 0.2]
+
+
+def codec_frame(frame, telemetry) -> bytes:
+    """What the codec alone makes of a command, of the document OMO builds for it."""
+    return bytes(omob.load().frames.encode_omo_command_frame(omob._command_document(frame, telemetry, STAMP)))
+
+
+def encoded(link, frame, telemetry):
+    return link.encode(COMMAND, transport.RelayCommand("", frame, telemetry))
+
+
+@pytest.mark.parametrize("output, shape", [
+    ({"ctrl": CTRL}, True),
+    ({"ctrl": list(range(29))}, True),
+    ({"ctrl": [1], "substepPd": PD}, True),
+    ({"ctrl": [1], "substepPd": {"target": [0.5], "ctrlIndices": [1]}}, True),
+    ({"ctrl": [1], "substep_pd": {"target": [0.5], "effortMax": [1.0]}}, True),
+    ({"substepPd": {"kds": [0.1, 0.2, 0.3]}}, True),
+    (None, True),  # a stop frame
+    ({"ctrl": np.array([1.0, 2.0])}, False),  # a column that is not a list: the codec's own work
+    ({"ctrl": [1], "substepPd": {"target": np.array([0.5])}}, False),
+    ({"ctrl": [1], "gains": [2.0]}, False),
+    ({"ctrl": []}, False),
+])
+@pytest.mark.parametrize("expires", [0.0625, 5, None, math.inf])
+def test_a_command_frame_is_the_codec_s_bytes_with_what_changed_written_over(monkeypatch, output, shape, expires):
+    """Command after command of one layout, the frame is the codec's frame of the first with the
+    sequence, the stamp, the generation, the expiry and the columns over it: byte for byte what the
+    codec makes of each."""
+    monkeypatch.setattr(omob.time, "time", lambda: STAMP)
+    link = omob.OmobLink(omob.load())
+    first = CommandFrame("sim-模拟器", 1, "s" * 36, "omo", "run", 1, expires, mode="botlab", output=output)
+    for step in range(4):
+        for telemetry in (None, TELEMETRY):
+            varying = output if output is None or type(output.get("ctrl")) is not list else {
+                **output, "ctrl": [value * (step + 1) + step for value in output["ctrl"]]}
+            frame = replace(first, sequence=step * 1111 + 1, generation=step, expires_at=(
+                expires + step / 8 if expires is not None and math.isfinite(expires) else expires),
+                output=varying)
+            (command, *rest) = encoded(link, frame, telemetry)
+            assert command == codec_frame(frame, telemetry)
+            assert len(rest) == (telemetry is not None)
+    assert (link._shape is not None) is shape
+
+
+def test_a_command_frame_layout_is_made_again_for_another_command_shape(monkeypatch):
+    monkeypatch.setattr(omob.time, "time", lambda: STAMP)
+    link = omob.OmobLink(omob.load())
+    frame = CommandFrame("sim", 1, "s" * 36, "omo", "run", 1, 0.06, mode="botlab", output={"ctrl": [0.5, 1.5]})
+    assert encoded(link, frame, TELEMETRY)[0] == codec_frame(frame, TELEMETRY)
+    shape = link._shape
+    # What is patched needs no new layout; what is copied does.
+    for same in (replace(frame, sequence=2), replace(frame, generation=2), replace(frame, expires_at=0.07),
+                 replace(frame, output={"ctrl": [0.25, 0.75]})):
+        assert encoded(link, same, TELEMETRY)[0] == codec_frame(same, TELEMETRY)
+        assert link._shape is shape
+    for other in (replace(frame, session="t" * 36), replace(frame, controller="other"), replace(frame, task="walk"),
+                  replace(frame, target_id="lab"), replace(frame, output={"ctrl": [0.5]}),
+                  replace(frame, output={"ctrl": [0.5, 1.5], "substepPd": {"kps": [1.0]}})):
+        assert encoded(link, other, TELEMETRY)[0] == codec_frame(other, TELEMETRY)
+        assert link._shape is not shape
+        shape = link._shape
+    stop = replace(frame, kind=STOP, mode="", expires_at=math.inf, output=None)
+    assert encoded(link, stop, None)[0] == codec_frame(stop, None)
+    assert link._shape is not shape and link._shape.expiry is False  # a stop frame is a layout too
+    joints = replace(frame, targets=[("hip", Effort(1.0))])  # joint targets are the codec's own work
+    assert encoded(link, joints, None)[0] == codec_frame(joints, None)
+    assert link._shape is None
+
+
+def test_command_layouts_are_each_kept_across_the_telemetry_that_alternates(monkeypatch):
+    """A command that carries telemetry and one that does not are two layouts of one run, and they
+    alternate at the telemetry's rate: each is the codec's work once, and patched from then on."""
+    monkeypatch.setattr(omob.time, "time", lambda: STAMP)
+    made = []
+    of = omob._CommandShape.of.__func__
+
+    def counting(cls, codec, frame, telemetry, stamp, layout):
+        made.append(frame.sequence)
+        return of(cls, codec, frame, telemetry, stamp, layout)
+
+    monkeypatch.setattr(omob._CommandShape, "of", classmethod(counting))
+    link = omob.OmobLink(omob.load())
+    frame = CommandFrame("sim", 1, "s" * 36, "omo", "run", 1, 0.06, mode="botlab", output={"ctrl": [0.5, 1.5]})
+    for step in range(1, 13):
+        telemetry = TELEMETRY if step % 5 == 0 else None
+        varying = replace(frame, sequence=step, output={"ctrl": [0.5 * step, 1.5]})
+        assert encoded(link, varying, telemetry)[0] == codec_frame(varying, telemetry)
+    assert made == [1, 5]  # each layout once: the first command without telemetry, the first with
+    # Another session: its layouts are not this one's.
+    other = replace(frame, session="t" * 36)
+    assert encoded(link, other, None)[0] == codec_frame(other, None)
+    assert made == [1, 5, 1]
+
+
+def test_a_command_frame_layout_is_proved_against_the_codec_before_it_is_used(monkeypatch):
+    monkeypatch.setattr(omob.time, "time", lambda: STAMP)
+    codec = omob.load().frames
+    real = codec.encode_omo_command_frame
+    calls = []
+
+    def drifting(document):
+        frame = real(document)
+        calls.append(document["sequence"])
+        if len(calls) == 2:  # the proof's second command: a codec that lays it out another way
+            frame[60] ^= 1
+        return frame
+
+    monkeypatch.setattr(codec, "encode_omo_command_frame", drifting)
+    link = omob.OmobLink(omob.load())
+    frame = CommandFrame("sim", 1, "s", "omo", "run", 1, 0.06, mode="botlab", output={"ctrl": [0.5]})
+    with pytest.raises(OmoError, match="does not patch as the codec encodes"):
+        encoded(link, frame, TELEMETRY)
+    assert calls == [1, 2]
+
+
+def test_a_command_whose_numbers_the_frame_cannot_hold_is_refused_as_the_codec_refuses_it(monkeypatch):
+    monkeypatch.setattr(omob.time, "time", lambda: STAMP)
+    link = omob.OmobLink(omob.load())
+    frame = CommandFrame("sim", 1, "s", "omo", "run", 1, 0.06, mode="botlab", output={"ctrl": [0.5]})
+    assert encoded(link, replace(frame, sequence=0xFFFFFFFF), TELEMETRY)[0] == codec_frame(
+        replace(frame, sequence=0xFFFFFFFF), TELEMETRY)
+    with pytest.raises(OmoError, match="u32"):
+        encoded(link, replace(frame, sequence=0x100000000), TELEMETRY)
 
 
 def test_a_command_that_promised_telemetry_must_be_followed_by_it():

@@ -166,6 +166,11 @@ def f32(value) -> float:
     return float(np.float32(value))
 
 
+def as_the_board_reads(value) -> float:
+    """A parameter after the wire: the board takes the shortest float32 spelling, the slider's."""
+    return float(str(np.float32(value)))
+
+
 def _reference(directory, patch):
     from botlab._runtime import _command_input
 
@@ -197,8 +202,7 @@ def _reference(directory, patch):
         shown = {}
         _scene_inputs(run, patch, shown)
         run.reset()
-        # Controls retain the decimal slider values. Coordinate buffers use f32.
-        parameters = {k: v["default"] for k, v in run.manifest["parameters"].items()}
+        parameters = {k: as_the_board_reads(v["default"]) for k, v in run.manifest["parameters"].items()}
         for name, value in parameters.items():
             run.set_parameter(name, value)
         sample = run.session._sample_native
@@ -241,8 +245,8 @@ def _reference(directory, patch):
                 for name, spec in run.manifest["parameters"].items():
                     options = [o["value"] for o in spec.get("options", []) if o["value"] != spec["default"]]
                     if options:
-                        run.set_parameter(name, options[0])
-                        parameters[name] = options[0]
+                        run.set_parameter(name, as_the_board_reads(options[0]))
+                        parameters[name] = as_the_board_reads(options[0])
             step = run.step()
             expected = deepcopy(run.last_output)  # PD buffers are live views.
             yield samples, resets, step, expected
@@ -543,6 +547,7 @@ def test_template_web_hil_matches_native(template, input_state, monkeypatch):
     if omob.load() is None:  # a broken pin or install, never a reason to skip (see test_omob_wire.py)
         pytest.fail(f"the OMOB v1 codec cannot be loaded: {omob.missing()}")
     pytest.importorskip("PIL.Image")
+
     # The runtime owns global SDK bindings. Close the first session and
     # remove all scene fixtures before opening the independent HIL session.
     random.seed(0)
