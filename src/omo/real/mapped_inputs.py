@@ -199,6 +199,17 @@ def normalize_inputs(doc):
                              f"conflicting status field {path}")
 
 
+def _input_identity(spec):
+    """Keep a named ROS node distinct from an explicitly declared DDS source."""
+    return {key: spec[key] for key in ("node", "source") if key in spec}
+
+
+def _same_input_endpoint(ep, spec, qos):
+    identity = _input_identity(ep)
+    return (len(identity) == 1 and all(identity.values()) and identity == _input_identity(spec)
+            and ep["topic"] == spec["topic"] and ep["type"] == spec["type"] and ep["qos"] == qos)
+
+
 def input_endpoints(io, joints_only=False):
     """Group by physical topic, retaining logical identities in the recording."""
     endpoints = {}
@@ -208,10 +219,10 @@ def input_endpoints(io, joints_only=False):
         role = by_topic.setdefault(topic, f"inputs.{alias}")
         if joints_only and "sensor" in spec:
             continue
-        identity = "source" if "source" in spec else "node"
-        source = {k: spec.get(k) for k in (identity, "type", "topic", "qos")}
-        ep = endpoints.setdefault(role, {**source, "bindings": {}})
-        _require(all(ep.get(k) == v for k, v in source.items()), alias, "conflicting shared topic")
+        qos = spec.get("qos")
+        ep = endpoints.setdefault(role, {**_input_identity(spec), "type": spec["type"], "topic": topic,
+                                         "qos": qos, "bindings": {}})
+        _require(_same_input_endpoint(ep, spec, qos), alias, "conflicting shared topic")
         ep["bindings"][alias] = spec
     return endpoints
 

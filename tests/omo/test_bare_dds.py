@@ -117,15 +117,16 @@ def test_invalid_yaml(project, bad):
         load_manifest(project)
 
 
-def test_shared_mapped_topic_requires_same_source(project):
+@pytest.mark.parametrize("first, second", [("q1", "pressure"), ("pressure", "q1")])
+def test_shared_mapped_topic_requires_same_source(project, first, second):
     doc = yaml.safe_load((ROOT / "docs/config/sim2real-mapped.yaml").read_text())
     inputs = doc["io"]["inputs"]
-    bare(inputs["q1"])
+    bare(inputs[first])
     path = profile_path(project)
     path.write_text(yaml.safe_dump(doc))
     with pytest.raises(ManifestError, match="conflicting shared topic"):
         load_manifest(project)
-    bare(inputs["pressure"])
+    bare(inputs[second])
     path.write_text(yaml.safe_dump(doc))
     ep = next(e for e in describe(load_manifest(project))["endpoints"] if e["name"] == "/q1")
     assert set(ep["bindings"]) == {"pressure", "q1"}
