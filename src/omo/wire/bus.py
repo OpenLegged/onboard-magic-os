@@ -327,6 +327,17 @@ class WireBus:
                     for frame in frames:
                         self._write(frame)
 
+    @property
+    def takes_frames(self) -> bool:
+        """Whether the peer spoke OMOB: a JSON peer cannot read a frame."""
+        return self._link is not None
+
+    def publish_frame(self, frame: bytes, *, expected_connection: int) -> None:
+        """A frame already laid out for the page that asked for it on this connection."""
+        with self._lock:
+            if self.is_current(expected_connection) and self._stream is not None:
+                self._write(frame)
+
     def _encode(self, topic: str, text, keep: bool) -> list[bytes]:
         """The frames that carry one publication on the peer's wire. On the
         JSON envelope the message is its text, as it always was; on BotLab's

@@ -31,6 +31,7 @@ from omo.bus import COMMAND, STATE
 from omo.hil.store import ControllerStore
 from omo.manage import CHUNK, EVENT, REPLY, REQUEST, Keeper, Refused, pack_archive, unpack_archive
 from omo.wire import WireBus
+from tests.omo.robot_samples import decode_frame
 
 PROJECT = {"id": "omo-arm", "name": "OMO arm"}
 ARM = [
@@ -269,13 +270,28 @@ def deploy_as_the_page(ask, arm=ARM, chunk: int = CHUNK) -> dict:
     return loaded["project"]
 
 
+class _FramedBus(WireBus):
+    """The stand-in page speaks the JSON wire; a robot sample's frame is read here and heard as its event."""
+
+    takes_frames = True
+
+    def __init__(self, held):
+        super().__init__()
+        self._held = held
+
+    def publish_frame(self, frame, *, expected_connection):
+        if self.is_current(expected_connection):
+            stream, sample = decode_frame(frame)
+            self._held.notices.append({"event": "robot.sample", "stream": stream, "sample": sample})
+
+
 class Managed:
     """A keeper on a stream and a page at the other end of it, each spun as
     it runs for real. The page can be closed and opened again: the keeper
     takes the next one, as a device does after a reconnect."""
 
     def __init__(self, root: Path, **options) -> None:
-        self.bus = WireBus()
+        self.bus = _FramedBus(self)
         self.bus.listen("127.0.0.1", 0)
         options.setdefault("grace", 3.0)
         self.keeper = Keeper(self.bus, root, ros="humble", **options)

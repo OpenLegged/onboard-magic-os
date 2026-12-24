@@ -26,6 +26,7 @@ from .. import _clock as time
 from .._errors import AuthorityError
 from ..adapter import load_manifest
 from ..contract import CONTROL, EFFORT, POSITION_PD, CommandFrame, RobotState
+from ..wire import robot_sample
 from .control_log import ControlLog
 from .monitor import PULSE, USER_STOP
 from .ros_port import RosPort, require_output
@@ -435,7 +436,7 @@ def _drive(folder, manifest, device, options, alive, log=None):
                 start = time.monotonic()
                 if row is not None:
                     row.max_pack_ms = max(row.max_pack_ms or 0., (start - pack) * 1000)
-                line = "omo-live: " + _encode(sample)
+                line = robot_sample.line(sample)
                 encoded = time.monotonic()
                 print(line, flush=True)
                 if row is not None:
@@ -527,7 +528,7 @@ def main(args):
                 read = port.read()
                 sample = packet(read.state, read.calibrated, read.warnings, read.available, read.joint_coordinates)
                 sample["_observed"] = time.monotonic()
-                print("omo-live: " + _encode(sample), flush=True)
+                print(robot_sample.line(sample), flush=True)
                 time.sleep(1 / 30)
     elif args[0] == "drive":
         _drive(folder, None, device, json.loads(args[3]), alive, log=ControlLog())
