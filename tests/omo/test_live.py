@@ -1016,8 +1016,8 @@ def test_calibration_confirmation_independent_of_policy_readiness(local, monkeyp
 
 
 @pytest.mark.parametrize(("problem", "detail"), [
-    ("joint0", "joint0: invalid measured origin"),
-    ("joint1", "joint1: invalid measured origin"),
+    ("joint0", "expected all measured joint positions"),
+    ("joint1", "expected all measured joint positions"),
     ("velocity", "joint1: peak velocity outside [-0.1, 0.1]"),
     ("slew", "limits.slew.joint1: peak velocity too high"),
 ])
@@ -1029,7 +1029,8 @@ def test_calibration_range_failure_keeps_observer_before_handoff(local, monkeypa
     # A preset's position range assumes a known zero. During calibration
     # every origin must be measured and velocity and slew still apply.
     if problem in ("joint0", "joint1"):
-        fake = OBSERVER.replace("joints = ", f"positions[{problem!r}] = None\njoints = ")
+        # Binary samples carry finite triples. Omit the unmeasured joint entirely.
+        fake = OBSERVER.replace("joints = ", f"del positions[{problem!r}]\njoints = ")
         monkeypatch.setattr(sys.modules[__name__], "OBSERVER", fake)
     else:
         doc["limits"][problem]["joint1"] = [-.1, .1] if problem == "velocity" else .1
