@@ -150,6 +150,8 @@ def test_the_services_one_time_project_work_runs_on_every_cpu_it_may_use(tmp_pat
         yield
 
     monkeypatch.setattr(manage, "placement", placement)
+    # This test tracks service work. The synthetic CPU IDs need not exist on the test host.
+    monkeypatch.setattr(manage, "controller_command", lambda command, *args, **kwargs: command)
     held = Managed(tmp_path, command=a_host("pass"), cpu_clusters={"little": {1}, "big": {3, 5}})
     held.connect()
     try:
@@ -284,6 +286,9 @@ def test_an_auto_launch_says_when_a_cpuset_keeps_some_of_its_cpus(monkeypatch, c
 
 
 def test_unknown_topology_explicitly_inherits_and_auto_says_so(monkeypatch):
+    # macOS has no Linux affinity APIs. Unknown topology needs neither one.
+    monkeypatch.delattr(os, "sched_getaffinity", raising=False)
+    monkeypatch.delattr(os, "sched_setaffinity", raising=False)
     monkeypatch.setattr(affinity, "cpu_clusters", lambda: pytest.fail("re-probed the service mask"))
     # Nothing to prefer: the CPUs it inherited, and a line in the log that says so.
     assert affinity.controller_cpus("auto", {}) == (
