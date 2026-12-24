@@ -133,7 +133,7 @@ def normalize_inputs(doc):
                 _require(isinstance(field, str) and _component(field), alias, "expected a sensor field")
             _require(not fields.keys() - {"stamp", "publish_stamp"}, alias, "invalid sensor fields")
         else:
-            allowed = _COMMON | {"joint", "joints", "units", "index"}
+            allowed = _COMMON | {"joint", "joints", "units", "index", "selectors"}
             if alias in names and "joints" not in spec and "joint" not in spec and role is None:
                 spec["joint"] = alias
             single = "joint" in spec
@@ -152,7 +152,7 @@ def normalize_inputs(doc):
                 spec.setdefault("units", dict(_UNITS))
             columns = set(_COLUMNS).intersection(fields)
             _require(columns and not fields.keys() - {*_COLUMNS, *_STATUS, *_METADATA,
-                                                      "stamp", "publish_stamp", "items", "name"},
+                                                      "stamp", "publish_stamp", "items", "name", "id"},
                      alias, "expected joint measurement fields")
             units = spec.get("units")
             _require(isinstance(units, dict) and units.keys() == columns, alias, "units must match fields")
@@ -211,6 +211,13 @@ def input_endpoints(io, joints_only=False):
         ep = endpoints.setdefault(role, {**source, "bindings": {}})
         _require(all(ep[k] == v for k, v in source.items()), alias, "conflicting shared topic")
         ep["bindings"][alias] = spec
+    imu = io.get("imu")
+    topic = imu.get("topic") if isinstance(imu, dict) else None
+    if not joints_only and isinstance(topic, str) and topic in by_topic:
+        ep = endpoints[by_topic[topic]]
+        _require(all(ep[k] == imu.get(k) for k in ("node", "type"))
+                 and ep["qos"] == io["qos"].get("imu"), "imu", "conflicting shared topic")
+        ep["shared_imu"] = imu
     return endpoints
 
 
@@ -234,15 +241,51 @@ def _vector(message, spec, alias):
     return tuple(_number(v) for v in values)
 
 
+def _selected_slots(selectors, read, size, alias):
+    """Resolve identities against this packet. Never compact or cache physical indices."""
+    by_key = {}
+    for key in ("name", "id"):
+        wanted = {s[key] for s in selectors if key in s}
+        if not wanted:
+            continue
+        values = read(key)
+        if not isinstance(values, list) or len(values) != size:
+            raise AdapterError(f"{alias}: {key} length mismatch")
+        for i, value in enumerate(values):
+            if key == "id":
+                if type(value) is not int or not 0 <= value < 2**63:
+                    raise AdapterError(f"{alias}: expected non-negative integer joint ID")
+            elif not isinstance(value, str):
+                raise AdapterError(f"{alias}: expected joint name string")
+            if value in wanted:
+                if (key, value) in by_key:
+                    raise AdapterError(f"{alias}: duplicate joint {key} {value!r}")
+                by_key[key, value] = i
+
+    slots = []
+    for selector in selectors:
+        key, value = next(iter(selector.items()))
+        slot = value if key == "index" else by_key.get((key, value))
+        if slot is None or not 0 <= slot < size:
+            raise AdapterError(f"{alias}: missing joint or out-of-range {key} {value!r}")
+        slots.append(slot)
+    if len(set(slots)) != len(slots):
+        raise AdapterError(f"{alias}: multiple joints select the same input slot")
+    return slots
+
+
 class InputMap:
     """One subscription per topic. Joint identity never depends on arrival order."""
 
     def __init__(self, endpoints, vendor):
         self.sources = {}
+        self.imu_source = None
         self.names = list(vendor.values())
         for ep in endpoints:
             if "bindings" not in ep or ep["direction"] != "read":
                 continue
+            if "shared_imu" in ep:
+                self.imu_source = ep["role"]
             readers = self.sources[ep["role"]] = []
             for alias, spec in ep["bindings"].items():
                 fields = spec["fields"]
@@ -326,7 +369,7 @@ class InputMap:
         fields = spec["fields"]
         if "items" in fields:
             rows = _field(message, fields["items"])
-            if not isinstance(rows, list) or len(rows) != len(order):
+            if not isinstance(rows, list) or ("selectors" not in spec and len(rows) != len(order)):
                 raise AdapterError(f"{alias}: joint item count mismatch")
 
             def read(key):
@@ -335,6 +378,22 @@ class InputMap:
             def read(key):
                 value = _select(_field(message, fields[key]), spec.get("index"), alias)
                 return [value] if "joint" in spec else value
+        if "selectors" in spec:
+            if "items" in fields:
+                size = len(rows)
+            else:
+                data = {key: read(key) for key in factors}
+                size = None
+                for values in data.values():
+                    if not isinstance(values, list) or (size is not None and len(values) != size):
+                        raise AdapterError(f"{alias}: inconsistent joint column size")
+                    size = len(values)
+            slots = _selected_slots(spec["selectors"], read, size, alias)
+            for key, factor in factors.items():
+                for i, slot in enumerate(slots):
+                    value = _field(rows[slot], fields[key]) if "items" in fields else data[key][slot]
+                    columns[key][order[i]] = _number(value) * factor
+            return
         names = read("name") if "name" in fields else order
         if (not isinstance(names, (tuple, list)) or len(names) != len(order)
                 or not all(isinstance(n, str) for n in names) or set(names) != set(order)):
@@ -361,7 +420,8 @@ class InputMap:
             "joint_state": joint, "received_s": max(received.values()),
             "received_by_role_s": {"joint_state": min(times.values())},
         }
-        if "imu" in messages:
-            result["imu"] = messages["imu"]
-            result["received_by_role_s"]["imu"] = received["imu"]
+        imu_source = self.imu_source or "imu"
+        if imu_source in messages:
+            result["imu"] = messages[imu_source]
+            result["received_by_role_s"]["imu"] = received[imu_source]
         return result, measurements, markers

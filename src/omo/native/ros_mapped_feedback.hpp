@@ -11,6 +11,7 @@ struct MappedInputs {
     bool has_ok = false, has_manual = false, has_stopped = false;
     bool has_frame = false, has_measurement = false;
     std::optional<std::string> required_frame;
+    std::optional<size_t> imu_source;
 
     // Components are addressed by source and offset, never by a pointer into
     // a packet. A source's accepted slot can change on every alignment.
@@ -57,6 +58,8 @@ struct MappedInputs {
     struct Packet {
         Timing time;
         int64_t newest = 0;
+        // Keep joint timing separate even when the IMU rides in this packet.
+        int64_t imu_stamp = 0;
         std::optional<int64_t> measured;
         std::string frame;
         bool has_frame = false, stopped = true, device_ok = true, manual_takeover = false;
@@ -80,6 +83,62 @@ struct MappedInputs {
         std::vector<std::string> expected;
         std::vector<size_t> targets, permutation;
         std::vector<bool> seen;
+        // Physical indices remain absolute. Identity selectors are resolved
+        // afresh on each packet because a driver can reorder its rows.
+        struct Selectors {
+            std::vector<std::pair<size_t, size_t>> slots;
+            std::vector<std::pair<int64_t, size_t>> ids;
+            std::vector<std::pair<std::string, size_t>> names;
+            std::optional<Value> id, name;
+
+            Selectors(PyObject* entries, size_t count, const Members& row, PyObject* paths, bool array) {
+                require(PyList_Check(entries) && static_cast<size_t>(PyList_GET_SIZE(entries)) == count,
+                        "invalid joint selector count");
+                for (size_t dest = 0; dest < count; ++dest) {
+                    auto* entry = PyList_GET_ITEM(entries, dest);
+                    require(PyDict_Check(entry) && PyDict_Size(entry) == 1, "invalid joint selector");
+                    if (auto* value = get(entry, "index", true)) {
+                        require(PyLong_CheckExact(value), "invalid joint index");
+                        slots.emplace_back(PyLong_AsSize_t(value), dest);
+                        require(!PyErr_Occurred(), "invalid joint index");
+                    } else if (auto* value = get(entry, "id", true)) {
+                        require(PyLong_CheckExact(value), "invalid joint id");
+                        const auto n = PyLong_AsLongLong(value);
+                        require(!PyErr_Occurred() && n >= 0, "invalid joint id");
+                        ids.emplace_back(n, dest);
+                    } else names.emplace_back(text(get(entry, "name")), dest);
+                }
+                if (!names.empty()) name.emplace(row, text(get(paths, "name")), array);
+                if (!ids.empty()) {
+                    id.emplace(row, text(get(paths, "id")), array);
+                    require(id->integer(), "expected integer joint id");
+                }
+                auto prepare = [](auto& table) {
+                    std::sort(table.begin(), table.end());
+                    for (size_t i = 1; i < table.size(); ++i)
+                        require(table[i - 1].first != table[i].first, "duplicate joint selector");
+                };
+                prepare(slots);
+                prepare(ids);
+                prepare(names);
+            }
+
+            size_t match(const void* row, size_t slot) const {
+                size_t dest = SIZE_MAX;
+                auto find = [&](const auto& table, const auto& key) {
+                    const auto it = std::lower_bound(table.begin(), table.end(), key,
+                        [](const auto& entry, const auto& value) { return entry.first < value; });
+                    if (it == table.end() || it->first != key) return;
+                    require(dest == SIZE_MAX, "joint selectors match the same feedback slot");
+                    dest = it->second;
+                };
+                if (!slots.empty()) find(slots, slot);
+                if (name) find(names, name->string(row, slot));
+                if (id) find(ids, id->joint_id(row, slot));
+                return dest;
+            }
+        };
+        std::optional<Selectors> selectors;
         std::optional<size_t> index;
         bool array = false, last_stopped = false, next_stopped = false;
         size_t offset = 0, size = 0;
@@ -157,7 +216,10 @@ struct MappedInputs {
             size = targets.size();
             seen.resize(size);
             const auto& row = items ? items->nested() : layout;
-            if (auto* path = get(paths, "name", true)) name.emplace(row, text(path), array);
+            if (auto* entries = get(spec, "selectors", true)) {
+                require(!get(spec, "joint", true), "joint selectors require a joint array");
+                selectors.emplace(entries, size, row, paths, array);
+            } else if (auto* path = get(paths, "name", true)) name.emplace(row, text(path), array);
             auto* units = get(spec, "units");
             constexpr const char* si[] = {"rad", "rad/s", "Nm"};
             for (size_t k = 0; k < 3; ++k) {
@@ -222,6 +284,34 @@ struct MappedInputs {
                 require(!packet.measured || *packet.measured == value, "inconsistent meas_stamp");
                 packet.measured = value;
             }
+            if (selectors) {
+                require(!fields.empty(), "missing selected joint feedback");
+                const auto count = items ? items->count(msg) : fields.front().field.count(msg);
+                if (array) {
+                    auto shape = [&](const Value& value) {
+                        require(value.count(msg) == count, "feedback joint column size mismatch");
+                    };
+                    if (selectors->name) shape(*selectors->name);
+                    if (selectors->id) shape(*selectors->id);
+                    for (const auto& col : fields) shape(col.field);
+                }
+                require(selectors->slots.empty() || selectors->slots.back().first < count,
+                        "joint feedback index out of range");
+                std::fill(seen.begin(), seen.end(), false);
+                size_t matched = 0;
+                for (size_t i = 0; i < count; ++i) {
+                    const auto* row = items ? items->at(msg, i) : msg;
+                    const auto dest = selectors->match(row, i);
+                    if (dest == SIZE_MAX) continue;
+                    require(!seen[dest], "duplicate selected feedback joint");
+                    seen[dest] = true;
+                    ++matched;
+                    for (const auto& col : fields)
+                        packet.values[col.offset + dest] = col.field.number(row, i) * col.factor;
+                }
+                require(matched == size, "missing selected feedback joint");
+                return;
+            }
             if (items) require(items->count(msg) == size, "feedback joint item count mismatch");
             if (array) {
                 auto shape = [&](const Value& value) {
@@ -257,6 +347,9 @@ struct MappedInputs {
         const MappedInputs& layout;
         std::string role, topic;
         std::vector<Binding> bindings;
+        // One physical reader, stamp progression and lease for the whole
+        // packet. The IMU keeps the raw frame paired with the accepted joints.
+        std::unique_ptr<Imu> shared_imu;
         // Three fixed slots let us validate duplicates without modifying either
         // the aligned generation or a newer packet waiting for its peers.
         Packet slots[3];
@@ -273,6 +366,12 @@ struct MappedInputs {
             PyObject *key, *spec;
             while (PyDict_Next(specs, &pos, &key, &spec))
                 bindings.emplace_back(reader.message.fields, spec, vendor, inputs, source, receipt, count, coverage);
+            if (auto* imu = get(ep, "shared_imu", true)) {
+                require(!inputs.imu_source, "duplicate shared IMU");
+                inputs.imu_source = source;
+                shared_imu = std::make_unique<Imu>(reader, get(imu, "fields"), receipt, layout.monitoring);
+                shared_imu->prepare(receipt, true);
+            }
             for (auto& slot : slots) slot.values.resize(count);
             if (!reader.staging) reader.staging.emplace(reader.type_name);
         }
@@ -299,6 +398,20 @@ struct MappedInputs {
                 advanced |= binding.next > binding.last;
                 duplicate |= binding.next == binding.last;
             }
+            if (shared_imu) {
+                if (!layout.monitoring) shared_imu->check(msg);
+                if (shared_imu->source) {
+                    const auto t = shared_imu->source->read(msg);
+                    require(t > 0 && t >= shared_imu->last, "unset or out-of-order shared IMU stamp");
+                    if (!receipt) {
+                        require(t <= wall, "future ROS feedback");
+                        packet.imu_stamp = t;
+                    }
+                    advanced |= t > shared_imu->last;
+                    duplicate |= t == shared_imu->last;
+                    shared_imu->last = t;
+                }
+            }
             require(!packet.has_frame || !layout.required_frame || packet.frame == *layout.required_frame,
                     "feedback frame_id changed");
             if (duplicate) {
@@ -319,7 +432,12 @@ struct MappedInputs {
             return true;
         }
         bool observe(bool receipt) {
-            return push(reader.message.data, reader.received, reader.stamp, reader.sequence, receipt);
+            const auto previous = slots[pending].time.sequence;
+            if (!push(reader.message.data, reader.received, reader.stamp, reader.sequence, receipt)) return false;
+            // Until all sources echo a coherent cycle, later arrivals may
+            // replace staging. Preserve the previous accepted frame once.
+            if (shared_imu) shared_imu->preserve(slots[accepted].time, previous);
+            return true;
         }
         void seed(PyObject* entry, bool receipt) {
             double rx;
@@ -375,6 +493,7 @@ struct MappedInputs {
                     "duplicate feedback reader");
             sources.emplace_back(reader, ep, vendor, *this, sources.size(), receipt, coverage);
         });
+        require(!imu || !imu_source, "duplicate IMU input");
         for (auto mask : coverage) require(mask == 7, "missing joint measurement");
         for (const auto& sensor : sensors)
             for (const auto& location : sensor.locations)
@@ -442,6 +561,20 @@ struct MappedInputs {
     }
 
     using Ref = omo_joint::Ref;
+    int64_t newest_measurement() const {
+        if (!imu_source) return latest_stamp;
+        const auto& source = sources[*imu_source];
+        return std::max(latest_stamp, source.slots[source.accepted].imu_stamp);
+    }
+
+    PyObject* imu_entry() const {
+        const auto& source = sources[*imu_source];
+        const auto& t = source.slots[source.accepted].time;
+        auto* data = source.pending == source.accepted
+                     ? source.reader.message.data : source.shared_imu->held->data;
+        return source.reader.entry(data, t.received, t.wall, t.sequence);
+    }
+
     static bool put(PyObject* obj, const char* key, PyObject* value) {
         Ref owned(value);
         return value && PyDict_SetItemString(obj, key, value) == 0;
@@ -473,9 +606,11 @@ struct MappedInputs {
         if (!times) return nullptr;
         for (size_t i = 0; i < sources.size(); ++i) {
             const auto& source = sources[i];
-            const auto& t = source.slots[source.accepted].time;
+            const auto& packet = source.slots[source.accepted];
+            const auto& t = packet.time;
+            const auto oldest = packet.imu_stamp ? std::min(t.stamp, packet.imu_stamp) : t.stamp;
             auto* value = Py_BuildValue("(sddK)", source.topic.c_str(), t.received,
-                receipt ? t.received : to_seconds(t.stamp), static_cast<unsigned long long>(t.sequence));
+                receipt ? t.received : to_seconds(oldest), static_cast<unsigned long long>(t.sequence));
             if (!value) return nullptr;
             PyTuple_SET_ITEM(times.get(), i, value);
         }

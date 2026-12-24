@@ -46,7 +46,7 @@ def make_command_builder(message_type, fields, *, reuse_rows=False):
     """
     items = (fields or {}).get("items")
     row = _row_type(message_type, items)
-    columns = ("name", "position", "velocity", "effort", "kp", "kd")
+    columns = ("name", "id", "position", "velocity", "effort", "kp", "kd")
     if row is None or not {fields[key] for key in columns if key in fields} <= row.get_fields_and_field_types().keys():
         return lambda values: fill_command(message_type(), values)
 

@@ -39,6 +39,10 @@ def test_native_mapped_split_fields_periodic_sender():
     _local_loop("fields")
 
 
+def test_native_mapped_shared_feedback_and_numeric_motor_ids():
+    _local_loop("selectors")
+
+
 def _local_loop(case):
     import pytest
 
@@ -113,6 +117,14 @@ def _feed(api, driver, writers, done):
                 body.update(name=[name], position=[.2 if name == "A" else -.4], velocity=[.1], effort=[.1])
             elif name == "pressure":
                 body.update(fluid_pressure=.125)
+            elif name == "lowstate":
+                # Reuse the three fixed-size arrays as sparse motor columns
+                # so the driver needs only standard ROS messages.
+                position = [0.] * 9
+                position[7], position[2] = .2, -.4
+                body.update(orientation={"w": 1.}, angular_velocity={"x": .375},
+                            orientation_covariance=position, angular_velocity_covariance=[.1] * 9,
+                            linear_acceleration_covariance=[.25] * 9)
             else:
                 body.update(orientation={"w": 1.})
             api.publish(driver, writer, api.prepare(driver, writer, body))
@@ -416,6 +428,77 @@ def _periodic(api, driver, prefix, count, case):
             worker.result()
 
 
+def _selectors(api, driver, prefix):
+    from omo.adapter import MANIFEST_PATH, validate_manifest
+    from omo.adapter.manifest import read_yaml
+    from omo.real.ros_port import RosPort
+    from tests.omo.conftest import EXAMPLE, control, pd
+    from tests.omo.test_ros_cpp_loop import _wait
+    from tests.omo.test_ros_port import _arm
+
+    path = EXAMPLE / MANIFEST_PATH
+    doc = read_yaml(path)
+    source = dict(
+        node=f"/{prefix}", topic=f"/{prefix}/state", type="sensor_msgs/msg/Imu",
+        fields=dict(
+            stamp="header.stamp",
+            joints=dict(position="orientation_covariance", velocity="angular_velocity_covariance",
+                        effort="linear_acceleration_covariance"),
+            imu=dict(orientation="orientation", angular_velocity="angular_velocity",
+                     linear_acceleration="linear_acceleration"),
+        ),
+    )
+    sink = dict(node=f"/{prefix}", topic=f"/{prefix}/command", type="sensor_msgs/msg/Joy",
+                fields=dict(stamp="header.stamp", joints=dict(position="axes", id="buttons")))
+    doc["io"] = dict(command_hz=200, inputs={"lowstate": source}, outputs={"motors": sink},
+                     clocks={"lowstate": "ros"}, vendor_map={
+                         "joint0": dict(input="lowstate.joints[7]", output="motors.joints[id=641]"),
+                         "joint1": dict(input="lowstate.joints[2]", output="motors.joints[id=15]"),
+                     })
+    profile = validate_manifest(doc, path=path)
+    writer = api.endpoint(driver, True, source["type"], source["topic"], 1, False, False)
+    reader = api.endpoint(driver, False, sink["type"], sink["topic"], 1, True, False)
+    done = threading.Event()
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        worker = executor.submit(_feed, api, driver, {"lowstate": writer}, done)
+        try:
+            with RosPort(profile, "demo", output=True) as port:
+                assert port._transport.native and len(port._subscriptions) == 1
+                _wait(lambda: port._node.get_subscriptions_info_by_topic(sink["topic"]), sink["topic"])
+                sender = _arm(port)
+                guard = sender.guard
+                stream = sender.delegate(port, "position_pd", SimpleNamespace(deadline=guard.clock() + 10.), None)
+                assert stream is not None
+                try:
+                    state = port.read().state
+                    assert [j.position for j in state.joints] == [.1, .4]
+                    assert [j.velocity for j in state.joints] == [.1, -.1]
+                    assert [j.effort for j in state.joints] == [.25, -.25]
+                    assert state.imu.orientation == (1., 0., 0., 0.)
+                    assert state.imu.angular_velocity == (.375, 0., 0.)
+                    guard.tick(port.sample()[0])
+                    frame = control(target_id="demo", expires_at=guard.clock() + .2,
+                                    targets=(("joint1", pd(.5)), ("joint0", pd(.15))))
+                    guard.submit(frame)
+                    assert port.send(frame)
+                    stream.collect(wait=True)
+                    stamps = []
+                    for _ in range(2):
+                        assert api.poll(driver, 2_000_000_000) == reader
+                        message = api.latest(driver, reader)[2]
+                        assert message["buttons"] == [641, 15]
+                        assert all(type(motor_id) is int for motor_id in message["buttons"])
+                        assert message["axes"] == [.25, -.5]
+                        stamps.append(message["header"]["stamp"])
+                    assert stamps[0] != stamps[1]
+                finally:
+                    error = stream.close()
+                assert not error, error
+        finally:
+            done.set()
+            worker.result()
+
+
 def _run():
     import omo
 
@@ -428,6 +511,9 @@ def _run():
     reader.open_node = ros_port.open_node = partial(open_node, local=True)
     prefix = "mapped_" + secrets.token_hex(8)
     driver = api.open_node(prefix, "/", True)
+    if sys.argv[2] == "selectors":
+        _selectors(api, driver, prefix)
+        return
     counts = {"stream": 22, "single": 1, "position": 2, "fields": 2}
     if sys.argv[2] in counts:
         _periodic(api, driver, prefix, counts[sys.argv[2]], sys.argv[2])

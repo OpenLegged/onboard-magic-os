@@ -95,17 +95,18 @@ def _command_mapping(document):
 def _mapping(spec, *, mapped=False):
     fields = spec["fields"]
     prefix = "" if mapped else "io.joint_command."
+    keys = ("name", "id", *COMMAND_FIELDS) if mapped else ("name", *COMMAND_FIELDS)
     if (not isinstance(fields, dict) or not fields.keys() & set(COMMAND_FIELDS)
-            or fields.keys() - {*_HEADER, *COMMAND_FIELDS, "name", "items"}):
+            or fields.keys() - {*_HEADER, *keys, "items"}):
         raise AdapterError(f"{prefix}fields: incomplete or unknown command fields")
-    columns = tuple(k for k in ("name", *COMMAND_FIELDS) if k in fields)
+    columns = tuple(k for k in keys if k in fields)
     defaults = {k: v for k, v in _SI.items() if k in fields}
     units = spec.get("units", defaults)
     if not isinstance(units, dict) or units.keys() != defaults.keys():
         raise AdapterError(f"{prefix}units must match the declared numeric fields")
     if "items" in fields:
         _check_paths((fields[k] for k in (*_HEADER, "items") if k in fields), mapped=mapped)
-        _check_paths((fields[k] for k in ("name", *COMMAND_FIELDS) if k in fields), mapped=mapped)
+        _check_paths((fields[k] for k in columns), mapped=mapped)
     else:
         _check_paths(fields.values(), mapped=mapped)
     if "effort" in units and units["effort"] != "Nm":
@@ -148,6 +149,8 @@ def _pack_rows(fields, columns, result, rows):
         for row in rows:
             item = {}
             for key in columns:
+                if key == "id" and key not in row:
+                    continue
                 _put(item, fields[key], row[key])
             items.append(item)
         _put(result, fields["items"], items)
@@ -250,9 +253,7 @@ class CommandEncoder:
             frame_id = None
             if "frame_id" in header:
                 frame_id = _field(state, self._source.get("frame_id", header["frame_id"]))
-            layouts = tuple((scalar, tuple(self._by_joint[name] for name in keys), fields, factors,
-                             effort_mode == "feedforward")
-                            for scalar, keys, fields, _, factors, effort_mode in parts)
+            layouts = tuple(part.native_layout(self._by_joint) for part in parts)
             packets.append((header.get("frame_id"), frame_id, layouts))
         return tuple(packets), TARGET_TYPES[mode], self._attrs
 

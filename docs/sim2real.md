@@ -77,7 +77,7 @@ io:
     status: {node: /bench/driver, service: /bench/status, type: std_srvs/srv/Trigger}
 ```
 
-`io.vendor_map` 从项目关节名映射到原厂关节名，只填名称不同的项，输入和输出共用。省略的关节按同名处理，补齐后原厂名必须唯一。`joint`、`joints`、限位和标定始终使用预设的 `jointNames`。例如预设顺序为 `[joint0, joint1]`，反馈名为 `[joint1, A]` 时，按名称重排反馈，默认输出名仍为 `[A, joint1]`。
+`io.vendor_map` 的键是项目关节名。字符串值沿用原来的名称映射，输入和输出共用，省略的关节按同名处理，补齐后原厂名必须唯一。`joint`、`joints`、限位和标定始终使用预设的 `jointNames`。例如预设顺序为 `[joint0, joint1]`，反馈名为 `[joint1, A]` 时，按名称重排反馈，默认输出名仍为 `[A, joint1]`。
 
 | 输入形式 | 写法 |
 | --- | --- |
@@ -90,6 +90,41 @@ io:
 每个项目关节的位置、速度和力矩各需一个实测来源。具名传感器的每个分量也只能有一个来源。多个别名共用同一物理话题时，节点、类型和 QoS 要一致。映射中的 `fields.device_ok` 和 `fields.manual_takeover` 可选，声明后必须收到有效布尔值。任何一路报告故障或人工接管都会阻止继续写入。
 
 [多话题示例](config/sim2real-mapped.yaml)可替换 [`examples/arm`](https://github.com/OpenLegged/onboard-magic-os/tree/main/examples/arm) **副本**中的 `config/sim2real.yaml`。`q1` 和 `q2` 分别订阅 `/q1` 和 `/q2`。`pressure` 从 `/q1` 的同一条消息读取 `foot.pressure`，控制器可用 `robot.sensor_data("pressure", size=1)` 访问。`motor0` 向 `/target0` 发送五个数值字段，`motor1` 向 `/target1` 只发送目标角。该示例用于离线校验。
+
+#### 分别指定反馈和指令中的电机
+
+在同一份 `vendor_map` 里，可以混用名称简写和按方向指定的路径。`input` 引用 `io.inputs` 下的别名，`output` 引用 `io.outputs` 下的别名。只写一个方向时，另一侧保留项目同名和原有数组顺序规则。
+
+```yaml
+io:
+  vendor_map:
+    joint_a:
+      input: lowstate.joints[3]
+      output: lowcmd.joints[0]
+    joint_b:
+      input: lowstate.joints[id=12]
+      output: lowcmd.joints[id=12]
+    joint_c: motor_c
+    joint_d:
+      input: lowstate.joints[name=L_Ankle]
+      output: lowcmd.joints[name=Motor_14]
+```
+
+| 选择方式 | 反馈 | 指令 |
+| --- | --- | --- |
+| `joints[3]` | 取收到的原始数组第 4 个元素，保留前面的空槽 | 写入发送数组第 4 个元素。收发两侧的下标都从 0 开始，与预设中的关节序号无关 |
+| `joints[id=12]` | 每帧查找整数 ID 为 12 的元素 | 在该元素的 ID 字段写入整数 12。ID 要在 0 到 2⁶³−1 之间且符合 ROS 字段位宽 |
+| `joints[name=X]` | 每帧按名称精确查找 | 写入名称 `X`。字符串简写 `joint_c: motor_c` 对收发两侧使用同一名称，`"12"` 也始终按名称处理 |
+
+在 `fields.joints` 中用 `items` 指定实际数组，如 `motor_state`，用 `position`、`velocity` 等指定元素内的字段。并列数组可省略 `items`，也可沿用旧版平铺的 `fields`。路径中的 `joints` 指这组映射。名称和 ID 选择器默认使用 `name` 和 `id` 字段，原厂字段名不同可写 `name: label` 或 `id: motor_id`。使用 `fields.joints` 且未指定数组顺序时，仅有名称简写也会默认读写 `name`。旧版平铺字段未声明 `name` 时仍沿用原有顺序。
+
+同一个输入的 `fields.imu` 可从消息根路径读取姿态、角速度和线加速度，和关节共用一次订阅、同一帧消息和外层时间戳。仅需关节反馈时可以省略 IMU。
+
+- 反馈允许有未用槽位。下标越界、找不到指定名称或 ID、重复命中、两个关节选中同一个槽位都会拒绝该帧。同一数组的路径集中写在一个别名下。多组数组无法唯一确定归属时，请显式写出路径。
+- 发送时先保留指定下标，其余元素按预设顺序填入空位。显式 `joints` 顺序必须与下标一致。重复地址、冲突顺序和需要额外占位指令的下标会在加载时被拒绝。标定、策略和停机阻尼使用相同的发送映射。
+- 并列 ID 数组要求每个发送元素都指定 ID。结构体列表混用 ID 和其他选择器时，未指定 ID 的元素保留消息默认值，此时不允许显式 ID 0。若驱动按 ID 分发全部指令，请为每个电机显式指定 ID。
+
+[完整的单话题反馈示例](config/sim2real-routes.yaml)可用 `examples/arm` 副本离线校验。它从 `motor_state[3]` 读取 `joint0`，按名称查找 `joint1`，发送顺序为 `[joint1, joint0]`。使用新路径或共享 IMU 前，请同步更新 OMO 的原生 ROS 扩展。
 
 #### 按字段定义发送内容
 
@@ -107,8 +142,8 @@ io:
 ```
 
 - 声明输出时必须填写 `io.command_hz`，发送频率须大于或等于 `config/runtime.yaml` 中的 `control_hz`。
-- `joint` 发送单关节标量。`joints` 选择并排列数组，省略两者时按预设 `jointNames` 发送全部关节。数组顺序独立于反馈到达顺序和消息中的关节顺序。
-- 每项至少映射一个数值字段，可另选 `name`、`stamp`、`sequence`、`meas_stamp` 和 `frame_id`。每个关节至少覆盖一个数值字段，同一关节的同一字段只可指定一次。可按关节或字段拆分话题。共用输出话题时，载荷路径不能冲突，消息头路径要一致。
+- `joint` 发送单关节标量。`joints` 选择并排列数组。没有指定选择项或发送路径时按预设 `jointNames` 发送全部关节。数组顺序独立于反馈到达顺序和消息中的关节顺序。
+- 每项至少映射一个数值字段，可另选 `name`、`id`、`stamp`、`sequence`、`meas_stamp` 和 `frame_id`。每个关节至少覆盖一个数值字段，同一关节的同一字段只可指定一次。可按关节或字段拆分话题。共用输出话题时，载荷路径不能冲突，消息头路径要一致。
 - 输入和输出的 `units` 都可省略，默认采用 SI 单位。显式填写时按映射的数值字段列出单位，如 `units: {position: deg, velocity: deg/s}`。具名传感器按项目约定的单位提供原值。
 
 | 数值字段 | 发送内容 | 默认单位 | 可选单位 |

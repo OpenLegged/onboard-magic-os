@@ -8,6 +8,11 @@ from .samples import _field
 
 
 def _feedback_config(port):
+    routed = any("selectors" in spec for group in ("inputs", "outputs")
+                 for spec in port.io.get(group, {}).values())
+    if routed or (port._mapped and port._mapped.imu_source is not None):
+        if getattr(port._node.api, "VENDOR_ROUTES", None) != 1:
+            raise AdapterError("rebuild the native ROS extension for vendor_map paths and shared IMU")
     config = dict(io=port.io, imu_index=port._subscriptions.get("imu"),
                   receipt_clock=port.manifest.receipt_clock, background_receive=True)
     if port._mapped:

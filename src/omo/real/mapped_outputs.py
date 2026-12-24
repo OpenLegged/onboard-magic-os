@@ -10,7 +10,7 @@ from .commands import _HEADER, _SI, _check_paths, _header, _mapping, _pack_rows,
 
 _ID = re.compile(r"[a-zA-Z_][a-zA-Z0-9_-]*")
 _ENDPOINT = ("node", "topic", "type", "qos")
-_KEYS = {*_ENDPOINT, "joint", "joints", "fields", "units", "effort_mode"}
+_KEYS = {*_ENDPOINT, "joint", "joints", "fields", "units", "effort_mode", "selectors"}
 
 
 def _require(ok, key, problem):
@@ -127,6 +127,45 @@ def normalize_outputs(document):
     qos["joint_command"] = histories[0] if all(histories) else None
 
 
+class _Part:
+    """One resolved output binding shared by Python, native control and damping."""
+
+    def __init__(self, spec):
+        fields, self.columns, self.factors = _mapping(spec, mapped=True)
+        self.fields = dict(fields)
+        self.scalar = "joint" in spec
+        self.keys = (spec["joint"],) if self.scalar else tuple(spec["joints"])
+        self.effort_mode = spec.get("effort_mode", "feedforward")
+        selectors = spec.get("selectors", ())
+        self.names = {key: sel["name"] for key, sel in zip(self.keys, selectors) if "name" in sel}
+        self.ids = {key: sel["id"] for key, sel in zip(self.keys, selectors) if "id" in sel}
+
+    def native_layout(self, by_joint):
+        rows = []
+        for key in self.keys:
+            name, joint, sign, zero = by_joint[key]
+            rows.append((self.names.get(key, name), joint, sign, zero))
+        layout = self.scalar, tuple(rows), self.fields, self.factors, self.effort_mode == "feedforward"
+        if self.ids:
+            return (*layout, tuple(self.ids.get(key) for key in self.keys))
+        return layout
+
+    def encode(self, packet, row):
+        rows = []
+        for key in self.keys:
+            values = row(key, self.factors, self.columns, self.effort_mode)
+            if key in self.names:
+                values["name"] = self.names[key]
+            if key in self.ids:
+                values["id"] = self.ids[key]
+            rows.append(values)
+        if self.scalar:
+            for key in self.columns:
+                _put(packet, self.fields[key], rows[0][key])
+        else:
+            _pack_rows(self.fields, self.columns, packet, rows)
+
+
 class OutputMap:
     """Resolve selectors and unit factors once for both control and damping."""
 
@@ -135,24 +174,14 @@ class OutputMap:
         self.source = dict(io["joint_state"]["fields"])
         self.packets = {}
         for role, ep in output_endpoints(io).items():
-            parts = []
-            for spec in ep["bindings"].values():
-                fields, columns, factors = _mapping(spec, mapped=True)
-                scalar = "joint" in spec
-                keys = (spec["joint"],) if scalar else tuple(spec["joints"])
-                parts.append((scalar, keys, dict(fields), columns, factors, spec.get("effort_mode", "feedforward")))
+            parts = [_Part(spec) for spec in ep["bindings"].values()]
             self.packets[role] = dict(ep["fields"]), parts
 
     def encode(self, state, stamp, sequence, row):
         result = {}
         for role, (header, parts) in self.packets.items():
             packet = _header(header, self.source, state, stamp, sequence)
-            for scalar, keys, fields, columns, factors, effort_mode in parts:
-                if scalar:
-                    values = row(keys[0], factors, columns, effort_mode)
-                    for key in columns:
-                        _put(packet, fields[key], values[key])
-                else:
-                    _pack_rows(fields, columns, packet, [row(key, factors, columns, effort_mode) for key in keys])
+            for part in parts:
+                part.encode(packet, row)
             result[role] = packet
         return result

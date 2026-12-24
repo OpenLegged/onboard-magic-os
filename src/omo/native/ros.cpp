@@ -336,4 +336,4 @@ PyModuleDef module = {
 };
 }  // namespace
 
-OMO_MODULE_INIT PyInit__ros_native() { return PyModule_Create(&module); }
+OMO_MODULE_INIT PyInit__ros_native() { return make_ros_module(&module); }
