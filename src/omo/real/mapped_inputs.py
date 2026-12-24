@@ -15,7 +15,7 @@ _COLUMNS = ("position", "velocity", "effort")
 _UNITS = dict(position="rad", velocity="rad/s", effort="Nm")
 _STATUS = ("device_ok", "manual_takeover", "stopped")
 _METADATA = ("meas_stamp", "frame_id")
-_COMMON = {"node", "topic", "type", "qos", "fields"}
+_COMMON = {"node", "source", "topic", "type", "qos", "fields"}
 _ID = re.compile(r"[a-zA-Z_][a-zA-Z0-9_-]*")
 _PATH = re.compile(r"[a-zA-Z_][a-zA-Z0-9_]*(?:\.[a-zA-Z_][a-zA-Z0-9_]*)*")
 
@@ -91,7 +91,8 @@ def normalize_inputs(doc):
             io["imu"] = specs.pop(alias)
             continue
         _require(role in (None, "joint_state"), alias, "invalid input role")
-        _require({"topic", "node", "type"} <= spec.keys(), alias, "missing node, topic or type")
+        _require({"topic", "type"} <= spec.keys() and ("node" in spec or "source" in spec),
+                 alias, "missing node or source, topic or type")
         if alias in qos:
             spec.setdefault("qos", qos[alias])
         if "qos" not in spec and defaults is not None:
@@ -207,9 +208,10 @@ def input_endpoints(io, joints_only=False):
         role = by_topic.setdefault(topic, f"inputs.{alias}")
         if joints_only and "sensor" in spec:
             continue
-        source = {k: spec.get(k) for k in ("node", "type", "topic", "qos")}
+        identity = "source" if "source" in spec else "node"
+        source = {k: spec.get(k) for k in (identity, "type", "topic", "qos")}
         ep = endpoints.setdefault(role, {**source, "bindings": {}})
-        _require(all(ep[k] == v for k, v in source.items()), alias, "conflicting shared topic")
+        _require(all(ep.get(k) == v for k, v in source.items()), alias, "conflicting shared topic")
         ep["bindings"][alias] = spec
     return endpoints
 
