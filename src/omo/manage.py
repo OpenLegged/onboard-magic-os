@@ -482,6 +482,9 @@ def _runtime_record() -> dict:
     from botlab import __version__ as sdk
     from botlab.inference import controller_inference_info
 
+    from .acceleration.hardware import detect_board_name
+    from .acceleration.runtime import describe_backends, describe_model_backends, selected
+
     try:
         inference = controller_inference_info()
     except ValueError as exc:
@@ -496,6 +499,17 @@ def _runtime_record() -> dict:
     result = {"sdk": sdk, "sdk_revision": plan_contract.SDK_REVISION,
               "python": platform.python_version(), "dependencies": versions, "inference": inference,
               "kernel": "python"}
+    hardware = detect_board_name()
+    if hardware:
+        result["hardware"] = hardware
+    backends = describe_backends()
+    if backends:
+        result["backends"] = backends
+    selections = selected()
+    if selections:
+        model_backends = describe_model_backends(selections)
+        if model_backends:
+            result["model_backends"] = model_backends
     # Read the activated venv once. A later upgrade may change the current link.
     path = Path(sys.prefix).resolve() / "release.json"
     if path.is_file():

@@ -239,7 +239,6 @@ def test_connect_redials_at_once_when_a_pipe_ended(gateway, tmp_path, monkeypatc
     service = Service(hang_up=True)
     endpoint, server_gateway = gateway
     monkeypatch.setenv("BOTLAB_HIL_TOKEN", TOKEN)
-    monkeypatch.setattr("botlab.hil.worker.WorkerBackend", lambda name, inference_timeout: EchoBackend())
     options = argparse.Namespace(
         gateway=endpoint, device=DEVICE, root=tmp_path, models_dir=None, backend="echo",
         inference_timeout=3.0, retry_interval=30.0, pipes={"relay": service.address})

@@ -205,15 +205,19 @@ def parse_pipes(values) -> dict:
     return pipes
 
 
-def _backend(options):
-    from botlab.hil.worker import WorkerBackend
+class _PipeOnlyBackend:
+    """Minimal agent backend stub when standalone model-service inference is absent."""
 
-    return WorkerBackend(options.backend, inference_timeout=options.inference_timeout)
+    def describe(self) -> dict[str, object]:
+        return {"backend": "omo"}
+
+    def close(self) -> None:
+        return None
 
 
 def _agent(options, pipes) -> BoardAgent:
     root = options.root.expanduser()
-    return BoardAgent(options.models_dir or root / "cache" / "models", _backend(options),
+    return BoardAgent(options.models_dir or root / "cache" / "models", _PipeOnlyBackend(),
                       root=root, pipes=pipes)
 
 

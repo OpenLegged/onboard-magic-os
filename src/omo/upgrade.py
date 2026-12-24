@@ -31,6 +31,7 @@ from contextlib import suppress
 from pathlib import Path
 
 from .acceleration.auto import target
+from .acceleration.hardware import ACCELERATOR_ID_RE, detect_accelerators, detect_board_name
 from .manage import CHUNK, MAX_ARCHIVE, Refused, _read_archive
 
 UNIT = "omo-upgrade.service"
@@ -45,9 +46,16 @@ HELPERS = ("install_release.py", "board_services.py")
 _SHA256 = re.compile(r"[0-9a-f]{64}")
 
 
+def _accelerators() -> list[dict]:
+    """All accelerator plugins detected on this board for the current Python/architecture."""
+    return detect_accelerators(machine=platform.machine(), python_version=sys.version_info[:3])
+
+
 def _accelerator() -> str | None:
-    """The inference tools a package can carry for this board: the Rockchip NPU tools, on a
-    board with that NPU and a Python they are built for. What install_board.py installs over SSH."""
+    """The primary inference plugin this board reports (first detected accelerator, if any)."""
+    found = _accelerators()
+    if found:
+        return found[0]["id"]
     board = target() if platform.machine() == "aarch64" and sys.version_info[:2] <= (3, 12) else None
     return "rknn" if board is not None and board[0] == "rknn" else None
 
@@ -90,11 +98,14 @@ class Upgrade:
         self._expected: tuple[int, str] | None = None
 
     def capability(self) -> dict:
-        """What a package has to be built for, and which of its inference tools it may carry."""
-        accelerator = _accelerator()
+        """What a package has to be built for, and which of its inference plugins it may carry."""
+        board = detect_board_name(machine=platform.machine(), python_version=sys.version_info[:3])
+        accelerators = _accelerators()
+        primary = accelerators[0]["id"] if accelerators else None
         return {"version": FORMAT, "machine": platform.machine(),
                 "python": list(sys.version_info[:3]), "libc": _libc(),
-                **({"accelerator": accelerator} if accelerator else {})}
+                **({"board": board} if board else {}),
+                **({"accelerator": primary, "accelerators": accelerators} if accelerators else {})}
 
     def status(self) -> dict | None:
         """The last upgrade: ``installing``, ``restarting``, ``done`` or ``failed``."""
@@ -231,17 +242,23 @@ class Upgrade:
         return manifest
 
     def _check_npu(self, manifest: dict, files: list[str]) -> None:
-        """A package with NPU tools says what they are, can install them, and is for a board
-        that has the NPU."""
+        """A package with accelerator tools says what they are, can install them, and matches a
+        detected accelerator on this board. Older RKNN manifests omit ``npu.accelerator``."""
         npu = manifest.get("npu")
         if (not isinstance(npu, dict) or NPU_ARCHIVE not in files
                 or not isinstance(npu.get("version"), str) or not npu["version"]
-                or not all(isinstance(npu.get(key), str) and _SHA256.fullmatch(npu[key])
+                or not all(isinstance(npu.get(key), str) and _SHA256.fullmatch(npu.get(key, ""))
                            for key in ("sha256", "tree_sha256"))):
             raise Refused("this is not an OMO upgrade package: its NPU tools are not described")
+        accelerator = npu.get("accelerator", "rknn")
+        if not isinstance(accelerator, str) or not ACCELERATOR_ID_RE.fullmatch(accelerator):
+            raise Refused("this is not an OMO upgrade package: its accelerator id is invalid")
         # The package's own board_services.py installs them. One from a release that predates
         # the tools would install OMO, drop them and report success.
         if f'NPU_ARCHIVE = "{NPU_ARCHIVE}"'.encode() not in (self._package / "board_services.py").read_bytes():
             raise Refused("this package carries NPU tools that its own installer cannot install")
-        if _accelerator() != "rknn":
-            raise Refused("this package carries the Rockchip NPU tools, and the board has no Rockchip NPU")
+        detected = {entry["id"] for entry in _accelerators()}
+        if accelerator not in detected:
+            if accelerator == "rknn":
+                raise Refused("this package carries the Rockchip NPU tools, and the board has no Rockchip NPU")
+            raise Refused(f"this package carries {accelerator} accelerator tools, and the board does not report {accelerator}")

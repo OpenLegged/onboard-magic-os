@@ -638,20 +638,33 @@ def _within(name: str) -> bool:
 
 
 class NpuTools:
-    """The NPU tools a package carries for ~/.omo/npu, where OMO converts and runs models.
+    """The accelerator tools or plugin wheels a package carries.
 
-    They are unpacked and checked beside the installed ones, put in place just before the
-    service restarts on the new release, and the installed ones put back if that fails."""
+    Rockchip RKNN tools live in ``~/.omo/npu`` (legacy format-2 location). Other
+    accelerator plugins live atomically under ``~/.omo/backends/<id>``.
+    They are unpacked and checked beside the installed ones, put in place just
+    before the service restarts on the new release, and the installed ones put
+    back if that fails."""
 
     def __init__(self, package: Path, info: object) -> None:
         if (not isinstance(info, dict) or not isinstance(info.get("version"), str) or not info["version"]
                 or not all(isinstance(info.get(key), str) and re.fullmatch(r"[0-9a-f]{64}", info[key])
                            for key in ("sha256", "tree_sha256"))):
             raise ValueError("The package does not say which NPU tools it carries")
+        accelerator = info.get("accelerator", "rknn")
+        if not isinstance(accelerator, str) or not re.fullmatch(r"[a-z][a-z0-9_-]{0,31}", accelerator):
+            raise ValueError("The package carries an invalid accelerator id")
         self._info = info
+        self._accelerator = accelerator
         self._archive = package / NPU_ARCHIVE
         home = Path.home() / ".omo"
-        self._live, self._staged, self._kept = home / "npu", home / "npu.new", home / "npu.old"
+        if accelerator == "rknn":
+            self._live, self._staged, self._kept = home / "npu", home / "npu.new", home / "npu.old"
+        else:
+            backends = home / "backends"
+            self._live = backends / accelerator
+            self._staged = backends / f"{accelerator}.new"
+            self._kept = backends / f"{accelerator}.old"
         self._checked = self._replaced = False
 
     def stage(self) -> None:
@@ -689,6 +702,7 @@ class NpuTools:
         """Put the checked tools in place. The installed ones stay beside them until finish()."""
         if not self._checked:
             return
+        self._live.parent.mkdir(parents=True, exist_ok=True)
         shutil.rmtree(self._kept, ignore_errors=True)
         kept = self._live.exists() or self._live.is_symlink()
         if kept:
@@ -716,8 +730,9 @@ class NpuTools:
         if self._replaced:
             self._replaced = False
             shutil.rmtree(self._kept, ignore_errors=True)
-            for old in (self._live.parent / "accelerators").glob("*/*.failed"):
-                old.unlink()
+            if self._accelerator == "rknn":
+                for old in (self._live.parent / "accelerators").glob("*/*.failed"):
+                    old.unlink()
 
     def discard(self) -> None:
         """What was unpacked and not put in place."""
