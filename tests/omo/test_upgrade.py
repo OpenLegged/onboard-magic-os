@@ -212,6 +212,8 @@ def rockchip(monkeypatch):
     monkeypatch.setattr(module, "target", lambda: ("rknn", "rk3588"))
     monkeypatch.setattr(module, "platform", SimpleNamespace(machine=lambda: "aarch64"))
     monkeypatch.setattr(module, "sys", SimpleNamespace(version_info=(3, 10, 12), executable=sys.executable))
+    monkeypatch.setattr(module, "_accelerators", lambda: [{"id": "rknn", "label": "Rockchip RKNN (RK3588)"}])
+    monkeypatch.setattr(module, "detect_board_name", lambda **kwargs: None)
     return {"machine": "aarch64", "python": [3, 10]}
 
 
@@ -220,18 +222,32 @@ def test_the_capability_names_the_tools_a_package_may_carry(rig, monkeypatch):
         monkeypatch.setattr(module, "target", lambda: target)
         monkeypatch.setattr(module, "platform", SimpleNamespace(machine=lambda: machine))
         monkeypatch.setattr(module, "sys", SimpleNamespace(version_info=python, executable=sys.executable))
+        monkeypatch.setattr(module, "detect_board_name", lambda **kwargs: None)
+
+        def detect(**kwargs):
+            if target is None or machine != "aarch64" or python[:2] > (3, 12):
+                return []
+            return [{"id": target[0], "label": "test", "installed": False, "online_install": False}]
+
+        monkeypatch.setattr(module, "detect_accelerators", detect)
         return rig.upgrade.capability()
 
-    # The page reads version 1 and the platform as before; only a board that uses the Rockchip
-    # NPU tools is offered them, and only for a Python they are built for.
-    for none in (board(None, "aarch64", (3, 10, 12)), board(("bpu", "bpu"), "aarch64", (3, 10, 12)),
-                 board(("rknn", "rk3588"), "x86_64", (3, 10, 12)), board(("rknn", "rk3588"), "aarch64", (3, 13, 0))):
-        assert "accelerator" not in none
+    # The page reads version 1 and the platform as before; only a board whose detected
+    # accelerator works with this Python is offered it.
+    for none in (board(None, "aarch64", (3, 10, 12)),
+                 board(("rknn", "rk3588"), "x86_64", (3, 10, 12)),
+                 board(("rknn", "rk3588"), "aarch64", (3, 13, 0))):
+        assert "accelerator" not in none and "accelerators" not in none
         assert none["version"] == 1 and none["libc"] == module._libc()
+    rknn_entry = {"id": "rknn", "label": "test", "installed": False, "online_install": False}
     rknn = board(("rknn", "rk3588"), "aarch64", (3, 10, 12))
     assert rknn == {"version": 1, "machine": "aarch64", "python": [3, 10, 12], "libc": module._libc(),
-                    "accelerator": "rknn"}
+                    "accelerator": "rknn", "accelerators": [rknn_entry]}
     assert board(("rknn", "rk3576"), "aarch64", (3, 8, 20))["accelerator"] == "rknn"
+    bpu = board(("bpu", "bpu"), "aarch64", (3, 10, 12))
+    assert bpu["accelerator"] == "bpu"
+    assert bpu["accelerators"] == [{"id": "bpu", "label": "test", "installed": False, "online_install": False}]
+    board(("rknn", "rk3588"), "aarch64", (3, 10, 12))
     # The page shows it to a paired browser only, with the rest of the upgrade capability.
     bus = Mock()
     keeper = Keeper(bus, rig.root / "store", channel=Mock(), device="dev", upgrade=rig.upgrade)
@@ -284,11 +300,16 @@ def test_a_package_with_npu_tools_is_refused_unless_whole_and_for_this_board(rig
     for index, other in enumerate((None, ("bpu", "bpu"))):
         rig.unit.state = "inactive"
         monkeypatch.setattr(module, "target", lambda other=other: other)
+        monkeypatch.setattr(
+            module, "_accelerators",
+            lambda other=other: [] if other is None else [{"id": other[0], "label": "test"}],
+        )
         send(rig.upgrade, package(tmp_path, f"elsewhere{index}", npu=info, blob=blob, **rockchip))
         with pytest.raises(Refused, match="no Rockchip NPU"):
             rig.upgrade.install()
         assert not (rig.root / "upgrade").exists() and rig.upgrade.status() is None
     monkeypatch.setattr(module, "target", lambda: ("rknn", "rk3588"))
+    monkeypatch.setattr(module, "_accelerators", lambda: [{"id": "rknn", "label": "test"}])
     for data, reason in cases:
         rig.unit.state = "inactive"
         send(rig.upgrade, data)

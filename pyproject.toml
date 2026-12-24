@@ -45,6 +45,17 @@ Repository = "https://github.com/OpenLegged/onboard-magic-os"
 # points and arrive with that dependency.
 omo = "omo._cli:main"
 
+[project.entry-points."botlab.inference.backends"]
+# Built-in thin adapters. Vendor SDKs and ONNX Runtime execution providers are
+# imported lazily by each adapter; third-party packages can override a name.
+rknn = "omo.acceleration.rknn:create_backend"
+bpu = "omo.acceleration.bpu:create_backend"
+tensorrt = "omo.acceleration.ort_ep:create_tensorrt_backend"
+openvino = "omo.acceleration.ort_ep:create_openvino_backend"
+qnn = "omo.acceleration.ort_ep:create_qnn_backend"
+cann = "omo.acceleration.ort_ep:create_cann_backend"
+huixi = "omo.acceleration.huixi:create_backend"
+
 [project.optional-dependencies]
 # The same extras as botlab-python, each adding that package's extra of the
 # same name to the pinned base dependency above.

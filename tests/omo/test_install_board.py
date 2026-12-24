@@ -445,7 +445,8 @@ def test_pack_leaves_the_npu_tools_out_of_a_revision_that_cannot_install_them(mo
 
 
 @pytest.mark.parametrize("args", [["u@h", "--accelerator", "rknn"],
-                                  ["--pack", "x", "--platform", "aarch64-3.10.12-2.35", "--accelerator", "bpu"]])
+                                  ["--pack", "x", "--platform", "aarch64-3.10.12-2.35", "--accelerator", "Bad"],
+                                  ["--pack", "x", "--platform", "aarch64-3.10.12-2.35", "--plugin-wheel", "x.whl"]])
 def test_accelerator_names_a_pack_option_only(monkeypatch, args):
     monkeypatch.setattr(sys, "argv", ["install_board.py", *args])
     monkeypatch.setattr(subprocess, "check_output", lambda *a, **k: pytest.fail("unexpected SSH"))
