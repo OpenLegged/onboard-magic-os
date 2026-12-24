@@ -36,6 +36,12 @@ int main(int argc, char** argv) try {
     rejects([&] { plan.step(sample, cmd); });
     plan.reset();
     plan.step(sample, cmd);
+    cmd.position[0] = std::numeric_limits<double>::infinity();
+    rejects([&] { update_effort(sample, cmd); });
+    cmd.position.pop_back();
+    rejects([&] { plan.step(sample, cmd); });
+    plan.reset();
+    cmd = Command(2);
     cmd.kd.pop_back();
     rejects([&] { plan.step(sample, cmd); });
     rejects([&] { update_effort(sample, cmd); });

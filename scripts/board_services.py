@@ -19,7 +19,9 @@ is kept; with none the service starts without one, for web HIL.
 A WebSocket upgrade reaches this script through the running OMO service after
 BotLab uploaded a package. It runs in its own systemd unit, installs beside
 the running release, restarts the service and restores the previous release
-if any step fails.
+if any step fails. A package may also carry the board's NPU tools: they are
+checked and put in place before the restart, and the previous ones put back
+with the release.
 """
 from __future__ import annotations
 
@@ -34,8 +36,10 @@ import socket
 import stat
 import subprocess
 import sys
+import tarfile
 import tempfile
 import time
+import zlib
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -57,6 +61,8 @@ DEFAULT_DIRECT_TOKEN = "botworld"
 HEADER = "# OMO HIL board service manager\n"
 PROC = Path("/proc")
 ROS_RECORD = "ros.env"
+# The NPU tools a package carries, as install_board.py packs them for ~/.omo/npu.
+NPU_ARCHIVE = "npu.tar.gz"
 
 
 def digest(value: str) -> str:
@@ -607,9 +613,122 @@ def restart_release(root: Path, manager: Path) -> None:
               "start", "--root", root])
 
 
+def sha256(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as source:
+        for block in iter(lambda: source.read(1024 * 1024), b""):
+            digest.update(block)
+    return digest.hexdigest()
+
+
+def tree_sha256(folder: Path) -> str:
+    """One digest for a tree of regular files: each file's digest and path, in path order.
+
+    install_board.py computes the same from what it packed."""
+    files = sorted((path.relative_to(folder).as_posix(), path)
+                   for path in folder.rglob("*") if path.is_file())
+    manifest = "".join(f"{sha256(path)}  {name}\n" for name, path in files)
+    return hashlib.sha256(manifest.encode()).hexdigest()
+
+
+def _within(name: str) -> bool:
+    """A tar member's name that can only land inside the folder it is unpacked to."""
+    return (bool(name) and "\\" not in name and "\x00" not in name and not name.startswith("/")
+            and all(part not in ("", ".", "..") for part in name.split("/")))
+
+
+class NpuTools:
+    """The NPU tools a package carries for ~/.omo/npu, where OMO converts and runs models.
+
+    They are unpacked and checked beside the installed ones, put in place just before the
+    service restarts on the new release, and the installed ones put back if that fails."""
+
+    def __init__(self, package: Path, info: object) -> None:
+        if (not isinstance(info, dict) or not isinstance(info.get("version"), str) or not info["version"]
+                or not all(isinstance(info.get(key), str) and re.fullmatch(r"[0-9a-f]{64}", info[key])
+                           for key in ("sha256", "tree_sha256"))):
+            raise ValueError("The package does not say which NPU tools it carries")
+        self._info = info
+        self._archive = package / NPU_ARCHIVE
+        home = Path.home() / ".omo"
+        self._live, self._staged, self._kept = home / "npu", home / "npu.new", home / "npu.old"
+        self._checked = self._replaced = False
+
+    def stage(self) -> None:
+        """Unpack the tools and check them, unless the board already has this version."""
+        try:
+            if (self._live / "version").read_text(encoding="ascii") == self._info["version"]:
+                print(f"OMO: NPU tools {self._info['version']} are already installed", file=sys.stderr)
+                return
+        except (OSError, UnicodeDecodeError):
+            pass
+        if sha256(self._archive) != self._info["sha256"]:
+            raise ValueError("The NPU tools in the package are damaged")
+        shutil.rmtree(self._staged, ignore_errors=True)
+        self._staged.mkdir(mode=0o700, parents=True)
+        seen = set()
+        try:
+            with tarfile.open(self._archive, "r|gz") as packed:
+                for member in packed:
+                    if not member.isfile() or not _within(member.name) or member.name in seen:
+                        raise ValueError(f"Unexpected entry in the NPU tools: {member.name!r}")
+                    seen.add(member.name)
+                    target = self._staged / member.name
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    with packed.extractfile(member) as source, open(target, "wb") as out:
+                        shutil.copyfileobj(source, out, 256 * 1024)
+                    os.chmod(target, 0o755 if member.mode & 0o111 else 0o644)
+        except (tarfile.TarError, EOFError, zlib.error) as error:
+            raise ValueError("The NPU tools in the package are damaged") from error
+        if (tree_sha256(self._staged) != self._info["tree_sha256"]
+                or (self._staged / "version").read_text(encoding="ascii") != self._info["version"]):
+            raise ValueError("The NPU tools in the package differ from their manifest")
+        self._checked = True
+
+    def switch(self) -> None:
+        """Put the checked tools in place. The installed ones stay beside them until finish()."""
+        if not self._checked:
+            return
+        shutil.rmtree(self._kept, ignore_errors=True)
+        kept = self._live.exists() or self._live.is_symlink()
+        if kept:
+            os.rename(self._live, self._kept)
+        try:
+            os.rename(self._staged, self._live)
+        except OSError:
+            if kept:
+                os.rename(self._kept, self._live)
+            raise
+        self._replaced = True
+        print(f"OMO: NPU tools {self._info['version']} installed", file=sys.stderr)
+
+    def restore(self) -> None:
+        """The tools the previous release was installed with, after the upgrade failed."""
+        if self._replaced:
+            self._replaced = False
+            shutil.rmtree(self._live, ignore_errors=True)
+            if self._kept.exists() or self._kept.is_symlink():
+                os.rename(self._kept, self._live)
+
+    def finish(self) -> None:
+        """The upgrade succeeded: drop what was replaced, and the conversion failures
+        remembered against it, so that the next start tries those models again."""
+        if self._replaced:
+            self._replaced = False
+            shutil.rmtree(self._kept, ignore_errors=True)
+            for old in (self._live.parent / "accelerators").glob("*/*.failed"):
+                old.unlink()
+
+    def discard(self) -> None:
+        """What was unpacked and not put in place."""
+        self._checked = False
+        shutil.rmtree(self._staged, ignore_errors=True)
+
+
 def upgrade(root: Path, package: Path, identifier: str) -> None:
     info = json.loads((package / "omo-upgrade.json").read_text(encoding="utf-8"))
     state = {"id": identifier, "revision": info["revision"]}
+    npu = None
 
     def report(name: str, **details) -> None:
         atomic_write(root / "upgrade.json", json.dumps({**state, "state": name, **details}))
@@ -620,28 +739,40 @@ def upgrade(root: Path, package: Path, identifier: str) -> None:
         previous.write_bytes((root / "board_services.py").read_bytes())
         install = [sys.executable, "-I", package / "install_release.py", "--root", root]
         pip, = (package / "wheels").glob("pip-*.whl")
+        # NPU tools ride along from package format 2 on; none of them is in place before the restart.
+        npu = NpuTools(package, info["npu"]) if "npu" in info else None
         restarting = False
         try:
             # The running service is pinned to its own release and stays up for this long step.
             run_step([*install, "install", package / info["wheel"], "--wheelhouse", package / "wheels",
                       "--pip", pip, "--sha256", info["sha256"],
                       "--wheelhouse-sha256", info["wheelhouse_sha256"]])
+            if npu is not None:
+                npu.stage()
             report("restarting")
             restarting = True
+            if npu is not None:
+                npu.switch()
             restart_release(root, package / "board_services.py")
         except (ValueError, OSError, subprocess.SubprocessError) as exc:
             if installed_release(root) != before:
                 run_step([*install, "rollback"])
+            if npu is not None:
+                npu.restore()  # the previous release starts with the tools it was installed with
             if restarting:
                 restart_release(root, previous)
             report("failed", error=str(exc), restored=True)
             raise
+        if npu is not None:
+            npu.finish()
         report("done")
     except (ValueError, OSError, KeyError, subprocess.SubprocessError) as exc:
         if json.loads((root / "upgrade.json").read_text(encoding="utf-8"))["state"] != "failed":
             report("failed", error=str(exc), restored=False)
         raise
     finally:
+        if npu is not None:
+            npu.discard()
         shutil.rmtree(package.parent, ignore_errors=True)
 
 

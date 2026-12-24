@@ -17,7 +17,7 @@ import signal
 import sys
 import threading
 from contextlib import ExitStack, suppress
-from dataclasses import asdict, dataclass, replace
+from dataclasses import asdict, dataclass
 from pathlib import Path
 
 from botlab.compat import SLOTS
@@ -26,11 +26,13 @@ from .. import _clock as time
 from .._errors import AuthorityError
 from ..adapter import load_manifest
 from ..contract import CONTROL, EFFORT, POSITION_PD, CommandFrame, RobotState
+from ..wire import robot_sample
 from .control_log import ControlLog
+from .freshness import Freshness, InputTimes
 from .monitor import PULSE, USER_STOP
 from .ros_port import RosPort, require_output
 from .samples import LiveSample
-from .sender import Sender, measurement_deadline, measurement_time
+from .sender import Sender
 from .supervisor import MotionConsent, Supervisor
 from .timing import StartupTiming
 from .worker import compute_worker, open_policy
@@ -125,6 +127,7 @@ class _Display:
     sequence: int
     stats: dict | None
     first: bool
+    times: InputTimes | None = None
 
     def render(self, manifest, report):
         corrections = manifest.corrections_for(self.state.target_id)
@@ -167,12 +170,12 @@ def _send_loop(guard, port, alive, display, policy=None, sine=None, log=None):
 
     before = after = None
     stream = None
-    requested_state = queued_view = None
+    requested_state = requested_times = queued_view = None
 
     def on_written(sent, published_at):
-        state, sequence, telemetry, reference = queued_view
+        state, sequence, telemetry, reference, times = queued_view
         elapsed = sine.elapsed if sine is not None else published_at - guard.first_control_at
-        display(_Display(state, sent, elapsed, sender.period_s, reference, sequence, telemetry, True))
+        display(_Display(state, sent, elapsed, sender.period_s, reference, sequence, telemetry, True, times))
 
     def stop(frame):
         if not guard.manifest.lifecycle.damping:
@@ -187,7 +190,9 @@ def _send_loop(guard, port, alive, display, policy=None, sine=None, log=None):
 
     def wait(wake):
         if stream is not None:
-            wake = min(wake, guard.clock() + guard.health_s * .5, alive.deadline)
+            # Poll the lease and asynchronous writer even with no watchdog.
+            poll = .05 if guard.health_s is None else min(.05, guard.health_s * .5)
+            wake = min(wake, guard.clock() + poll, alive.deadline)
         deadline = guard.output_deadline
         if stream is None and deadline is not None:
             wake = min(wake, deadline)
@@ -254,6 +259,7 @@ def _send_loop(guard, port, alive, display, policy=None, sine=None, log=None):
             snapshot = stream is None or sine is not None or policy.due_at(started)
             if snapshot:
                 health, recording, stamp = port.sample()
+                times = getattr(port, "input_times", None)
                 if log is not None:
                     log.sample(started, guard.clock(), new_request=stream is not None)
             else:
@@ -269,20 +275,16 @@ def _send_loop(guard, port, alive, display, policy=None, sine=None, log=None):
             measured = None
             if sine is not None:
                 measured = read(recording, stamp)
-                requested_state, _, stamps, age = measured
-                sampled = measurement_time(guard.manifest, stamps, age, started)
+                requested_state, _, _, age = measured
+                requested_times = times
                 due = sender.next_due
                 if stream is not None and sine.requested_at is not None:
                     due = sine.requested_at + sender.period_s
                 frame = sine.tick(guard, requested_state)
-                if frame is not None and stream is not None:
-                    # Fresh feedback can authorize a repeat, but cannot extend
-                    # the lifetime of the measurement used to compute this target.
-                    deadline = measurement_deadline(guard.manifest, sampled)
-                    if deadline < frame.expires_at:
-                        frame = replace(frame, expires_at=deadline)
                 if frame is not None and log is not None:
                     log.sine_result(sine.requested_at, guard.clock(), due, age, frame.expires_at)
+                    if times is not None:
+                        log.current.skew_ms = times.skew_ms
                 end = "completed" if frame is None else None
             else:
                 frame = policy.poll(guard)
@@ -292,6 +294,9 @@ def _send_loop(guard, port, alive, display, policy=None, sine=None, log=None):
                     # The same mapped snapshot goes to both the worker and this write.
                     measured = read(recording, stamp)
                     policy.request(guard, measured, now, sampled_at=started)
+                    requested_times = times
+                    if log is not None and times is not None:
+                        log.current.skew_ms = times.skew_ms
                     if stream is not None:
                         # A static target and its display refer to this request.
                         # The native receiver tracks live health and header fields.
@@ -317,7 +322,7 @@ def _send_loop(guard, port, alive, display, policy=None, sine=None, log=None):
                     guard.submit(command, requested_at=source.requested_at)
                     last_step = policy.sequence if policy is not None else 0
                     queued_view = (requested_state, last_step, policy.telemetry if policy else None,
-                                   frame if sine is not None else None)
+                                   frame if sine is not None else None, requested_times)
                     port.send(command)
                 if policy is not None:
                     wait(policy.deadline if policy.waiting else policy.due)
@@ -353,7 +358,7 @@ def _send_loop(guard, port, alive, display, policy=None, sine=None, log=None):
                     last_view, last_view_time = sent.targets, elapsed
                     display(_Display(measured[0], sent, elapsed, sender.period_s,
                                      frame if sine else None, last_step,
-                                     policy.telemetry if policy else None, first))
+                                     policy.telemetry if policy else None, first, times))
             wake = sender.next_due
             if policy is not None and not policy.waiting and last_step == policy.sequence:
                 wake = min(wake, policy.due)
@@ -387,10 +392,10 @@ def _prepare(folder, manifest, device, options):
         raise AuthorityError("motion confirmation required")
     consent = MotionConsent(device, options["generation"])
     protection = manifest.document["protection"]
-    watchdog = protection["sender_watchdog"]
+    watchdog = protection.get("sender_watchdog") or {}
     guard = Supervisor(manifest, device, options["generation"], secrets.token_hex(16),
-                       ttl_s=watchdog["ttl_s"], health_s=watchdog["health_s"],
-                       confirmation_s=watchdog["health_s"])
+                       ttl_s=watchdog.get("ttl_s"), health_s=watchdog.get("health_s"),
+                       confirmation_s=manifest.lifecycle.command_timeout_s)
     sine = Sine(manifest, options["calibration"]) if "calibration" in options else None
     return manifest, guard, consent, sine
 
@@ -414,6 +419,7 @@ def _drive(folder, manifest, device, options, alive, log=None):
     updates = queue.Queue(maxsize=2)
 
     def show():
+        freshness = Freshness()
         while True:
             entry = updates.get()
             if entry is None:
@@ -432,10 +438,12 @@ def _drive(folder, manifest, device, options, alive, log=None):
                         report = {"metrics": {}, "readback": {}}
                 pack = time.monotonic()
                 sample = item.render(manifest, report)
+                if item.times is not None:
+                    sample["freshness"] = freshness.report(item.times)
                 start = time.monotonic()
                 if row is not None:
                     row.max_pack_ms = max(row.max_pack_ms or 0., (start - pack) * 1000)
-                line = "omo-live: " + _encode(sample)
+                line = robot_sample.line(sample)
                 encoded = time.monotonic()
                 print(line, flush=True)
                 if row is not None:
@@ -463,7 +471,10 @@ def _drive(folder, manifest, device, options, alive, log=None):
             policy = None
             if sine is None:
                 with startup.phase("policy"):
-                    policy = stack.enter_context(open_policy(folder, alive, guard))
+                    kwargs = {"keyboard_fd": options["keyboard_fd"]} if "keyboard_fd" in options else {}
+                    policy = stack.enter_context(
+                        open_policy(folder, alive, guard, options.get("policy_cpus"),
+                                     prefer=options.get("policy_prefer") is True, **kwargs))
             with startup.phase("ros"):
                 port = stack.enter_context(RosPort(manifest, device, output=True))
             with startup.phase("gc"):
@@ -511,7 +522,7 @@ def _drive(folder, manifest, device, options, alive, log=None):
 
 def main(args):
     if args[0] == "compute":
-        compute_worker(Path(args[1]), int(args[2]), int(args[3]))
+        compute_worker(Path(args[1]), *map(int, args[2:]))
         return
     folder, device = Path(args[1]), args[2]
     alive = Lease()
@@ -519,12 +530,15 @@ def main(args):
         signal.signal(sig, alive.cancel)
     if args[0] == "observe":
         manifest = load_manifest(folder)
+        freshness = Freshness()
         with RosPort(manifest, device) as port:
             while alive():
                 read = port.read()
                 sample = packet(read.state, read.calibrated, read.warnings, read.available, read.joint_coordinates)
+                if port.input_times is not None:
+                    sample["freshness"] = freshness.report(port.input_times)
                 sample["_observed"] = time.monotonic()
-                print("omo-live: " + _encode(sample), flush=True)
+                print(robot_sample.line(sample), flush=True)
                 time.sleep(1 / 30)
     elif args[0] == "drive":
         _drive(folder, None, device, json.loads(args[3]), alive, log=ControlLog())

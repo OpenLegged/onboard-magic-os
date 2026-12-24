@@ -23,10 +23,11 @@ def pressure(project, rig):
     profile = profile_path(project)
     doc = yaml.safe_load(profile.read_text())
     io = doc["io"]
-    io["imu"] = None
-    io["inputs"] = {"pad": dict(sensor="pressure", size=1, field="data", node="/bench/driver",
-                                topic="/bench/pad", type="example_msgs/msg/Reading",
-                                fields={"stamp": "header.stamp"})}
+    del io["inputs"]["imu"], doc["calibration"]["imu"]
+    io["clocks"] = {"joints": "ros", "pad": "ros"}
+    io["inputs"]["pad"] = dict(sensor="pressure", size=1, field="data", node="/bench/driver",
+                               topic="/bench/pad", type="example_msgs/msg/Reading",
+                               fields={"stamp": "header.stamp"})
     profile.write_text(yaml.safe_dump(doc))
     guard = rig.guard
     guard.manifest = load_manifest(project).for_live("demo")

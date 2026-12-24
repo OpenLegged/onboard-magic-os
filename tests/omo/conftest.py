@@ -27,7 +27,8 @@ def no_control_loop_compilation(request, monkeypatch):
     exercises the compilation itself."""
     if request.module.__name__.rsplit(".", 1)[-1] != "test_control_loop":
         monkeypatch.setattr(control_loop, "compile_once",
-                            lambda cancelled: "omo: control plans run through NumPy: not compiled in tests")
+                            lambda cancelled: "omo: the control loop is left to the test's controller")
+        monkeypatch.setattr(control_loop, "require", lambda: None)
 
 
 def hide_ros(monkeypatch):
@@ -42,6 +43,19 @@ def profile_path(project: Path) -> Path:
     path = project / "config" / "sim2real.yaml"
     path.parent.mkdir(exist_ok=True)
     return path
+
+
+def direct_document():
+    """Exercise the direct encoder independently of mapped output selectors."""
+    from omo.adapter import load_manifest
+
+    doc = load_manifest(EXAMPLE).document
+    io = doc["io"]
+    spec = io.pop("outputs")["motors"]
+    spec.pop("joints")
+    io["qos"]["joint_command"] = spec.pop("qos")
+    io["joint_command"] = spec
+    return doc
 
 
 def complete_document() -> dict:

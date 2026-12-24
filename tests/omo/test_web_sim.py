@@ -18,6 +18,7 @@ from omo.contract import (
     Receipt,
     RobotState,
 )
+from omo.hil.timing import HilTiming
 from omo.manage import Refused
 from omo.ros.serve import _inspection, run
 from omo.web_sim import WebSimulation
@@ -314,6 +315,8 @@ def test_invalid_state_blocks_start_and_reaches_running_host(bad):
 def test_oversize_expanded_state_faults_the_host_and_keeps_the_stop_clock(monkeypatch):
     bus, page = wire.WireBus(), Page()
     sim = WebSimulation(bus, page)
+    timing = HilTiming()
+    sim.set_timing(timing)
     commands, samples = [], []
     page.subscribe(COMMAND, lambda text: commands.append(transport.decode_frame(text)))
     bus.subscribe(STATE, lambda text: samples.append(transport.decode_state(text)))
@@ -341,6 +344,8 @@ def test_oversize_expanded_state_faults_the_host_and_keeps_the_stop_clock(monkey
     bus.spin(.01)
     with pytest.raises(Refused, match="simulation state too large"):
         sim.check_ready()
+    row, = timing.rows
+    assert row.status == "fault" and row.period_ms is None and row.receipt_ms is not None
     fault = samples[-1]
     assert fault == sim.state and fault.status == "fault" and fault.sensors is None
     assert fault.inputs == (InputStatus(transport.UNREADABLE, False),)

@@ -21,7 +21,7 @@ def _wheel(tmp_path: Path, *, missing_doc: bool = False, missing_omo: bool = Fal
         "omo/acceleration/auto.py", "omo/acceleration/prepare.py", "omo/acceleration/compilers.py", "omo/acceleration/bpu.py",
         "omo/acceleration/rknn.py", "omo/gateway.py", "omo/board_channel.py", "omo/network.py",
         "omo/__init__.py", "omo/_cli.py", "omo/__main__.py",
-        "omo/_version.py", "omo/_pin.py", "omo/_prepared.py",
+        "omo/_version.py", "omo/_pin.py",
         "omo/host.py", "omo/local.py", "omo/manage.py", "omo/ros/serve.py", "omo/web_sim.py",
         "omo/hil/__init__.py", "omo/hil/agent.py", "omo/hil/gateway.py", "omo/hil/store.py",
         "omo/sim/limits.py",
@@ -93,7 +93,7 @@ def test_gate_rejects_the_standalone_model_service(tmp_path, module):
 
 
 @pytest.mark.parametrize("name", [
-    "omo/_pin.py", "omo/_prepared.py",
+    "omo/_pin.py",
     "omo/hil/agent.py", "omo/hil/gateway.py", "omo/hil/store.py", "omo/sim/limits.py",
     "omo/_build_ros.py",
     "omo/_clock.py",

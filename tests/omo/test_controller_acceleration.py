@@ -85,6 +85,9 @@ def test_operator_selection_drives_static_plan_and_releases_handles(
         controller.prepare()
         controller.reset()
         state = SimAdapter(controller.physics.model, controller.physics.data).snapshot()
+        infer = lite.inference if backend == "rknn" else hbm.run
+        controller.compute(state, simulation=True, parameters={"gain": 0.5})  # first run binds and self-checks
+        infer.reset_mock()
         for gain in (0.25, 0.75):
             result = controller.compute(state, simulation=True, parameters={"gain": gain})
             assert result.action.tolist() == [gain]
@@ -94,7 +97,7 @@ def test_operator_selection_drives_static_plan_and_releases_handles(
         assert info["backend"] == backend
         assert info["onnx_sha256"] == hashlib.sha256(IDENTITY_ONNX).hexdigest()
         driver.release.assert_not_called()
-    assert (lite.inference if backend == "rknn" else hbm.run).call_count == 2
+    assert infer.call_count == 2
     driver.release.assert_called_once_with()
     idle.release.assert_not_called()
     assert shared_session_pool().session_info() == {}

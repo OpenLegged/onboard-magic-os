@@ -28,20 +28,30 @@ def _position_limit(manifest, name, *, calibration):
     control = manifest.control
     if control and not control.explicit_position_limits and (calibration or not control.limit_pd_target_to_joint_range):
         return None
-    return _limit(manifest.document["limits"]["position"], "position", name)
+    values = manifest.document["limits"]["position"]
+    if isinstance(values, dict) and name in values and values[name] is None:
+        return None
+    return _limit(values, "position", name)
+
+
+def _velocity_limit(manifest, name):
+    values = manifest.document["limits"].get("velocity")
+    return None if values is None else _limit(values, "velocity", name)
 
 
 def _gain_limits(manifest):
-    """Bind each ROS gain to its joint limit once at session setup."""
-    gains = manifest.document["limits"]["gains"]
+    """Check explicitly configured gains, including ones absent from the wire."""
+    gains = manifest.document["limits"].get("gains") or {}
     fields = manifest.joint_output_fields
     limits = {}
     for name, selected in fields.items():
         required = {"kp", "kd"} & selected
         limits[name] = {}
         for key in ("kp", "kd"):
-            values = (gains or {}).get(key)
-            if key in required or (values is not None and (not isinstance(values, dict) or name in values)):
+            if key not in gains:
+                continue
+            values = gains[key]
+            if key in required or not isinstance(values, dict) or name in values:
                 limits[name][key] = _limit(values, f"gains.{key}", name)
     return limits
 
@@ -57,7 +67,7 @@ def output_gate(manifest, state):
     for sample in state.joints:
         joints[sample.name] = JointLimits(
             position=_position_limit(manifest, sample.name, calibration=manifest.live_mode == "calibration"),
-            velocity=_limit(limits["velocity"], "velocity", sample.name),
+            velocity=_velocity_limit(manifest, sample.name),
             effort=_limit(limits["effort"], "effort", sample.name),
             **gains.get(sample.name, {}),
         )

@@ -7,15 +7,14 @@ import subprocess
 from dataclasses import replace
 
 import pytest
-import yaml
 
 from omo._cli import main
 from omo._errors import AuthorityError
-from omo.adapter import validate_manifest
+from omo.adapter.manifest import _validate_profile
 from omo.hil.store import ControllerStore
 from omo.manage import pack_archive
 from omo.ownership_approval import fingerprint, require_approved
-from tests.omo.conftest import complete_document
+from tests.omo.deployment_fixture import deployment_files, ownership_document, write_deployment
 from tests.omo.test_manage import PROJECT, controller_manifest
 
 ID = PROJECT["id"]
@@ -25,7 +24,7 @@ def deploy(root, doc, *, extra=b""):
     # A review must never import these files, even for an apparently valid controller.
     files = [("main.py", b"raise AssertionError\n"), ("controller.py", b"raise AssertionError\n" + extra)]
     if doc:
-        files.append(("config/sim2real.yaml", yaml.safe_dump(doc).encode()))
+        files.extend(deployment_files(doc))
     manifest = controller_manifest(files)
     store = ControllerStore(root)
     path = manifest["resources"][0]["path"]
@@ -41,9 +40,9 @@ def cli(root, *args):
 @pytest.fixture
 def deployment(tmp_path):
     root = tmp_path / "board storage"
-    doc = complete_document()
+    doc = ownership_document()
     deploy(root, doc)
-    lifecycle = validate_manifest(doc).lifecycle
+    lifecycle = _validate_profile(doc).lifecycle
     return root, lifecycle, fingerprint(ID, lifecycle)
 
 
@@ -77,11 +76,11 @@ def test_review_approval_and_revocation_do_not_execute_anything(deployment, caps
 def test_changed_commands_require_review_of_the_selected_build(deployment, capsys):
     root, original, sha = deployment
     assert cli(root, "--approve", sha) == 0
-    unchanged = deploy(root, complete_document(), extra=b"# different build")
+    unchanged = deploy(root, ownership_document(), extra=b"# different build")
     require_approved(root, ID, original)
-    doc = complete_document()
+    doc = ownership_document()
     doc["lifecycle"]["on_stop"][0]["command"][-1] = "changed"
-    changed = validate_manifest(doc).lifecycle
+    changed = _validate_profile(doc).lifecycle
     deploy(root, doc)
     capsys.readouterr()
     assert cli(root, "--approve", sha) == 1
@@ -100,10 +99,11 @@ def test_changed_commands_require_review_of_the_selected_build(deployment, capsy
 
 
 def test_damping_review_shows_output_and_invalidates_on_mapping_change(tmp_path, capsys):
-    doc = complete_document()
+    doc = ownership_document()
+    doc["io"]["joint_command"]["topic"] = "/example/joint_command"
     doc["lifecycle"]["on_stop"].insert(0, {"action": "damping", "kd": 1, "duration_s": 0.1})
     deploy(tmp_path, doc)
-    plan = validate_manifest(doc).lifecycle
+    plan = write_deployment(tmp_path / "project", doc).lifecycle
     digest = fingerprint(ID, plan)
     assert cli(tmp_path, "--approve", digest) == 0
     review = capsys.readouterr().out
@@ -111,11 +111,13 @@ def test_damping_review_shows_output_and_invalidates_on_mapping_change(tmp_path,
     assert '"damping_joints": 2' in review
     assert plan.damping_profile_sha256 in review
     require_approved(tmp_path, ID, plan)
-    doc["joints"]["vendor_map"]["knee"] = "NewKnee"
+    doc["joints"]["vendor_map"]["joint1"] = "NewKnee"
     deploy(tmp_path, doc)
     assert cli(tmp_path, "--approve", digest) == 1
+    changed = write_deployment(tmp_path / "project", doc).lifecycle
+    assert changed.damping_profile_sha256 != plan.damping_profile_sha256
     with pytest.raises(AuthorityError):
-        require_approved(tmp_path, ID, validate_manifest(doc).lifecycle)
+        require_approved(tmp_path, ID, changed)
 
 
 def test_corrupt_archive_cannot_be_approved_but_revocation_still_works(deployment, capsys):
@@ -146,12 +148,12 @@ def test_no_profile_cannot_be_approved(tmp_path):
 
 def test_default_store_and_unfinished_profile(tmp_path, monkeypatch, capsys):
     monkeypatch.setenv("HOME", str(tmp_path))
-    doc = complete_document()
+    doc = ownership_document()
     doc["lifecycle"]["on_start"][0]["command"] = None
     deploy(tmp_path / "botlab", doc)
     assert main(["adapter", "ownership", ID]) == 1
     assert "on_start[0].command" in capsys.readouterr().err
-    doc = complete_document()
+    doc = ownership_document()
     doc["lifecycle"]["on_start"][0]["command"].append("spaces \x1b[0m and\nnewlines")
     deploy(tmp_path / "botlab", doc)
     assert main(["adapter", "ownership", ID]) == 0
@@ -163,9 +165,9 @@ def test_default_store_and_unfinished_profile(tmp_path, monkeypatch, capsys):
 def test_failed_atomic_replacement_preserves_the_previous_approval(deployment, monkeypatch):
     root, original, sha = deployment
     assert cli(root, "--approve", sha) == 0
-    doc = complete_document()
+    doc = ownership_document()
     doc["lifecycle"]["on_start"].reverse()
-    changed = validate_manifest(doc).lifecycle
+    changed = _validate_profile(doc).lifecycle
     deploy(root, doc)
 
     def interrupt(*args):

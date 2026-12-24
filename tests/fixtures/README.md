@@ -11,3 +11,9 @@ golden.
 from BotLab's TypeScript engine. `tests/omo/test_golden_replay.py` replays every
 case through botlab-python's plan executor; the copy keeps that check runnable in
 CI without a botlab-python source checkout.
+
+`omo-direct-link.json` is the golden of the direct page link, byte for byte BotLab's
+`src/domain/hil/golden/omo-direct-link.json`: the pairing, and five records a way whose
+counts run on across the hand-over from the service to the controller process and back.
+`tests/omo/test_wire_records.py` replays it here; BotLab's
+`src/platform/boardChannel.test.ts` replays it there.

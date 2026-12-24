@@ -7,6 +7,7 @@ There is no transport or motor command writer here.
 from __future__ import annotations
 
 import math
+import threading
 from collections.abc import Callable
 from dataclasses import dataclass, replace
 from queue import Empty
@@ -22,7 +23,14 @@ from ..contract import CONTROL, EFFORT, STOP, CommandFrame, Receipt, _number, ch
 from .graph import describe
 from .proposals import output_gate
 from .samples import map_recording
-from .timing import StartupTiming, deadline_error, topic_timeout
+from .timing import (
+    DAMPING_TIMEOUT_S,
+    NO_EXPIRY,
+    StartupTiming,
+    command_deadline,
+    deadline_error,
+    topic_timeout,
+)
 
 
 @dataclass(frozen=True)
@@ -53,8 +61,8 @@ class Supervisor:
     """One session. All transitions are serialized by the sender, never by the controller."""
 
     def __init__(self, manifest: Manifest, target: str, generation: int, session: str, *,
-                 ttl_s: float, health_s: float, confirmation_s: float, clock=time.monotonic):
-        for duration in (ttl_s, health_s, confirmation_s):
+                 ttl_s: float | None, health_s: float | None, confirmation_s: float, clock=time.monotonic):
+        for duration in (confirmation_s, *(v for v in (ttl_s, health_s) if v is not None)):
             if type(duration) not in (int, float) or not math.isfinite(duration) or duration <= 0:
                 raise AuthorityError("sender timeouts must be positive and finite")
         if (not all(isinstance(item, str) and item.strip() for item in (target, session))
@@ -110,12 +118,12 @@ class Supervisor:
                                  or set(slew) != set(self.manifest.document["joints"]["canonical_order"])
                                  or any(not _number(rate) or rate <= 0 for rate in slew.values())):
             raise AuthorityError("limits.slew: expected a positive finite rate for every joint")
-        timeout = self.ttl
-        if self.manifest.live_mode == "policy":
-            watchdog = self.manifest.document["protection"]["sender_watchdog"]
-            timeout = watchdog.get("target_timeout_s", self.ttl)
-            if not _number(timeout) or timeout < 0:
-                raise AuthorityError("invalid policy target timeout")
+        # The lifetime of a published target is independent of the budget
+        # for delivering a newly computed frame. Repeats never extend it.
+        watchdog = self.manifest.document["protection"].get("sender_watchdog") or {}
+        timeout = watchdog.get("target_timeout_s", 0.)
+        if "target_timeout_s" in watchdog and (not _number(timeout) or timeout <= 0):
+            raise AuthorityError("invalid target timeout")
         self._target_timeout = timeout
         return calibration
 
@@ -200,7 +208,8 @@ class Supervisor:
         slew = self.manifest.document["limits"].get("slew")
         now = self.clock()
         captured = inspection.get("captured_at")
-        if type(captured) not in (int, float) or not 0 <= now - captured < self.health_s:
+        if (not _number(captured) or now < captured
+                or (self.health_s is not None and now - captured >= self.health_s)):
             raise AuthorityError("stale or undated inspection")
         problem = self._problem(health, now)
         if problem or health.inputs_fresh is not True or health.control_connected is not True:
@@ -210,9 +219,8 @@ class Supervisor:
         self._authority = authority
         authority.session = self.session
         self._last, self._health = now, health
-        # There is no held command during live setup. The first request has
-        # its own timeout and every pending write still has an absolute expiry.
-        self._deadline = math.inf if self.manifest.live_mode else now + self.ttl
+        # Live replacement timing starts only after the first confirmed write.
+        self._deadline = math.inf if self.manifest.live_mode else command_deadline(now, self.ttl)
         self.phase = "armed"
 
     def _problem(self, health, now):
@@ -224,7 +232,7 @@ class Supervisor:
             if health.topic_receipts:
                 if issue := topic_timeout(health.topic_receipts, now, self.health_s):
                     return issue
-            elif now >= health.stamp + self.health_s:
+            elif self.health_s is not None and now >= health.stamp + self.health_s:
                 return deadline_error("sender health stale", health.stamp, now, health.stamp + self.health_s)
         if type(health.other_writers) is not int or health.other_writers != 0:
             return "single writer not confirmed"
@@ -299,7 +307,7 @@ class Supervisor:
             return
         if self.pending is not None:
             raise AuthorityError("previous send still unconfirmed")
-        if not math.isfinite(frame.expires_at) or frame.expires_at > self._last + self.ttl:
+        if not math.isfinite(frame.expires_at) or frame.expires_at > command_deadline(self._last, self.ttl):
             raise AuthorityError("command exceeds sender lifetime")
         if self._previous is not None and frame.mode != self._previous.mode:
             raise AuthorityError("mode change requires a new session")
@@ -346,9 +354,10 @@ class Supervisor:
                 break
             receipts = self._health.topic_receipts
             next_check = min(t for _, t in receipts) if receipts else self._health.stamp
-            deadline = min(self._deadline, next_check + self.health_s)
+            deadline = min(self._deadline, command_deadline(next_check, self.health_s))
             try:
-                item = mailbox.get(timeout=max(0, deadline - self.clock()))
+                timeout = None if deadline == NO_EXPIRY else min(threading.TIMEOUT_MAX, max(0, deadline - self.clock()))
+                item = mailbox.get(timeout=timeout)
             except Empty:
                 continue
             if isinstance(item, Health):
@@ -397,9 +406,7 @@ class Supervisor:
             self._gate = replace(self._gate, last_sequence=frame.sequence)
             self.phase, self.sent_sequence = "active", frame.sequence
             if self.manifest.live_mode:
-                # A proposal must reach this point inside its original measurement
-                # and compute budget. Only the first confirmed write of each new
-                # target starts the separate interval for replacing that target.
+                # Only the first confirmed write starts the replacement timer.
                 if not self._retransmission:
                     if self.pending_requested_at is not None:
                         self._requested_at = self._sent_at
@@ -465,7 +472,7 @@ class Supervisor:
         self.phase = "damping"
         # The policy no longer owns the target or refreshes its TTL. The port
         # checks new hardware samples and writer exclusivity on every tick.
-        self._deadline = self._last + step.duration_s + self.health_s
+        self._deadline = self._last + step.duration_s + (self.health_s or DAMPING_TIMEOUT_S)
         try:
             if self._previous is not None and damp(step) is not True:
                 raise AuthorityError("damping publication failed")

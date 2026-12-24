@@ -37,12 +37,13 @@ def _request(rig, policy, ms=24):
     policy.request(guard, sample, guard.clock())
 
 
-def _start(rig, *, max_age=.04, target_timeout=None):
+def _start(rig, *, target_timeout=.04):
     rig.guard.manifest = rig.guard.manifest.for_live("demo")
     doc = rig.guard.manifest.document
-    doc["io"]["freshness"]["max_age_s"] = max_age
     if target_timeout is not None:
         doc["protection"]["sender_watchdog"]["target_timeout_s"] = target_timeout
+    else:
+        doc["protection"]["sender_watchdog"].pop("target_timeout_s", None)
     rig.guard.ttl = .04
     guard = arm(rig)
     channel = Mock()
@@ -59,7 +60,7 @@ def test_no_control_clock_until_first_request_and_no_stale_queue(rig):
     start = policy.requested_at
     first = policy.wire.unpack_request(channel.sendall.call_args.args[0], policy.session)
     assert first[0] == start == .12 and first[1].stamp == pytest.approx(100.02)
-    frame = replace(rig.frame, expires_at=policy.deadline)
+    frame = replace(rig.frame, expires_at=guard.clock() + guard.ttl)
     data = _reply(policy, frame, start + .001)
     channel.recv.side_effect = [BlockingIOError(), data[:12], data[12:]]
     policy.process.poll.return_value = None
@@ -78,7 +79,7 @@ def test_no_control_clock_until_first_request_and_no_stale_queue(rig):
     assert requested == rig.clock() and state.stamp == stamps[0] and age == pytest.approx(.010)
 
 
-def test_silent_worker_cannot_extend_enabled_observation_deadline(rig):
+def test_silent_worker_does_not_start_delivery_or_target_timer(rig):
     guard, policy, channel = _start(rig)
     channel.recv.side_effect = BlockingIOError()
     policy.process.poll.return_value = None
@@ -87,8 +88,8 @@ def test_silent_worker_cannot_extend_enabled_observation_deadline(rig):
     rig.clock.sleep(.021)
     assert policy.poll(guard) is None
     rig.clock.sleep(.020)
-    with pytest.raises(AuthorityError, match=r"measurement expired .*elapsed 41.000 ms, limit 36.000 ms, overdue 5.000 ms"):
-        policy.poll(guard)
+    assert policy.poll(guard) is None
+    assert guard.output_deadline is None
     assert guard.sent_sequence is None
     channel.sendall.assert_called_once()
 
@@ -100,15 +101,15 @@ def test_ros_clock_counts_preemption_between_sampling_and_request(rig):
     policy.request(guard, sample, rig.clock(), sampled_at=0.)
     _, _, _, age = policy.wire.unpack_request(channel.sendall.call_args.args[0], policy.session)
     assert age == pytest.approx(.014)
-    assert policy.deadline == pytest.approx(.036)
+    assert policy.deadline == float("inf")
     rig.clock.sleep(.030)
-    with pytest.raises(AuthorityError, match="policy measurement expired"):
-        policy.poll(guard)
+    channel.recv.return_value = _reply(policy, replace(rig.frame, expires_at=rig.clock() + guard.ttl), .011)
+    assert policy.poll(guard).sequence == 1
 
 
 @pytest.mark.parametrize("event", ["stale", "disconnect", "exit", "expired_delivery"])
-def test_zero_age_and_target_timers_allow_late_compute_but_still_gate_delivery(rig, event):
-    guard, policy, channel = _start(rig, max_age=0, target_timeout=0)
+def test_optional_target_timer_allows_late_compute_but_still_gates_delivery(rig, event):
+    guard, policy, channel = _start(rig, target_timeout=None)
     sender = Sender(guard, send_checked=Mock(return_value=True), stop=lambda _: True)
     policy.log = live.ControlLog()
     _request(rig, policy, 180)
@@ -144,7 +145,7 @@ def test_zero_age_and_target_timers_allow_late_compute_but_still_gate_delivery(r
 
 @pytest.mark.parametrize("bad", ["sequence", "deadline", "size"])
 def test_control_reply_must_match_request_and_frame_limit(rig, monkeypatch, bad):
-    guard, policy, channel = _start(rig, max_age=0, target_timeout=0)
+    guard, policy, channel = _start(rig, target_timeout=None)
     _request(rig, policy)
     frame = replace(rig.frame, sequence=2 if bad == "sequence" else 1,
                     expires_at=.041 if bad == "deadline" else .040)
@@ -231,6 +232,7 @@ def test_one_observation_per_step_with_independent_write_slots(managed, monkeypa
     guard, clock = managed.guard, managed.clock
     guard.manifest = guard.manifest.for_live("demo")
     guard.manifest.document["io"]["rates"]["command_hz"] = write_hz
+    guard.manifest.document["protection"]["sender_watchdog"]["target_timeout_s"] = .04
     guard.ttl = .04
     guard.acquire_and_arm(managed.inspect, managed.consent, sleep=clock.sleep)
     requests, writes = [], []
@@ -363,8 +365,7 @@ def test_late_equal_rate_reply_skips_slots_without_overwriting_a_decision(manage
     guard, clock = managed.guard, managed.clock
     guard.manifest = guard.manifest.for_live("demo")
     guard.manifest.document["io"]["rates"]["command_hz"] = 50
-    guard.manifest.document["io"]["freshness"]["max_age_s"] = 0
-    guard.manifest.document["protection"]["sender_watchdog"]["target_timeout_s"] = 0
+    guard.manifest.document["protection"]["sender_watchdog"].pop("target_timeout_s", None)
     guard.ttl = .04
     guard.acquire_and_arm(managed.inspect, managed.consent, sleep=clock.sleep)
     channel, port = Mock(), Mock()
@@ -406,14 +407,15 @@ def test_late_equal_rate_reply_skips_slots_without_overwriting_a_decision(manage
 def test_pending_worker_result_is_diagnostic_only_after_expiry(rig):
     guard, policy, channel = _start(rig)
     policy.log = live.ControlLog()
+    policy.keyboard = True
     rig.clock.sleep(.125)
     _request(rig, policy)
     assert policy.log.current.late_ms == 0
     stats = dict(_worker_start=rig.clock() + .003, compute_ms=12., inference_ms=2., calls=1, cpu_ms=4.)
     data = b"C" + policy.wire.pack_reply(rig.frame, stats)
     channel.recv.side_effect = [data[:7], data[7:]]
-    rig.clock.sleep(.041)
-    with pytest.raises(AuthorityError, match="policy measurement expired"):
+    rig.clock.sleep(.251)
+    with pytest.raises(AuthorityError, match="keyboard policy stalled"):
         policy.poll(guard)
     channel.recv.assert_not_called()
     rig.clock.sleep(2.)

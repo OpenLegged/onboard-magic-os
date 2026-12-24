@@ -123,7 +123,7 @@ def _scene_inputs(run, patch, shown=None):
     import mujoco
 
     shown = {} if shown is None else shown
-    from botlab._runtime import _observations
+    from botlab._runtime import _observations, _observe
 
     fill = _observations.fill_observation
     scenes = []
@@ -157,11 +157,18 @@ def _scene_inputs(run, patch, shown=None):
         fill(binding, context)
 
     patch.setattr(_observations, "fill_observation", observe)
+    # The SDK's native observation runner imports the fallback by name.
+    patch.setattr(_observe, "fill_observation", observe)
 
 
 def f32(value) -> float:
     """A number as the wire carries it."""
     return float(np.float32(value))
+
+
+def as_the_board_reads(value) -> float:
+    """A parameter after the wire: the board takes the shortest float32 spelling, the slider's."""
+    return float(str(np.float32(value)))
 
 
 def _reference(directory, patch):
@@ -170,11 +177,32 @@ def _reference(directory, patch):
     with open_headless(directory) as run:
         # Headless has no scene module; the controller's scene events are
         # still recorded on ControllerOutput and compared below.
+        # Check every slot, including all four robots in the multiplayer
+        # template. Derived bounds must not opt a policy into extra guards.
+        for resource in run.manifest["resources"]:
+            if resource["kind"] != "robot":
+                continue
+            resolved = run.session.preset_resolution(resource["id"])
+            values = resolved.effective
+            if values["actionDimension"] == 0:
+                continue
+            names = values["jointNames"]
+            assert len(set(names)) == len(names) == values["actionDimension"]
+            for field in ("position", "effort"):
+                assert list(values["limits"][field]) == names
+                if resolved.sources["limits." + field] != "preset":
+                    assert field not in resolved.config.get("limits", {}) or (
+                        field == "position" and values["limitPdTargetToJointRange"]
+                    )
+            if directory.name in ("g1-gmtrack", "microduck"):
+                assert resolved.sources["limits.effort"] == "mjcf"
+            if directory.name == "beni-jump":
+                assert all(values["limits"]["position"][wheel] is None for wheel in ("LW", "RW"))
         run.session.register_scene_event_receiver(lambda event: None)
         shown = {}
         _scene_inputs(run, patch, shown)
         run.reset()
-        parameters = {k: f32(v["default"]) for k, v in run.manifest["parameters"].items()}
+        parameters = {k: as_the_board_reads(v["default"]) for k, v in run.manifest["parameters"].items()}
         for name, value in parameters.items():
             run.set_parameter(name, value)
         sample = run.session._sample_native
@@ -217,8 +245,8 @@ def _reference(directory, patch):
                 for name, spec in run.manifest["parameters"].items():
                     options = [o["value"] for o in spec.get("options", []) if o["value"] != spec["default"]]
                     if options:
-                        run.set_parameter(name, f32(options[0]))
-                        parameters[name] = f32(options[0])
+                        run.set_parameter(name, as_the_board_reads(options[0]))
+                        parameters[name] = as_the_board_reads(options[0])
             step = run.step()
             expected = deepcopy(run.last_output)  # PD buffers are live views.
             yield samples, resets, step, expected
@@ -515,18 +543,10 @@ def as_the_page_delivers(output: dict) -> dict:
     return delivered
 
 
-#: OMOB v1 carries a project's parameters as float32. A default that float32 rounds past its declared
-#: range — g1-wbc's `target_velocity` is 0.85, which is also its maximum — is refused by the board,
-#: which reads 0.8500000238418579. The wire needs the page's own float64 for parameters.
-FLOAT32_PARAMETERS = {"g1-wbc"}
-
-
 def test_template_web_hil_matches_native(template, input_state, monkeypatch):
     if omob.load() is None:  # a broken pin or install, never a reason to skip (see test_omob_wire.py)
         pytest.fail(f"the OMOB v1 codec cannot be loaded: {omob.missing()}")
     pytest.importorskip("PIL.Image")
-    if template.name in FLOAT32_PARAMETERS:
-        pytest.xfail("OMOB v1 carries parameters as float32: this template's default leaves its range")
 
     # The runtime owns global SDK bindings. Close the first session and
     # remove all scene fixtures before opening the independent HIL session.

@@ -170,10 +170,10 @@ def test_damping_never_fakes_a_clean_handoff_on_fault(managed, failure):
 
 
 def _with_damping(guard):
-    from omo.adapter import validate_manifest
+    from omo.adapter.manifest import _validate_profile
     doc = guard.manifest.document
     doc["lifecycle"]["on_stop"].insert(0, dict(action="damping", kd=.5, duration_s=.03))
-    guard.manifest = validate_manifest(doc)
+    guard.manifest = _validate_profile(doc)
 
 
 @pytest.mark.parametrize("change", [{"kp": 0}, {"dq_des": .1}, {"tau_ff": .1}])

@@ -36,7 +36,7 @@
 
 网页用户只需在板卡安装 `onboard-magic-os`。电脑如需[本地 SDK 和 CLI](sdk-cli.md)，可安装同一个发行包。BotLab 在已配对设备上检测到 `omo` 管道后启用[完整控制器 HIL](hil.md)。既有部署可查阅[旧模型 Agent 手册](archive/model-service.md)或[分机调试记录](archive/model-service.md#分机调试)。
 
-以下入口共用 Python 3.8+ 和 OMO 的 `runtime` 依赖，包括固定 tag 的 `botlab-python[runtime]`、用于[加密直连](board-channel.md)的 `cryptography>=42`，解码网页相机 JPEG 的 `Pillow>=10`，以及编译控制图执行循环的 `numba>=0.58`。持续集成覆盖标准 CPython 3.8 至 3.13，网页 HIL 的 OMOB v1 线协议也在其中。3.8、3.9 主要面向依赖旧系统 Python 的板卡。新环境建议选用仍在维护、与设备 ROS 和消息包兼容的 Python 版本。
+以下入口共用 Python 3.8+ 和 OMO 的 `runtime` 依赖，包括固定提交的 `botlab-python[runtime]`、用于[加密直连](board-channel.md)的 `cryptography>=42`，解码网页相机 JPEG 的 `Pillow>=10`，以及编译控制图执行循环的 `numba>=0.58`。持续集成覆盖标准 CPython 3.8 至 3.13，网页 HIL 的 OMOB v1 线协议也在其中。3.8、3.9 主要面向依赖旧系统 Python 的板卡。新环境建议选用仍在维护、与设备 ROS 和消息包兼容的 Python 版本。
 
 Python 3.8 和 3.9 解析到 `websockets` 13.1 和 MuJoCo 3.2 或 3.3 系列。离线安装还要求目标架构、解释器 ABI 和 glibc 版本对应的二进制包齐全。OMO 本身是纯 Python；板端只在可选的 ROS 收发扩展可用时按目标 Python 的头文件重新编译，不能直接复制其他 Python 版本的扩展。
 
@@ -56,7 +56,7 @@ Python 3.8 和 3.9 解析到 `websockets` 13.1 和 MuJoCo 3.2 或 3.3 系列。�
 
 `omo --version` 显示发行版本。核对板卡实际安装内容时，查看 `~/.omo/runtime/current/release.json` 的 `id`，它由 Python ABI、wheel 摘要和依赖集合摘要决定。同一个版本号可以对应多次构建。`botlab --version` 用于匹配本地网页运行时归档。板卡上的项目以 `project_id` 分组，`build_id` 标识每个部署版本。
 
-已有 `from botlab import ...` 项目可沿用原入口。`botlab` 包（SDK、原生运行时、HIL Agent/Gateway 与 `botlab`/`botlab-agent`/`botlab-hil-gateway` 命令）由 botlab-python 提供；OMO 固定依赖它的一个 tag（当前 `dev-20261221`）。请使用独立虚拟环境，不要在同一环境中另装不同版本的 `botlab-python`。
+已有 `from botlab import ...` 项目可沿用原入口。`botlab` 包（SDK、原生运行时、HIL Agent/Gateway 与 `botlab`/`botlab-agent`/`botlab-hil-gateway` 命令）由 botlab-python 提供；OMO 固定依赖它的一个提交（当前 `62de4b64996e9b4ec2a51caf1ca372cb6bd50117`）。请使用独立虚拟环境，不要在同一环境中另装不同版本的 `botlab-python`。
 
 ## 执行内核
 
@@ -97,12 +97,12 @@ Python 3.8 和 3.9 解析到 `websockets` 13.1 和 MuJoCo 3.2 或 3.3 系列。�
 python3 -m venv ~/omo-hil-venv
 ~/omo-hil-venv/bin/python -m pip install \
   "onboard-magic-os[runtime] @ https://github.com/OpenLegged/onboard-magic-os/archive/refs/heads/main.zip" \
-  "botlab-python[runtime] @ git+https://github.com/OpenLegged/botlab-python@dev-20261221"
+  "botlab-python[runtime] @ git+https://github.com/OpenLegged/botlab-python@62de4b64996e9b4ec2a51caf1ca372cb6bd50117"
 ~/omo-hil-venv/bin/omo --version
 ~/omo-hil-venv/bin/botlab --version
 ```
 
-安装时 pip 会按 `pyproject.toml` 中固定的 Git tag 获取 botlab-python，请先安装 Git。板端的控制器入口为 `omo serve`。
+安装时 pip 会按 `pyproject.toml` 中固定的 Git 提交获取 botlab-python，请先安装 Git。板端的控制器入口为 `omo serve`。
 
 pip 安装源码不需要编译。在仓库中开发时，执行 `uv sync --locked --extra dev`。
 
@@ -138,16 +138,16 @@ cd onboard-magic-os
 
 构建电脑需要 Python 3.8+、pip、uv 和 git。以下命令使用新的目录，并假设目标为 Linux aarch64、CPython 3.10.18、glibc 2.31。请按板端实际补丁版本、ABI 和 glibc 调整，如 `--python-version 3.8.20 --abi cp38`。电脑本机验证可以省略全部 `--python-version`、`--abi`、`--implementation` 和 `--platform` 参数。
 
-除了 OMO 源码，还要同一 tag 的 botlab-python 源码。OMO wheel 的 METADATA 声明 `Requires-Dist: botlab-python @ git+https://github.com/OpenLegged/botlab-python@dev-20261221`；板卡离线安装器需要依赖目录中恰好有一个 `botlab_python-*.whl`。直接对 OMO wheel 执行 `pip download` 会把该 Git 依赖解析成源码归档，因此先单独构建 botlab-python wheel，再用它下载运行依赖。跨版本下载时，pip 可能按电脑的 Python 判断环境标记。下方显式加入 OMO 需要的 `cryptography` 及跨版本易漏的 `cffi` 和 `typing-extensions`。
+除了 OMO 源码，还要同一提交的 botlab-python 源码。OMO wheel 的 METADATA 声明 `Requires-Dist: botlab-python @ git+https://github.com/OpenLegged/botlab-python@62de4b64996e9b4ec2a51caf1ca372cb6bd50117`；板卡离线安装器需要依赖目录中恰好有一个 `botlab_python-*.whl`。直接对 OMO wheel 执行 `pip download` 会把该 Git 依赖解析成源码归档，因此先单独构建 botlab-python wheel，再用它下载运行依赖。跨版本下载时，pip 可能按电脑的 Python 判断环境标记。下方显式加入 OMO 需要的 `cryptography` 及跨版本易漏的 `cffi` 和 `typing-extensions`。
 
 ```bash
 mkdir -p bundle/wheels botlab-python
 OMO_BOARD_BUNDLE=1 uv build --wheel --out-dir bundle
 wheel=$(echo bundle/onboard_magic_os-*.whl)
 cp scripts/install_release.py scripts/board_services.py bundle/
-curl -fL -o botlab-python.zip https://github.com/OpenLegged/botlab-python/archive/dev-20261221.zip
+curl -fL -o botlab-python.zip https://github.com/OpenLegged/botlab-python/archive/62de4b64996e9b4ec2a51caf1ca372cb6bd50117.zip
 unzip -q botlab-python.zip -d botlab-python
-uv build --wheel --out-dir bundle/wheels botlab-python/botlab-python-dev-20261221
+uv build --wheel --out-dir bundle/wheels botlab-python/botlab-python-62de4b64996e9b4ec2a51caf1ca372cb6bd50117
 botlab_uri=$(python3 -c 'import pathlib, sys; print(pathlib.Path(sys.argv[1]).resolve().as_uri())' bundle/wheels/botlab_python-*.whl)
 python3 -m pip download --dest bundle/wheels --only-binary=:all: \
   --python-version 3.10.18 --abi cp310 --implementation cp \
@@ -201,6 +201,7 @@ python3 -I board_services.py install
 - 每个项目只有一个「当前版本」。重开同一内置示例沿用同一部署 ID。旧版生成的随机 ID 仍分开显示，避免合并同名的独立项目。
 - 在「已部署项目」中点「部署当前项目」会编译工作区的最新内容，部署并将该构建设为当前版本。相同内容复用已有版本。也可点「选择此版本」切换到历史控制器。两种操作都不会启动控制器。
 - 顶部运行菜单的「编译」只编译工作区。「部署」编译并部署，不启动控制器。
+- 真机部署须使用[新版 Sim2Real 清单](sim2real.md)。切换历史构建前核对清单格式、预设限位和设备标定。查验设备报告的底层看门狗能力，`unknown` 表示尚未确认。发送进程失效、断链和断电时的行为需要按设备核实。
 - 项目可在 `config/sim2real.yaml` 的 `lifecycle` 声明[启停步骤](sim2real.md#板端控制权交接)。首次使用或授权范围变化时，在 BotLab 核对设备、版本、命令及参数。勾选同意并点「保存授权」后，需再次手动启动。授权保存在板卡，关闭 SSH 不会清除它。**HIL 也可能影响真机支撑和使能状态。** 配置阻尼后需通过真机输出检查，正常结束并确认仿真停止后会向真机关节发布阻尼指令。
 - 启动 HIL 时网页自动编译、部署，等设备确认版本和场景就绪后再启动。工作区有修改或构建首次部署时，该构建成为当前版本。工作区未改且构建已部署时，沿用所选的当前版本。历史控制器仍使用网页当前场景，请确认二者匹配。编译失败不会部署或启动。
 - 首个物理步完成后可以暂停。暂停会保留控制器进程和仿真状态。工作区未改时可从原处继续。暂停中修改工作区后，再次启动会结束旧会话并重新编译、部署。
@@ -233,7 +234,7 @@ python3 -I board_services.py install
 
 ### 升级 botlab-python 版本
 
-`botlab` 包只在 [botlab-python](https://github.com/OpenLegged/botlab-python) 维护。OMO 固定一个精确的 tag，而不是版本范围：tag 是给人看的名字，`uv.lock` 记录它指向的提交。不能只写版本号，因为 botlab-python 的分支曾在保持同一版本号时继续移动，而语言包版本还必须与 BotLab 网页使用的浏览器 runtime 版本一致（runtime 缓存目录和 manifest 校验都取 `botlab.__version__`）。升级时按以下顺序进行：
+跨仓库联调期间可直接固定完整提交 SHA，发布时再切换到已合入的固定 tag。两种方式都要同步更新锁文件和源码摘要。
 
 1. 在 botlab-python 选定或打好 tag。tag 只打在已合入受保护分支的提交上：dev 上的联调点用 `dev-日期`，正式发布用 `v` 加版本号；打好后不再移动。确认该提交的 `botlab.__version__` 对应的 BotLab 浏览器 runtime 已发布并可用；BotLab 已通过 submodule 引用 botlab-python 的同一提交。
 2. 同步更新 OMO 中所有引用该 tag 的位置：`pyproject.toml` 的 `botlab-python @ git+...` 和 `src/omo/_pin.py` 的 `BOTLAB_TAG`、`BOTLAB_COMMIT`、`BOTLAB_VERSION`、`BOTLAB_SOURCE_SHA256`（`REQUIREMENT` 由 tag 自动派生）。`BOTLAB_COMMIT` 填 tag 指向的提交。源码摘要计算方式为 `omo._pin.source_sha256(<botlab-python>/src/botlab)`，覆盖 `botlab` 包下所有 `.py` 与 `.py.typed`；`tests/omo/test_pin.py` 会核对 `pyproject.toml`、`uv.lock` 与 `_pin.py` 一致。
@@ -253,6 +254,39 @@ python3 install_board.py --pack omo.tar --platform aarch64-3.10.12-2.35 --revisi
 ```
 
 只有已配对的加密连接能上传。板端核对 SHA-256、架构和 Python 版本后，由独立的 `omo-upgrade.service` 在原版本旁安装，再更新服务绑定的版本并重启。安装或启动失败时恢复原版本。结果写入 `~/.omo/runtime/upgrade.json`，日志用 `journalctl --user -u omo-upgrade` 查看。设备 ID、令牌和 `~/botlab` 保持不变。以下为首次安装或旧版 OMO 使用的 SSH 流程。
+
+**带上板卡的推理库。** 板卡不联网时，网页上传的升级包可以把该板卡的推理库一起装上或更新。板端 `status` 的升级能力 `capabilities.upgrade` 如实声明板卡能用的推理库：设备树里有 Rockchip NPU、架构为 aarch64 且 Python 为 3.8–3.12 的板卡带 `accelerator: "rknn"`（与 SSH 安装器会装推理库的条件相同），网页据此在打包命令里加 `--accelerator rknn`。D-Robotics BPU 用板卡子系统自带的 `hbm_runtime`，其他板卡不用推理库，都不声明，命令与原先相同。
+
+```bash
+python3 install_board.py --pack omo.tar --platform aarch64-3.10.12-2.35 --accelerator rknn --revision 版本标识
+```
+
+安装器在联网电脑上下载与 SSH 安装相同的 rknn-toolkit2 2.5.0、rknn-toolkit-lite2 2.5.0 和 `librknnrt.so`（哈希与 `RKNN_RUNTIME_SHA256` 核对），把解出的约 2.5 万个文件（906 MB）压成一个 `npu.tar.gz`（约 265 MB）放进包里。清单 `omo-upgrade.json` 的 `format` 为 2，`npu` 记录版本号（如 `rknn 2.5.0 python 3.10`，与 `~/.omo/npu/version` 相同）、`npu.tar.gz` 的 SHA-256 和解包后整棵目录的摘要。`--accelerator` 只用于 `--pack`；目标不是 aarch64、Python 不在 3.8–3.12，或 `--revision` 指定的版本还不会安装推理库时，安装器在下载推理库前报错，不会做出缺推理库的包。rknn-toolkit2 的依赖版本由 pip 在打包时解析，包的大小会随之变化；超过板端接受的上传上限 512 MiB 时，安装器报错且不留下文件，不会等到上传才被拒绝。
+
+| 升级包（aarch64、CPython 3.10.12、glibc 2.35，2026-12 实测） | 大小 | 占上传上限 512 MiB（`MAX_ARCHIVE`） |
+| --- | --- | --- |
+| 不带推理库（格式 1） | 143.9 MB（137.2 MiB） | 26.8% |
+| 带 RKNN 推理库（格式 2） | 409.1 MB（390.2 MiB），其中 `npu.tar.gz` 265.3 MB | 76.2%，余 121.8 MiB |
+
+包是不压缩的 tar，上传量等于各文件之和。`npu.tar.gz` 在包里只是一个文件，文件数上限（4096）和收包、解包的内存占用都不受推理库的文件数影响（本机实测服务进程峰值 RSS 44 MiB）。板上另需的磁盘：`upgrade/package.tar` 和解包目录各一份包的大小（解包后即删除 `package.tar`），`~/.omo/npu.new` 解包后约 906 MB，换上新目录到升级结束之间原 `~/.omo/npu` 以 `npu.old` 保留，建议预留 3 GB。解包和核对都逐块进行，内存占用不随文件数增长（本机实测峰值 RSS 68 MiB）。
+
+板端由升级单元里的 `board_services.py` 处理：先在原版本旁安装 OMO，再核对 `npu.tar.gz` 的摘要，把它解到 `~/.omo/npu.new`，解包后核对由每个文件的摘要汇成的整棵目录摘要和 `version` 文件，全部通过后在重启服务前把 `~/.omo/npu` 改名为 `npu.old`、`npu.new` 改名为 `npu`（同一文件系统内的两次改名）。板上 `~/.omo/npu/version` 与包里的版本相同时不重装。新版本安装或启动失败时，回滚 OMO 的同时把 `npu.old` 改回 `npu`；升级成功后才删除 `npu.old`，并清除 `~/.omo/accelerators/*/*.failed`，让之前转换失败的模型重试。推理库损坏、与清单不符或解包失败时整个升级失败并回滚，不会只装 OMO。成功后日志有一行 `OMO: NPU tools rknn 2.5.0 python 3.10 installed`，版本相同时为 `are already installed`。
+
+新旧版本混用时的行为：
+
+- 只认格式 1 的旧版 OMO 收到带推理库的包：上传后明确拒绝 `unsupported upgrade package format 2`，不会只装 OMO 而漏掉推理库。先按 SSH 流程升级一次。
+- 旧网页配新版 OMO：仍读 `version: 1` 的平台，命令不带 `--accelerator`，包是所有版本都能装的格式 1，板上的推理库保持原样。
+- 带推理库的包上传到没有 Rockchip NPU 的板卡，或包里的 `npu` 字段、`npu.tar.gz` 缺失不成样子：板端拒绝，现有安装不动。
+
+**上板验证步骤。** 带推理库的升级需在真板上验收，步骤如下（需要一块已按 SSH 流程装好本版本 OMO 的 Rockchip 板，网页停止任务并断开设备）：
+
+1. 打包前在板上记录现状：`cat ~/.omo/npu/version`、`du -sh ~/.omo/npu`、`df -h ~`，并确认 `~/.omo/runtime/current/bin/python -c 'from omo.upgrade import _accelerator; print(_accelerator())'` 输出 `rknn`。
+2. 在联网电脑上运行网页「升级 OMO → 制作升级包」里的两条命令，确认带 `--accelerator rknn`；包应约 409 MB，`tar -xOf omo.tar omo-upgrade.json` 里 `format` 为 2 且有 `npu`。
+3. 网页选择该文件上传，等连接断开后重新连接。设备详情应显示「上次升级已完成」；板上 `cat ~/.omo/runtime/upgrade.json` 为 `done`，`journalctl --user -u omo-upgrade -n 50` 有 `installed` 一行。
+4. 板上核对：`cat ~/.omo/npu/version` 为 `rknn 2.5.0 python 3.10`（按板卡 Python 版本），`ls ~/.omo` 只有 `npu` 而没有 `npu.new`、`npu.old`，`find ~/.omo/npu -type f | wc -l` 约 25000，`~/.omo/runtime/upgrade` 已删除。部署带 ONNX 的项目（如 `examples/floating-arm`）并启动一次，运行日志里每个模型标 `NPU` 而不是 `CPU (…)`。
+5. 同版本跳过：再次上传同一个包，结果仍是「已完成」，日志为 `are already installed`，`~/.omo/npu` 的内容与修改时间不变。
+6. 损坏的推理库被拒绝：板上已是同版本时推理库根本不解包（见第 5 步），所以先把 `~/.omo/npu/version` 改成 `rknn 2.4.0 python 3.10` 模拟旧版本，再按第 2 步打一个包，解开后改动 `npu.tar.gz` 的任意一个字节，按原文件名重新打成 tar 上传。设备详情应显示失败，原因为 `The NPU tools in the package are damaged`；板上 `~/.omo/npu/version` 仍是改过的值，目录内容不变，服务仍在运行，`omo status` 为 `running`。最后把 `version` 改回 `rknn 2.5.0 python 3.10`。新版本启动失败并回滚到上一版推理库的路径由自动化测试覆盖（`tests/omo/test_board_services.py`），上板不复现。
+7. 旧版拒绝：在一块尚未升级的旧版 OMO 板上上传第 2 步的包，应报 `unsupported upgrade package format 2`，板上的 OMO 与推理库都不变。
 
 安装器在切换发行版本前预检服务配置和运行状态。若需替换运行中服务的配置，预检会提示 `OMO is active` 并中止安装。
 
@@ -297,4 +331,4 @@ export OMO_TEST_WHEELHOUSE=/path/to/wheels
 python -m pytest tests/omo/test_install_release.py tests/omo/test_install_release_migration.py -rs
 ```
 
-依赖目录需包含固定 tag 的 `botlab_python-*.whl`、`cryptography>=42` 及当前 Python ABI 所需的全部依赖。测试在临时目录安装旧包和两个摘要不同的 OMO 包，经本机回环网关检查旧服务迁移、控制器握手、重启、重复安装、摘要错误、回退及原文件保留。它只重启测试进程，不调用 systemd、不连接板卡。目标机开机自启和真实用户配置迁移需另行验收。
+依赖目录需包含固定提交的 `botlab_python-*.whl`、`cryptography>=42` 及当前 Python ABI 所需的全部依赖。测试在临时目录安装旧包和两个摘要不同的 OMO 包，经本机回环网关检查旧服务迁移、控制器握手、重启、重复安装、摘要错误、回退及原文件保留。它只重启测试进程，不调用 systemd、不连接板卡。目标机开机自启和真实用户配置迁移需另行验收。

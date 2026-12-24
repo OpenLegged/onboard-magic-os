@@ -6,6 +6,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+import numpy as np
+
 
 @dataclass
 class _Handle:
@@ -13,6 +15,44 @@ class _Handle:
     model: str
     inputs: list[dict]
     outputs: list[dict]
+
+
+class _Bound:
+    """Resident float32 buffers over the model's ports; a run feeds the inputs as they are and
+    copies the outputs the runtime allocated into theirs."""
+
+    __slots__ = ("inputs", "outputs", "_handle")
+
+    def __init__(self, handle, inputs, outputs):
+        self._handle, self.inputs, self.outputs = handle, inputs, outputs
+
+    def run(self):
+        import numpy as np
+
+        handle = self._handle
+        if handle.runtime is None:
+            raise RuntimeError("BPU model is closed")
+        feeds = {}
+        for port in handle.inputs:
+            name = port["name"]
+            value = np.ascontiguousarray(self.inputs[name], dtype=np.float32)
+            if value.shape != tuple(port["shape"]):
+                raise ValueError(f"Unexpected BPU input shape for {name!r}: {value.shape}")
+            feeds[name] = value
+        raw = handle.runtime.run({handle.model: feeds})
+        if not isinstance(raw, dict):
+            raise RuntimeError("BPU inference did not return named outputs")
+        values = raw.get(handle.model)
+        if not isinstance(values, dict):
+            values = raw
+        if values.keys() != {port["name"] for port in handle.outputs}:
+            raise RuntimeError("BPU inference returned unexpected output names")
+        for port in handle.outputs:
+            name = port["name"]
+            value = np.asarray(values[name])
+            if value.shape != tuple(port["shape"]) or value.dtype.kind != "f":
+                raise RuntimeError(f"Unexpected BPU output {name!r}: {value.shape}, {value.dtype}")
+            np.copyto(self.outputs[name], value)
 
 
 def _ports(runtime, model, kind):
@@ -88,34 +128,11 @@ class BpuBackend:
             _release(runtime)
             raise
 
-    def infer(self, handle: _Handle, inputs):
-        import numpy as np
-
+    def bind(self, handle: _Handle) -> _Bound:
         if handle.runtime is None:
             raise RuntimeError("BPU model is closed")
-        feeds = {}
-        for port in handle.inputs:
-            name = port["name"]
-            value = np.ascontiguousarray(inputs[name], dtype=np.float32)
-            if value.shape != tuple(port["shape"]):
-                raise ValueError(f"Unexpected BPU input shape for {name!r}: {value.shape}")
-            feeds[name] = value
-        raw = handle.runtime.run({handle.model: feeds})
-        if not isinstance(raw, dict):
-            raise RuntimeError("BPU inference did not return named outputs")
-        values = raw.get(handle.model)
-        if not isinstance(values, dict):
-            values = raw
-        if values.keys() != {port["name"] for port in handle.outputs}:
-            raise RuntimeError("BPU inference returned unexpected output names")
-        result = {}
-        for port in handle.outputs:
-            name = port["name"]
-            value = np.asarray(values[name])
-            if value.shape != tuple(port["shape"]) or value.dtype.kind != "f":
-                raise RuntimeError(f"Unexpected BPU output {name!r}: {value.shape}, {value.dtype}")
-            result[name] = np.ascontiguousarray(value, dtype=np.float32)
-        return result
+        return _Bound(handle, {p["name"]: np.zeros(p["shape"], np.float32) for p in handle.inputs},
+                      {p["name"]: np.zeros(p["shape"], np.float32) for p in handle.outputs})
 
     def close(self, handle: _Handle) -> None:
         if handle.runtime is not None:

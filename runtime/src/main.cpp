@@ -11,8 +11,9 @@ namespace {
 using namespace omo::rt;
 using namespace omo::rt::json;
 
-void write(const char* key, const Vector& values) {
-    std::cout << '"' << key << "\":[";
+template<class T>
+void write(const char* key, const std::vector<T>& values) {
+    std::cout << std::setprecision(std::numeric_limits<T>::max_digits10) << '"' << key << "\":[";
     for (std::size_t i = 0; i < values.size(); ++i)
         std::cout << (i ? "," : "") << values[i];
     std::cout << ']';

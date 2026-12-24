@@ -29,10 +29,6 @@ class FeedbackStream:
         self.port = port
         self.api, self.handle = port._node.api, port._node.handle
         config = _feedback_config(port)
-        if port.io["freshness"] is None:
-            # Use the monitor's existing discovery timeout for an incomplete
-            # profile. Preserve an explicitly configured zero age limit.
-            config["io"] = dict(port.io, freshness={"max_age_s": port.timeout})
         self.api.feedback_start(self.handle, config)
 
     def close(self):

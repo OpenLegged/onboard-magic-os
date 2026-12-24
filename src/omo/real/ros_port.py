@@ -21,14 +21,14 @@ from ..ros.endpoints import RosEndpoints
 from ..ros.native import Publisher, open_node
 from ..ros.runtime import include_system_packages, ros_version
 from .commands import CommandEncoder, _check_paths, _command_mapping
+from .freshness import InputTimes
 from .graph import INPUTS, _describe_peer, _node_name, describe, inspect_graph
 from .mapped_inputs import InputMap
 from .reader import message_types, ros_qos
 from .ros_fields import make_command_builder, make_state_reader
 from .samples import LiveMapping, LiveSample, _field, _imu, _joints, _timestamp, sample_times
-from .sender import measurement_deadline
 from .supervisor import Health, Supervisor
-from .timing import deadline_error, topic_timeout
+from .timing import deadline_error
 
 _HEALTH = ("device_ok", "manual_takeover")
 _STATUS = (*_HEALTH, "stopped")
@@ -60,12 +60,6 @@ def _positive(obj, path):
         raise AdapterError(f"{path}: expected a positive duration or rate")
 
 
-def _nonnegative(value, path):
-    if type(value) not in (int, float) or not math.isfinite(value) or value < 0:
-        raise AdapterError(f"{path}: expected a nonnegative duration")
-    return value
-
-
 def require_output(manifest: Manifest, device_id: str, *, calibration=False) -> Manifest:
     """Resolve one operation without modifying the project or inventing hardware feedback."""
     manifest = manifest.for_live(device_id, calibration=calibration)
@@ -85,12 +79,10 @@ def require_output(manifest: Manifest, device_id: str, *, calibration=False) -> 
     protection = manifest.required_protection
     for key in manifest.unverified_protection:
         raise AdapterError(f"protection.{key}.verified: missing field verification")
-    for key in ("ttl_s", "health_s"):
-        _positive(protection["sender_watchdog"], f"protection.sender_watchdog.{key}")
-    if "target_timeout_s" in protection["sender_watchdog"]:
-        _nonnegative(protection["sender_watchdog"]["target_timeout_s"], "protection.sender_watchdog.target_timeout_s")
-    for key in ("max_age_s", "max_skew_s"):
-        _nonnegative(io["freshness"].get(key), f"io.freshness.{key}")
+    watchdog = protection.get("sender_watchdog") or {}
+    for key in ("ttl_s", "health_s", "target_timeout_s"):
+        if key in watchdog:
+            _positive(watchdog, f"protection.sender_watchdog.{key}")
     if manifest.lifecycle.damping:
         from .damping import validate_damping
         validate_damping(manifest)
@@ -109,8 +101,9 @@ def require_output(manifest: Manifest, device_id: str, *, calibration=False) -> 
     except (KeyError, TypeError) as exc:
         raise AdapterError(f"io.joint_command: invalid fields or units: {exc}") from exc
     if calibration:
-        from .sine import calibration_gains
+        from .sine import calibration_gains, calibration_velocity_limits
         calibration_gains(manifest)
+        calibration_velocity_limits(manifest)
     return manifest
 
 
@@ -164,9 +157,9 @@ def _match(endpoint, peers):
     if (qos["reliability"] not in ("reliable", "best_effort")
             or qos["durability"] not in ("volatile", "transient_local")):
         raise AdapterError(f"{endpoint['name']}: unrecognized ROS QoS")
-    if endpoint["qos"] and any(endpoint["qos"][k] != v for k, v in qos.items()):
+    if endpoint["qos"] and any(k in endpoint["qos"] and endpoint["qos"][k] != v for k, v in qos.items()):
         raise AdapterError(f"{endpoint['name']}: QoS differs from sim2real.yaml")
-    return endpoint["qos"] or {**qos, "depth": 1}
+    return {**qos, "depth": 1, **(endpoint["qos"] or {})}
 
 
 class _Publishers:
@@ -225,6 +218,8 @@ class RosPort:
         self._latest = {}
         self._accepted = {}
         self._topic_receipts = ()
+        self._mapped_times = self._paired_times = ()
+        self.input_times = None
         self._paired = self._stream = None
         self.last_stream_sequence = 0
         self._mapping = None
@@ -401,6 +396,8 @@ class RosPort:
         received = {k: v[0] if self.manifest.receipt_clock else v[1] * 1e-9 for k, v in latest.items()}
         raw = {"received_s": max(received.values()), "received_by_role_s": received,
                **{k: v[2] for k, v in latest.items()}}
+        if self._mapped:
+            self._mapped_times = raw["joint_state"].pop("_input_times", ())
         if self._mapped and "measurements" in raw["joint_state"]:
             raw["measurements"] = raw["joint_state"]["measurements"]
         return latest, raw
@@ -505,21 +502,23 @@ class RosPort:
             else:
                 sec, ns = divmod(latest[role][1], 10**9)
                 received[role] = sec + ns * 1e-9
-        max_skew = (self.io["freshness"] or {}).get("max_skew_s")
         aligned = None
-        if self.output and not joints_only:
-            # _pair checks skew across the entire set (including IMU) and
-            # can retain an earlier aligned sample without renewing its age.
-            max_skew = None
-            if self._inspected and self._paired:
-                aligned = self._paired[1].get("source_received_s")
+        if self.output and not joints_only and self._inspected and self._paired:
+            # Explicit device-cycle echoes must agree, even when measurement
+            # timestamps from independent topics legitimately differ.
+            aligned = self._paired[1].get("source_received_s")
         raw, measurements, markers = mapping.snapshot(
-            messages, received, receipt=receipt, max_skew=max_skew, previous=self._progress, aligned=aligned,
+            messages, received, receipt=receipt, previous=self._progress, aligned=aligned,
         )
         self._progress.update(markers)
         # A topic can serve multiple logical inputs. Keep one live timer per
         # subscription, outside _paired, even when its newest sample is skewed.
         self._topic_receipts = tuple((self._inputs[k]["name"], latest[k][0]) for k in mapping.sources)
+        self._mapped_times = tuple(
+            (self._inputs[k]["name"], latest[k][0],
+             latest[k][0] if receipt else min(self._accepted[k][2]), latest[k][3])
+            for k in mapping.sources
+        )
         if self._transport.native and not self._inspected and self.output:
             self._physical = latest.copy()
         if measurements:
@@ -534,11 +533,11 @@ class RosPort:
 
     def _mapped_receipt(self, role, entry, message):
         old = self._accepted.get(role)
+        if old and old[2] is None:
+            old = self._accepted[role] = old[0], old[1], self._markers(role, old[1])
         if old and entry[3] == old[0][3]:
             return old[:2]
         markers = self._markers(role, message)
-        if old and old[2] is None:
-            old = self._accepted[role] = old[0], old[1], self._markers(role, old[1])
         if markers and old and markers == old[2]:
             # Faults and takeover flags on a duplicate must still be honored.
             for spec in self._inputs[role]["bindings"].values():
@@ -556,8 +555,7 @@ class RosPort:
         markers = []
         for spec in self._inputs[role]["bindings"].values():
             fields = spec["fields"]
-            path = fields.get("publish_stamp") if self.io["clocks"] is None else None
-            path = path or fields.get("stamp")
+            path = fields.get("publish_stamp" if self.manifest.receipt_clock else "stamp")
             if path:
                 markers.append(_timestamp(message, {"stamp": path}))
         return markers
@@ -574,17 +572,31 @@ class RosPort:
             status[key] = value
         return status.get("device_ok"), status.get("manual_takeover")
 
+    def _input_times(self, latest, raw, now, wall=None):
+        # The aggregated joint sample carries its physical source times. For
+        # direct subscriptions reuse the actual timestamp selected by the port.
+        receipt = self.io["clocks"] is None
+        topics = self._mapped_times if self._mapped else ()
+        for role, entry in latest.items():
+            if self._mapped and role == "joint_state":
+                continue
+            rx, _, _, sequence = entry
+            stamp = rx if receipt else _timestamp(raw[role], self.io[role]["fields"])
+            if stamp <= 0:
+                stamp = raw["received_by_role_s"][role]
+            topics += ((self._inputs[role]["name"], rx, stamp, sequence),)
+        if not topics:
+            return None
+        if receipt:
+            return InputTimes("receipt", now, now, topics)
+        return InputTimes("ros", wall if wall is not None else self._now_ns() * 1e-9, now, topics)
+
     def read(self) -> Reading:
         """Use the same per-field conversion as the measured-origin calibration run."""
         latest, raw = self._snapshot(after=0.0)
         now = time.monotonic()
-        configured = (self.io["freshness"] or {}).get("max_age_s", self.timeout)
-        age = _nonnegative(configured, "io.freshness.max_age_s") or math.inf
-        if self._topic_receipts:
-            if issue := topic_timeout(self._topic_receipts, now, age, "stale input"):
-                raise AdapterError(issue)
-        elif not 0 <= now - latest["joint_state"][0] <= age:
-            raise AdapterError("stale or future joint_state")
+        if any(not 0 < item[0] <= now for item in latest.values()):
+            raise AdapterError("missing or future receipt time")
         doc, corrections = self.manifest.document, self._corrections
         profile = corrections.joint_profile
         warnings = list(self.warnings)
@@ -598,23 +610,29 @@ class RosPort:
             elif any(k.startswith("calibration.imu.") for k in self.manifest.pending):
                 warnings.append("Partial IMU calibration. Only configured rotation and biases are applied.")
         clocks = self.io["clocks"] or {}
-        if not self.io["freshness"] or any(clocks.get(k) != "ros" for k in self.manifest.input_roles):
-            warnings.append("Measurement clock or freshness unverified")
+        if any(clocks.get(k) != "ros" for k in self.manifest.input_roles):
+            warnings.append("Using receipt time, measurement clock unverified")
+        current_joint = raw["joint_state"]
         try:
+            if self.manifest.receipt_clock:
+                latest["joint_state"], raw["joint_state"] = self._receipt(
+                    "joint_state", latest["joint_state"], current_joint)
+                raw["received_by_role_s"]["joint_state"] = latest["joint_state"][0]
             joints = _joints(raw["joint_state"], self.io["joint_state"], doc["joints"],
                              profile["joints"] if profile else None, raw=profile is None)
-            stamp = _timestamp(raw["joint_state"], self.io["joint_state"]["fields"])
+            stamp = (raw["received_by_role_s"]["joint_state"] if self.manifest.receipt_clock
+                     else _timestamp(raw["joint_state"], self.io["joint_state"]["fields"]))
         except (KeyError, TypeError, ValueError, OverflowError, AttributeError) as error:
             raise AdapterError(f"io.joint_state: invalid mapping: {error}") from error
         if stamp <= 0:
             warnings.append("Missing sensor timestamp; showing ROS reception time")
             stamp = raw["received_by_role_s"]["joint_state"]
-        elif clocks.get("joint_state") == "ros" and not 0 <= self._now_ns() * 1e-9 - stamp <= age:
-            raise AdapterError("stale or future joint_state")
+        elif clocks.get("joint_state") == "ros" and stamp > self._now_ns() * 1e-9:
+            raise AdapterError("future joint_state")
         available = True
         if any(k in self.io["joint_state"]["fields"] for k in _HEALTH):
             try:
-                ok, takeover = self._hardware(raw["joint_state"])
+                ok, takeover = self._hardware(current_joint)
                 if ok is False or takeover is True:
                     available = False
                     warnings.append("device unavailable or manual takeover active")
@@ -624,17 +642,12 @@ class RosPort:
         imu = None
         if "imu" in raw:
             try:
-                if not 0 <= now - latest["imu"][0] <= age:
-                    raise AdapterError("stale or future measurement")
-                if clocks.get("imu") == "ros":
+                if self.manifest.receipt_clock:
+                    latest["imu"], raw["imu"] = self._receipt("imu", latest["imu"], raw["imu"])
+                elif clocks.get("imu") == "ros":
                     imu_stamp = _timestamp(raw["imu"], self.io["imu"]["fields"])
-                    skew = (self.io["freshness"] or {}).get("max_skew_s")
-                    if imu_stamp <= 0 or not 0 <= self._now_ns() * 1e-9 - imu_stamp <= age:
-                        raise AdapterError("stale or future measurement")
-                    if clocks.get("joint_state") == "ros" and skew is not None:
-                        newest = raw["joint_state"]["latest_stamp"] if self._mapped else stamp
-                        if max(newest, imu_stamp) - min(stamp, imu_stamp) > skew:
-                            raise AdapterError("excessive sensor skew")
+                    if not 0 < imu_stamp <= self._now_ns() * 1e-9:
+                        raise AdapterError("unset or future measurement")
                 imu = _imu(raw["imu"], self.io["imu"], corrections.imu, raw=corrections.imu is None)
             except (AdapterError, KeyError, TypeError, ValueError, OverflowError, AttributeError) as exc:
                 warnings.append(f"imu: {exc}")
@@ -643,6 +656,10 @@ class RosPort:
         inputs = tuple(InputStatus(role, role != "imu" or imu is not None) for role in self.manifest.input_roles)
         state = RobotState(self.device_id, 1, latest["joint_state"][3], stamp, IDLE, joints, inputs, imu,
                            measurements=raw.get("measurements"))
+        # A monitor may lack an IMU or its clock. Preserve the independent
+        # joint display in that case.
+        visible = latest if imu is not None else {"joint_state": latest["joint_state"]}
+        self.input_times = self._input_times(visible, raw, now)
         return Reading(state, corrections.complete, tuple(warnings), available, corrections.joint_coordinates)
 
     def inspect_health(self):
@@ -658,8 +675,8 @@ class RosPort:
         publishers, builders = {}, {}
         for key, (command, build) in commands.items():
             ep = self.endpoints[key]
-            _match(ep, self._node.get_subscriptions_info_by_topic(ep["name"]))
-            pub = self._transport.publisher(command, ep["name"], ros_qos(ep["qos"], ros1=self._ros1))
+            qos = _match(ep, self._node.get_subscriptions_info_by_topic(ep["name"]))
+            pub = self._transport.publisher(command, ep["name"], ros_qos(qos, ros1=self._ros1))
             publishers[key], builders[key] = pub, pub.prepare if self._transport.native else build
             if self._ros1:
                 self._node.bind_writer(pub, ep["node"])
@@ -749,17 +766,19 @@ class RosPort:
         if self._mapped and role == "joint_state":
             return entry, message  # checked individually before aggregation
         # A publication stamp may prove progress, never measurement time.
+        path = self.io[role]["fields"].get("publish_stamp")
+        if not path:
+            return entry, message
         previous = self._accepted.get(role)
         if previous and entry[3] == previous[0][3]:
             return entry, message
-        fields = self.io[role]["fields"]
-        clock = {"stamp": fields.get("publish_stamp", fields["stamp"])}
+        clock = {"stamp": path}
         source = _timestamp(message, clock)
         prev_source = previous[2] if previous else 0
         if prev_source is None:
             prev_source = _timestamp(previous[1], clock)
             self._accepted[role] = previous[0], previous[1], prev_source
-        if source > 0 and source == prev_source and (self._inspected or role == "imu"):
+        if source > 0 and source == prev_source and (not self.output or self._inspected or role == "imu"):
             return previous[0], previous[1]
         if source <= prev_source:
             raise AdapterError(f"{role}: unset, repeated or out-of-order sensor stamp")
@@ -789,49 +808,23 @@ class RosPort:
             if self._mapped:
                 raw["received_s"] = max(raw["received_s"], max(raw["source_received_s"].values()))
         receipts = self._topic_receipts
-        if self._mapped and "imu" in latest:
-            receipts += ((self._inputs["imu"]["name"], latest["imu"][0]),)
+        if self._mapped:
+            if "imu" in latest:
+                receipts += ((self._inputs["imu"]["name"], latest["imu"][0]),)
+        else:
+            receipts = tuple((self._inputs[k]["name"], v[0]) for k, v in latest.items())
+        # Only a protocol-level meas_stamp shared across packets denotes one
+        # hardware cycle. Ordinary joint/IMU timestamps need not coincide.
+        if self._mapped and raw["joint_state"].get("meas_stamp", 0) is None:
+            if self._paired is None:
+                raise AdapterError("inconsistent meas_stamp")
+            latest, raw = self._paired
+            self._mapped_times = self._paired_times
         stamps = sample_times(self.manifest, raw)
-        freshness = self.io["freshness"]
         oldest, newest = min(stamps), max(stamps)
         if self._mapped:
             newest = max(newest, raw["joint_state"]["latest_stamp"])
-        age, skew = freshness["max_age_s"], freshness["max_skew_s"]
-        unaligned = newest > oldest + skew or (self._mapped and raw["joint_state"].get("meas_stamp", 0) is None)
-        reused = self._paired is not None and (not self._mapped or self._inspected) and (
-            0 < oldest <= newest <= now and unaligned)
-        if reused:
-            # An asynchronous update can temporarily leave one topic ahead.
-            # Keep the observation's original age, never rewind live receipts.
-            latest, raw = self._paired
-            stamps = sample_times(self.manifest, raw)
-            oldest, newest = min(stamps), max(stamps)
-            if self._mapped:
-                newest = max(newest, raw["joint_state"]["latest_stamp"])
-        issue = None
-        if not 0 < oldest <= newest <= now:
-            issue = "unset or future measurement"
-        elif age and now > oldest + age:
-            reason = "stale aligned ROS measurement" if reused and self._mapped else "stale input"
-            issue = deadline_error(reason, oldest, now, oldest + age)
-        elif newest > oldest + skew:
-            issue = deadline_error("sensor skew", oldest, newest, oldest + skew)
-        elif not self.manifest.receipt_clock:
-            # A frozen ROS clock must not bypass an enabled receive-age limit.
-            local = time.monotonic()
-            received = min(v[0] for v in latest.values())
-            if any(v[0] > local for v in latest.values()):
-                issue = "future receipt time"
-            elif age and local > received + age:
-                issue = deadline_error("stale input at receiver", received, local, received + age)
-        if reused and not age and receipts:
-            # A disabled measurement-age check still bounds the time for
-            # which a controller can keep using a previously aligned set.
-            held = min(entry[0] for entry in latest.values())
-            hold_limit = self.manifest.required_protection["sender_watchdog"]["health_s"]
-            local = time.monotonic()
-            if local >= held + hold_limit:
-                issue = deadline_error("stale aligned ROS feedback", held, local, held + hold_limit)
+        issue = None if 0 < oldest <= newest <= now else "unset or future measurement"
         health = Health(stamp=latest["joint_state"][0], other_writers=0, takeover=takeover,
                         device_ok=ok, inputs_fresh=issue is None, control_connected=True, input_issue=issue,
                         topic_receipts=receipts)
@@ -847,10 +840,13 @@ class RosPort:
             health, latest, raw = self._pair(latest, raw, sec + ns * 1e-9)
         else:
             health = self._native_health(latest["joint_state"][0])
+        if self._mapping is not None:
+            self.input_times = self._input_times(latest, raw, time.monotonic(), sec + ns * 1e-9)
         if health.inputs_fresh and ("imu" in latest or self._mapped):
             # This is also the portable fallback immediately after closing
             # a native stream, before stop or damping.
             self._paired = latest, raw
+            self._paired_times = self._mapped_times
         if self._mapping is not None:
             raw = LiveSample(raw, latest, self._mapping)
         self._source, self._stamp = raw["joint_state"], stamp
@@ -923,11 +919,8 @@ class RosPort:
         if now >= frame.expires_at:
             raise AuthorityError(deadline_error("command expired before publish", started, now, frame.expires_at))
         now = time.monotonic() if self.manifest.receipt_clock else self._now_ns() * 1e-9
-        deadline = measurement_deadline(self.manifest, self._oldest)
         if now < self._oldest:
             raise AuthorityError("future measurement before publish")
-        if not now <= deadline:
-            raise AuthorityError(deadline_error("measurement expired before publish", self._oldest, now, deadline))
 
     def damping_health(self):
         """Use the same joint generation as the joint-only damping loop."""

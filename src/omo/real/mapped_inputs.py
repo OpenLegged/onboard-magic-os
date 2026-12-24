@@ -254,7 +254,7 @@ class InputMap:
                 factors = {k: _factor(k, spec["units"][k]) for k in _COLUMNS if k in fields}
                 readers.append((alias, spec, order, factors))
 
-    def assemble(self, messages, received, *, receipt, max_skew, previous=None, aligned=None):
+    def assemble(self, messages, received, *, receipt, previous=None, aligned=None):
         columns = {key: {} for key in _COLUMNS}
         status, sensors, stamps = {}, {}, []
         progress, measured, parts = {}, {}, {}
@@ -262,7 +262,7 @@ class InputMap:
             message, arrival = messages[role], received[role]
             for alias, spec, order, factors in readers:
                 fields = spec["fields"]
-                stamp = _timestamp(message, fields) if "stamp" in fields else None
+                stamp = _timestamp(message, fields) if not receipt and "stamp" in fields else None
                 if not receipt and (stamp is None or not 0 < stamp <= arrival):
                     raise AdapterError(f"{alias}: unset or future measurement")
                 marker = (_timestamp(message, {"stamp": fields["publish_stamp"]})
@@ -317,8 +317,6 @@ class InputMap:
                 value = None
             status["meas_stamp"] = value
         oldest = min(stamps)
-        if max_skew is not None and max(stamps) - oldest > max_skew:
-            raise AdapterError("excessive mapped sensor skew")
         joint = {key: [values[n] for n in self.names] for key, values in columns.items()}
         joint.update(name=self.names.copy(), stamp=oldest, latest_stamp=max(stamps), **status)
         return joint, sensors, progress
@@ -348,7 +346,7 @@ class InputMap:
             for i, name in enumerate(names):
                 columns[key][name] = _number(values[i]) * factor
 
-    def snapshot(self, messages, received, *, receipt, max_skew, previous=None, aligned=None):
+    def snapshot(self, messages, received, *, receipt, previous=None, aligned=None):
         """Keep the original packets so an offline replay can verify every source."""
         for role in self.sources:
             if role not in messages or role not in received:
@@ -356,7 +354,7 @@ class InputMap:
         sources = {k: messages[k] for k in self.sources}
         times = {k: received[k] for k in self.sources}
         joint, measurements, markers = self.assemble(
-            sources, times, receipt=receipt, max_skew=max_skew, previous=previous, aligned=aligned,
+            sources, times, receipt=receipt, previous=previous, aligned=aligned,
         )
         result = {
             "sources": sources, "source_received_s": times,

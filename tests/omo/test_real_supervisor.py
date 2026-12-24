@@ -9,28 +9,28 @@ import pytest
 
 from omo import authority
 from omo._errors import AuthorityError
-from omo.adapter import load_manifest, validate_manifest
-from omo.adapter.manifest import read_yaml
+from omo.adapter import load_manifest
+from omo.adapter.manifest import _validate_profile, read_yaml
 from omo.contract import CONTROL, STOP, Receipt
 from omo.real import describe, inspect_graph
 from omo.real.supervisor import Health, MotionConsent, Supervisor
-from tests.omo.conftest import EXAMPLE, complete_document, control, stop
+from tests.omo.conftest import EXAMPLE, complete_document, control, direct_document, stop
 from tests.omo.test_authority import BOTH, Board, Clock, give_back, take
 from tests.omo.test_real_graph import Graph
 
 
 @pytest.fixture
 def rig():
-    doc = load_manifest(EXAMPLE).document
+    doc = direct_document()
     base = complete_document()
     for key in ("lifecycle", "behaviors", "protection", "selfcheck"):
         doc[key] = base[key]
     doc["robot"]["model_asset"] = base["robot"]["model_asset"]
     doc["limits"]["slew"] = {"joint0": 1, "joint1": 1}
-    manifest = validate_manifest(doc)
+    manifest = _validate_profile(doc)
     report = describe(manifest)
     inspect_graph(Graph(), report)
-    report.update(read_yaml(EXAMPLE / "recording.json"), action="inspect", calibration_version="1",
+    report.update(read_yaml(EXAMPLE / "recording.json"), action="inspect", calibration_version=manifest.calibration["version"],
                   captured_at=0.0)
     board, clock = Board(running=BOTH), Clock()
     seat = take(board, manifest.lifecycle, clock)
@@ -76,7 +76,7 @@ def test_managed_handoff_preflights_before_any_command(managed, invalid):
     if invalid == "unverified":
         confirmation = None
     elif invalid == "pending":
-        guard.manifest = load_manifest(EXAMPLE)
+        guard.manifest = replace(guard.manifest, pending=("calibration",))
     elif invalid == "target":
         guard.target = "another"
     elif invalid == "protection":
@@ -177,7 +177,7 @@ def test_unknown_authority_failed_inspection_or_incomplete_profile_do_not_arm(ri
     if bad == "pending_calibration":
         doc = rig.guard.manifest.document
         doc["calibration"] = None
-        rig.guard.manifest = validate_manifest(doc)
+        rig.guard.manifest = _validate_profile(doc)
     if bad == "calibration_version":
         rig.report["calibration_version"] = "another"
     if bad == "protection":
@@ -310,7 +310,7 @@ def test_optional_slew_does_not_disable_other_target_checks(rig, omit):
         del doc["limits"]["slew"]
     else:
         doc["limits"]["slew"] = None
-    rig.guard.manifest = validate_manifest(doc)
+    rig.guard.manifest = _validate_profile(doc)
     guard = arm(rig)
     guard.submit(rig.frame)
     guard.confirm_sent(rig.frame)

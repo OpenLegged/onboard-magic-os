@@ -1,7 +1,6 @@
 """Exercise the development-machine exporter without needing a native build."""
 
 import json
-import os
 import shutil
 import subprocess
 import sys
@@ -15,10 +14,10 @@ EXAMPLES = ROOT / "examples"
 
 
 def run_export(project, target):
+    # Use the same SDK checkout as validate_control_plan in this process.
     return subprocess.run(
         [sys.executable, "runtime/export_plan.py", project, target], cwd=ROOT,
-        env={**os.environ, "PYTHONPATH": str(ROOT / "src")}, timeout=20,
-        text=True, capture_output=True, check=False,
+        timeout=20, text=True, capture_output=True, check=False,
     )
 
 

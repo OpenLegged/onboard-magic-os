@@ -47,8 +47,7 @@ def run_cli(command, plan, samples=()):
 def reference(path, samples):
     """Evaluate measurements, never stepping physics or reimplementing the graph."""
     outputs = []
-    # arm.xml has no joint ranges. The device profile inherits jointPositionLimits
-    # from the preset and enforces them when limitPdTargetToJointRange is enabled.
+    # Replay against the same preset, including any device bindings in the example.
     profile = path / "config" / "sim2real.yaml"
     manifest = load_manifest(profile) if profile.is_file() else None
     with ReplayController(path, manifest=manifest) as replay:
@@ -72,6 +71,13 @@ def reference(path, samples):
             by_name = dict(frame.targets)
             targets = [by_name[name] for name in names]
             assert all(t.tau_min == -t.tau_max for t in targets)
+            curves = replay.project.torque_speed or {}
+            efforts = []
+            for name, target, joint in zip(names, targets, joints, strict=True):
+                effort = torque(frame.mode, target, joint.position, joint.velocity)
+                if name in curves:
+                    effort = curves[name].clip(effort, joint.velocity)
+                efforts.append(effort)
             outputs.append({
                 "position": [t.q_des for t in targets],
                 "velocity": [t.dq_des for t in targets],
@@ -79,10 +85,7 @@ def reference(path, samples):
                 "kd": [t.kd for t in targets],
                 "feedforward": [t.tau_ff for t in targets],
                 "effort_limit": [t.tau_max for t in targets],
-                "effort": [
-                    torque(frame.mode, target, joint.position, joint.velocity)
-                    for target, joint in zip(targets, joints, strict=True)
-                ],
+                "effort": efforts,
             })
     return outputs
 
@@ -162,20 +165,52 @@ def test_strided_history_of_reordered_and_scaled_joints(tmp_path):
     assert actual[-2:] == actual[:2]
 
 
-@pytest.mark.parametrize("enforce", [True, False])
-def test_pd_position_limits_reject_instead_of_clamping(tmp_path, enforce):
-    path = arm_expression(tmp_path, "constant([2.25, -2.4])", limitPdTargetToJointRange=enforce)
-    sample = feedback("arm")[:1]
-    if enforce:
-        with pytest.raises(AdapterError, match="q_des .* outside"):
-            reference(path, sample)
-        result = run_cli("replay", compile_plan(path), sample)
-        assert result.returncode > 0 and result.stderr
-        assert not result.stdout.strip()
-    else:
-        actual = compare(path, sample)
-        assert actual[0]["position"] == pytest.approx([2.25, -2.4])
-        assert actual[0]["effort"] == [5, -7]
+def test_asymmetric_preset_limits_and_working_gains(tmp_path):
+    limits = {
+        "position": [-1.25, 1.25],
+        "effort": {"joint1": [-9, 7], "joint0": [-5, 8]},
+        "velocity": [-1, 1],
+        "gains": {"kp": [0, 12], "kd": [0, 1], "safe_damping": 4},
+        "slew": 2,
+        "torqueSpeed": {
+            "joint1": {"max_effort": 6, "rated_speed": 1, "no_load_speed": 5},
+            "joint0": {"max_effort": 8, "rated_speed": 2, "no_load_speed": 4},
+        },
+    }
+    path = arm_expression(tmp_path, "constant([0.875, -1.25])", kp=12, kd=0.5, limits=limits)
+    # Exercise the standalone export without any device contract.
+    (path / "config" / "sim2real.yaml").unlink()
+    rows = feedback("arm")
+    rows.append({"position": [0, 0], "velocity": [3, -3]})
+    actual = compare(path, rows)
+    assert actual[0]["effort_limit"] == [5, 7]
+    assert actual[0]["kp"] == [12, 12] and actual[0]["kd"] == [0.5, 0.5]
+    assert actual[-1]["effort"] == [4, -3]
+
+
+def test_pd_position_limits_reject_out_of_range(tmp_path):
+    path = arm_expression(tmp_path, "constant([2.25, -2.4])")
+    rows = feedback("arm")
+    with pytest.raises(AdapterError, match="joint0"):
+        reference(path, rows)
+    result = run_cli("replay", compile_plan(path), rows)
+    assert result.returncode == 1 and "joint0" in result.stderr and not result.stdout
+
+
+def test_pd_position_check_can_be_disabled(tmp_path):
+    path = arm_expression(tmp_path, "constant([2.25, -2.4])", limitPdTargetToJointRange=False)
+    actual = compare(path, feedback("arm"))
+    assert actual[0]["position"] == pytest.approx([2.25, -2.4])
+    assert actual[0]["effort"] == [5, -7]
+
+
+def test_clipped_command_preserves_policy_action_history(tmp_path):
+    path = arm_expression(tmp_path, "concat([constant([-4.0]), robot.last_action().at(0) * 0.25])")
+    controller = path / "controller.py"
+    controller.write_text(controller.read_text().replace(".action()", ".action().clip(-2, 2)"))
+    actual = compare(path, feedback("arm")[:2])
+    assert actual[0]["position"] == [-2, 0]
+    assert actual[1]["position"] == [-2, -1]
 
 
 @requires_onnx

@@ -10,7 +10,8 @@ import pytest
 
 from omo import _clock as time
 from omo._errors import AdapterError, AuthorityError, ManifestError
-from omo.adapter import load_manifest, validate_manifest
+from omo.adapter import load_manifest
+from omo.adapter.manifest import _validate_profile
 from omo.real import describe, inspect_graph, reader
 from omo.real.live import packet
 from omo.real.mapped_inputs import InputMap, input_endpoints, normalize_inputs
@@ -55,12 +56,12 @@ def _doc():
 
 
 def _mapping(doc):
-    report = describe(validate_manifest(doc))
+    report = describe(_validate_profile(doc))
     return InputMap(report["endpoints"], report["vendor_map"])
 
 
-def _snapshot(mapping, messages, skew=.02):
-    return mapping.snapshot(messages, dict.fromkeys(messages, 10.01), receipt=False, max_skew=skew)
+def _snapshot(mapping, messages):
+    return mapping.snapshot(messages, dict.fromkeys(messages, 10.01), receipt=False)
 
 
 def test_22_scalar_feedback_topics_follow_project_order_and_require_all_channels():
@@ -79,8 +80,8 @@ def test_22_scalar_feedback_topics_follow_project_order_and_require_all_channels
     assert joint["position"] == list(range(22))
     assert joint["manual_takeover"] and not joint["device_ok"] and not joint["stopped"]
     packets["inputs.q7"]["t"] -= .03
-    with pytest.raises(AdapterError, match="skew"):
-        _snapshot(mapping, packets)
+    joint = _snapshot(mapping, packets)[0]["joint_state"]
+    assert joint["latest_stamp"] - joint["stamp"] == pytest.approx(.03)
     del packets["inputs.q7"]
     with pytest.raises(AdapterError, match="missing"):
         _snapshot(mapping, packets)
@@ -89,10 +90,11 @@ def test_22_scalar_feedback_topics_follow_project_order_and_require_all_channels
 def test_unset_legacy_stopped_bit_is_optional_on_each_topic():
     doc = _doc()
     doc["io"]["inputs"]["q1"]["fields"]["stopped"] = None
-    manifest = validate_manifest(doc).for_live("demo")
+    manifest = _validate_profile(doc).for_live("demo")
     assert not manifest.output_pending
-    for spec in manifest.document["io"]["inputs"].values():
-        assert "stopped" not in spec["fields"]
+    inputs = manifest.document["io"]["inputs"]
+    assert "stopped" not in inputs["q1"]["fields"]
+    assert inputs["q2"]["fields"]["stopped"] == FLAGS["stopped"]
 
 
 def test_split_columns_grouped_arrays_and_shared_sensor_are_subscribed_once():
@@ -108,7 +110,7 @@ def test_split_columns_grouped_arrays_and_shared_sensor_are_subscribed_once():
     doc["joints"]["vendor_map"] = {"joint1": "B", "joint0": "A"}
     mapping = _mapping(doc)
     assert set(mapping.sources) == {"inputs.p", "inputs.b"}
-    only = describe(validate_manifest(doc), joints_only=True)
+    only = describe(_validate_profile(doc), joints_only=True)
     assert [ep["role"] for ep in only["endpoints"] if ep["direction"] == "read"] == ["inputs.p", "inputs.b"]
     messages = {"inputs.p": dict(t=10., kpa=15., meas={"q": [180, 90]}),
                 "inputs.b": dict(t=10., motors=[dict(id="B", d=-180, e=-2), dict(id="A", d=90, e=5)])}
@@ -145,7 +147,7 @@ def test_sensor_components_require_exact_size_and_valid_paths(fields):
     doc = _doc()
     doc["io"]["inputs"]["pad"] = dict(_sensor("/q1"), size=2, field=fields)
     with pytest.raises(ManifestError, match="sensor component"):
-        validate_manifest(doc)
+        _validate_profile(doc)
 
 
 def _split_sensor():
@@ -163,7 +165,7 @@ def test_sensor_components_from_two_topics_share_one_project_vector():
     doc = _split_sensor()
     messages = {"inputs.q1": _packet(1.), "inputs.q2": _packet(2.)}
     assert _snapshot(_mapping(doc), messages)[1] == {"load": (-1., 4., 1.)}
-    assert _layout(validate_manifest(doc))["measurements"] == [["load", 3]]
+    assert _layout(_validate_profile(doc))["measurements"] == [["load", 3]]
 
 
 @pytest.mark.parametrize("change,issue", [
@@ -182,7 +184,7 @@ def test_split_sensor_declares_each_project_component_exactly_once(change, issue
     else:
         inputs["right"].update(change)
     with pytest.raises(ManifestError, match=issue):
-        validate_manifest(doc)
+        _validate_profile(doc)
 
 
 def test_scalar_aliases_can_index_one_packet_and_bind_different_fields():
@@ -213,7 +215,7 @@ def test_invalid_bindings_fail_before_ros_discovery(change, issue):
     doc = _doc()
     doc["io"]["inputs"]["q2"].update(change)
     with pytest.raises(ManifestError, match=issue):
-        validate_manifest(doc)
+        _validate_profile(doc)
 
 
 def test_standard_jointstate_shorthand_and_legacy_input_plus_named_sensor():
@@ -239,7 +241,7 @@ def test_alias_imu_uses_its_declared_clock_and_qos():
     io["qos"]["base"] = io["qos"].pop("imu")
     doc["capabilities"]["sensors"].append("base")
     doc["calibration"]["imu"] = template["calibration"]["imu"]
-    profile = validate_manifest(doc)
+    profile = _validate_profile(doc)
     assert profile.input_roles == ("joint_state", "imu")
     assert profile.document["io"]["clocks"]["imu"] == "ros"
     assert not describe(profile)["differences"]
@@ -275,7 +277,7 @@ def _bench(ros, *, split_outputs=False, receipt=False, echo=False):
                                         stopped=ros.acknowledge and ros.confirm))
 
     ros.emit = emit
-    return validate_manifest(doc)
+    return _validate_profile(doc)
 
 
 def test_different_arrival_times_of_same_measurement_keep_last_complete_frame(ros):
@@ -309,7 +311,6 @@ def test_topic_watchdogs_advance_independently_of_the_aligned_snapshot(ros, sile
     from omo.real import ros_port
 
     profile = _bench(ros, receipt=True)
-    profile.document["io"]["freshness"].update(max_age_s=.5, max_skew_s=.01)
     with RosPort(profile, "demo", output=True) as port:
         guard = _arm(port).guard
         ros.pause = True
@@ -325,7 +326,9 @@ def test_topic_watchdogs_advance_independently_of_the_aligned_snapshot(ros, sile
             now += .02
             ros.callbacks["/q2"](_packet(.4, kpa=12.))
             health, observation, _ = port.sample()
-            assert observation["samples"] == before["samples"]  # too much skew for a new pair
+            assert observation["samples"] != before["samples"]
+            assert port.input_times.skew_ms == pytest.approx(20.)
+            assert len(port.input_times.topics) == 2
             assert dict(health.topic_receipts) == pytest.approx({"/q1": start + .10, "/q2": start + .12})
             guard.tick(health)
             assert guard.phase == "armed"
@@ -457,3 +460,18 @@ def test_delayed_first_write_cannot_publish_an_expired_second_command(ros):
         with pytest.raises(AuthorityError, match="interrupted after 1/2"):
             port.send(frame)
         assert len(published) == 1 and published[0]["name"] == "A"
+
+
+def test_receipt_clock_ignores_implicit_sensor_time_and_checks_explicit_publication_order():
+    doc = _doc()
+    doc["io"]["clocks"] = None
+    doc["io"]["inputs"]["q2"]["fields"]["publish_stamp"] = "publication"
+    mapping = _mapping(doc)
+    packets = {"inputs.q1": _packet(.1, 0.), "inputs.q2": _packet(.2, 0., publication=5.)}
+    arrivals = {"inputs.q1": 10., "inputs.q2": 10.5}
+    state, _, progress = mapping.assemble(packets, arrivals, receipt=True)
+    assert progress == {"q2": 5.}
+    assert state["stamp"] == 10. and state["latest_stamp"] == 10.5
+    packets["inputs.q2"]["publication"] = 4.
+    with pytest.raises(AdapterError, match="out-of-order sensor stamp"):
+        mapping.assemble(packets, arrivals, receipt=True, previous=progress)

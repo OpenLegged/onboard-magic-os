@@ -18,10 +18,12 @@ from botlab.hil.protocol import HilError
 from . import _clock as time
 from ._errors import OmoError
 from .adapter.manifest import MANIFEST_PATH, project_settings
+from .affinity import controller_cpus
 from .hil.store import ControllerStore
 from .manage import _check_archive, _controller, _host_environment
 from .ownership_approval import require_approved
 from .real.monitor import Monitor, command, heartbeat
+from .wire import robot_sample
 
 
 def register(commands):
@@ -146,7 +148,7 @@ class BoardTask:
         settings = project_settings(folder / MANIFEST_PATH)
         if settings.lifecycle is not None:
             require_approved(self.store.root, self.project, settings.lifecycle)
-        return settings.ort_threads
+        return settings
 
     def prepare(self):
         workspace = tempfile.TemporaryDirectory(dir=self.directory)
@@ -163,17 +165,17 @@ class BoardTask:
                 while not self.stopping():
                     now = time.monotonic()
                     if observer.process.poll() is not None or now >= until:
-                        raise OmoError("Fresh calibrated measurements required")
+                        raise OmoError("Calibrated measurements required")
                     heartbeat(observer.process)
                     stamp = observer.last
-                    if stamp is not None and 0 <= now - stamp < 1:
+                    if stamp is not None and stamp <= now:
                         return observer.stop_mode, stamp
                     self.cancelled.wait(.1)
                 return None
             finally:
                 observer.close()
 
-    def segment(self, folder, stop_mode, ort_threads, start_at):
+    def segment(self, folder, stop_mode, settings, start_at):
         options = {"start_at": start_at, "confirm_motion": True, "generation": self.state["generation"],
                    "stream": self.state["id"], "stop_mode": stop_mode}
         result = None
@@ -188,15 +190,22 @@ class BoardTask:
                     except (ValueError, RecursionError):
                         report = None
                     result = report if result is None and isinstance(report, dict) else {}
-                elif not line.startswith("omo-live: "):
+                elif not line.startswith(robot_sample.PREFIX):
                     log.write(line)
                     log.flush()
 
         pause = False
         with (self.directory / (self.state["id"] + ".log")).open("a", encoding="utf-8") as log:
+            cpus, note = controller_cpus(settings.cpu_affinity)
+            if note:
+                print(note, file=log, flush=True)
+            if cpus:
+                options["policy_cpus"] = cpus
+                if settings.cpu_affinity == "auto":
+                    options["policy_prefer"] = True
             process = subprocess.Popen(command(folder, self.device, options), cwd=self.directory,
                                        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                                       text=True, errors="replace", env=_host_environment(ort_threads=ort_threads))
+                                       text=True, errors="replace", env=_host_environment(ort_threads=settings.ort_threads))
             reader = threading.Thread(target=read_output, daemon=True)
             try:
                 reader.start()
@@ -250,14 +259,14 @@ class BoardTask:
                 self.phase("starting")
                 with tempfile.TemporaryDirectory(dir=self.directory) as path:
                     folder = Path(path)
-                    ort_threads = self.unpack(folder)
+                    settings = self.unpack(folder)
                     ready = self.prepare()
                     if ready is None or self.stopping():
                         break
-                    stop_mode, stamp = ready
-                    if self.store.current(self.project) != self.build or time.monotonic() - stamp > 1:
-                        raise OmoError("Build changed or observation expired before handoff")
-                    if not self.segment(folder, stop_mode, ort_threads, start_at):
+                    stop_mode, _ = ready
+                    if self.store.current(self.project) != self.build:
+                        raise OmoError("Build changed before handoff")
+                    if not self.segment(folder, stop_mode, settings, start_at):
                         break
                 self.phase("paused")
                 while not self.stopping() and not self.requested("resume"):

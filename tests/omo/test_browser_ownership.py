@@ -10,12 +10,12 @@ from unittest.mock import Mock
 import pytest
 
 from omo import authority, ownership_approval, wire
-from omo.adapter import validate_manifest
+from omo.adapter.manifest import _validate_profile
 from omo.hil.store import ControllerStore
 from omo.manage import REPLY, REQUEST, Keeper
 from omo.ownership_approval import fingerprint, require_approved
 from omo.ros import serve
-from tests.omo.conftest import complete_document
+from tests.omo.deployment_fixture import ownership_document
 from tests.omo.gateway_support import DEVICE, TOKEN, browser_socket, expect_close, session_socket
 from tests.omo.test_board_gateway import open_pipe
 from tests.omo.test_ownership_approval import ID, deploy
@@ -64,10 +64,10 @@ def ask(ws, op, **params):
 
 
 def review(ws, root):
-    doc = complete_document()
+    doc = ownership_document()
     doc["lifecycle"]["on_start"][0]["command"].append("a single argument with spaces")
     target = {"project_id": ID, "build_id": deploy(root, doc)["build_id"]}
-    ownership = validate_manifest(doc).lifecycle
+    ownership = _validate_profile(doc).lifecycle
     response = ask(ws, "start", **target, approve=True)
     assert not response["ok"] and response["code"] == "ownership_required"
     fields = response["review"]
@@ -86,7 +86,7 @@ def test_paired_review_confirms_only_the_handoff_and_cannot_be_replayed(page, tm
         "ok": True, "id": 1, "approved": True, "project_id": ID,
         "build_id": fields["build_id"], "fingerprint": fields["fingerprint"],
     }
-    require_approved(tmp_path, ID, validate_manifest(doc).lifecycle)
+    require_approved(tmp_path, ID, _validate_profile(doc).lifecycle)
     assert ask(page, "status")["run"] is None
     assert not ask(page, "ownership.approve", **fields)["ok"]
 
@@ -182,11 +182,11 @@ def test_native_bearer_connection_cannot_issue_or_confirm_browser_review(board, 
     with session_socket(url), browser_socket(url, headers=[("Authorization", f"Bearer {TOKEN}")]) as ws:
         # Even a matching Origin header on a native connection is not a browser lease.
         open_pipe(ws)
-        doc = complete_document()
+        doc = ownership_document()
         target = {"project_id": ID, "build_id": deploy(tmp_path, doc)["build_id"]}
         response = ask(ws, "start", **target)
         assert not response["ok"] and "review" not in response
         assert "omo adapter ownership" in response["error"]
-        digest = fingerprint(ID, validate_manifest(doc).lifecycle)
+        digest = fingerprint(ID, _validate_profile(doc).lifecycle)
         assert not ask(ws, "ownership.approve", **target, fingerprint=digest, challenge="0" * 64)["ok"]
         assert not (tmp_path / ".ownership-approvals").exists()

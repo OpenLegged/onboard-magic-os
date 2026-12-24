@@ -8,6 +8,7 @@ import pytest
 from omo import transport
 from omo.bus import COMMAND, INFO, RECEIPT, STATE
 from omo.contract import ACTIVE, CONTROL, Receipt
+from omo.hil.timing import HilTiming
 from omo.manage import Refused
 from omo.remote import RemoteAdapter
 from omo.ros.managed import RosSimulation, controller_bus
@@ -51,6 +52,8 @@ def paired(monkeypatch):
 
 def test_managed_ros_late_join_all_steps_generations_and_telemetry(paired):
     web, bus, page, polls = paired
+    timing = HilTiming()
+    web.set_timing(timing)
     adapter = RemoteAdapter(bus, timeout_s=1.)
     assert (adapter.info, adapter.state()) == (BROWSER, INITIAL)
     for topic in (INFO, STATE):
@@ -76,6 +79,9 @@ def test_managed_ros_late_join_all_steps_generations_and_telemetry(paired):
             assert future.result().accepted
             assert adapter.advance() is not None and adapter.state() == state
     assert polls.count(bus.name(COMMAND)) == polls.count(bus.name(RECEIPT)) == 1
+    assert [(row.sequence, row.status, row.calls) for row in timing.rows] == [
+        (1, "completed", 7), (2, "completed", 7)]
+    assert all(row.receipt_ms is not None for row in timing.rows)
 
 
 def test_managed_ros_reset_waits_for_host_and_discards_stale_callbacks(paired):

@@ -1,6 +1,6 @@
-"""The observation checks made faster judge exactly as they did: every verdict, every message,
-in the same order — on random states, good and broken. The reference here is the previous code,
-kept verbatim.
+"""The state and sample checks judge as they always did: every verdict, every message, in the
+same order — on random states, good and broken. The reference here lays the buffers out afresh
+for every call, while ``Observations`` caches the layout and compiles the bindings.
 """
 
 import math
@@ -15,7 +15,6 @@ import numpy as np
 import pytest
 from botlab.compat import zip
 
-from omo import _prepared
 from omo._errors import AdapterError
 from omo.contract import ACTIVE, IDLE, SIM_DATA_SHAPES, SIMULATION_INPUTS, InputStatus, RobotState
 from omo.observations import (
@@ -34,23 +33,7 @@ def floats(*values) -> bytes:
     return struct.pack(f"<{len(values)}f", *values)
 
 
-# -- the previous code, verbatim ------------------------------------------------
-
-
-def reference_matches(mapping, expected):
-    if type(mapping) is not dict or type(expected) is not tuple or len(mapping) != len(expected):
-        return False
-    for (key, value), item in zip(mapping.items(), expected):
-        if type(item) is not tuple or len(item) != 2 or item[0] is not key:
-            return False
-        saved = item[1]
-        if saved is value:
-            continue
-        if type(value) is not list or type(saved) is not tuple or len(value) != len(saved):
-            return False
-        if any(a is not b for a, b in zip(value, saved)):
-            return False
-    return True
+# -- what the checks must still come to, laid out afresh -------------------------
 
 
 def reference_read(subscription, samples):
@@ -58,28 +41,39 @@ def reference_read(subscription, samples):
         return {}
     if samples is None or samples.keys() != subscription.sensors.keys():
         raise AdapterError(f"expected sensor samples for {sorted(subscription.sensors)}")
-    values = {}
+    outputs = []
     for node, spec in subscription.sensors.items():
         slots = samples[node]
         if len(slots) != len(spec["dims"]):
             raise AdapterError(f"wrong number of sensor outputs for {node}")
-        outputs = []
+        vectors = []
         for index, (raw, size) in enumerate(zip(slots, spec["dims"], strict=True)):
             if not isinstance(raw, bytes) or len(raw) != size * 4:
                 raise AdapterError(f"sensor {node} output {index} requires {size} floats")
+            vectors.append((raw, size))
+        outputs.append((node, spec, vectors))
+    values, bad = {}, None
+    offset = 0
+    # The real read checks every slot's shape before looking at any value.
+    for node, _spec, vectors in outputs:
+        values[node] = []
+        for raw, size in vectors:
             vector = np.frombuffer(raw, dtype="<f4")
-            if not np.isfinite(vector).all():
-                raise AdapterError(f"non-finite sensor output for {node}")
-            outputs.append(vector)
+            if bad is None and not np.isfinite(vector).all():
+                bad = (node, offset + int(np.flatnonzero(~np.isfinite(vector))[0]))
+            offset += size
+            values[node].append(vector)
+    if bad is not None:
+        raise AdapterError(f"non-finite sensor output for {bad[0]} at index {bad[1]}")
+    for node, spec, _vectors in outputs:
         if spec["type"] == "obs-camera" and spec["data"].get("includeAgeSteps"):
-            age = float(outputs[1][0])
+            age = float(values[node][1][0])
             if not age.is_integer() or not 0 <= age <= spec["data"]["maxAgeSteps"]:
                 raise AdapterError(f"invalid frame age for {node}")
-        values[node] = outputs
     return values
 
 
-def reference_validate(self, state, *, simulation):
+def reference_validate(self, state, *, simulation, coordinates=True):
     if simulation and state.measurements is not None:
         raise AdapterError("hardware measurements require a measured state")
     if not simulation and (self.web or state.sensors is not None or state.parameters is not None):
@@ -107,22 +101,36 @@ def reference_validate(self, state, *, simulation):
                 f"simulation requires full qpos[{self.model.nq}] and qvel[{self.model.nv}]"
                 " including floating base and passive joints"
             )
-        if not _finite_coordinates(state.qpos) or not _finite_coordinates(state.qvel):
+        if coordinates and (not _finite_coordinates(state.qpos) or not _finite_coordinates(state.qvel)):
             raise AdapterError("non-finite simulation coordinates")
         fields = {} if state.sim_data is None else state.sim_data
         if not isinstance(fields, Mapping):
             raise AdapterError("sim_data must be a mapping")
-        if missing := self.sim_fields.difference(fields):
+        names = frozenset(self.sim_fields)
+        if missing := names - fields.keys():
             raise AdapterError("missing simulation fields: " + ", ".join(f"sim_data.{k}" for k in sorted(missing)))
-        for name, values in fields.items():
+        for name in fields:
             if name not in SIM_DATA_SHAPES:
                 raise AdapterError(f"unknown simulation field sim_data.{name}")
+        columns = []
+        for name in sorted(names):
             dimension, width = SIM_DATA_SHAPES[name]
             size = getattr(self.model, dimension) * width
-            if (not isinstance(values, tuple) or len(values) != size
-                    or not all(map(math.isfinite, values))):
+            values = fields[name]
+            if type(values) is not tuple or len(values) != size:
                 raise AdapterError(f"simulation requires finite sim_data.{name}[{size}]")
-        if any(not _unit_quaternion(state.qpos[i:i + 4]) for i in self._quaternions):
+            columns.append((name, size, values))
+        for name, size, values in columns:
+            if not all(map(math.isfinite, values)):
+                raise AdapterError(f"simulation requires finite sim_data.{name}[{size}]")
+        for name in fields.keys() - names:
+            dimension, width = SIM_DATA_SHAPES[name]
+            size = getattr(self.model, dimension) * width
+            extra = fields[name]
+            if (type(extra) is not tuple or len(extra) != size
+                    or not all(map(math.isfinite, extra))):
+                raise AdapterError(f"simulation requires finite sim_data.{name}[{size}]")
+        if coordinates and any(not _unit_quaternion(state.qpos[i:i + 4]) for i in self._quaternions):
             raise AdapterError("invalid floating base or ball-joint quaternion")
     if not self.web:
         self._validate_joint_sample(state, valid, simulation)
@@ -130,7 +138,6 @@ def reference_validate(self, state, *, simulation):
 
 
 def reference_fill(self, state, last_action, parameters, *, simulation):
-    import numpy as np
     from botlab.observations import (
         fill_observation,
         projected_gravity_from_quaternion,
@@ -155,13 +162,10 @@ def reference_fill(self, state, last_action, parameters, *, simulation):
     if samples:
         context["samples"] = samples
     samples = context.get("samples", {})
-    for index, binding_ in enumerate(self.bindings):
+    for binding_ in self.bindings:
         source = self.subscription.sources.get(binding_["nodeId"])
         if source in samples:
             binding_["processor"].set_data_all(samples[source])
-            continue
-        reader = self._readers[index] if self.web and index < len(self._readers) else None
-        if reader is not None and reader(binding_, context["data"], context["last_action"]):
             continue
         kind = binding_["type"]
         if not simulation and kind == "obs-mujoco-query":
@@ -319,9 +323,10 @@ def test_validate_and_read_judge_as_they_did(seed):
         assert new == old, (state, new, old)
         old = outcome(partial(reference_read, reads.subscription, state.sensors))
         assert outcome(partial(reads.subscription.read, state.sensors)) == old
-        old = outcome(partial(run, reads, partial(reference_fill, reads, state, None, None, simulation=True)))
-        after = outcome(partial(run, reads, partial(reads.fill, state, None, None, simulation=True)))
-        assert after == old, (state, after, old)
+        if new[0] == "samples":  # valid states fill alike; refusals are judged above and below
+            old = outcome(partial(run, reads, partial(reference_fill, reads, state, None, None, simulation=True)))
+            after = outcome(partial(run, reads, partial(reads.fill, state, None, None, simulation=True)))
+            assert after == old, (state, after, old)
         seen.add(new[0])
     assert seen == {"samples", "refused"}
 
@@ -349,48 +354,25 @@ def test_every_refusal_is_still_named_the_same():
                   replace(base, inputs=(InputStatus("simulation", False),)),
                   replace(base, stamp=-1.0), replace(base, generation=True),
                   replace(base, status="fault")):
-        old = outcome(partial(run, reads, partial(reference_fill, reads, state, None, None, simulation=True)))
-        new = outcome(partial(run, reads, partial(reads.fill, state, None, None, simulation=True)))
+        old = outcome(partial(reference_validate, reads, state, simulation=True))
+        new = outcome(partial(reads.validate, state, simulation=True))
         assert new == old, new
-        if new[0] == "refused":
-            refused.append(new[1])
+        old_read = outcome(partial(reference_read, reads.subscription, state.sensors))
+        assert outcome(partial(reads.subscription.read, state.sensors)) == old_read
+        if new[0] == "samples":
+            old = outcome(partial(run, reads, partial(reference_fill, reads, state, None, None, simulation=True)))
+            new_fill = outcome(partial(run, reads, partial(reads.fill, state, None, None, simulation=True)))
+            assert new_fill == old, new_fill
+        else:
+            # The compiled program also refuses a state the gate already refused.
+            new_fill = outcome(partial(run, reads, partial(reads.fill, state, None, None, simulation=True)))
+            assert new_fill[0] == "refused", new_fill
+        if new_fill[0] == "refused":
+            refused.append(new_fill[1])
     assert len(set(refused)) >= 15  # each refusal of the gate, by its own message
 
 
-@pytest.mark.parametrize("seed", range(3))
-def test_a_binding_is_still_read_as_unchanged_only_when_it_is(seed):
-    rng = random.Random(seed)
-    pool = [0.0, -0.0, 1, 1.0, True, "a", None, [1, 2], [0.0, -0.0], (1, 2)]
-    for _ in range(4000):
-        original = {}
-        for key in ("nodeId", "type", "data", "processor", "scale", "defaultAngles", "indices", "flag", "extra"):
-            if rng.random() < 0.75:
-                original[key] = rng.choice(pool)
-        if "defaultAngles" in original:
-            original["defaultAngles"] = [rng.choice([0.0, -0.0, 1.0, 2.0]) for _ in range(rng.randint(0, 6))]
-        live = dict(original)
-        for _ in range(rng.randint(0, 3)):
-            key = rng.choice(list(original) + ["new"])
-            roll = rng.random()
-            if roll < 0.25:
-                live.pop(key, None)
-            elif roll < 0.5:
-                live[key] = rng.choice(pool)
-            elif roll < 0.7 and type(live.get(key)) is list and live[key]:
-                live[key][rng.randrange(len(live[key]))] = rng.choice([0.0, -0.0, 1.0, 99])
-            elif roll < 0.85 and type(live.get(key)) is list:
-                live[key] = list(live[key])
-            elif len(live) > 1:
-                first = next(iter(live))
-                live[key] = live.pop(first)
-        for as_config in (False, True):
-            saved = _prepared._saved(original, lists_as_tuples=as_config)
-            old = reference_matches(live, saved[0])
-            new = _prepared._same(live, saved)
-            assert new == old, (original, live, as_config, new, old)
-
-
-def test_prepared_readers_still_step_aside_for_a_changed_binding():
+def test_binding_edits_apply_after_a_reset_for_the_compiled_program():
     model = scene()
     node = binding("obs-dof-pos", 2, indices=[0, 1], scale=[0.0, 1.0])
     reads = Observations(model, None, [node], web=True)
@@ -400,13 +382,17 @@ def test_prepared_readers_still_step_aside_for_a_changed_binding():
         reads.fill(state, None, None, simulation=True)
         node["data"]["scale"][0] = -0.0
         reads.fill(state, None, None, simulation=True)
+        assert not np.signbit(reads.values()["obs-dof-pos"][0])
+        reads.reset()
+        reads.fill(state, None, None, simulation=True)
         assert np.signbit(reads.values()["obs-dof-pos"][0])
         node["data"]["indices"][1] = 9
+        reads.reset()
         with pytest.raises(ValueError, match="source index 9"):
             reads.fill(state, None, None, simulation=True)
         node["data"]["indices"] = [0, 1]
-        reads.fill(state, None, {}, simulation=True)
         node["nodeId"] = "renamed"
+        reads.reset()
         reads.fill(state, None, {}, simulation=True)
         assert list(reads.values()) == ["renamed"]
 

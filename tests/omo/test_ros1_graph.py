@@ -87,7 +87,7 @@ def test_same_manifest_inspects_ros1_peers_without_a_command_writer(server):
     inspect_graph(server.node, report)
     assert report["graph_checked"] and not report["differences"] and not report["output_enabled"]
     endpoints = {ep["role"]: ep for ep in report["endpoints"]}
-    assert endpoints["joint_command"]["writers"] == []
+    assert endpoints["outputs.motors"]["writers"] == []
     assert endpoints["joint_state"]["observed"] == [{
         "node": "/bench/driver", "type": "sensor_msgs/msg/JointState",
         "reliability": None, "durability": None, "depth": None,

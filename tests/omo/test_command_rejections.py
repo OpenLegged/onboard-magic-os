@@ -5,7 +5,7 @@ from dataclasses import replace
 import pytest
 
 from omo._errors import AdapterError
-from omo.adapter import validate_manifest
+from omo.adapter.manifest import _validate_profile
 from omo.real import commands
 from tests.omo.conftest import pd
 from tests.omo.test_real_commands import arm as arm  # noqa: F401
@@ -24,7 +24,7 @@ MESSAGES = {
 @pytest.mark.parametrize("bad", ["duplicate", "missing", "gains", "bounds", "precision", "overflow", "header"])
 def test_rejection_keeps_its_diagnostic_and_does_not_poison_the_next_frame(arm, bad):  # noqa: F811
     arm.spec["units"].update(position="deg")
-    encoder = commands.CommandEncoder(validate_manifest(arm.doc))
+    encoder = commands.CommandEncoder(_validate_profile(arm.doc))
     encoder.prepare(arm.frame.target_id, arm.frame.mode)
     good = encoder(arm.frame, **arm.args)
     frame, args = arm.frame, copy.deepcopy(arm.args)

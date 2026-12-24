@@ -14,10 +14,12 @@ from tests.omo.conftest import (
     ARM_CONTROLLER,
     EXAMPLE,
     ROOT,
+    direct_document,
     hide_ros,
     profile_path,
     write_arm_project,
 )
+from tests.omo.deployment_fixture import sim2real_document, write_deployment
 
 
 def peer(name, kind, reliability="BEST_EFFORT", node_namespace="/bench"):
@@ -93,7 +95,7 @@ def test_command_recorder_does_not_replace_or_duplicate_the_configured_driver():
             assert issue in " ".join(report["differences"])
         else:
             assert not report["differences"]
-            command = next(ep for ep in report["endpoints"] if ep["role"] == "joint_command")
+            command = next(ep for ep in report["endpoints"] if ep["role"] == "outputs.motors")
             assert [p["node"] for p in command["observed"]] == ["/bench/recorder", "/bench/driver"]
 
 
@@ -126,7 +128,8 @@ def fake_ros(monkeypatch):
             pair = node.pairs.pop(0)
             node.now_ns = round(pair["received_s"] * 1e9)
             node.callbacks["/bench/joints"](pair["joint_state"])
-            node.callbacks["/bench/imu"](pair["imu"])
+            if "/bench/imu" in node.callbacks:
+                node.callbacks["/bench/imu"](pair["imu"])
 
     def create_node(name, **options):
         assert name == "omo_read_only"
@@ -165,7 +168,7 @@ def test_cli_samples_only_inputs_and_round_trips_through_replay(fake_ros, capsys
     output = capsys.readouterr().out
     report = json.loads(output)
     assert len(report["states"]) == 1
-    assert report["calibration_version"] == "1"
+    assert report["calibration_version"] == load_manifest(EXAMPLE).calibration["version"]
     assert not report["output_enabled"]
     output_file = tmp_path / "record.json"
     output_file.write_text(output)
@@ -187,10 +190,10 @@ def test_timeout_does_not_report_full_capture(fake_ros, capsys):
 
 @pytest.mark.parametrize("raw", [False, True])
 def test_raw_summary_for_pending_or_skipped_calibration(fake_ros, capsys, tmp_path, raw):
-    doc = load_manifest(EXAMPLE).document
+    doc = direct_document()
     if not raw:
         doc["calibration"] = None
-    profile_path(tmp_path).write_text(yaml.safe_dump(doc))
+    write_deployment(tmp_path, doc)
     options = ["--raw"] if raw else []
     assert main(["adapter", "inspect", str(tmp_path), "--device-id", "demo",
                  "--samples", "1", "--json", *options]) == 0
@@ -206,8 +209,7 @@ def test_raw_summary_for_pending_or_skipped_calibration(fake_ros, capsys, tmp_pa
     assert summary["joint_state"]["max_age_ms"] == pytest.approx(4.0)
 
 
-@pytest.mark.parametrize("max_age", [0, .1])
-def test_raw_nested_joint_health_and_imu_issues_are_aggregated_without_raw_names(max_age):
+def test_raw_nested_joint_health_and_imu_issues_are_aggregated_without_raw_names():
     from omo.real.quality import quality
 
     pairs = json.loads((EXAMPLE / "recording.json").read_text())["samples"]
@@ -221,26 +223,25 @@ def test_raw_nested_joint_health_and_imu_issues_are_aggregated_without_raw_names
     pairs[0]["imu"].pop("angular_velocity")
     pairs[1]["joint_state"]["header"]["meas_stamp"]["sec"] += 1
     report = {"samples": pairs, "endpoints": []}
-    summary = quality(report, {"joint_state": (4, 0., 0.03), "imu": (2, 0., 0.02)},
-                      {"max_age_s": max_age})
+    summary = quality(report, {"joint_state": (4, 0., 0.03), "imu": (2, 0., 0.02)})
     assert summary["joint_state"]["joint_count"] == 22
     assert summary["joint_state"]["hz"] == pytest.approx(100)
     assert summary["imu"]["hz"] == pytest.approx(50)
     assert summary["imu"]["complete"] is False
     issues = " ".join(summary["issues"])
     assert "future timestamp" in issues
-    assert ("exceeds max_age_s" in issues) == (max_age > 0)
+    assert "exceeds max_age_s" not in issues
     assert summary["imu"]["max_age_ms"] > 100
     assert "private_joint" not in json.dumps(summary)
 
 
-@pytest.mark.parametrize("invalid", [False, -1, float("nan"), float("inf")])
-def test_invalid_observation_age_is_not_a_disabled_limit(invalid):
+def test_empty_observation_has_no_age_or_frequency():
     from omo.real.quality import quality
 
     reception = dict.fromkeys(("imu", "joint_state"), (0, 0., 0.))
-    report = quality({"samples": [], "endpoints": []}, reception, {"max_age_s": invalid})
-    assert "max_age_s" in report["issues"][0]
+    report = quality({"samples": [], "endpoints": []}, reception)
+    assert report["joint_state"]["age_ms"] is report["imu"]["hz"] is None
+    assert report["issues"] == []
 
 
 @pytest.mark.parametrize("missing_measurement_stamp", [False, True])
@@ -250,7 +251,7 @@ def test_nested_inspection_to_onnx_and_imu_replay_with_no_live_bus(
     """Inspect captures raw nested rows. Replay consumes that exact file offline."""
     pytest.importorskip("mujoco")
     pytest.importorskip("onnxruntime")
-    doc = load_manifest(EXAMPLE).document
+    doc = direct_document()
     spec = doc["io"]["joint_state"]
     spec["type"] = "example_msgs/msg/JointArray"
     spec["fields"].update(items="joints", stamp="header.meas_stamp")
@@ -259,10 +260,15 @@ def test_nested_inspection_to_onnx_and_imu_replay_with_no_live_bus(
         'concat([Model("negate.onnx")(robot.joint_position().at(0)), '
         'robot.base_angular_velocity().at(1)]).action()',
     )
+    source = source.replace("config={config!r}", 'preset="arm.preset.yaml"')
     project = write_arm_project(tmp_path / "project", floating=True, controller=source)
     (project / "negate.onnx").write_bytes((ROOT / "tests/assets/negate.onnx").read_bytes())
     profile = profile_path(project)
-    profile.write_text(yaml.safe_dump(doc))
+    preset = yaml.safe_load((EXAMPLE / "arm.preset.yaml").read_text())
+    preset.update(jointQposOffset=7, jointQvelOffset=6)
+    (project / "arm.preset.yaml").write_text(yaml.safe_dump(preset))
+    (project / "config/runtime.yaml").write_text("control_hz: 50\n")
+    profile.write_text(yaml.safe_dump(sim2real_document(doc)))
     fake_ros.publishers["/bench/joints"][0].topic_type = spec["type"]
     for i, pair in enumerate(fake_ros.pairs):
         msg = pair["joint_state"]
@@ -296,7 +302,11 @@ def test_nested_inspection_to_onnx_and_imu_replay_with_no_live_bus(
         assert "proposals" not in result and "states" not in result
         # A nonzero publication stamp cannot substitute for measurement time.
         spec["fields"]["stamp"] = "header.stamp"
-        profile.write_text(yaml.safe_dump(doc))
+        profile.write_text(yaml.safe_dump(sim2real_document(doc)))
+        assert main(replay) == 2
+        assert "version mismatch" in capsys.readouterr().out
+        report["adapter"] = load_manifest(project).document["adapter"]
+        capture.write_text(json.dumps(report))
         assert main(replay) == 2
         assert "recorded fields differ" in capsys.readouterr().out
         report["endpoints"][0]["fields"] = None
@@ -314,3 +324,35 @@ def test_nested_inspection_to_onnx_and_imu_replay_with_no_live_bus(
     capture.write_text(json.dumps(report))
     assert main(replay) == 2
     assert "recorded ROS source differs" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("with_imu", [False, True])
+def test_inspect_and_replay_without_qos_clocks_or_output(tmp_path, fake_ros, capsys, with_imu):
+    import shutil
+
+    project = shutil.copytree(EXAMPLE, tmp_path / "bench")
+    path = profile_path(project)
+    doc = yaml.safe_load(path.read_text())
+    io = doc["io"]
+    for key in ("outputs", "services", "command_hz", "clocks"):
+        del io[key]
+    for spec in io["inputs"].values():
+        del spec["qos"]
+    if not with_imu:
+        del doc["calibration"]["imu"], io["inputs"]["imu"]
+    del doc["lifecycle"]
+    path.write_text(yaml.safe_dump(doc))
+    for row in fake_ros.pairs:
+        # Driver time is unset. When clocks is omitted only receipt time matters.
+        row["joint_state"]["header"]["stamp"] = row["imu"]["header"]["stamp"] = 0
+    options = ["--device-id", "demo", "--json"]
+    assert main(["adapter", "inspect", str(project), "--samples", "2", *options]) == 0
+    capture = capsys.readouterr().out
+    report = json.loads(capture)
+    assert report["receipt_clock"] and not report["differences"]
+    assert all(ep["direction"] == "read" for ep in report["endpoints"])
+    assert len(report["states"]) == 2
+    filename = tmp_path / "capture.json"
+    filename.write_text(capture)
+    assert main(["adapter", "replay", str(project), str(filename), *options]) == 0
+    assert json.loads(capsys.readouterr().out)["states"] == report["states"]

@@ -142,7 +142,15 @@ class WireBus:
         #: speaks first, so a bus that serves one needs no such thing: it is how OMO plays the page.
         self._speaks_page_wire = page_wire
         # The peer's wire: BotLab's (omo.wire.omob.OmobLink) once the peer spoke it, or the JSON envelope.
+        self._realtime = False
         self._link = self._page_link() if page_wire else None
+
+    def set_realtime(self, enabled: bool) -> None:
+        """Whether this side's BotLab link parses STATES lazily. Kept across
+        reconnect, where the next link is built with the same setting."""
+        self._realtime = bool(enabled)
+        if self._link is not None:
+            self._link.set_realtime(self._realtime)
 
     @property
     def now(self) -> float:
@@ -156,6 +164,35 @@ class WireBus:
     @property
     def connected(self) -> bool:
         return self._stream is not None
+
+    @property
+    def stream(self):
+        """The stream the page is read on and written to; ``None`` without a page."""
+        return self._stream
+
+    @property
+    def binary(self) -> bool:
+        """Whether the page speaks BotLab's wire, not the JSON envelope."""
+        return self._link is not None
+
+    def export_codec(self) -> dict | None:
+        """The OMOB codec's state for this page — the sensor samples it keeps
+        for the generation, the declared parameters — or ``None`` while the
+        page speaks the JSON envelope."""
+        return None if self._link is None else self._link.export()
+
+    def frames(self, topic: str, text, *, keep: bool = False) -> list[bytes]:
+        """The frames that carry one publication on the page's wire — what
+        :meth:`publish` would write, for somewhere else to write."""
+        return self._encode(topic, text, keep)
+
+    def seed_codec(self, record) -> None:
+        """Read the page's OMOB frames on from where another process left
+        off (see :meth:`export_codec`). ``None`` leaves the wire to be told
+        by the page's first frame, as ever."""
+        if record is not None:
+            self._link = self._page_link()
+            self._link.restore(record)
 
     def is_current(self, connection: int) -> bool:
         """Queued work belongs to one live peer, including its gateway lease."""
@@ -290,6 +327,17 @@ class WireBus:
                     for frame in frames:
                         self._write(frame)
 
+    @property
+    def takes_frames(self) -> bool:
+        """Whether the peer spoke OMOB: a JSON peer cannot read a frame."""
+        return self._link is not None
+
+    def publish_frame(self, frame: bytes, *, expected_connection: int) -> None:
+        """A frame already laid out for the page that asked for it on this connection."""
+        with self._lock:
+            if self.is_current(expected_connection) and self._stream is not None:
+                self._write(frame)
+
     def _encode(self, topic: str, text, keep: bool) -> list[bytes]:
         """The frames that carry one publication on the peer's wire. On the
         JSON envelope the message is its text, as it always was; on BotLab's
@@ -390,28 +438,36 @@ class WireBus:
             self._lost("the peer closed the connection")
             return False
         link = self._link
-        self._buffer += chunk
-        try:
-            if link is None and speaks_omob(self._buffer):
+        data = chunk
+        if link is None:
+            self._buffer += chunk
+            if speaks_omob(self._buffer):
                 link = self._link = self._page_link()
+                data = bytes(self._buffer)  # the buffer is the JSON wire's: the page's wire reads the record as it is
+                self._buffer.clear()
+        try:
             if link is None:
                 while (frame := decode(self._buffer)) is not None:
                     self._frames.append((*frame, False))
             else:
+                if self._buffer:  # the start of a frame came with the read before
+                    data = bytes(self._buffer) + data
+                    self._buffer.clear()
                 arrived = []
-                link.receive(self._buffer, arrived)
+                self._buffer += link.receive(data, arrived)  # what is not a whole frame yet
                 self._frames.extend((*message, False) for message in arrived)
         except OmoError as error:
             self._lost(str(error))
         return True
 
-    @staticmethod
-    def _page_link() -> OmobLink:
+    def _page_link(self) -> OmobLink:
         """The link to a peer on BotLab's wire, or why there is none on this interpreter."""
         frames = load()
         if frames is None:
             raise OmoError(f"the peer speaks OMOB v1 and its codec cannot be loaded: {missing()}")
-        return OmobLink(frames)
+        link = OmobLink(frames)
+        link.set_realtime(self._realtime)
+        return link
 
     def _lost(self, why: str) -> None:
         with self._lock:

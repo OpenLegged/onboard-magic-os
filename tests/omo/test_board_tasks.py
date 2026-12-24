@@ -3,6 +3,7 @@ import json
 import sys
 import threading
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 
@@ -10,6 +11,8 @@ from omo import _clock as time
 from omo import tasks
 from omo._cli import build_parser
 from omo._errors import OmoError
+from omo.adapter.manifest import ProjectSettings
+from tests.omo.deployment_fixture import deployment_files
 
 # Read the same timestamped parent pipe as a physical sender. No browser is paired.
 SENDER = """
@@ -32,7 +35,7 @@ def args(root, **changes):
 def task(tmp_path, monkeypatch):
     local = tasks.BoardTask(tasks._directory(tmp_path), args(tmp_path))
     monkeypatch.setattr(local.store, "current", lambda project: local.build)
-    monkeypatch.setattr(local, "unpack", lambda folder: 1)
+    monkeypatch.setattr(local, "unpack", lambda folder: ProjectSettings())
     monkeypatch.setattr(local, "prepare", lambda: ("driver_stop", time.monotonic()))
     monkeypatch.setattr(tasks, "command", lambda *a: [
         sys.executable, "-I", "-c", SENDER, json.dumps({"released": True, "stop_confirmed": True}),
@@ -129,6 +132,25 @@ def test_refuses_changed_build_before_sender_launch(task, monkeypatch):
     assert task.state["phase"] == "failed"
 
 
+@pytest.mark.parametrize("observed", [False, True])
+def test_task_preparation_requires_a_calibrated_sample_without_an_age_cutoff(tmp_path, monkeypatch, observed):
+    task = tasks.BoardTask(tasks._directory(tmp_path), args(tmp_path))
+    monkeypatch.setattr(task, "unpack", lambda folder: ProjectSettings())
+    stamp = time.monotonic() - 2 if observed else None
+    observer = Mock(blocked=None, stop_mode="driver_stop", last=stamp)
+    observer.process.poll.side_effect = [None, 1]
+    monkeypatch.setattr(tasks, "Monitor", Mock(return_value=observer))
+    pulse = Mock()
+    monkeypatch.setattr(tasks, "heartbeat", pulse)
+    if observed:
+        assert task.prepare() == ("driver_stop", stamp)
+    else:
+        with pytest.raises(OmoError, match="Calibrated measurements required"):
+            task.prepare()
+    pulse.assert_called_once_with(observer.process)
+    observer.close.assert_called_once_with()
+
+
 def test_deadline_is_enforced_by_the_local_owner(task):
     task.deadline = time.monotonic() + .35
     result = task.run()
@@ -178,29 +200,43 @@ def test_task_opens_and_checks_the_selected_controller_archive(tmp_path):
     publish(task.store, "owner", MANIFEST, pack_archive(ARM))
     folder = tmp_path / "workspace"
     folder.mkdir()
-    assert task.unpack(folder) == 1
+    assert task.unpack(folder) == ProjectSettings()
     for name, data in ARM:
         assert (folder / name).read_bytes() == data
 
 
-def test_local_task_passes_project_threads_to_sender(tmp_path, monkeypatch):
+@pytest.mark.parametrize("affinity", ["auto", "little", "big"])
+def test_local_task_passes_project_settings_to_sender(tmp_path, monkeypatch, affinity):
+    from omo import affinity as placement
     from tests.omo.test_hil_store import publish
     from tests.omo.test_manage import ARM, controller_manifest, pack_archive
 
-    files = [*ARM, ("config/sim2real.yaml", b"inference: {ort_threads: 2}")]
+    monkeypatch.setattr(placement, "cpu_clusters", lambda: {"little": {2, 3}, "big": {4}})
+    files = deployment_files({"inference": {"ort_threads": 2, "cpu_affinity": affinity}}, ARM)
     manifest = controller_manifest(files)
     options = args(tmp_path, project_id=manifest["project"]["id"], build_id=manifest["build_id"])
     task = tasks.BoardTask(tasks._directory(tmp_path), options)
     publish(task.store, "owner", manifest, pack_archive(files))
     monkeypatch.delenv("OMO_ORT_THREADS", raising=False)
     monkeypatch.setattr(task, "prepare", lambda: ("driver_stop", time.monotonic()))
-    monkeypatch.setattr(tasks, "command", lambda *args: [
-        sys.executable, "-I", "-c", "import os; print(os.environ['OMO_ORT_THREADS']); "
-        "print('omo-result: ' + __import__('sys').argv[1])",
-        json.dumps({"released": True, "stop_confirmed": True}),
-    ])
+    expected = {"auto": [4], "little": [2, 3], "big": [4]}[affinity]
+
+    def launch(folder, device, options):
+        assert options.get("policy_cpus") == expected
+        # The default's CPUs are a preference; a project's own choice stays a requirement.
+        assert options.get("policy_prefer") is (True if affinity == "auto" else None)
+        return [
+            sys.executable, "-I", "-c", "import os; print(os.environ['OMO_ORT_THREADS']); "
+            "print('omo-result: ' + __import__('sys').argv[1])",
+            json.dumps({"released": True, "stop_confirmed": True}),
+        ]
+
+    monkeypatch.setattr(tasks, "command", launch)
     assert task.run()["phase"] == "ended"
-    assert (task.directory / (task.state["id"] + ".log")).read_text().strip() == "2"
+    lines = (task.directory / (task.state["id"] + ".log")).read_text().splitlines()
+    assert lines[-1] == "2"
+    assert lines[0] == (f"omo-affinity: {affinity} requested, "
+                        f"{'big ' if affinity == 'auto' else ''}CPUs {expected}")
 
 
 def completed_handoff(**changes):

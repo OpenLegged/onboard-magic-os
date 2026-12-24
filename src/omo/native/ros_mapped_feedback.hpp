@@ -88,9 +88,10 @@ struct MappedInputs {
         Binding(const Members& layout, PyObject* spec, PyObject* vendor, MappedInputs& inputs,
                 size_t source, bool receipt, size_t& count, std::vector<unsigned>& coverage) {
             auto* paths = get(spec, "fields");
-            if (auto* path = get(paths, "stamp", receipt)) stamp.emplace(layout, text(path));
             if (receipt) {
                 if (auto* path = get(paths, "publish_stamp", true)) publication.emplace(layout, text(path));
+            } else {
+                stamp.emplace(layout, text(get(paths, "stamp")));
             }
             if (auto* key = get(spec, "sensor", true)) {
                 offset = count;
@@ -390,7 +391,7 @@ struct MappedInputs {
 
     // The receiver reduces only timing and status across topics. Joint arrays
     // stay in their per-source slots until a policy actually asks for a sample.
-    bool align(bool receipt, double skew, const Timing* imu, Timing& joint, int64_t& measured,
+    bool align(const Timing* imu, Timing& joint, int64_t& measured,
                InputTimes& inputs) {
         if (imu && !imu->sequence) return false;
         Timing oldest = sources.front().slots[sources.front().pending].time;
@@ -430,11 +431,6 @@ struct MappedInputs {
             if (waiting_for_measurement) return false;
             throw std::runtime_error("inconsistent meas_stamp");
         }
-        const auto& other = imu ? *imu : oldest;
-        const auto spread = receipt && !wall_receipt
-            ? std::max(last_rx, other.received) - std::min(oldest.received, other.received)
-            : (std::max(last_stamp, other.stamp) - std::min(oldest.stamp, other.stamp)) / 1e9;
-        if (spread > skew) return false;
         for (auto& source : sources) source.accepted = source.pending;
         joint = oldest;
         measured = measurement.value_or(oldest.stamp);
@@ -471,6 +467,19 @@ struct MappedInputs {
                                   "latest_stamp", monotonic ? latest_receipt : to_seconds(latest_stamp)));
         if (!message) return nullptr;
         auto* obj = message.get();
+        // Materialize per-topic timestamps only on a sample request. The
+        // periodic writer never enters Python or allocates diagnostic data.
+        Ref times(PyTuple_New(sources.size()));
+        if (!times) return nullptr;
+        for (size_t i = 0; i < sources.size(); ++i) {
+            const auto& source = sources[i];
+            const auto& t = source.slots[source.accepted].time;
+            auto* value = Py_BuildValue("(sddK)", source.topic.c_str(), t.received,
+                receipt ? t.received : to_seconds(t.stamp), static_cast<unsigned long long>(t.sequence));
+            if (!value) return nullptr;
+            PyTuple_SET_ITEM(times.get(), i, value);
+        }
+        if (!put(obj, "_input_times", times.release())) return nullptr;
         if (has_ok || has_manual) {
             bool ok = true, manual = false;
             for (const auto& source : sources) {

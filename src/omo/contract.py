@@ -95,17 +95,39 @@ class AdapterInfo:
     modes: tuple[str, ...] = ()
     limits: Mapping[str, JointLimits] | None = None
     dimensions: Mapping[str, int] | None = None
+    # BotLab wire negotiation (protocol minor 1): optional clock declaration.
+    wire: str | None = None
+    protocol_minor: int | None = None
+    clock_modes: tuple[str, ...] | None = None
+    default_clock_mode: str | None = None
+    max_step_substeps: int | None = None
 
     @classmethod
-    def browser(cls, *, nq, nv, nu, control_period, timestep):
+    def browser(cls, *, nq, nv, nu, control_period, timestep, wire=None,
+                protocol_minor=None, clock_modes=None, default_clock_mode=None,
+                max_step_substeps=None):
         """The scene advertises array widths, without a joint or drive table."""
         return cls("sim", (), {}, WEB_PROTOCOL, control_period, timestep, (BOTLAB,),
-                   dimensions={"nq": nq, "nv": nv, "nu": nu})
+                   dimensions={"nq": nq, "nv": nv, "nu": nu},
+                   wire=wire, protocol_minor=protocol_minor,
+                   clock_modes=None if clock_modes is None else tuple(clock_modes),
+                   default_clock_mode=default_clock_mode,
+                   max_step_substeps=max_step_substeps)
 
     @property
     def web_hil(self) -> bool:
         return (self.protocol == WEB_PROTOCOL and self.target_id == "sim"
                 and self.modes == (BOTLAB,) and self.dimensions is not None)
+
+    @property
+    def offers_realtime(self) -> bool:
+        """Whether the page asked for realtime on BotLab's wire. Everything else
+        stays on the lockstep contract, byte for byte."""
+        return (self.web_hil and self.wire == "omob/1"
+                and self.default_clock_mode == "realtime"
+                and self.clock_modes is not None
+                and "realtime" in self.clock_modes
+                and self.protocol_minor is not None and self.protocol_minor >= 1)
 
     def matches_step(self, before: RobotState, after: RobotState, frame: CommandFrame | None) -> bool:
         """One browser control advances one period, from any initial simulation time."""
@@ -218,6 +240,8 @@ class RobotState:
     paused: bool = False
     # Hardware vectors mapped by sensor name, independent of browser observation slots.
     measurements: dict[str, tuple[float, ...]] | None = None
+    # Realtime only: the sequence of the command in effect when this state was sampled.
+    last_applied_command_seq: int | None = None
 
 
 @dataclass(frozen=True)
