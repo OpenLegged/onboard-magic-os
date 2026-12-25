@@ -68,6 +68,7 @@ class SimNode:
             target_id=target_id,
             decimation=project.decimation,
             torque_speed=project.torque_speed,
+            preset_limits=project.preset_limits,
             limit_pd_target_to_joint_range=project.limit_pd_target_to_joint_range,
         )
         self.period = project.decimation * float(project.physics.model.opt.timestep)

@@ -9,7 +9,8 @@ import pytest
 import yaml
 
 from omo._errors import AdapterError, AuthorityError, ManifestError
-from omo.adapter import load_manifest, validate_manifest
+from omo.adapter import load_manifest
+from omo.adapter.manifest import _validate_profile
 from omo.contract import CONTROL, EFFORT, STOP
 from omo.real import describe, inspect_graph
 from omo.real.conditioning import limit_drive_effort
@@ -24,10 +25,12 @@ from tests.omo.conftest import (
     EXAMPLE,
     FAR,
     control,
+    direct_document,
     native,
     profile_path,
     write_arm_project,
 )
+from tests.omo.deployment_fixture import sim2real_document
 from tests.omo.test_authority import give_back
 from tests.omo.test_host import through_omo
 from tests.omo.test_real_graph import Graph
@@ -40,39 +43,41 @@ pytest.importorskip("mujoco")
 pytest.importorskip("onnxruntime")
 
 
+def _project_profile(directory, rig):
+    profile = rig.guard.manifest = load_manifest(directory)
+    graph = Graph()
+    graph.subscribers[0].topic_type = profile.document["io"]["outputs"]["motors"]["type"]
+    rig.report.update(describe(profile))
+    inspect_graph(graph, rig.report)
+    return profile
+
+
 @pytest.fixture
 def project(tmp_path, rig):
     source = ARM_CONTROLLER.replace("config={config!r}", 'preset="arm.preset.yaml"')
     directory = write_arm_project(tmp_path / "model", target=FAR, controller=source)
-    doc = rig.guard.manifest.document
-    doc["robot"]["preset"] = "arm.preset.yaml"
-    doc["robot"]["model_asset"] = {
-        "path": "robot.xml", "sha256": hashlib.sha256((directory / "robot.xml").read_bytes()).hexdigest(),
-    }
-    doc["limits"]["slew"] = {"joint0": 10, "joint1": 10}
-    del doc["io"]["rates"]["control_hz"], doc["joints"]["canonical_order"], doc["limits"]["position"]
+    doc = sim2real_document(rig.guard.manifest.document)
     preset = yaml.safe_load((EXAMPLE / "arm.preset.yaml").read_text())
-    preset["torqueSpeed"] = {
+    preset["limits"]["slew"] = {"joint0": 10, "joint1": 10}
+    preset["limits"]["torqueSpeed"] = {
         "joint0": {"max_effort": 2, "rated_speed": 0.05, "no_load_speed": 0.15},
         "joint1": {"max_effort": 3, "rated_speed": 0.2, "no_load_speed": 1.0},
     }
     (directory / "arm.preset.yaml").write_text(yaml.safe_dump(preset))
     profile_path(directory).write_text(yaml.safe_dump(doc))
     (directory / "config/runtime.yaml").write_bytes((EXAMPLE / "config/runtime.yaml").read_bytes())
-    rig.guard.manifest = load_manifest(directory)
+    _project_profile(directory, rig)
     return directory
 
 
 def test_project_torque_speed_curves_apply_in_omo_physics(project):
     bp = native(project)
     omo = through_omo(project)
-    # botlab-python's own headless runner leaves torqueSpeed to OMO's limiter
-    # (Q2), so the same project differs where the curves clip a request.
-    assert not np.array_equal(bp, omo)
+    # Native BotLab and OMO use the same preset torque-speed envelope.
+    np.testing.assert_allclose(bp, omo, rtol=1e-6, atol=1e-7)
     # Each row is the last substep, by which time velocity has already risen.
     assert np.all(np.max(np.abs(omo[:, -2:]), axis=0) < [2, 3])
     assert np.all(np.max(np.abs(omo[:, -2:]), axis=0) > 0)
-    assert np.any(np.abs(bp[:, -2:]) > [2, 3])
 
 
 def test_velocity_derating_and_full_braking_for_direct_effort():
@@ -89,10 +94,9 @@ def test_velocity_derating_and_full_braking_for_direct_effort():
 def test_project_direct_torque_port_uses_current_speed_without_changing_held_target(project, rig):
     path = profile_path(project)
     doc = yaml.safe_load(path.read_text())
-    doc["io"]["joint_command"].update(fields={"effort": "effort"}, units={"effort": "Nm"})
-    del doc["limits"]["gains"]
+    doc["io"]["outputs"]["motors"].update(fields={"effort": "effort"}, units={"effort": "Nm"})
     path.write_text(yaml.safe_dump(doc))
-    profile = load_manifest(project)
+    profile = _project_profile(project, rig)
     assert profile.controller_modes == (EFFORT,)
     state = map_recording(profile, "demo", rig.report)[0]
     command = control(mode=EFFORT)
@@ -108,10 +112,10 @@ def test_replay_preview_matches_command_port_and_requires_confirmed_release(proj
     profile = rig.guard.manifest
     states = map_recording(profile, "demo", rig.report)
     replay = compute_proposals(profile, states, project, recording=rig.report)
-    # The reference is produced by the same graph, then only mapped to B, A.
+    # The reference is produced by the same graph, then mapped in preset order.
     assert replay[0]["targets"]["joint0"]["q_des"] == pytest.approx(FAR[0])
-    assert replay[0]["command_preview"]["name"] == ["B", "A"]
-    assert replay[0]["command_preview"]["position"] == pytest.approx([-FAR[1], FAR[0] + 0.1])
+    assert replay[0]["command_preview"]["outputs.motors"]["name"] == ["A", "B"]
+    assert replay[0]["command_preview"]["outputs.motors"]["position"] == pytest.approx([FAR[0] + 0.1, -FAR[1]])
     first = {**rig.report, "samples": rig.report["samples"][:1]}
     send, halt = Mock(return_value=True), Mock(return_value=True)
     with DevicePolicy(project) as policy:
@@ -148,8 +152,7 @@ def test_replay_preview_matches_command_port_and_requires_confirmed_release(proj
 def test_position_driver_preserves_policy_and_only_changes_ros_packet(project, rig, position_only):
     path = profile_path(project)
     doc = yaml.safe_load(path.read_text())
-    del doc["limits"]["gains"]
-    spec = doc["io"]["joint_command"]
+    spec = doc["io"]["outputs"]["motors"]
     spec["type"] = "sensor_msgs/msg/JointState"
     for key in ("kp", "kd"):
         del spec["fields"][key], spec["units"][key]
@@ -158,22 +161,18 @@ def test_position_driver_preserves_policy_and_only_changes_ros_packet(project, r
         del spec["units"]
         spec["fields"] = {"position": "position"}
     path.write_text(yaml.safe_dump(doc))
-    profile = rig.guard.manifest = load_manifest(project)
-    graph = Graph()
-    graph.subscribers[0].topic_type = spec["type"]
-    rig.report.update(describe(profile))
-    inspect_graph(graph, rig.report)
+    profile = _project_profile(project, rig)
     states = map_recording(profile, "demo", rig.report)
     replay = compute_proposals(profile, states, project, recording=rig.report)[0]
     assert replay["mode"] == "position_pd"
     assert replay["targets"]["joint0"]["kp"] > 0
-    packet = replay["command_preview"]
+    packet = replay["command_preview"]["outputs.motors"]
     if position_only:
         assert set(packet) == {"position"}
     else:
         assert set(packet) == {"header", "name", "position", "velocity", "effort"}
-        assert packet["name"] == ["B", "A"]
-    assert packet["position"] == pytest.approx([-FAR[1], FAR[0] + .1])
+        assert packet["name"] == ["A", "B"]
+    assert packet["position"] == pytest.approx([FAR[0] + .1, -FAR[1]])
     first = {**rig.report, "samples": rig.report["samples"][:1]}
     with DevicePolicy(project) as policy:
         guard = arm(rig)
@@ -182,10 +181,10 @@ def test_position_driver_preserves_policy_and_only_changes_ros_packet(project, r
         sender = Sender(guard, send=send, stop=Mock(return_value=True))
         proposal = policy.tick(first, stamp=stamp(4))
         sent = sender.tick(rig.health, recording=first, stamp=stamp(4), frame=proposal)
-        send.assert_called_once_with(sent, packet)
+        send.assert_called_once_with(sent, replay["command_preview"])
 
 
-def test_inference_cannot_extend_the_lifetime_of_a_measurement(project, rig):
+def test_measurement_age_does_not_reduce_inference_budget(project, rig):
     with DevicePolicy(project) as policy:
         policy.bind(arm(rig))
         compute = policy.controller.compute
@@ -195,14 +194,12 @@ def test_inference_cannot_extend_the_lifetime_of_a_measurement(project, rig):
             return compute(state)
 
         policy.controller.compute = slow
-        # Oldest sample is at 100.020. At 100.110 only 10 ms of lifetime remain.
-        assert policy.tick(rig.report, stamp=stamp(110)).kind == STOP
-        assert "measurement lifetime (elapsed 15.000 ms, limit 10.000 ms, overdue 5.000 ms)" in policy.reason
+        assert policy.tick(rig.report, stamp=stamp(110)).kind == CONTROL
 
 
 @pytest.mark.parametrize("receipt_clock", [True, False])
 @pytest.mark.parametrize("delivery_ms", [6, 10])
-def test_first_policy_preserves_absolute_sensor_deadline_through_mapping_and_delivery(
+def test_first_policy_ttl_only_counts_delivery_after_compute(
     project, rig, monkeypatch, receipt_clock, delivery_ms,
 ):
     from omo.real import sender
@@ -212,7 +209,7 @@ def test_first_policy_preserves_absolute_sensor_deadline_through_mapping_and_del
     with DevicePolicy(project, live=True) as policy:
         guard.manifest = policy.controller.manifest
         io = guard.manifest.document["io"]
-        io["freshness"]["max_age_s"] = .04
+        guard.ttl = .009
         recording = {**rig.report, "samples": rig.report["samples"][:1]}
         if receipt_clock:
             io["clocks"] = None
@@ -239,13 +236,13 @@ def test_first_policy_preserves_absolute_sensor_deadline_through_mapping_and_del
         assert frame.expires_at == pytest.approx(.049)
         rig.clock.sleep(delivery_ms / 1000)
         if delivery_ms == 10:
-            # At 41 ms even a new sender sample cannot refresh the policy's input.
+            # A ten millisecond delivery exceeds the independent nine millisecond TTL.
             with pytest.raises(AuthorityError, match="elapsed 30.000 ms, limit 29.000 ms, overdue 1.000 ms"):
                 port.tick(frame=frame, requested_at=requested)
             send.assert_not_called()
             halt.assert_called_once()
             return
-        # Age = 11 + 4 + 16 + 6 = 37 ms. There are still 3 ms to send.
+        # The 11 ms measurement age and 20 ms of mapping/inference were diagnostic only.
         assert frame.expires_at - rig.clock() == pytest.approx(.003)
         sent = port.tick(recording=recording, stamp=stamp(37), frame=frame, requested_at=requested)
         assert sent.expires_at == frame.expires_at
@@ -258,8 +255,7 @@ def test_live_delivery_ttl_starts_after_slow_compute_and_next_request_can_skip_s
         guard = rig.guard
         guard.manifest = policy.controller.manifest
         guard.ttl = .04
-        guard.manifest.document["io"]["freshness"]["max_age_s"] = 0
-        guard.manifest.document["protection"]["sender_watchdog"]["target_timeout_s"] = 0
+        guard.manifest.document["protection"]["sender_watchdog"].pop("target_timeout_s", None)
         sender = Sender(arm(rig), send_checked=lambda _: True, stop=lambda _: True)
         first = {**rig.report, "samples": rig.report["samples"][:1]}
         compute = policy.controller.compute
@@ -295,67 +291,69 @@ def test_policy_guard_has_its_own_clock_and_requires_a_matching_profile(project,
         rig.guard.manifest.document["io"]["rates"]["command_hz"] *= 2
         with pytest.raises(AuthorityError, match="matching"):
             policy.bind(arm(rig))
+    path = profile_path(project)
+    doc = yaml.safe_load(path.read_text())
+    del doc["calibration"]
+    path.write_text(yaml.safe_dump(doc))
     with pytest.raises(AdapterError, match="pending"):
-        DevicePolicy(EXAMPLE)
+        DevicePolicy(project)
 
 
 def test_replay_checks_asset_identity_and_declared_source(project, rig):
     doc = rig.guard.manifest.document
     doc["robot"]["model_asset"]["sha256"] = "0" * 64
     with pytest.raises(AdapterError, match="sha256"):
-        ReplayController(project, manifest=validate_manifest(doc))
+        ReplayController(project, manifest=rig.guard.manifest)
     (project / "other.xml").write_bytes((project / "robot.xml").read_bytes())
     doc["robot"]["model_asset"] = {
         "path": "other.xml", "sha256": hashlib.sha256((project / "other.xml").read_bytes()).hexdigest(),
     }
     with pytest.raises(AdapterError, match="project's robot"):
-        ReplayController(project, manifest=validate_manifest(doc))
+        ReplayController(project, manifest=rig.guard.manifest)
 
 
 @pytest.mark.parametrize("conditioning", [
     {"position_policy": "reject"},
     {"transition": {"duration_s": 0.4, "from": "measured", "nominal_positions": {"joint0": 0, "joint1": 0}}},
 ])
-def test_legacy_conditioning_preserves_position_rejection(project, rig, conditioning):
-    doc = rig.guard.manifest.document
-    doc["limits"]["position"]["joint0"] = [-1, 0.15]
-    doc["conditioning"] = conditioning
-    state = map_recording(rig.guard.manifest, "demo", rig.report)[0]
-    with ReplayController(project, manifest=validate_manifest(doc)) as controller:
-        with pytest.raises(AdapterError, match="q_des"):
-            controller.compute(state)
-        with pytest.raises(AdapterError, match="reset required"):
-            controller.compute(state)
+def test_legacy_conditioning_cannot_override_shared_limits(project, rig, conditioning):
+    rig.guard.manifest.document["conditioning"] = conditioning
+    with pytest.raises(AdapterError, match="preset with shared limits"):
+        ReplayController(project, manifest=rig.guard.manifest)
 
 
-def test_legacy_reject_still_accepts_outward_float32_rounding(project, rig):
+def test_preset_limits_accept_outward_float32_rounding(project, rig):
     source = project / "controller.py"
     source.write_text(source.read_text().replace("[0.9, -1.4]", "[-0.97, -1.4]"))
-    doc = rig.guard.manifest.document
-    doc["limits"]["position"]["joint0"] = [-0.97, 1]
-    doc["conditioning"] = {"position_policy": "reject"}
-    state = map_recording(rig.guard.manifest, "demo", rig.report)[0]
-    with ReplayController(project, manifest=validate_manifest(doc)) as controller:
+    preset_file = project / "arm.preset.yaml"
+    preset = yaml.safe_load(preset_file.read_text())
+    preset["limits"]["position"] = {"joint0": [-0.97, 1], "joint1": [-2, 2]}
+    preset_file.write_text(yaml.safe_dump(preset))
+    profile = _project_profile(project, rig)
+    state = map_recording(profile, "demo", rig.report)[0]
+    with ReplayController(project, manifest=profile) as controller:
         frame = controller.compute(state)
         assert float(controller.project.last_result.substep_pd["target"][0]) < -0.97
         assert dict(frame.targets)["joint0"].q_des == -0.97
 
 
-@pytest.mark.parametrize("legacy_clamp", [False, True])
-def test_position_clipping_cannot_hide_gain_violations(project, rig, legacy_clamp):
-    doc = rig.guard.manifest.document
-    doc["limits"]["position"]["joint0"] = [-1, 0.15]
-    if legacy_clamp:
-        doc["conditioning"] = {"position_policy": "clamp"}
-    state = map_recording(rig.guard.manifest, "demo", rig.report)[0]
-    with ReplayController(project, manifest=validate_manifest(doc)) as controller:
-        targets = dict(controller.compute(state).targets)
-        assert targets["joint0"].q_des == 0.15
-        assert targets["joint1"].q_des == pytest.approx(FAR[1])
-        assert controller.project.last_result.substep_pd["target"] == pytest.approx(FAR)
-    doc["limits"]["gains"]["kp"]["joint0"] = [0, 1]
-    with ReplayController(project, manifest=validate_manifest(doc)) as controller:
-        with pytest.raises(AdapterError, match="kp"):
+@pytest.mark.parametrize("column", ["position", "kp"])
+def test_out_of_range_gains_rejected_at_load_and_graph_outputs_require_reset(project, rig, column):
+    preset_file = project / "arm.preset.yaml"
+    preset = yaml.safe_load(preset_file.read_text())
+    if column == "position":
+        preset["limits"]["position"] = {"joint0": [-1, .15], "joint1": [-2, 2]}
+    else:
+        preset["limits"]["gains"]["kp"] = {"joint0": [0, 1], "joint1": [0, 25]}
+    preset_file.write_text(yaml.safe_dump(preset))
+    if column == "kp":
+        with pytest.raises(ManifestError, match="limits.gains.kp"):
+            load_manifest(project)
+        return
+    profile = _project_profile(project, rig)
+    state = map_recording(profile, "demo", rig.report)[0]
+    with ReplayController(project, manifest=profile) as controller:
+        with pytest.raises(AdapterError, match="q_des"):
             controller.compute(state)
         with pytest.raises(AdapterError, match="reset required"):
             controller.compute(state)
@@ -363,10 +361,10 @@ def test_position_clipping_cannot_hide_gain_violations(project, rig, legacy_clam
 
 @pytest.mark.parametrize("rate", [0, -1, 1, float("nan"), True])
 def test_command_clock_cannot_be_slower_than_the_policy(rate):
-    doc = load_manifest(EXAMPLE).document
+    doc = direct_document()
     doc["io"]["rates"]["command_hz"] = rate
     with pytest.raises(ManifestError, match="command_hz"):
-        validate_manifest(doc)
+        _validate_profile(doc)
 
 
 @pytest.mark.parametrize("value", [np.nan, np.inf, -np.inf])
@@ -390,18 +388,20 @@ def test_nonfinite_graph_position_still_stops_live_policy(project, rig, monkeypa
         assert graph.output.clipped_joints == []
 
 
-@pytest.mark.parametrize("mode", ["zero", "feedforward"])
-def test_command_preview_matches_sender_without_rewriting_the_graphs_pd_targets(project, rig, mode):
+@pytest.mark.parametrize(("field", "effort"), [({"constant": 0}, [0, 0]), ("effort", [.25, -.5])])
+def test_command_preview_matches_sender_without_rewriting_the_graphs_pd_targets(project, rig, field, effort):
+    source = project / "controller.py"
+    source.write_text(source.read_text().replace("target=", "tau_ff=constant([.25, .5]), target="))
     doc = yaml.safe_load(profile_path(project).read_text())
-    doc["io"]["joint_command"]["effort_mode"] = mode
+    doc["io"]["outputs"]["motors"]["fields"]["effort"] = field
     profile_path(project).write_text(yaml.safe_dump(doc))
-    profile = rig.guard.manifest = load_manifest(project)
+    profile = _project_profile(project, rig)
     # Variable feedback must not change a constant controller reference.
     # B is reversed and at its 3 Nm limit. Vendor order changes between samples.
     rig.report["samples"][-1]["joint_state"]["velocity"][0] = 0
     states = map_recording(profile, "demo", rig.report)
     replay = compute_proposals(profile, states, project, recording=rig.report)
-    expected_positions = [[-FAR[1], FAR[0] + 0.1], [FAR[0] + 0.1, -FAR[1]]]
+    expected_positions = [FAR[0] + 0.1, -FAR[1]]
     send, halt = Mock(return_value=True), Mock(return_value=True)
     with DevicePolicy(project) as policy:
         guard = arm(rig)
@@ -412,11 +412,11 @@ def test_command_preview_matches_sender_without_rewriting_the_graphs_pd_targets(
             proposal = policy.tick(recording, stamp=stamp(ms))
             sent = sender.tick(recording=recording, stamp=stamp(ms), frame=proposal)
             assert proposal.targets == sent.targets
-            preview = replay[i]["command_preview"]
-            assert preview["position"] == pytest.approx(expected_positions[i])
-            # The project supplies no feedforward, even when the PD error is nonzero.
-            assert preview["effort"] == [0, 0]
-            assert send.call_args.args == (sent, preview)
+            preview = replay[i]["command_preview"]["outputs.motors"]
+            assert preview["position"] == pytest.approx(expected_positions)
+            assert dict(sent.targets)["joint1"].tau_ff == .5
+            assert preview["effort"] == effort
+            assert send.call_args.args == (sent, replay[i]["command_preview"])
             rig.clock.sleep(policy.period_s)
         assert send.call_count == 2
         halt.assert_not_called()
@@ -427,22 +427,18 @@ def test_project_reference_gate_and_held_commands_follow_same_controller(project
     preset_file = project / "arm.preset.yaml"
     preset = yaml.safe_load(preset_file.read_text())
     preset["limitPdTargetToJointRange"] = False
-    preset["jointPositionLimits"]["joint0"] = [-0.3, 0.3]
+    preset["limits"]["position"] = {"joint0": [-1, 1], "joint1": [-2, 2]}
     preset_file.write_text(yaml.safe_dump(preset))
     if override is not None:
         runtime = project / "config/runtime.yaml"
         runtime.write_text(runtime.read_text() + f"\nlimit_pd_target_to_joint_range: {str(override).lower()}\n")
-    # The model's 17 degree stop is slightly tighter than the preset's 0.3 rad.
-    expected = np.deg2rad(17) if override else FAR[0]
+    # The preset allows the reference. The model has a tighter 17 degree stop.
+    expected = FAR[0]  # Explicit preset wins over obsolete runtime values.
     xml = project / "robot.xml"
     xml.write_text(xml.read_text().replace(
         '<joint name="joint0"', '<joint name="joint0" limited="true" range="-17 17"',
     ))
-    path = profile_path(project)
-    doc = yaml.safe_load(path.read_text())
-    doc["robot"]["model_asset"]["sha256"] = hashlib.sha256(xml.read_bytes()).hexdigest()
-    path.write_text(yaml.safe_dump(doc))
-    rig.guard.manifest = load_manifest(project)
+    _project_profile(project, rig)
     with DevicePolicy(project) as policy:
         guard = arm(rig)
         policy.bind(guard)
@@ -450,51 +446,48 @@ def test_project_reference_gate_and_held_commands_follow_same_controller(project
         proposal = policy.tick(first, stamp=stamp(4))
         assert proposal.kind == CONTROL
         assert dict(proposal.targets)["joint0"].q_des == pytest.approx(expected)
-        assert policy.controller.project.output.clipped_joints == (["joint0"] if override else [])
+        assert policy.controller.project.output.clipped_joints == []
         send, halt = Mock(return_value=True), Mock(return_value=True)
         sender = Sender(guard, send=send, stop=halt)
         sent = sender.tick(recording=first, stamp=stamp(4), frame=proposal)
-        assert send.call_args.args[1]["position"] == pytest.approx([-FAR[1], expected + 0.1])
+        assert send.call_args.args[1]["outputs.motors"]["position"] == pytest.approx([expected + 0.1, -FAR[1]])
         rig.clock.sleep(sender.period_s)
         rig.report["samples"][-1]["joint_state"]["velocity"][0] = 1.5
         held = sender.tick(recording=rig.report, stamp=stamp(24))
         assert held.sequence == sent.sequence + 1
         assert held.targets == sent.targets == proposal.targets
-        assert send.call_args.args[1]["position"] == pytest.approx([expected + 0.1, -FAR[1]])
+        assert send.call_args.args[1]["outputs.motors"]["position"] == pytest.approx([expected + 0.1, -FAR[1]])
         halt.assert_not_called()
 
 
-def test_explicit_device_limits_clip_across_ticks_and_reset_with_preset_check_off(project, rig):
+def test_disabled_position_range_keeps_controller_reference_on_reset(project, rig):
     preset_file = project / "arm.preset.yaml"
     preset = yaml.safe_load(preset_file.read_text())
     preset["limitPdTargetToJointRange"] = False
+    preset["limits"]["position"] = {"joint0": [-0.5, 0.5], "joint1": [-1, 2]}
     preset_file.write_text(yaml.safe_dump(preset))
-    path = profile_path(project)
-    doc = yaml.safe_load(path.read_text())
-    doc["limits"]["position"] = {"joint0": [-0.5, 0.5], "joint1": [-1, 2]}
-    path.write_text(yaml.safe_dump(doc))
-    profile = rig.guard.manifest = load_manifest(project)
+    profile = _project_profile(project, rig)
     states = map_recording(profile, "demo", rig.report)
     with ReplayController(project, manifest=profile) as controller:
         first, second = (controller.compute(state) for state in states)
         assert (first.sequence, second.sequence) == (1, 2)
-        assert set(controller.project.output.clipped_joints) == {"joint0", "joint1"}
-        assert dict(first.targets)["joint0"].q_des == 0.5
-        assert dict(first.targets)["joint1"].q_des == -1
+        assert not controller.project.output.clipped_joints
+        assert dict(first.targets)["joint0"].q_des == pytest.approx(FAR[0])
+        assert dict(first.targets)["joint1"].q_des == pytest.approx(FAR[1])
         controller.reset()
         restarted = controller.compute(states[0])
         assert restarted.sequence == 1
         assert restarted.targets == second.targets == first.targets
     preview = compute_proposals(profile, states, project, recording=rig.report)
-    assert preview[0]["command_preview"]["position"] == pytest.approx([1, 0.6])
-    assert preview[1]["command_preview"]["position"] == pytest.approx([0.6, 1])
+    assert preview[0]["command_preview"]["outputs.motors"]["position"] == pytest.approx([FAR[0] + .1, -FAR[1]])
+    assert preview[1]["command_preview"]["outputs.motors"]["position"] == pytest.approx([FAR[0] + .1, -FAR[1]])
 
 
 def test_live_can_reuse_a_paired_snapshot_without_renewing_its_age(project, rig):
     guard = arm(rig)
     with DevicePolicy(project, live=True) as policy:
         guard.manifest = policy.controller.manifest
-        guard.manifest.document["io"]["freshness"]["max_age_s"] = .04
+        guard.ttl = .04
         sample = map_recording(guard.manifest, "demo", rig.report)[0]
         stamps = (sample.stamp, sample.stamp)
         start = rig.clock()
@@ -503,8 +496,8 @@ def test_live_can_reuse_a_paired_snapshot_without_renewing_its_age(project, rig)
             reply = policy._propose(guard, None, None, measured=(sample, stamps, age))
             assert reply.kind == CONTROL, policy.reason
             assert reply.sequence == sequence
-            assert reply.expires_at == pytest.approx(start + .04)
+            assert reply.expires_at == pytest.approx(rig.clock() + .04)
             rig.clock.sleep(.021)
-        expired = policy._propose(guard, None, None, measured=(sample, stamps, .042))
-        assert expired.kind == STOP
-        assert "measurement lifetime" in policy.reason
+        same = policy._propose(guard, None, None, measured=(sample, stamps, .042))
+        assert same.kind == CONTROL
+        assert same.expires_at == pytest.approx(start + .082)

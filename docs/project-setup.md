@@ -14,6 +14,7 @@ my-robot-project/
 ├── scene.py                   # 可选，浏览器场景回调，由 Scene 的 effects 指定
 ├── config/                    # 声明数据（受限 YAML 子集），read_config("config/<name>.yaml") 引用
 │   ├── runtime.yaml           # name、control_hz、physics_hz
+│   ├── sim2real.yaml          # 可选，OMO 真机接口、启停和单机标定
 │   ├── parameters.yaml        # 可调参数：label / default / range / step / unit
 │   ├── keyboard.yaml          # 键盘绑定；gamepad.yaml 可选
 │   ├── watch.yaml             # Watch 面板曲线
@@ -34,7 +35,10 @@ my-robot-project/
   形态，读取兼容但不新建。
 - 长向量（关节顺序、PD、初始姿态、相机外参）只进 preset，用通用 camelCase 字段名
   （`policyJointOrder`、`motorJointOrder`、`actionScale`、`defaultJointPositions`、
-  `kp`、`kd`、`effortLimit`、`initialQpos`），不复制进 Python。
+  `kp`、`kd`、`initialQpos`），不复制进 Python。
+- 接入 [Sim2Real](sim2real.md) 时，在 `controller.py` 中用唯一的 `Robot` 绑定模型和预设。
+  仿真和真机共用预设的 [`limits`](sim2real.md#23-预设中的控制限制)。策略频率用
+  `config/runtime.yaml` 的 `control_hz`，设备发送频率用 `config/sim2real.yaml` 的 `io.command_hz`。
 - 取决于策略训练方式的量必须显式声明：`history(..., layout=)` 恒显式（`"by-frame"` =
   IsaacGym、`"by-term"` = IsaacLab），观测顺序即列表顺序，减参考位姿是算法选择。
 - 资源构造器用**字面量**路径；循环或 f-string 会把资源从工作区树里藏掉。

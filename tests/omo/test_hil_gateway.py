@@ -8,15 +8,12 @@ These cover what ``omo.hil.gateway.BoardGateway`` adds on top: the
 
 from __future__ import annotations
 
-import base64
-import hashlib
 import socket
 import time
 
 import pytest
 from botlab.hil import protocol
-from botlab.hil.protocol import decode_tensors, encode_tensors, receive, send
-from botlab.hil.targets import save_target
+from botlab.hil.protocol import receive, send
 
 from omo.hil.agent import BoardAgent
 from omo.hil.gateway import valid_browser_origin
@@ -56,17 +53,14 @@ def test_valid_browser_origin():
 
 @pytest.fixture
 def board(request, tmp_path, monkeypatch, gateway):
-    """Registered device plus a gateway target the HilHost can connect to."""
+    """Registered device bound to the test gateway."""
     endpoint, server_gateway = gateway
-    monkeypatch.setenv("BOTLAB_TARGETS_FILE", str(tmp_path / "targets.json"))
     monkeypatch.setenv("BOTLAB_HIL_TOKEN", TOKEN)
     # Exercise the same two-argument dispatch override used on the board.
     monkeypatch.setattr(protocol, "TIMING", getattr(request, "param", False))
     models = tmp_path / "models"
     agent = AgentThread(endpoint, DEVICE, models, state=BoardAgent(models, EchoBackend(), root=tmp_path))
     wait_registered(server_gateway)
-    save_target({"id": "gw", "name": "Gateway board", "transport": "gateway",
-                 "endpoint": endpoint, "device": DEVICE, "backend": "echo"})
     yield agent
     agent.close()
 
@@ -204,33 +198,23 @@ def test_gateway_session_rejects_missing_or_malformed_origin(gateway, monkeypatc
     wait_owners(server, 0)
 
 
-@pytest.mark.parametrize("board", [False, True], indirect=True, ids=["default", "timing"])
-def test_gateway_browser_inference_over_ssh_session(board, gateway):
-    """A coordinator BotLab's host management drives, through an authorized browser connection."""
+def test_gateway_browser_session_allows_control_and_rejects_legacy_load(board, gateway):
+    """An authorized browser connection can handshake, start a session, and list projects;
+    legacy standalone model-service ``load`` is rejected."""
     endpoint, _ = gateway
     with session_socket(endpoint), browser_socket(endpoint) as raw:
         stream = WebSocketStream(raw)
         send(stream, {"op": "hello"})
         assert receive(stream)["ok"] is True
         send(stream, {"op": "start"})
-        session = receive(stream)["session"]
-        content = b"echo-model-bytes"
-        digest = hashlib.sha256(content).hexdigest()
-        send(stream, {"op": "load", "session": session, "sha256": digest,
-                      "data": base64.b64encode(content).decode()})
-        import numpy as np
+        started = receive(stream)
+        assert started["ok"] is True and isinstance(started["session"], str)
+        send(stream, {"op": "projects.list"})
+        listed = receive(stream)
+        assert listed["ok"] is True and listed["projects"] == []
+        send(stream, {"op": "load", "session": started["session"], "sha256": "0" * 64, "data": ""})
         loaded = receive(stream)
-        assert loaded["ok"] is True
-        descriptors, sections = encode_tensors({"x": np.array([1.0, 2.5], dtype=np.float32)}, loaded["inputs"])
-        send(stream, {"op": "infer", "session": session, "seq": 0, "model": digest,
-                      "inputs": descriptors}, sections=sections)
-        reply = receive(stream)
-        assert reply["ok"], reply.get("error")
-        assert ("timing" in reply) == protocol.TIMING
-        if protocol.TIMING:
-            assert reply["timing"]["ipc_ms"] >= 0
-        outputs = decode_tensors(reply["outputs"], reply.binary, loaded["outputs"])
-        assert outputs["x"].tolist() == [2.0, 5.0]
+        assert loaded["ok"] is False
 
 
 @pytest.mark.parametrize("before_hello", [True, False])

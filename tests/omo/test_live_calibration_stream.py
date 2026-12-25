@@ -1,16 +1,20 @@
 """Run joint calibration against a fictional native receiver and periodic writer."""
 
 import math
+from dataclasses import replace
 from unittest.mock import Mock
 
 import pytest
 
 from omo._errors import AuthorityError
-from omo.adapter import validate_manifest
+from omo.adapter import load_manifest
+from omo.adapter.manifest import _validate_profile
 from omo.real import describe, inspect_graph, live
 from omo.real.commands import CommandEncoder
 from omo.real.ros_port import _Publishers
 from omo.real.sine import Sine
+from omo.torque_speed import TorqueSpeed
+from tests.omo.conftest import EXAMPLE
 from tests.omo.test_real_graph import Graph, peer
 from tests.omo.test_real_sine import SETTINGS
 from tests.omo.test_real_supervisor import managed as managed
@@ -26,10 +30,10 @@ def _split_samples(port, report):
             i = raw["name"].index(name)
             messages[f"inputs.{key}"] = {k: [v[i]] if isinstance(v, list) else v for k, v in raw.items()}
         received = dict.fromkeys(messages, sample["received_s"])
-        sample.update(port._mapped.snapshot(messages, received, receipt=False, max_skew=.01)[0])
+        sample.update(port._mapped.snapshot(messages, received, receipt=False)[0])
 
 
-def _arm(managed, mapped):
+def _arm(managed, mapped, *, control=None):
     guard, clock = managed.guard, managed.clock
     doc = guard.manifest.document
     doc["behaviors"]["hold"] = {
@@ -50,7 +54,7 @@ def _arm(managed, mapped):
             graph.publishers[f"/bench/{name}/state"] = [peer("driver", kind)]
             graph.publishers[f"/bench/{name}"] = []
         graph.get_subscriptions_info_by_topic = lambda _: [peer("driver", kind, "RELIABLE")]
-    guard.manifest = validate_manifest(doc).for_live("demo", calibration=True)
+    guard.manifest = _validate_profile(doc, control=control).for_live("demo", calibration=True)
     guard.ttl = .04
     report = describe(guard.manifest)
     inspect_graph(graph, report)
@@ -204,20 +208,19 @@ def test_calibration_uses_native_receipts_for_pacing_and_display(managed, monkey
         assert targets["joint1"]["reference"] == targets["joint1"]["position"] == pytest.approx(expected)
 
 
-@pytest.mark.parametrize("dynamic", [False, True])
-def test_native_calibration_only_repeats_state_independent_limits(managed, dynamic):
-    spec = {"position_policy": "clamp"}
-    if dynamic:
-        spec["torque_speed"] = {name: dict(max_effort=5., rated_speed=2., no_load_speed=4.)
-                                for name in ("joint0", "joint1")}
-    managed.guard.manifest.document["conditioning"] = spec
-    port, api = _arm(managed, mapped=False)
+@pytest.mark.parametrize("curves", [False, True])
+def test_native_calibration_repeats_pd_references_even_with_torque_speed_curves(managed, curves):
+    control = load_manifest(EXAMPLE).control
+    if curves:
+        limits = dict.fromkeys(("joint0", "joint1"), TorqueSpeed(5, 2, 4))
+        control = replace(control, torque_speed=limits)
+    port, api = _arm(managed, mapped=False, control=control)
     guard = managed.guard
     port.enable(guard)
     sender = live.Sender(guard, send_checked=port.send, stop=port.stop)
     lease = Mock(deadline=1.)
     stream = sender.delegate(port, "position_pd", lease, None, per_write=True, duration_s=.1)
-    assert stream is not None and api.stream_start.call_args.args[2]["repeat"] is not dynamic
+    assert stream is not None and api.stream_start.call_args.args[2]["repeat"] is True
     api.stream_stop.return_value = ((0, 0, 0, 0, 0, 0), False, None, None, None)
     stream.close()
 

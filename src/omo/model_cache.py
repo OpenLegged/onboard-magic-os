@@ -89,7 +89,9 @@ def open_project(directory):
     session = LocalRuntimeSession(
         physics, models=PooledModelRuntime(path_resolver=resolve),
         control_hz=manifest["control_hz"], physics_hz=manifest["physics_hz"],
-        path_resolver=resolve, project_directory=directory,
+        path_resolver=resolve,
+        preset_resolutions=state._session().preset_resolutions,
+        project_directory=directory,
     )
     run = HeadlessRun(directory, manifest, physics, session)
     try:

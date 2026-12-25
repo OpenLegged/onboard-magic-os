@@ -462,7 +462,10 @@ class _CommandShape:
             columns = output.get("substep_pd", output.get("substepPd"))
             for field, dtype, at in self._columns:
                 values = output["ctrl"] if field == "ctrl" else columns[field]
-                out[at:at + 4 * len(values)] = np.asarray(values, dtype=dtype).tobytes()
+                array = np.asarray(values, dtype=dtype)
+                if field == "tauFf" and (array.ndim != 1 or not np.isfinite(array).all()):
+                    raise ValueError("[omo] invalid substepPd.tauFf")
+                out[at:at + 4 * len(values)] = array.tobytes()
         return out
 
 
@@ -810,6 +813,11 @@ class OmobLink:
         if shape is not None:
             frames = [shape.encode(frame, time.time())]  # the codec's bytes of this layout, patched
         else:
+            # Older botlab-python encoders silently skip columns they do not know.
+            output = frame.output or {}
+            pd = output.get("substep_pd", output.get("substepPd"))
+            if pd is not None and "tauFf" in pd and not hasattr(omob, "OMO_COMMAND_HAS_TAU_FF"):
+                raise OmoError("[omo] substepPd.tauFf requires a botlab-python codec with feedforward support")
             stamp = time.time()
             shape = _CommandShape.of(omob, frame, telemetry, stamp, layout) if layout is not None else None
             if layout is not None:

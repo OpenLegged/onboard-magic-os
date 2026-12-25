@@ -7,10 +7,12 @@ from unittest.mock import Mock
 import pytest
 
 from omo._errors import AdapterError, AuthorityError
-from omo.adapter import validate_manifest
+from omo.adapter import load_manifest
+from omo.adapter.manifest import _validate_profile
 from omo.contract import EFFORT, POSITION_PD, STOP
 from omo.real.sender import Sender, latest_sample
-from tests.omo.conftest import control, pd
+from omo.torque_speed import TorqueSpeed
+from tests.omo.conftest import EXAMPLE, control, pd
 from tests.omo.test_real_supervisor import arm
 from tests.omo.test_real_supervisor import rig as rig
 
@@ -42,8 +44,12 @@ def _effort_output(bench):
     command["units"] = {"effort": "Nm"}
 
 
-def start(bench):
-    bench.guard.manifest = validate_manifest(bench.doc)
+def start(bench, *, curve=None):
+    control = None
+    if curve:
+        names = bench.doc["joints"]["canonical_order"]
+        control = replace(load_manifest(EXAMPLE).control, torque_speed=dict.fromkeys(names, curve))
+    bench.guard.manifest = _validate_profile(bench.doc, control=control)
     return Sender(arm(bench), send=bench.send, stop=bench.halt)
 
 
@@ -93,10 +99,10 @@ def test_checked_port_maps_once_and_only_confirms_a_successful_write(bench, monk
     bench.halt.assert_called_once()
 
 
-@pytest.mark.parametrize("bad", ["reuse", "replacement", "recording", "stamp", "joint", "imu", "parsed", "stale"])
+@pytest.mark.parametrize("bad", ["reuse", "replacement", "recording", "stamp", "joint", "imu", "parsed"])
 def test_prepared_sample_is_for_one_read_and_one_tick(bench, bad):
     sender = start(bench)
-    when = stamp(115 if bad == "stale" else 24)
+    when = stamp(24)
     recording = bench.report
     sample = sender.read_sample(recording, when)
     latest = recording["samples"][-1]
@@ -114,8 +120,6 @@ def test_prepared_sample_is_for_one_read_and_one_tick(bench, bad):
         latest["imu"]["header"]["stamp"] = stamp(17)
     elif bad == "parsed":
         sample = (replace(sample[0], stamp=0.), *sample[1:])
-    else:
-        bench.clock.sleep(.01)  # age at read 95 ms + 10 ms computing > 100 ms
     with pytest.raises(AdapterError, match="sender|expired"):
         sender.tick(recording=recording, stamp=when, frame=bench.frame, sample=sample)
     bench.send.assert_not_called()
@@ -123,13 +127,12 @@ def test_prepared_sample_is_for_one_read_and_one_tick(bench, bad):
 
 
 @pytest.mark.parametrize("prepared", [False, True])
-def test_receipt_age_counts_mapping_once_but_includes_the_time_to_write(bench, monkeypatch, prepared):
+def test_receipt_age_is_diagnostic_even_after_time_spent_mapping(bench, monkeypatch, prepared):
     from omo.real import sender
 
     port = start(bench)
     doc = bench.guard.manifest.document
     doc["io"]["clocks"] = None
-    doc["io"]["freshness"]["max_age_s"] = .04
     bench.guard.manifest = bench.guard.manifest.for_live("demo", calibration=True)
     bench.clock.now = .024
     recording = {**bench.first, "samples": [dict(bench.first["samples"][0], received_s=.001,
@@ -148,10 +151,10 @@ def test_receipt_age_counts_mapping_once_but_includes_the_time_to_write(bench, m
     monkeypatch.setattr(sender, "map_recording", original)
     sample = port.read_sample(recording, stamp(34))
     bench.clock.sleep(.012)
-    with pytest.raises(AdapterError, match="expired before send"):
-        port.tick(recording=recording, stamp=stamp(34), sample=sample)
-    bench.send.assert_called_once()
-    bench.halt.assert_called_once()
+    assert sample[-1] == pytest.approx(.033)
+    assert port.tick(recording=recording, stamp=stamp(34), sample=sample).sequence == 2
+    assert bench.send.call_count == 2
+    bench.halt.assert_not_called()
 
 
 def test_held_frame_uses_current_vendor_order_and_independent_send_sequence(bench):
@@ -228,11 +231,8 @@ def test_held_command_ticks_leave_the_policy_slew_interval_intact(bench, mode, f
 def test_drive_effort_is_rechecked_at_each_send_even_without_policy_updates(bench, rate):
     joints = bench.doc["joints"]["canonical_order"]
     bench.doc["limits"]["slew"] = dict.fromkeys(joints, rate) if rate else None
-    bench.doc["conditioning"] = {
-        "torque_speed": {j: {"max_effort": 5, "rated_speed": 2, "no_load_speed": 4} for j in joints},
-    }
     _effort_output(bench)
-    sender = start(bench)
+    sender = start(bench, curve=TorqueSpeed(5, 2, 4))
     frame = control(target_id="demo", expires_at=0.08, mode=EFFORT)
     sender.tick(recording=bench.first, stamp=stamp(4), frame=frame)
     bench.clock.sleep(sender.period_s)
@@ -250,37 +250,16 @@ def test_drive_effort_is_rechecked_at_each_send_even_without_policy_updates(benc
         bench.halt.assert_called_once()
 
 
-def test_recheck_current_torque_and_position_without_advancing_policy(bench):
-    joints = bench.doc["joints"]["canonical_order"]
-    bench.doc["conditioning"] = {
-        "torque_speed": {j: {"max_effort": 5, "rated_speed": 2, "no_load_speed": 6} for j in joints},
-        "position_policy": "clamp",
-        "transition": {"duration_s": 1, "from": "measured", "nominal_positions": dict.fromkeys(joints, 1)},
-        "gravity_guard": {"reference": "policy.csv", "threshold_deg": 30, "count_threshold": 1},
-    }
+def test_sender_rejects_pd_reference_outside_preset_without_silent_clamping(bench):
     bench.doc["limits"]["position"]["joint1"] = [-0.4, 0.4]
-    bench.doc["limits"]["slew"] = dict.fromkeys(joints, 100)
     frame = replace(bench.frame, mode=POSITION_PD, targets=(
         ("joint0", pd(0.4, kd=0)), ("joint1", pd(0.5, kd=0)),
     ))
-    sender = start(bench)
-    first = sender.tick(recording=bench.first, stamp=stamp(4), frame=frame)
-    assert [t.q_des for _, t in first.targets] == [0.4, 0.4]
-    bench.clock.sleep(sender.period_s)
-    second = bench.report["samples"][-1]
-    second["joint_state"]["velocity"][0] = 6
-    held = sender.tick(recording=bench.report, stamp=stamp(24))
-    assert held.targets[0][1].q_des == pytest.approx(0.102)
-    assert bench.send.call_args.args[1]["q"] == pytest.approx([0.202, -0.4])
-    bench.clock.sleep(sender.period_s)
-    second["joint_state"]["velocity"][0] = 0
-    second["joint_state"]["header"]["stamp"] = stamp(30)
-    second["imu"]["header"]["stamp"] = stamp(31)
-    second["received_s"] = 100.032
-    last = sender.tick(recording=bench.report, stamp=stamp(34))
-    assert last.targets == first.targets
-    assert last.expires_at == frame.expires_at
-    assert set(bench.doc["conditioning"]) == {"torque_speed", "position_policy", "transition", "gravity_guard"}
+    sender = start(bench, curve=TorqueSpeed(5, 2, 6))
+    with pytest.raises(AuthorityError, match="joint1.*q_des"):
+        sender.tick(recording=bench.first, stamp=stamp(4), frame=frame)
+    bench.send.assert_not_called()
+    bench.halt.assert_called_once()
 
 
 def test_expiry_ends_session_until_separate_stop_evidence(bench):
@@ -368,16 +347,14 @@ def test_duplicate_policy_cannot_renew_the_held_frame(bench):
     bench.halt.assert_called_once()
 
 
-@pytest.mark.parametrize("bad", ["stale_joint", "stale_imu", "future", "identity", "invalid", "rollback"])
-def test_retransmission_checks_current_age_of_both_inputs_and_mapping(bench, bad):
+@pytest.mark.parametrize("bad", ["regressed_imu", "future", "identity", "invalid", "rollback"])
+def test_retransmission_checks_clock_order_and_mapping(bench, bad):
     sender = start(bench)
     sender.tick(recording=bench.report, stamp=stamp(24), frame=bench.frame)
     bench.clock.sleep(0.01)
     sample = bench.report["samples"][-1]
     recording, now = bench.report, stamp(34)
-    if bad == "stale_joint":
-        now = stamp(121)
-    elif bad == "stale_imu":
+    if bad == "regressed_imu":
         sample["imu"]["header"]["stamp"] = stamp(16)
         now = stamp(118)
     elif bad == "future":
@@ -394,7 +371,7 @@ def test_retransmission_checks_current_age_of_both_inputs_and_mapping(bench, bad
     bench.halt.assert_called_once()
 
 
-def test_encoding_cannot_outlive_the_measurement(bench, monkeypatch):
+def test_encoding_checks_the_command_deadline_independently_of_age(bench, monkeypatch):
     from omo.real import sender
 
     encode = sender.encode_command
@@ -404,10 +381,10 @@ def test_encoding_cannot_outlive_the_measurement(bench, monkeypatch):
         return encode(*args, **kwargs)
 
     monkeypatch.setattr(sender, "encode_command", delayed)
-    with pytest.raises(AdapterError, match="expired before send"):
-        start(bench).tick(recording=bench.report, stamp=stamp(115), frame=bench.frame)
-    bench.send.assert_not_called()
-    bench.halt.assert_called_once()
+    sent = start(bench).tick(recording=bench.report, stamp=stamp(115), frame=bench.frame)
+    assert sent == bench.frame
+    bench.send.assert_called_once()
+    bench.halt.assert_not_called()
 
 
 @pytest.mark.parametrize("bad", ["encode", "error", "unconfirmed", "late"])
@@ -463,16 +440,12 @@ def test_stop_port_failure_reports_the_original_health_reason(bench):
     bench.send.assert_not_called()
 
 
-@pytest.mark.parametrize(("mode", "first_effort", "next_effort"), [
-    (None, [-0.5, 0.25], [0.25, -0.5]),
-    ("feedforward", [-0.5, 0.25], [0.25, -0.5]),
-    ("zero", [0, 0], [0, 0]),
+@pytest.mark.parametrize(("field", "first_effort", "next_effort"), [
+    ("tau", [-0.5, 0.25], [0.25, -0.5]),
+    ({"constant": 0, "field": "tau"}, [0, 0], [0, 0]),
 ])
-def test_position_pd_effort_on_each_command_tick(bench, mode, first_effort, next_effort):
-    if mode is None:
-        bench.doc["io"]["joint_command"].pop("effort_mode", None)
-    else:
-        bench.doc["io"]["joint_command"]["effort_mode"] = mode
+def test_position_pd_effort_on_each_command_tick(bench, field, first_effort, next_effort):
+    bench.doc["io"]["joint_command"]["fields"]["effort"] = field
     frame = replace(bench.frame, targets=(
         ("joint0", pd(0.2, dq_des=0.3, tau_ff=0.25)),
         ("joint1", pd(0.4, kp=20, kd=0.8, dq_des=-0.2, tau_ff=0.5)),
@@ -504,10 +477,10 @@ def test_position_pd_effort_on_each_command_tick(bench, mode, first_effort, next
     bench.halt.assert_called_once()
 
 
-@pytest.mark.parametrize("mode", ["zero", "feedforward"])
-@pytest.mark.parametrize("bad", ["stale", "invalid_velocity", "missing_joint"])
-def test_held_pd_command_stops_on_bad_feedback(bench, mode, bad):
-    bench.doc["io"]["joint_command"]["effort_mode"] = mode
+@pytest.mark.parametrize("field", [{"constant": 0, "field": "tau"}, "tau"])
+@pytest.mark.parametrize("bad", ["invalid_velocity", "missing_joint"])
+def test_held_pd_command_stops_on_bad_feedback(bench, field, bad):
+    bench.doc["io"]["joint_command"]["fields"]["effort"] = field
     sender = start(bench)
     sender.tick(recording=bench.first, stamp=stamp(4), frame=bench.frame)
     bench.clock.sleep(sender.period_s)
@@ -517,41 +490,51 @@ def test_held_pd_command_stops_on_bad_feedback(bench, mode, bad):
     elif bad == "missing_joint":
         latest["name"].pop()
     with pytest.raises(AdapterError):
-        sender.tick(recording=bench.report, stamp=stamp(121 if bad == "stale" else 24))
+        sender.tick(recording=bench.report, stamp=stamp(121))
     assert bench.send.call_count == 1
     bench.halt.assert_called_once()
     assert bench.guard.stop_sent and not bench.guard.stop_confirmed
 
 
-@pytest.mark.parametrize("mode", ["zero", "feedforward"])
-def test_position_pd_effort_mode_leaves_direct_effort_unchanged(bench, mode):
-    bench.doc["io"]["joint_command"]["effort_mode"] = mode
+def test_direct_effort_uses_the_controller_torque(bench):
     _effort_output(bench)
-    sender = start(bench)
+    sender = start(bench, curve=TorqueSpeed(5, 2, 4))
     frame = control(target_id="demo", expires_at=0.08, mode=EFFORT)
     sender.tick(recording=bench.first, stamp=stamp(4), frame=frame)
     assert bench.send.call_args.args[1]["tau"] == pytest.approx([1.2, 0.7])
 
 
-@pytest.mark.parametrize(("mode", "effort", "q_des"), [("zero", 0, 0.102), ("feedforward", 1, 0.002)])
-def test_held_pd_target_at_no_load_speed_offsets_only_transmitted_effort(bench, mode, effort, q_des):
-    bench.doc["io"]["joint_command"]["effort_mode"] = mode
+@pytest.mark.parametrize(("field", "effort"), [({"constant": 0, "field": "tau"}, 0), ("tau", 1)])
+def test_torque_speed_preserves_the_controller_pd_reference_at_no_load_speed(bench, field, effort):
+    bench.doc["io"]["joint_command"]["fields"]["effort"] = field
     joints = bench.doc["joints"]["canonical_order"]
     bench.doc["limits"]["slew"] = dict.fromkeys(joints, 100)
-    bench.doc["conditioning"] = {
-        "torque_speed": {j: {"max_effort": 5, "rated_speed": 2, "no_load_speed": 4} for j in joints},
-    }
     frame = replace(bench.frame, targets=(
         ("joint0", pd(0.4, kd=0, tau_ff=1)), ("joint1", pd(0.3, kd=0)),
     ))
-    sender = start(bench)
+    sender = start(bench, curve=TorqueSpeed(5, 2, 4))
     sender.tick(recording=bench.first, stamp=stamp(4), frame=frame)
     assert bench.send.call_args.args[1]["tau"] == pytest.approx([0, effort])
     bench.clock.sleep(sender.period_s)
     bench.report["samples"][-1]["joint_state"]["velocity"][0] = 4
     held = sender.tick(recording=bench.report, stamp=stamp(24))
-    # At 4 rad/s, joint0 has no motoring torque left. Kp = 10, measured q = 0.102.
-    assert dict(held.targets)["joint0"].q_des == pytest.approx(q_des)
+    # A physical PD driver receives the controller's held target at every speed.
+    assert held.targets == frame.targets
     values = bench.send.call_args.args[1]
-    assert values["q"] == pytest.approx([q_des + 0.1, -0.3])
+    assert values["q"] == pytest.approx([.5, -.3])
     assert values["tau"] == pytest.approx([effort, 0])
+
+
+@pytest.mark.parametrize("fixed", [False, True])
+def test_validate_only_the_transmitted_pd_feedforward_against_the_torque_budget(bench, fixed):
+    if fixed:
+        bench.doc["io"]["joint_command"]["fields"]["effort"] = {"field": "tau", "constant": 0}
+    sender = start(bench)
+    frame = replace(bench.frame, targets=(("joint0", pd(.2, tau_ff=6)), ("joint1", pd(.4))))
+    if fixed:
+        sender.tick(recording=bench.first, stamp=stamp(4), frame=frame)
+        assert bench.send.call_args.args[1]["tau"] == [0., 0.]
+    else:
+        with pytest.raises(AuthorityError, match="tau_ff"):
+            sender.tick(recording=bench.first, stamp=stamp(4), frame=frame)
+        bench.send.assert_not_called()

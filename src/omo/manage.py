@@ -59,7 +59,7 @@ from pathlib import Path
 
 from botlab.hil.protocol import MAX_CHUNK_BYTES, HilError
 
-from . import __version__, authority, control_loop, plan_contract, standby
+from . import __version__, authority, control_loop, plan_contract, standby, terminal
 from . import _clock as time
 from ._errors import AuthorityError, OmoError
 from .acceleration.auto import TIMEOUT, converts, prepare_project
@@ -281,14 +281,36 @@ def _extract_profile(archive: tarfile.TarFile, members: dict, where: Path) -> No
         return
     _extract_member(archive, manifest, where)
     document = read_yaml(where / MANIFEST_PATH)
-    robot = document.get("robot") if isinstance(document, dict) else None
-    preset = robot.get("preset") if isinstance(robot, dict) else None
-    if isinstance(preset, str) and preset.endswith(".preset.yaml"):
-        # Never open an unchecked path from YAML. The manifest loader handles
-        # missing or invalid references, as it does for a full project.
-        for path in (preset, "config/runtime.yaml"):
-            if path in members:
-                _extract_member(archive, members[path], where)
+    if not isinstance(document, dict) or "io" not in document:
+        return
+    from .adapter.project import ROBOT_METADATA, needs_model, robot_metadata, robot_paths
+
+    # Metadata is emitted by the project compiler. A local static declaration
+    # also works. Neither inspection path runs the deployed controller.
+    declaration = ROBOT_METADATA if ROBOT_METADATA in members else "controller.py"
+    for name in (declaration, "config/runtime.yaml"):
+        if name in members:
+            _extract_member(archive, members[name], where)
+    model, preset, _ = robot_paths(where)
+    for name in {model, preset} - {declaration, "config/runtime.yaml", MANIFEST_PATH.as_posix()}:
+        if name in members:
+            _extract_member(archive, members[name], where)
+
+    if (where / model).is_file() and (where / preset).is_file():
+        from botlab._errors import BotLabError
+        from botlab._mjcf import mjcf_dependencies
+
+        config = read_yaml(where / preset)
+        metadata = robot_metadata(where) if declaration == ROBOT_METADATA else {}
+        if isinstance(config, dict) and (needs_model(config) or "resolutions" in metadata):
+            def stage(relative):
+                member = members.get(relative.as_posix())
+                if member is not None:
+                    _extract_member(archive, member, where)
+            try:
+                mjcf_dependencies((where / model).resolve(), root=where.resolve(), materialize=stage)
+            except BotLabError as exc:
+                raise Refused(str(exc)) from exc
 
 
 def _read_archive(stream, where: Path | None, *, profile_only=False, index: ArchiveIndex | None = None) -> list[str]:
@@ -476,6 +498,9 @@ def _runtime_record() -> dict:
     from botlab import __version__ as sdk
     from botlab.inference import controller_inference_info
 
+    from .acceleration.hardware import detect_board_name
+    from .acceleration.runtime import describe_backends, describe_model_backends, selected
+
     try:
         inference = controller_inference_info()
     except ValueError as exc:
@@ -490,6 +515,17 @@ def _runtime_record() -> dict:
     result = {"sdk": sdk, "sdk_revision": plan_contract.SDK_REVISION,
               "python": platform.python_version(), "dependencies": versions, "inference": inference,
               "kernel": "python"}
+    hardware = detect_board_name()
+    if hardware:
+        result["hardware"] = hardware
+    backends = describe_backends()
+    if backends:
+        result["backends"] = backends
+    selections = selected()
+    if selections:
+        model_backends = describe_model_backends(selections)
+        if model_backends:
+            result["model_backends"] = model_backends
     # Read the activated venv once. A later upgrade may change the current link.
     path = Path(sys.prefix).resolve() / "release.json"
     if path.is_file():
@@ -636,6 +672,8 @@ class Keeper:
         namespace: str = "/omo",
         timeout: float = 5.0,
         grace: float = GRACE_S,
+        terminal_command=None,
+        shell_cmd=None,
     ) -> None:
         self._bus = bus
         self._store = ControllerStore(root.resolve())
@@ -670,6 +708,10 @@ class Keeper:
         self._connection = None
         self._approval: PendingApproval | None = None
         self._owner = object()
+        self._terminals = terminal.TerminalManager(
+            self._terminal_event,
+            shell_cmd=shell_cmd if shell_cmd is not None else terminal_command,
+        )
         self._ops = {
             "status": self._status,
             "inspect": self._inspect,
@@ -689,6 +731,10 @@ class Keeper:
             "system.stage": self._system,
             "system.put": self._system,
             "system.install": self._system,
+            "terminal.open": self._terminal_open,
+            "terminal.input": self._terminal_input,
+            "terminal.resize": self._terminal_resize,
+            "terminal.close": self._terminal_close,
         }
 
     def start(self) -> None:
@@ -717,22 +763,24 @@ class Keeper:
     def close(self) -> None:
         """Answer what was asked, end a run that is going, and stop."""
         self._closing.set()
-        self._archives = OrderedDict()  # An in-flight preparation can finish on the old index.
-        if self._preparation is not None:
-            self._preparation.join()
-        thread = self._thread
-        if thread is None:
+        try:
+            self._archives = OrderedDict()  # An in-flight preparation can finish on the old index.
+            if self._preparation is not None:
+                self._preparation.join()
+            thread = self._thread
+            if thread is None:
+                return
+            self._thread = None
+            self._queue.put(None)
+            # Finish any in-flight start step before service exit.
+            thread.join()
+            with self._lock:
+                run = self._run
+            if run is not None:
+                self._end(run, "service")
+        finally:
             self._warm.close()
-            return
-        self._thread = None
-        self._queue.put(None)
-        # Finish any in-flight start step before service exit.
-        thread.join()
-        with self._lock:
-            run = self._run
-        if run is not None:
-            self._end(run, "service")
-        self._warm.close()
+            self._terminals.close_all()
 
     @property
     def running(self) -> bool:
@@ -797,6 +845,7 @@ class Keeper:
         finally:
             self._close_monitor()
             self._cancel_uploads()
+            self._terminals.close_all()
 
     def _expired(self, connection, request: dict, arrived: float) -> bool:
         # Backlogged messages cannot renew a lease or initiate a delayed handoff.
@@ -890,7 +939,42 @@ class Keeper:
         nobody if the link is down: it is all in the record a page reads."""
         self._bus.publish(EVENT, json.dumps({"event": event, **what}))
 
+    def _terminal_event(self, event: dict) -> None:
+        """Terminal output and exit go to the page that owns the session."""
+        self._bus.publish(EVENT, json.dumps(event), expected_connection=self._connection)
+
     # -- the requests ----------------------------------------------------------
+
+    def _terminal_open(self, request: dict) -> dict:
+        try:
+            return self._terminals.open(
+                cols=request.get("cols", terminal.DEFAULT_COLS),
+                rows=request.get("rows", terminal.DEFAULT_ROWS),
+            )
+        except (ValueError, OSError) as error:
+            raise Refused(str(error)) from error
+
+    def _terminal_input(self, request: dict) -> dict:
+        try:
+            self._terminals.write(request.get("session"), request.get("data"))
+        except (ValueError, OSError) as error:
+            raise Refused(str(error)) from error
+        return {}
+
+    def _terminal_resize(self, request: dict) -> dict:
+        try:
+            return self._terminals.resize(
+                request.get("session"), request.get("cols"), request.get("rows"),
+            )
+        except (ValueError, OSError) as error:
+            raise Refused(str(error)) from error
+
+    def _terminal_close(self, request: dict) -> dict:
+        try:
+            self._terminals.close(request.get("session"))
+        except (ValueError, OSError) as error:
+            raise Refused(str(error)) from error
+        return {}
 
     def _inspect(self, request: dict) -> dict:
         # Inspection is read-only and cannot select a profile or trigger a handoff.
@@ -910,9 +994,11 @@ class Keeper:
                 "pause": self._simulation is not None,
                 "inspect": self._inspection is not None,
                 "hardware_output": False,
+                "hal_or_hardware_watchdog": "unknown",
                 **({"robot_debug": 1, "robot_sample": robot_sample.ENCODING} if paired else {}),
                 **({"upgrade": self._upgrade.capability()} if paired and self._upgrade else {}),
                 **({"direct_link": DIRECT_LINK} if self._simulation is not None and self._channel is not None else {}),
+                **({"terminal": 1} if terminal.is_supported() else {}),
                 "projects": 1, "deploymentVersions": 1, "stagedDeploy": 1, "gzipUpload": 1,
             },
             "simulation": self._simulation.status() if self._simulation is not None else None,
@@ -1048,6 +1134,7 @@ class Keeper:
             monitor.close()
 
     def _drop_link(self):
+        self._terminals.close_all()
         self._close_monitor()
         with self._lock:
             run = self._run
@@ -1149,6 +1236,7 @@ class Keeper:
                                     self._stream_event, _host_environment(), self._stream_frame)
             heartbeat(self._monitor.process)
             return {"stream": stream, "blocked": self._monitor.blocked, "motion": self._monitor.motion,
+                    "sender_watchdog": self._monitor.manifest.document["protection"]["sender_watchdog"],
                     "calibration_motion": self._monitor.calibration_motion,
                     "calibration_blocked": self._monitor.calibration_blocked,
                     "calibration_coordinates": self._monitor.calibration_coordinates,
@@ -1173,8 +1261,8 @@ class Keeper:
             last, positions = monitor.last_joint or (None, None)
         else:
             last = monitor.last
-        if last is None or time.monotonic() - last > 1:
-            raise Refused("Fresh joint measurements required" if calibrating else "Fresh calibrated measurements required")
+        if last is None:
+            raise Refused("Joint measurements required" if calibrating else "Calibrated measurements required")
         if request.get("confirm_motion") is not True or "checks" in request:
             raise Refused("Motion was not confirmed for this session")
         options = {"confirm_motion": request["confirm_motion"], "stream": monitor.stream,

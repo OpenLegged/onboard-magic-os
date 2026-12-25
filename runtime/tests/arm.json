@@ -15,15 +15,19 @@
           "jointQposOffset": 0,
           "jointQvelOffset": 0,
           "jointNames": ["joint0", "joint1"],
-          "jointPositionLimits": {"joint0": [-2, 2], "joint1": [-2, 2]},
+          "limits": {
+            "position": [-2, 2],
+            "velocity": [-5, 5],
+            "effort": {"joint0": [-5, 5], "joint1": [-7, 7]},
+            "gains": {"kp": [0, 25], "kd": [0, 1]}
+          },
           "limitPdTargetToJointRange": true,
           "policyJointOrder": [0, 1],
           "motorJointOrder": [0, 1],
           "defaultJointPositions": [0, 0],
           "actionScale": 1,
           "kp": [10, 20],
-          "kd": [0.5, 0.8],
-          "effortLimit": [5, 7]
+          "kd": [0.5, 0.8]
         }
       }
     ],
@@ -39,7 +43,7 @@
       "simulator": "mujoco",
       "requiredNodeTypes": ["obs-constant", "obs-dof-pos", "obs-dof-vel", "out-mujoco", "proc-action-hook", "proc-pd"]
     },
-    "projectDigest": "542e03ca74ad4adb42358454e0e4745f430f79f6a3189fb708c452cf29dd412a",
+    "projectDigest": "ff8d76730670b451680560b98c4aed6ea05a8bda1c5ab6f1398cd2df8d36e3eb",
     "plan": {
       "version": 1,
       "robot": "assets/robot.xml",

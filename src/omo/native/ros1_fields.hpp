@@ -185,6 +185,12 @@ struct Value : Path {
         check(field->kind == Kind::String, "expected string feedback");
         return item(msg, i).text;
     }
+    int64_t joint_id(const void* msg, size_t i) const {
+        const auto bits = item(msg, i).bits;
+        // Reject two's-complement negative values before the narrowing cast.
+        check(integer() && bits <= field->maximum() && bits <= INT64_MAX, "invalid ROS 1 joint id");
+        return static_cast<int64_t>(bits);
+    }
     bool flag(const void* msg) const {
         check(field->kind == Kind::Boolean && !field->array(), "expected boolean hardware status");
         return item(msg).bits != 0;
@@ -473,6 +479,42 @@ struct JointRows {
     }
 };
 } // namespace detail
+
+struct Column : Path {
+    Column(const Layout& layout, const std::string& path, bool array) : Path(layout, path) {
+        check(field->array() == array, "command field shape differs from YAML");
+    }
+    const Layout& nested() const {
+        check(bool(field->nested), "expected nested ROS 1 command");
+        return *field->nested;
+    }
+    Data& base(void* data) const {
+        auto* slot = static_cast<Data*>(data);
+        for (auto index : indices) slot = &slot->children.at(index);
+        return *slot;
+    }
+    void resize(void* data, size_t size, detail::Budget& budget) const {
+        if (field->array()) detail::size_array(*field, base(data), size, budget);
+    }
+    Data* at(void* data, size_t i) const {
+        auto& slot = base(data);
+        return field->array() ? &slot.children.at(i) : &slot;
+    }
+    void name(void* data, size_t i, PyObject* value) const {
+        check(field->kind == Kind::String, "expected ROS 1 command string");
+        detail::store_string(*at(data, i), value);
+    }
+    void joint_id(void* data, size_t i, PyObject* value) const {
+        const auto n = PyLong_AsUnsignedLongLong(value);
+        check(!PyErr_Occurred() && field->integer() && n <= field->maximum(),
+              "invalid ROS 1 command joint id");
+        at(data, i)->bits = n;
+    }
+    void number(void* data, size_t i, double value) const {
+        check(field->kind == Kind::Real, "expected ROS 1 command number");
+        field->set_real(*at(data, i), value);
+    }
+};
 
 inline void reset(const Layout& layout, Data& data) {
     detail::Budget budget;

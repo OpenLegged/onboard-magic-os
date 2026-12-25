@@ -18,13 +18,19 @@ struct Feedback {
     explicit Feedback(std::size_t joints) : position(joints), velocity(joints) {}
 };
 
+struct TorqueSpeed {
+    double max_effort, rated_speed, no_load_speed;
+};
+
 struct Command {
-    // Keep clipped endpoints in the same precision as the configured joint ranges.
-    std::vector<double> position;
-    Vector velocity, kp, kd, feedforward, effort_limit, effort;
+    // Preserve decimal preset values, including exact endpoints of allowed ranges.
+    std::vector<double> position, kp, kd, effort_limit;
+    Vector velocity, feedforward, effort;
+    // Immutable in native joint order. A held target uses the latest measured speed.
+    std::shared_ptr<const std::vector<TorqueSpeed>> torque_speed;
     explicit Command(std::size_t joints)
-        : position(joints), velocity(joints), kp(joints), kd(joints),
-          feedforward(joints), effort_limit(joints), effort(joints) {}
+        : position(joints), kp(joints), kd(joints), effort_limit(joints),
+          velocity(joints), feedforward(joints), effort(joints) {}
 };
 
 bool valid_feedback(const Feedback&, std::size_t joints) noexcept;

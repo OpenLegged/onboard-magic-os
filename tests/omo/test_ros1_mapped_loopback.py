@@ -33,7 +33,7 @@ def test_ros1_mapped_loopback(tmp_path, backend):
 
 
 def _profile(backend):
-    from omo.adapter import validate_manifest
+    from omo.adapter.manifest import _validate_profile
 
     doc = _driver_profile().document
     io = doc["io"]
@@ -72,7 +72,7 @@ def _profile(backend):
         # Two feedback topics, one position packet in fixed vendor order.
         io["outputs"] = {"arm": dict(
             node="/bench/aux", topic="/bench/positions", type="sensor_msgs/msg/JointState",
-            joints=["joint1", "joint0"], units=report["units"], effort_mode="feedforward",
+            joints=["joint1", "joint0"], units=report["units"],
             fields=dict(stamp="header.stamp", name="name", position="position",
                         velocity="velocity", effort="effort"),
         )}
@@ -80,7 +80,7 @@ def _profile(backend):
         io["inputs"]["hip"]["fields"]["meas_stamp"] = "stamp"
         for spec in io["outputs"].values():
             spec["fields"]["meas_stamp"] = "measured"
-    return validate_manifest(doc)
+    return _validate_profile(doc)
 
 
 def _check_commands(commands, periodic, name, position, gain):

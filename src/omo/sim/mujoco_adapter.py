@@ -47,6 +47,7 @@ from ..contract import (
     torque,
 )
 from ..torque_speed import TorqueSpeed
+from .commands import PresetLimits, Slew, control_units
 
 
 @dataclass(frozen=True)
@@ -72,6 +73,7 @@ class SimAdapter:
         decimation: int = 1,
         imu: ImuSensors | None = None,
         torque_speed: Mapping[str, TorqueSpeed] | None = None,
+        preset_limits: PresetLimits | None = None,
         limit_pd_target_to_joint_range: bool = True,
         mujoco=None,
     ):
@@ -90,6 +92,15 @@ class SimAdapter:
         read, self.modes = read_joints(mujoco, model)
         self.actuation: Mapping[str, Actuation] = {name: entry for name, (entry, _) in read.items()}
         self.limits: Mapping[str, JointLimits] = {name: limits for name, (_, limits) in read.items()}
+        self._preset = preset_limits
+        self._slew = Slew(preset_limits)
+        if preset_limits:
+            if not preset_limits.joints.keys() <= read.keys():
+                raise AdapterError("preset jointNames must match the actuator joints")
+            self.limits = {
+                name: limit.intersect(preset_limits.joints[name]) if name in preset_limits.joints else limit
+                for name, limit in self.limits.items()
+            }
         if type(limit_pd_target_to_joint_range) is not bool:
             raise AdapterError("limit_pd_target_to_joint_range must be a boolean")
         if not limit_pd_target_to_joint_range and self.modes == MODES:
@@ -97,12 +108,24 @@ class SimAdapter:
             # physical joint and the drive still enforces the torque bounds.
             self.limits = {name: dataclasses.replace(limit, position=None)
                            for name, limit in self.limits.items()}
+        self._raw_effort_scales = {}
         if torque_speed is not None:
-            if self.modes != MODES or len(read) != model.nu:
+            if len(read) != model.nu:
                 raise AdapterError("torque_speed requires direct joint torque actuators")
-            if (torque_speed.keys() != read.keys()
-                    or any(not isinstance(c, TorqueSpeed) for c in torque_speed.values())):
+            # Presets cover all joints of each *declaring* robot. Other
+            # robots in a composed model may have no curve at all.
+            covered = torque_speed.keys() <= read.keys() if preset_limits else torque_speed.keys() == read.keys()
+            if not covered or any(not isinstance(c, TorqueSpeed) for c in torque_speed.values()):
                 raise AdapterError("torque_speed requires one curve per actuated joint")
+            if self.modes == (MUJOCO_CTRL,):
+                for name in torque_speed:
+                    units = preset_limits.units.get(name) if preset_limits else None
+                    if units is None:
+                        # Legacy curves without nested limits still require a
+                        # known motor or servo transmission.
+                        units = control_units(mujoco, model, read[name][0].actuator)
+                    if units[0] == "effort":
+                        self._raw_effort_scales[name] = units[1]
         self._curves = dict(torque_speed) if torque_speed is not None else None
         self._joint_of_actuator = {entry.actuator: name for name, entry in self.actuation.items()}
         self._imu = _read_imu(mujoco, model, imu)
@@ -229,6 +252,17 @@ class SimAdapter:
         if frame.kind == STOP:
             self._end(STOPPED, f"stop command {frame.sequence}")
             return Receipt(True, frame.sequence, None, now)
+        # A transport repeat only takes a new sequence. The original deadline
+        # and reference distinguish it from a new, possibly identical policy tick.
+        previous = self._active
+        if previous is None or frame.expires_at != previous.expires_at or frame.targets != previous.targets:
+            try:
+                if frame.mode == MUJOCO_CTRL and self._preset:
+                    for name, target in frame.targets:
+                        self._preset.checked(name, target)
+                self._slew.accept(frame.targets, now)
+            except AdapterError as exc:
+                return Receipt(False, frame.sequence, str(exc), now)
         self._session = frame.session
         self._last_sequence = frame.sequence
         self._active = frame
@@ -250,6 +284,7 @@ class SimAdapter:
     def release(self) -> None:
         """Hand control back: the command ends and the session unbinds."""
         self._end(STOPPED, "control released")
+        self._slew.reset()
         self._session = None
         self._last_sequence = -1
 
@@ -258,6 +293,7 @@ class SimAdapter:
         forgotten. Restoring the physics state is the model owner's call."""
         self._generation += 1
         self._end(IDLE, None)
+        self._slew.reset()
         self._session = None
         self._last_sequence = -1
         self._periods = 0
@@ -272,6 +308,16 @@ class SimAdapter:
         self._targets = {}
         self._status, self._reason = status, reason
 
+    def _native_step_disabled(self):
+        # ctrl=0 would drive a position servo toward zero. Suppress
+        # actuation for this step only, including any filter state.
+        flags = self.model.opt.disableflags
+        try:
+            self.model.opt.disableflags = flags | int(self._mujoco.mjtDisableBit.mjDSBL_ACTUATION)
+            self._mujoco.mj_step(self.model, self.data)
+        finally:
+            self.model.opt.disableflags = flags
+
     def _substep(self) -> None:
         data = self.data
         active = self._active
@@ -280,17 +326,23 @@ class SimAdapter:
             active = None
         if self.modes == (MUJOCO_CTRL,):
             if active is None:
-                # ctrl=0 would drive a position servo toward zero. Suppress
-                # actuation for this step only, including any filter state.
-                flags = self.model.opt.disableflags
-                try:
-                    self.model.opt.disableflags = flags | int(self._mujoco.mjtDisableBit.mjDSBL_ACTUATION)
-                    self._mujoco.mj_step(self.model, data)
-                finally:
-                    self.model.opt.disableflags = flags
+                self._native_step_disabled()
             else:
                 for name, entry in self.actuation.items():
-                    data.ctrl[entry.actuator] = self._targets[name].ctrl
+                    value = self._targets[name].ctrl
+                    if name in self._raw_effort_scales and value:
+                        scale = self._raw_effort_scales[name]
+                        bounds = self.limits[name].effort
+                        try:
+                            value = self._curves[name].clip(
+                                value * scale, float(data.qvel[entry.dof]),
+                                bounds.low if bounds else None, bounds.high if bounds else None,
+                            ) / scale
+                        except AdapterError as exc:
+                            self._end(FAULT, f"joint {name!r}: {exc}; motors are off")
+                            self._native_step_disabled()
+                            return
+                    data.ctrl[entry.actuator] = value
                 self._mujoco.mj_step(self.model, data)
             return
         torques = {}
@@ -304,7 +356,7 @@ class SimAdapter:
             try:
                 if not math.isfinite(value):
                     raise AdapterError("torque is not finite")
-                if self._curves is not None:
+                if self._curves is not None and name in self._curves:
                     # Re-evaluate on this substep's velocity, never on the previous ctrl.
                     curve = self._curves[name]
                     if active.mode == EFFORT:
@@ -323,7 +375,7 @@ class SimAdapter:
         self._mujoco.mj_step(self.model, data)
 
 
-def read_joints(mujoco, model) -> tuple[dict[str, tuple[Actuation, JointLimits]], tuple[str, ...]]:
+def read_joints(mujoco, model, *, names=None) -> tuple[dict[str, tuple[Actuation, JointLimits]], tuple[str, ...]]:
     """A raw control vector has one meaning across both ends of a simulation.
     Only a model made entirely of unit torque drives can take joint torques."""
     scalar = (int(mujoco.mjtJoint.mjJNT_HINGE), int(mujoco.mjtJoint.mjJNT_SLIDE))
@@ -334,6 +386,8 @@ def read_joints(mujoco, model) -> tuple[dict[str, tuple[Actuation, JointLimits]]
             continue
         joint = int(model.actuator_trnid[actuator, 0])
         name = mujoco.mj_id2name(model, mujoco.mjtObj.mjOBJ_JOINT, joint) or ""
+        if names is not None and name not in names:
+            continue
         label = repr(name) if name else str(joint)
         if int(model.jnt_type[joint]) not in scalar:
             raise AdapterError(f"joint {label}: not a hinge or slide joint; OMO commands scalar joints")
@@ -371,6 +425,8 @@ def _joint_limits(model, joint: int, actuator: int, direct: bool) -> JointLimits
     if not direct:
         return JointLimits(position=position)
     spans = []
+    if model.jnt_actfrclimited[joint]:
+        spans.append(model.jnt_actfrcrange[joint])
     if model.actuator_ctrllimited[actuator]:
         spans.append(model.actuator_ctrlrange[actuator])
     if model.actuator_forcelimited[actuator]:

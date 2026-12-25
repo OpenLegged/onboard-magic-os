@@ -4,11 +4,11 @@ import threading
 from time import monotonic, sleep
 
 import pytest
-import yaml
 
 from omo import authority, manage
 from omo.ownership_approval import _selected, fingerprint, review
 from tests.omo.conftest import complete_document
+from tests.omo.deployment_fixture import deployment_files, ownership_document
 from tests.omo.test_authority import BOTH, Board
 from tests.omo.test_manage import ARM, CRASHES, PROJECT, SAYS_IT_ALL, Managed, a_host
 
@@ -27,8 +27,7 @@ def device(tmp_path, monkeypatch):
 
 
 def deploy(held, doc, approve=False):
-    files = [*ARM, ("config/sim2real.yaml", yaml.safe_dump(doc).encode())]
-    ref = held.deploy(files)
+    ref = held.deploy(deployment_files(doc, ARM))
     if approve:
         with held.keeper._store.transaction():
             _, plan = _selected(held.keeper._store, PROJECT["id"])
@@ -38,26 +37,42 @@ def deploy(held, doc, approve=False):
 
 
 def configured(held):
-    return deploy(held, {"lifecycle": complete_document()["lifecycle"], "calibration": None}, True)
+    return deploy(held, {"lifecycle": complete_document()["lifecycle"]}, True)
 
 
 def test_invalid_threads_refused_before_any_handoff(device):
     held, board = device
-    doc = {**complete_document(), "inference": {"ort_threads": False}}
+    doc = {**ownership_document(), "inference": {"ort_threads": False}}
     reply = held.ask("start", **deploy(held, doc))
     assert not reply["ok"] and "inference.ort_threads" in reply["error"]
     assert not board.calls and not held.keeper.running
 
 
+@pytest.mark.parametrize(("missing", "detail"), [
+    (".omo/robot.json", "controller.py"), ("arm.preset.yaml", "arm.preset.yaml"),
+    ("assets/robot.xml", "assets/robot.xml"),
+])
+def test_incomplete_robot_cannot_use_an_existing_handoff_approval(device, missing, detail):
+    held, board = device
+    doc = ownership_document()
+    deploy(held, doc, approve=True)
+    files = dict(deployment_files(doc, ARM))
+    del files[missing]
+    ref = held.deploy(list(files.items()))
+    reply = held.ask("start", project_id=PROJECT["id"], build_id=ref["current_build_id"])
+    assert not reply["ok"] and detail in reply["error"], reply
+    assert not board.calls and not held.keeper.running
+
+
 def test_deploy_review_and_unapproved_start_never_run_commands(device):
     held, board = device
-    args = deploy(held, complete_document())
+    args = deploy(held, ownership_document())
     response = held.ask("start", **args, approve=True)
     assert not response["ok"] and "omo adapter ownership" in response["error"]
     assert not board.calls and not held.keeper.running
     configured(held)
     assert not board.calls
-    changed = complete_document()
+    changed = ownership_document()
     changed["lifecycle"]["on_start"][0]["command"].append("extra")
     assert "BotLab" in held.ask("start", **deploy(held, changed))["error"]
     assert not board.calls
@@ -66,19 +81,26 @@ def test_deploy_review_and_unapproved_start_never_run_commands(device):
 @pytest.mark.parametrize("value", [None, [], "start", ["bad\0command"]])
 def test_partial_command_configuration_is_refused_before_takeover(device, value):
     held, board = device
-    doc = complete_document()
+    doc = ownership_document()
     doc["lifecycle"]["on_start"][0]["command"] = value
     reply = held.ask("start", **deploy(held, doc))
     assert not reply["ok"] and "on_start[0]" in reply["error"]
     assert not board.calls
 
 
-@pytest.mark.parametrize("doc", [{}, {"lifecycle": {"on_start": [], "on_stop": []}}, {"lifecycle": None}])
+@pytest.mark.parametrize("doc", [{}, {"lifecycle": {"on_start": [], "on_stop": []}}, {"inference": {"ort_threads": 2}}])
 def test_hil_without_writers_needs_no_board_approval_or_probes(device, doc):
     held, board = device
     assert held.ask("start", **deploy(held, doc))["ok"]
     run = held.hear("run.ended")["run"]
     assert run["ended"] == "finished" and "lifecycle" not in run and not board.calls
+
+
+def test_null_lifecycle_is_refused_before_takeover(device):
+    held, board = device
+    reply = held.ask("start", **deploy(held, {"lifecycle": None}))
+    assert not reply["ok"] and "lifecycle" in reply["error"]
+    assert not board.calls and not held.keeper.running
 
 
 @pytest.mark.parametrize("end", ["finished", "crashed", "stop", "close"])

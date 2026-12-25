@@ -64,10 +64,11 @@ def _exercise():
 
     columns = {key: key for key in ("name", "position", "velocity", "effort")}
     state_tx, state_rx, state = endpoints(
-        "observed", joint_type, dict(columns, stamp="header.stamp", meas_stamp="header.stamp"), output=False)
+        "observed", joint_type, dict(columns, stamp="header.stamp", publish_stamp="header.stamp",
+                                     meas_stamp="header.stamp"), output=False)
     tx, rx, command = endpoints(
         "requested", joint_type, dict(columns, stamp="header.stamp", frame_id="header.frame_id"), output=True)
-    io = dict(clocks=None, freshness=dict(max_age_s=0., max_skew_s=.02), joint_state=state, joint_command=command)
+    io = dict(clocks=None, joint_state=state, joint_command=command)
     config = dict(joint_index=state_rx, imu_index=None, order=names, health_s=5., io=io, frame_id="bench")
 
     def feedback(*, reverse=False):
@@ -318,10 +319,10 @@ def _exercise():
     # samples it. Neither the payload nor the original receipt may change.
     imu_tx, imu_rx, io["imu"] = endpoints(
         "inertial", "sensor_msgs/msg/Imu",
-        dict(stamp="header.stamp", orientation="orientation", angular_velocity="angular_velocity",
+        dict(stamp="header.stamp", publish_stamp="header.stamp", orientation="orientation",
+             angular_velocity="angular_velocity",
              linear_acceleration="linear_acceleration"), output=False)
     config.update(imu_index=imu_rx, background_receive=True)
-    io["freshness"]["max_skew_s"] = 2.
     feedback()
     api.stream_start(host, seq_tx, config, hz, 0., time.monotonic() + 5.)
     try:
@@ -357,7 +358,7 @@ def _exercise():
 
     # Advance one ROS clock at a time so this pairing test has no dependency
     # on scheduler jitter or the relative arrival times of DDS packets.
-    io.update(clocks={"joint_state": "ros", "imu": "ros"}, freshness=dict(max_age_s=0., max_skew_s=.02))
+    io["clocks"] = {"joint_state": "ros", "imu": "ros"}
     config.update(health_s=.8)
 
     def send_joint(sec):
@@ -373,12 +374,15 @@ def _exercise():
         pair = api.stream_sample(host)
         send_joint(11)
         send_joint(12)
-        assert api.stream_sample(host) == pair and api.stream_feedback(host) == pair[0][0]
+        latest, reused = api.stream_sample(host)
+        assert latest[2]["position"][0] == 12. and reused == pair[1]
+        assert api.stream_feedback(host) == latest[0] > pair[0][0]
         send_imu(12, 12.)
         joint, imu = api.stream_sample(host)
         assert joint[2]["position"][0] == imu[2]["angular_velocity"]["x"] == 12.
         send_imu(13, 13.)
-        assert api.stream_sample(host) == (joint, imu)
+        reused, latest = api.stream_sample(host)
+        assert reused == joint and latest[2]["angular_velocity"]["x"] == 13.
         time.sleep(.81)
         try:
             api.stream_feedback(host)

@@ -136,9 +136,10 @@ let done = false;
 function finish(code = 0) {
   if (done) return;
   done = true;
-  process.stdout.write(JSON.stringify(report) + '\n');
   socket.close();
-  process.exit(code);
+  process.stdout.write(JSON.stringify(report) + '\n', () => {
+    process.exit(code);
+  });
 }
 setTimeout(() => {
   report.failures.push('the page was still waiting after 60 s');

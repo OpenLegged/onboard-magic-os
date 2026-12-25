@@ -116,6 +116,24 @@ void rates_and_effort() {
     CHECK(rig.board.stops == 1);
 }
 
+void speed_derating_between_updates() {
+    Rig rig;
+    const float velocities[] = {1, 2, 3, -3};
+    rig.board.change_sample = [&](Feedback& f, TimePoint&) {
+        f.position[0] = f.angular_velocity[0] = 0;
+        f.velocity[0] = velocities[rig.board.reads - 1];
+    };
+    rig.policy.during_update = [](Command& c) {
+        c.kd[0] = 0;
+        c.torque_speed = std::make_shared<const std::vector<TorqueSpeed>>(
+            std::vector<TorqueSpeed>{{2, 1, 3}});
+    };
+    auto result = rig.loop.run(4);
+    CHECK(result.reason == StopReason::completed && result.updates == 1);
+    const float expected[] = {2, 1, 0, 2};
+    for (std::size_t i = 0; i < 4; ++i) CHECK(rig.board.writes[i].effort == expected[i]);
+}
+
 void skip_missed_slots() {
     Rig rig;
     CHECK(rig.loop.step());
@@ -269,6 +287,7 @@ void exceptions_and_configuration() {
 int main() {
     try {
         rates_and_effort();
+        speed_derating_between_updates();
         skip_missed_slots();
         deadlines();
         ownership_and_stop();

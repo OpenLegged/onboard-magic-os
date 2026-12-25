@@ -45,6 +45,19 @@ def profile_path(project: Path) -> Path:
     return path
 
 
+def direct_document():
+    """Exercise the direct encoder independently of mapped output selectors."""
+    from omo.adapter import load_manifest
+
+    doc = load_manifest(EXAMPLE).document
+    io = doc["io"]
+    spec = io.pop("outputs")["motors"]
+    spec.pop("joints")
+    io["qos"]["joint_command"] = spec.pop("qos")
+    io["joint_command"] = spec
+    return doc
+
+
 def complete_document() -> dict:
     return {
         "adapter": {"id": "example", "version": "1.0.0", "interface_version": 1},

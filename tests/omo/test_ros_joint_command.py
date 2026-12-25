@@ -43,15 +43,15 @@ def _exercise(convert):
     units = spec["units"]
     full = tuple(units)
     without_gains = ("position", "velocity", "effort")
-    for columns, effort_mode in (
-        (full, "feedforward"), (full, "zero"), (("effort",), "feedforward"),
-        (without_gains, "feedforward"), (without_gains, "zero"),
-        (("velocity", "kd"), "feedforward"),
+    for columns, fixed in (
+        (full, False), (full, True), (("effort",), False),
+        (without_gains, False), (without_gains, True),
+        (("velocity", "kd"), False),
     ):
         mode, targets = (EFFORT, (Effort(.7), Effort(-1.2))) if columns == ("effort",) else (POSITION_PD, pd)
         spec["fields"] = {k: v for k, v in fields.items() if k not in units or k in columns}
         spec["units"] = {k: units[k] for k in columns}
-        spec["effort_mode"] = effort_mode
+        spec["fixed_fields"] = {"effort": 0.0} if fixed else {}
         assert manifest.controller_modes == (mode,)
         encoder = CommandEncoder(manifest)
         for seq in (1, 2):

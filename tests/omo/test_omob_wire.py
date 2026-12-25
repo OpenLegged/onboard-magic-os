@@ -536,6 +536,33 @@ def encoded(link, frame, telemetry):
     return link.encode(COMMAND, transport.RelayCommand("", frame, telemetry))
 
 
+def test_substep_feedforward_tracks_each_command_on_a_cached_layout(monkeypatch):
+    monkeypatch.setattr(omob.time, "time", lambda: STAMP)
+    link = omob.OmobLink(omob.load())
+    frame = CommandFrame("sim", 1, SESSION, "omo", "run", 1, 0.1, mode="botlab", output={"substepPd": PD})
+    ordinary, = encoded(link, frame, None)
+    for values in ([0.125, -0.25], [0.0, 1.5]):
+        message = replace(frame, output={"substepPd": {**PD, "tauFf": values}})
+        raw, = encoded(link, message, None)
+        assert raw == codec_frame(message, None)
+        decoded = omob.load().frames.decode_omo_command_frame(raw)
+        assert decoded.output.substep_pd["tauFf"].tolist() == values
+        received, _ = transport.decode_web_command(omob._command_text(decoded))
+        assert received.output["substepPd"]["tauFf"] == values
+    assert encoded(link, frame, None)[0] == ordinary
+    with pytest.raises(OmoError, match="substepPd.tauFf"):
+        encoded(link, replace(frame, output={"substepPd": {**PD, "tauFf": [math.nan, 1.0]}}), None)
+
+
+def test_a_codec_too_old_for_feedforward_cannot_silently_drop_it(monkeypatch):
+    monkeypatch.delattr(omob.load().frames, "OMO_COMMAND_HAS_TAU_FF", raising=False)
+    link = omob.OmobLink(omob.load())
+    frame = CommandFrame("sim", 1, SESSION, "omo", "run", 1, 0.1, mode="botlab",
+                         output={"substep_pd": {**PD, "tauFf": [0.125, -0.25]}})
+    with pytest.raises(OmoError, match="substepPd.tauFf requires a botlab-python codec"):
+        encoded(link, frame, None)
+
+
 @pytest.mark.parametrize("output, shape", [
     ({"ctrl": CTRL}, True),
     ({"ctrl": list(range(29))}, True),

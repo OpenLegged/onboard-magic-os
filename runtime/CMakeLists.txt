@@ -4,7 +4,7 @@ option(OMO_WITH_ONNX "Run model-onnx nodes with ONNX Runtime" OFF)
 find_package(simdjson CONFIG REQUIRED)
 find_package(Threads REQUIRED)
 
-add_library(omo_runtime STATIC src/runtime.cpp src/graph.cpp src/plan.cpp src/loop.cpp src/model.cpp)
+add_library(omo_runtime STATIC src/runtime.cpp src/graph.cpp src/limits.cpp src/plan.cpp src/loop.cpp src/model.cpp)
 target_compile_features(omo_runtime PUBLIC cxx_std_17)
 target_include_directories(omo_runtime PUBLIC include)
 target_link_libraries(omo_runtime PRIVATE simdjson::simdjson Threads::Threads)

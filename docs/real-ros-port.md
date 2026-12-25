@@ -2,7 +2,7 @@
 
 BotLab 用一个设备会话串联只读采集和真机输出。板端采集进程按[项目映射](sim2real.md#按项目名称绑定-ros-话题)订阅关节、具名传感器及可用的 IMU，开始标定或运行项目时切换为发送进程。两种输出共用设备读取、控制权交接、限位、编码和停止流程。网页可用固定基座仿真对照已发指令，仿真结果不进入真机控制环。
 
-ROS 1 和 ROS 2 均通过 [`RosEndpoints`](https://github.com/OpenLegged/onboard-magic-os/blob/main/src/omo/ros/endpoints.py) 管理订阅、发布和回调。[HIL](hil.md) 通过[仿真话题](hil.md#统一状态与指令)与网页同步步进。真机按 [`sim2real.yaml`](sim2real.md) 直接映射原厂节点、话题和消息类型，按板端时钟运行。切换 ROS 版本不改变控制器接口、采集流程、控制权交接或停止流程。整体分工见 [OMO 架构](architecture.md)。
+ROS 1 和 ROS 2 均通过 [`RosEndpoints`](https://github.com/OpenLegged/onboard-magic-os/blob/main/src/omo/ros/endpoints.py) 管理订阅、发布和回调。[网页 HIL](hil.md#时钟与调度) 按仿真时钟同步步进。真机按 [`sim2real.yaml`](sim2real.md) 直接映射原厂节点、话题和消息类型，按板端时钟运行。切换 ROS 版本不改变控制器接口、采集流程、控制权交接或停止流程。整体分工见 [OMO 架构](architecture.md)。
 
 [新版板卡服务](omo-assistant.md)通过 SSH 隧道或局域网 / USB 直连提供相同的真机功能。两者共用设备锁，切换前须停止任务、核对结果并断开当前连接。新连接需重新采集和确认动作。
 
@@ -25,7 +25,7 @@ ROS 1 和 ROS 2 均通过 [`RosEndpoints`](https://github.com/OpenLegged/onboard
 
 板端[管理服务](https://github.com/OpenLegged/onboard-magic-os/blob/main/src/omo/manage.py)收到 `robot.observe` 后校验当前部署版本和文件，启动[只读采集](https://github.com/OpenLegged/onboard-magic-os/blob/main/src/omo/real/monitor.py)，不运行项目控制器。网页用 `robot.alive` 为当前采集或真机输出续期。板端按单调时钟计算，保活间隔达到 1.5 秒或收到管道关闭信号时，[会话](https://github.com/OpenLegged/onboard-magic-os/blob/main/src/omo/real/live.py)取消。`robot.close` 关闭匹配的采集流，若已切换为输出则请求结束该次运行。
 
-**开始输出**　`start` 请求须指定 `mode=real`、`confirm_motion: true`，并匹配同一连接、采集流、设备、项目和当前构建。服务要求最近一次合格的采集样本距今不超过 1 秒，按板端采集进程读出样本的时刻计算。这个检查与传感器年龄、网页保活相互独立。
+**开始输出**　`start` 请求须指定 `mode=real`、`confirm_motion: true`，并匹配同一连接、采集流、设备、项目和当前构建。服务要求最近一次合格的采集样本距今不超过 1 秒，按板端采集进程读出样本的时刻计算。这项启动检查和网页续租独立生效。运行中记录的观测年龄不设门限。
 
 **从采集切换到控制**　服务先检查所选操作的配置、采集样本、标定动作参数及启停授权。预检失败时保留采集。通过后关闭采集进程。发送进程为项目运行准备策略子进程，关节标定则直接生成正弦目标。发送进程准备输入订阅和消息类型，在设备锁内执行 `on_start`，随后检查现场 ROS 图、指令接收方、独占写入权和新反馈。切换后失败不会自动恢复采集。具体顺序和失败处理见[板端控制权交接](sim2real.md#板端控制权交接)。
 
@@ -42,7 +42,7 @@ BotLab 和 OMO 都更新后，在「真机运行」中使用项目已有的 `rob
 3. 按住时，若最近一次有效按键携带的板端时间已过去 250 ms，策略清空按键和渐变状态。网络排队时间计入，网页无需与板端对时。
 4. 断线重连、板端拒收按键或发送失败后，网页不再重发旧按键，需松开再按。带有 Ctrl、Alt 或 Command 修饰键的快捷键不会触发遥控。
 5. 五阶段项目首次完成 `startup_phase = 5` 的计算后才开放按键。前四阶段按住的键不会自动生效。没有这个阶段指标的项目在首次计算后按项目绑定开放。
-6. 对支持遥控的真机策略，独立发送进程等待单次策略响应超过 250 ms 时走原有故障停止流程。低频策略的等待上限取 250 ms 和两个控制周期中的较大值。原有观测与发送时限仍按项目配置执行。
+6. 对支持遥控的真机策略，独立发送进程等待单次策略响应超过 250 ms 时走原有故障停止流程。低频策略的等待上限取 250 ms 和两个控制周期中的较大值。这项遥控检查独立于可选的发送超时。
 
 回零指向策略输入零速度，控制器继续运行。停止真机任务仍使用「停止」。板端通过 `sample.telemetry.drive_keys` 和 `drive_tick` 通知网页当前可用键位及板端单调时钟时间。旧版 OMO 不提供这些字段，网页不会发送按键。
 
@@ -50,16 +50,16 @@ BotLab 和 OMO 都更新后，在「真机运行」中使用项目已有的 `rob
 
 采集开始时，OMO 分别判断关节标定和策略运行是否具备所需配置。修改动作参数可直接重试。更改项目配置后需要重新部署并采集。
 
-只读采集、启停授权审核和关节标定都会校验部署包的 SHA-256 和归档结构，只提取 `config/sim2real.yaml`。若其中指定了 `robot.preset`，还会提取对应的 preset 和 `config/runtime.yaml`。标定使用板端内置的正弦发生器，跳过控制图校验、ONNX 模型和 NPU 缓存扫描。项目部署时的校验和后台预热、HIL 和真机策略启动时的完整检查保持不变。
+只读采集、启停授权审核和关节标定会校验部署包，并静态读取项目的[机器人绑定和运行参数](sim2real.md#1-配置归属)。项目在 `controller.py` 中用唯一的 `Robot` 绑定模型和预设，`config/runtime.yaml` 保留 `control_hz`。板端解析这些资源时不执行项目代码。标定由发送进程内置的正弦发生器完成，无需加载策略模型。
 
 | 操作 | 必需的测量 | 标定与坐标 |
 | --- | --- | --- |
 | 关节标定 | 当前设备的关节位置、速度和力矩，无需 IMU | 每个关节按已填写的方向和零位换算。反馈、正弦目标、保持目标和限位使用同一套坐标 |
-| 真机策略运行 | 关节及所有已配置的传感器均有效。使用 `io.inputs` 且项目无需 IMU 时可省略 IMU | 设备 ID 必须匹配，所用关节的方向和零位、所需 IMU 的安装方向和零偏须完整 |
+| 真机策略运行 | 关节及所有已配置的传感器均有效。项目不需要 IMU 时可省略该输入和对应标定 | 设备 ID 必须匹配，所用关节的方向和零位、所需 IMU 的安装方向和零偏须完整 |
 
 只有 `calibration.device_id` 与当前设备匹配时，OMO 才会应用标定。未绑定设备时，只读采集和关节标定使用传感器坐标。若指定了其他设备的 ID，只读采集仍可显示传感器值，关节标定和策略输出都不可用。
 
-只读采集和关节标定时，可在 `calibration.joints` 中省略未标定的关节，也可以只填方向或零位。换算时，省略或填 `null` 的方向按 +1、零位按 0 rad 处理，不写回项目。例如只填 `direction: -1` 时，传感器读数 0.3 rad 对应 −0.3 rad，其他关节的换算不受影响。若要从原始传感器坐标开始标定，可用 `calibration: null`。详见[机型配置清单](sim2real.md#21-机型配置清单)。
+只读采集和关节标定时，可省略整个 `calibration`，也可绑定 `device_id` 后在 `calibration.joints` 中逐项填写实测方向和零位。缺方向按 +1、缺零位按 0 rad 换算，不写回项目。例如只填 `direction: -1` 时，传感器读数 0.3 rad 对应 −0.3 rad。标定版本按内容自动计算。详见[单机标定](sim2real.md#单机标定)。
 
 每次启动真机输出都要在 BotLab 确认本次动作。项目[启停步骤](sim2real.md#板端控制权交接)另行授权，两个列表均为空时无需启停授权。已批准的有效配置可复用，授权本身不会启动项目。
 
@@ -70,7 +70,9 @@ BotLab 和 OMO 都更新后，在「真机运行」中使用项目已有的 `rob
 - **仅有命令或空列表**　OMO 移除指令发布者，再依次执行命令。某条命令超时或退出码非零时，停止执行后续命令。`on_stop: []` 表示不执行额外动作。
 - **首项为阻尼**　只允许把 `action: damping` 放在 `on_stop` 第一项，每个关节都须映射 `position`、`velocity`、`effort`、`kp` 和 `kd`。发送器在原厂关节坐标下使用最新实测角度、零刚度、零目标速度、零前馈和配置的正数 `kd`，向全部关节发布阻尼指令。正常完成后移除发布者，再执行后续命令。已进入可输出状态但在首帧发布前正常撤销时，跳过阻尼并记录 `cancelled_before_control: true`。
 
-[阻尼检查](https://github.com/OpenLegged/onboard-magic-os/blob/main/src/omo/real/damping.py)要求 `duration_s` 至少覆盖两个发送周期且不超过 `command_timeout_s`。各关节的 `kp` 和力矩范围须包含零。若填写 `limits.gains.safe_damping`，阻尼 `kd` 必须等于该值，否则按各关节 `limits.gains.kd` 检查。每次发送还会检查 `|kd × 实测速度|` 是否在正反两个方向允许的力矩范围内。独立阻尼增益不改变策略的增益限制。
+[阻尼检查](https://github.com/OpenLegged/onboard-magic-os/blob/main/src/omo/real/damping.py)要求 `duration_s` 至少覆盖两个发送周期且不超过 `command_timeout_s`。各关节的力矩范围和已配置的 `limits.gains.kp` 范围都须包含零。每次发送还会检查 `|kd × 实测速度|` 是否在正反两个方向允许的力矩范围内。
+
+在 `lifecycle.on_stop[0].kd` 填写停止阻尼增益，随设备、接口和启停步骤单独授权。策略的 `limits.gains.kd` 只约束工作增益。旧[机器人预设](sim2real.md#23-预设中的控制限制)中的 `limits.gains.safe_damping` 仍须与停止阻尼增益相等。该旧字段会触发迁移提示。确认生命周期中的停止增益后即可移除旧字段。升级后，未声明该旧字段的阻尼配置需要重新授权。修改停止增益、持续时间或设备配置也需要重新授权。
 
 **异常中断**　页面断连、超时或策略报错时，发送进程保留故障原因。即使停止步骤成功，本次运行仍按故障记录。
 
@@ -81,9 +83,9 @@ BotLab 和 OMO 都更新后，在「真机运行」中使用项目已有的 `rob
 
 查看运行记录时，`lifecycle.on_stop` 是已完成的步骤数，`lifecycle.failed` 是失败原因。仅有命令的停止列表执行成功时，`on_stop_completed` 和 `released` 为 `true`，`stop_confirmed` 仍为 `false`。`damping_sent: true` 只说明板端完成了阻尼发布。以上结果均不能证明机器人已经停止运动。
 
-**HIL 的阻尼会操作真机。** 普通 HIL 无需物理接口。若声明阻尼，启动前先核对配置、关节映射和已声明的设备 ID。须显式填写 `io.qos.joint_state` 和 `io.qos.joint_command`，无需 IMU 或完整标定。自然结束或页面主动停止、仿真已确认停止、原页面仍配对且未强制终止时，独立 ROS 进程才核对清单、现场接口和测量并发送阻尼。`command_timeout_s` 限制整个 HIL 阻尼子进程，包含 ROS 发现与发送。
+**HIL 的阻尼会操作真机。** 普通 HIL 无需物理接口。声明阻尼后，启动前要核对关节映射、预设限位和已声明的设备 ID，无需 IMU 或完整零位标定。每个话题可选填 `qos`。只有自然结束或页面主动停止、仿真已确认停止、原页面仍配对且未强制终止时，独立 ROS 进程才核对现场接口和测量并发送阻尼。`command_timeout_s` 限制整个 HIL 阻尼子进程，包含 ROS 发现与发送。
 
-阻尼使用板端单调时钟检查关节消息到达和发送延迟。取 `max_age_s` 和 `health_s` 中较短的正数。HIL 使用清单中显式填写的值，没有正数时采用 50 ms。真机输出使用补齐[运行默认值](#真机输出的时钟与超时)后的配置。`max_age_s: 0` 不关闭发送健康检查。
+停止阻尼单独检查关节反馈和发送延迟。该步骤使用已设置的 `health_s`，未设置时按 50 ms 检查。这项检查只在发送停止阻尼时生效，不会给[正常控制的发送超时](#真机输出的时钟与超时)补默认值。
 
 ## 板端依赖
 
@@ -125,141 +127,104 @@ ROS_MASTER_URI=http://127.0.0.1:11311
 ROS 1 原生扩展面向控制消息。为限制异常数组长度引起的内存分配，每条消息在编解码时最多分配 1,048,576 个字段和数组元素，嵌套字段也计入。大图像等消息可能超过这个限制。
 
 - **时间与序号**　时间字段仍可写 `header.stamp`，OMO 将 ROS 1 的 `secs`、`nsecs` 与通用记录的 `sec`、`nanosec` 相互转换。将 `fields.sequence` 映射到 `header.seq` 时，OMO 的 C++ 扩展会保留该序号，[rospy 发送时会改写顶层消息的 `header.seq`](https://github.com/ros/ros_comm/blob/noetic-devel/clients/rospy/src/rospy/msg.py#L134-L140)。两种路径都要保留 OMO 帧号时，请映射到独立字段。
-- **队列与保留**　`io.qos` 中的 `depth` 指定本地队列深度。OMO 发布时将 `transient_local` 映射为 `latch=True`，向后来连接的订阅者提供最近一条消息。关节指令必须为 `volatile`，不保留历史指令。
+- **队列与保留**　每个话题的 `qos.depth` 指定本地队列深度，默认 1。输出只允许 `volatile`，不向新订阅者重放历史指令。
 - **现场检查**　TCPROS 不提供 DDS 的可靠性和持久性元数据，ROS 1 图报告中这两项及对端队列深度均为 `null`。填写 `best_effort` 不会切换到 UDP。显式配置输入持久性时，OMO 在收包时核对 TCPROS 连接头的 `latching` 标记。
 - **会话隔离**　`rospy` 节点的生命周期与进程一致。OMO 为每次真机输出和 HIL 结束后的独立阻尼任务分别启动子进程。同一进程中注销指令发布者后立即在同名话题重建，订阅者可能漏收新一轮指令。配对 HIL 的常驻网关为每次运行分配独立话题命名空间。
 
 ## 只读监控
 
-机型配置随项目保存在 `config/sim2real.yaml`。下面各段都是虚构双关节设备的配置片段，不能直接用于实机。其余必需字段和项目结构参见 [Sim2Real 清单](sim2real.md) 与 [示例工程](https://github.com/OpenLegged/onboard-magic-os/blob/main/examples/arm/config/sim2real.yaml)。
+把[精简模板](config/sim2real.yaml)复制到项目的 `config/sim2real.yaml`，先核对输入。下面的虚构示例使用自定义关节消息和标准 IMU。关节在项目中叫 `joint0`、`joint1`，在原厂消息中叫 `A`、`B`。
 
 ```yaml
-robot:
-  preset: arm.preset.yaml
-joints:
-  state_space: joint
-  command_space: joint
-  transmission_plugin: identity
-  vendor_map: {joint0: A, joint1: B}
 io:
-  joint_state:
-    node: /bench/driver
-    topic: /bench/joints
-    type: example_msgs/msg/MeasuredJoints
-    fields:
-      stamp: header.stamp
-      name: name
-      position: position
-      velocity: velocity
-      effort: effort
-      device_ok: status.healthy  # 可选
-      manual_takeover: status.manual  # 可选
-    units: {position: rad, velocity: rad/s, effort: Nm}
-  imu:
-    node: /bench/driver
-    topic: /bench/imu
-    type: sensor_msgs/msg/Imu
-    fields: {stamp: header.stamp, orientation: orientation, angular_velocity: angular_velocity, linear_acceleration: linear_acceleration}
-    units: {angular_velocity: rad/s, linear_acceleration: m/s^2}
-  qos:
-    joint_state: null
-    imu: null
-    joint_command: {reliability: reliable, durability: volatile, depth: 1}
-  clocks: null
-  freshness: null
+  vendor_map: {joint0: A, joint1: B}
+  inputs:
+    feedback:
+      node: /bench/driver
+      topic: /bench/joints
+      type: example_msgs/msg/MeasuredJoints
+      fields:
+        stamp: header.stamp
+        name: name
+        position: position
+        velocity: velocity
+        effort: effort
+        device_ok: status.healthy
+        manual_takeover: status.manual
+      qos: {depth: 1}
+    imu:
+      node: /bench/driver
+      topic: /bench/imu
+      type: sensor_msgs/msg/Imu
 ```
 
-- 用预设的 `jointNames` 确定顺序，按 `vendor_map` 匹配名称。关节消息可以是并行数组，也可以用 `fields.items: joints` 表示逐关节结构体数组，此时 `name/position/velocity/effort` 相对于数组元素。时间戳和硬件状态仍相对于消息根。重复、缺失或多余关节会报错。
-- ROS 节点和话题使用全名。每个输入需要唯一且类型匹配的发布者。网页采集与真机输出省略输入 QoS 或设为 `null` 时，两种后端都使用深度 1。ROS 2 还会采用发布者的可靠性和持久性，显式填写时这两项须匹配。输出须明确填写 `io.qos.joint_command`。上例的 `joint_state: null` 不适用于 HIL 阻尼。
-- 只读进程每次回传后等待约 1/30 秒。未填写 `io.freshness` 时，读取使用端口的默认超时 5 秒作为年龄上限。真机输出使用[控制周期对应的默认值](#真机输出的时钟与超时)。
-- 支持角度 `rad` 或 `deg`、角速度 `rad/s` 或 `deg/s`。向网页统一返回弧度、弧度每秒、牛米和米每二次方秒。姿态按 `w,x,y,z` 排列。IMU 缺测或估计无效时不填零，保留有效的关节数据。
-- 只读采集按设备匹配结果和已填的标定项换算关节与 IMU，不创建关节指令发布者，也不接管控制权。
-- 样本中的 `calibrated` 表示当前设备的整体标定是否完整。`joint_coordinates` 为 `calibrated` 时，关节方向和零位齐全。为 `partial` 时，只应用了部分关节标定。为 `sensor` 时，只换算单位。若关节标定齐全但所需的 IMU 标定仍缺项，样本可同时包含 `joint_coordinates="calibrated"` 和 `calibrated=false`。
+1. 核对发布节点、话题全名和消息类型，确认每路输入只有一个匹配的发布者。`sensor_msgs/msg/JointState` 和 `sensor_msgs/msg/Imu` 的标准输入自动映射。自定义消息按 `fields` 读取，结构体列表可用 `fields.items`。`units` 省略时采用 SI 单位。
+2. 核对关节顺序和名称。`io.vendor_map` 可用普通字符串指定原厂名，或在每个方向只有一个关节数组时用 `joints[0]`、`joints[id=12]`、`joints[name=hip]` 指定收发共用的映射。多个数组或收发顺序不同时，请分别填写带别名的输入和输出路径。无名数组未指定路径时按 `joints` 的顺序读取，省略时按预设顺序。单关节绑定用 `joint`。完整规则见[话题映射](sim2real.md#按项目名称绑定-ros-话题)。
+3. 检查[每个话题的 QoS](sim2real.md#qos服务与时钟)。允许省略或部分覆盖。上例只指定了本地队列深度，ROS 2 仍需发现可靠性和持久性。自动发现不唯一时会报错，不能自行选取其中一个端点。
+4. 观察方向、零位和单位。网页统一使用 rad、rad/s、N·m 和 m/s²。姿态按 `w,x,y,z` 排列。IMU 缺测或估计无效时不填零，保留有效的关节数据。只读采集不会创建指令发布者或接管控制权。
+
+`joint_coordinates` 为 `sensor` 时仅换算单位，`partial` 表示使用了部分关节标定，`calibrated` 表示关节方向和零位齐全。样本中的 `calibrated` 单独标记整体标定是否完整。关节标定齐全但所需的 IMU 标定仍缺项时，这个值仍为 `false`。
 
 ## 真机输出和停止
 
+将下面的 `outputs` 和 `command_hz` 合并到原有的 `io` 中。示例向虚构的 PD 驱动发送绝对目标角、目标速度、零前馈和两项工作增益。`lifecycle` 放在顶层。示例命令须替换成设备实际支持且已核实的停止步骤。
+
 ```yaml
 io:
-  joint_command:
-    node: /bench/driver
-    topic: /bench/targets
-    type: example_msgs/msg/JointCommand
-    fields: {stamp: header.stamp, sequence: sequence, name: name, position: position, velocity: velocity, effort: effort, kp: stiffness, kd: damping}
-    units: {position: rad, velocity: rad/s, effort: Nm, kp: Nm/rad, kd: Nm/(rad/s)}
-    effort_mode: zero
-  rates: {command_hz: 500}
+  outputs:
+    targets:
+      node: /bench/driver
+      topic: /bench/targets
+      type: example_msgs/msg/JointCommand
+      fields:
+        stamp: header.stamp
+        sequence: sequence
+        joints:
+          name: name
+          position: position
+          velocity: velocity
+          effort: {constant: 0}
+          kp: stiffness
+          kd: damping
+      qos: {durability: volatile}
+  command_hz: 500
 lifecycle:
   on_start: []
   on_stop:
     - command: [/path/to/bench-driver, disable]
-protection:
-  sender_watchdog: null
-  hal_or_hardware_watchdog: null
 ```
 
-将示例中的命令替换为设备实际支持的[停止步骤](sim2real.md#板端控制权交接)。OMO 不会自动调用 `io.services.stop`，也不要求 `protection.stop_receipt` 或 `io.joint_state.fields.stopped`。旧项目若依赖服务使驱动失能，请将调用和必要的结果检查放进 `on_stop` 命令，并在 BotLab 重新核对启停授权。
-
-- `joint_command.node` 是接收方。整包指令按最近实测的原厂关节顺序编码，也支持 `fields.items`。按驱动需要[选择发送字段](sim2real.md#按字段定义发送内容)。上例每帧发送目标角、速度和两项增益，前馈力矩固定为零。仅接收目标角的接口可用 `fields: {position: q}`，省略 `units` 时角度为弧度。驱动自身的限矩和过期保护必须实测。指令话题要求 `volatile`，不向后来加入的订阅者重放历史指令。
-- `device_ok` 和 `manual_takeover` 为可选映射。未提供的反馈保持未知，OMO 无法通过该信号识别故障或人工接管。已配置的反馈必须是布尔值，若消息缺失该字段、格式有误或报告故障或接管，则停止写入。
-- `protection.hal_or_hardware_watchdog` 可省略或设为 `null`，表示底层独立保护情况未知。若声明这项保护，需要有实测依据并设置 `verified: true`。板端发送器只能在自身仍运行时处理超时。
-- `on_start` 完成后才检查指令接收方、创建发布者并核对新反馈。指令话题只允许一个发布者，YAML 指定的接收端必须存在且唯一。允许录包等其他订阅者。ROS 图无法判断额外订阅者如何使用指令。
-
-[`CommandEncoder`](https://github.com/OpenLegged/onboard-magic-os/blob/main/src/omo/real/commands.py) 为当前设备缓存字段、单位、关节方向与零偏。原有的 `io.joint_state` 整包路径在接管时绑定关节顺序，反馈顺序在运行中改变会终止原生周期发送。使用 `io.inputs` 时，具名数组按 `fields.name` 重排到项目顺序，无名数组按配置顺序读取。使用 `io.outputs` 时，每组按各自的 `joint` 或 `joints` 选择关节，省略选择时按项目顺序发送。每个关节至少发送一个数值字段，可跨话题拆分，同一关节的同一数值字段不能重复映射。
-
-在下文所述的原生周期模式中，使用 `io.inputs` 或 `io.outputs` 的单话题和多话题沿用同一个原生反馈缓存和周期发送线程。启动时绑定物理话题、字段、项目顺序和单位换算。接收线程将多路反馈对齐，并保留最早样本的时间。暂时错位时可读取上一组仍有效的完整反馈，超时、设备异常或手动接管仍会中止发送。新目标只需编码一次，整组准备好后才替换旧目标。重发时由 C++ 更新消息头、检查有效期并依次发布，无需 Python 逐周期参与。多话题共享同一轮发送的序号和时间戳，实际到达时间可能不同，部分消息发出后无法撤回。
+- `node` 指定接收方。数组的发送顺序由 `io.vendor_map` 输出路径或 `joints` 指定。两者都省略时，普通输出按预设 `jointNames` 排列，带 `encoder` 的数组会拒绝加载。`joint` 发送单关节标量。驱动只接收目标角时可用 `fields: {position: q}`。每个关节至少发送一个数值字段，同一字段只能映射一次。详见[输出字段](sim2real.md#按字段定义发送内容)。
+- 驱动要求常量、数组补位或校验码时，请核对[固定字段、补位与报文编码](sim2real.md#固定字段补位与报文编码)。离线检查的 JSON 报告在输出端点的 `bindings` 中列出解析后的编码器和固定值。
+- 输出的持久性只能是 `volatile`。完成 `on_start` 后还要核对指令接收方、独占写入权和接管后的新反馈。多话题消息即使共用同一轮序号和时间戳，也可能在不同时刻到达，已发出的消息无法撤回。
+- 上例输入中的 `device_ok` 和 `manual_takeover` 可选。声明后缺少字段、格式不为布尔值、设备报告故障或人工接管时，OMO 停止写入。省略时无法靠这些信号识别异常。
+- 声明 `io.services` 不会自动调用服务。如需失能或检查停止结果，请在授权的 `on_stop` 命令中处理。空列表表示停发后无额外动作。请在部署时查验驱动的限矩、独立看门狗和断链处理能力。板端发送器失效时，软件无法保证设备停机。
 
 ### 真机输出的时钟与超时
 
-HIL 收到控制结果后才推进一个仿真控制周期。真机由板端调度，按项目控制频率请求计算，按设备发送频率发布。每次请求用一份可用观测计算控制图，模型调用次数由控制图决定。控制频率 50 Hz、发送频率 500 Hz 时，计划每 20 ms 请求一次计算，每 2 ms 发送一次，两个结果之间可重发仍有效的目标。控制进程同时只处理一份请求，不积压历史观测。
+真机按 `config/runtime.yaml` 的 `control_hz` 请求计算，按 `io.command_hz` 发送指令。50 Hz 控制、500 Hz 发送时，计划每 20 ms 请求一次计算，每 2 ms 发布一次。控制进程同时只处理一个请求，错过整周期时跳过已错过的时刻。两次计算结果之间可以重发同一目标。请用[板端逐帧耗时](#板端逐帧耗时)核对实际调度。
 
-真机由发送器统一调度。首步从取最新观测并请求计算时起算，模型加载和接管不计入。调度以控制周期为基准，迟到整周期时跳过错过的时刻，不补算积压动作。板内进程按会话约定的关节顺序交换定长二进制数据。收到结果时唤醒发送器，在可用的发送时刻发布。独立通道按步号回传决策和指标，监控阻塞时可丢弃显示帧。
+**如何看反馈时间**　默认使用板端接收时间，原生后端在成功取包和解码时记录时间。它不含传感器采样、传输和取包前排队的耗时。若各路有同步的 ROS 源时间戳，可按上例的输入别名填写 `io.clocks`，例如 `clocks: {feedback: ros, imu: ros}`。若测量时间始终为零但另有发布时间，可在相应输入的完整 `fields` 映射中加 `publish_stamp: header.stamp`，在接收时间模式下用它判断更新。`stamp` 仍指向真实测量时间。
 
-配置的频率是调度目标，系统负载、消息编解码和网络延迟都会影响实际频率。ROS 1 和 ROS 2 都不保证实时性。ROS 1 原生扩展的性能验证仅覆盖[本机虚拟回环](install-release.md#ros-1-本机回环测试)，请用[板端逐帧耗时](#板端逐帧耗时)核对目标设备上的表现。
+- `age_ms` 表示当前观测中最早一路数据的年龄。`skew_ms` 表示各路最晚和最早时间之差。采集和输出可在 `sample.freshness` 查看当前值、均值、最大值和近期 P95。`inputs` 按物理话题列出年龄、接收后经过的时间和频率。
+- 两项都只作指标。系统读取各路最新可用数据，不因年龄或时间差拒收、暂停或回退到上一组。接管时要求新反馈，数据完整性、时间戳有效性、设备状态和控制权仍单独检查。
 
-**ROS 1 的控制权检查**　接管时同步核对端点、类型、连接和 Master 注册信息，检查通过后才允许输出。运行中，[后台线程](https://github.com/OpenLegged/onboard-magic-os/blob/main/src/omo/ros/ros1_graph.py)定期复查。发现输入来源不符、本机订阅丢失、指令话题出现其他发布者、指定接收者丢失或相关节点 URI 改变时，OMO 停止输出。原生和 Python 路径使用同一规则。
-
-控制采样和指令发送不等待 Master。注册信息不会按控制周期或 `health_s` 过期。运行中若 Master 通信中断，后台会记录警告并重试。此时无法通过 Master 发现新的指令发布者，两次成功查询之间的短暂变化也可能漏检。驱动断连或关节反馈超时仍会触发停发。现场检查和只读监控仍可同步查询 Master。
-
-**原生接收与周期发送**　ROS 1 和 ROS 2 共用 C++ 反馈缓存。网页采集只打开接收端，不创建指令发布者或发送线程。关节标定和策略运行共用周期调度、首发确认和停止流程。
-
-- 两个原生后端都按就绪话题轮询。后台接收每轮从每个就绪订阅最多取一条，再处理下一轮。单次前台轮询交付一条后，从下一个订阅开始。各订阅仍按各自的队列深度保留消息。
-- 原生接收端在成功取出并解码消息时记录板端单调时间与 ROS 时间。ROS 1 的 TCPROS 到包与回调排队发生在取包之前，排队时间不计入取包后的数据年龄。排查积压时，用 `omo._ros1_native.transport_receipt(handle, index)` 读取接收序号和 roscpp 到包时间（纳秒）。若序号与 `latest()` 第四项一致，用 `latest()` 第二项减去到包时间，即可估算排队和解码用时。没有匹配的到包记录时返回 `None`。
-- 接收线程校验新反馈、关节顺序和已声明的硬件状态。ROS 2 在首次绑定端点后按图变化事件复查。按接收时间计时时，重复的正值关节或 IMU 时间戳沿用原数据和原到达时间。零值或倒退仍报错。
-- 每个必需的物理话题都有自己的接收计时器，使用相同的 `health_s` 上限。同一话题的多个映射字段只计一次。收到新有效包只更新该话题，重复时间戳不会续期。无时间戳的消息使用板端接收时间。接收线程维护下一个到期的话题，发送线程每次发布前检查，无需重新遍历所有订阅。
-- 观测对齐单独检查。输入时间差超过 `max_skew_s` 时，可以暂用上一组仍有效的完整观测。各话题继续独立计时，原观测的年龄不变。即使每路都在更新，长期无法对齐也会使原观测过期。
-- 例如 20 路关节各占一个话题，只有 `/q7` 停更且先达到健康时限时，日志显示 `sender health stale on /q7` 和实际耗时、阈值、超出量。其他话题持续更新也不能替它续期。若各路都在更新但沿用的观测过期，日志显示 `stale aligned ROS feedback` 或 `stale aligned ROS measurement`。
-- 每次策略请求只读一份完整观测。控制器与显示复用同一份数据，回包和心跳只取反馈状态。控制器按会话准备观测索引、模型与设备约束，按调用批量填入实测关节和 IMU。每个进程在自己的边界校验指令。若要按最新状态重新限矩，还需校验变换后的目标。
-- 通过校验的目标放入一个待发槽。支持的扁平关节消息直接写入 ROS 缓冲区。提交后可以开始下一次计算，若第二份结果已就绪而上次首发还未确认，先领取上次回执。不会排队累积历史目标。
-- C++ 按 `command_hz` 发布，每次读取最新的反馈状态和截止时间，更新映射的序号和时间戳。重发时不进入 Python、不遍历关节。首发回执只确认本机 ROS 发布调用成功，无法证明设备已执行。只有实际发布成功才更新曲线和发布计数。结束时先等待发送线程退出、处理最后的回执，再移除发布者或执行阻尼。
-
-[C++ 周期发送器](https://github.com/OpenLegged/onboard-magic-os/blob/main/src/omo/real/stream.py)按目标能否安全重发决定是否缓存重发。标定时，Python 根据实测起点生成正弦目标。C++ 负责反馈时效、发送时刻和回执，标定时长从首次确认发布起算。若按转速动态限矩，标定每次都提交重新计算的目标。需要逐次重算限矩的异步策略及缺少原生 ROS 扩展的环境仍由 [Python 调度](https://github.com/OpenLegged/onboard-magic-os/blob/main/src/omo/real/sender.py)。
-
-网页启动的真机策略没有从请求时刻起算的固定两周期计算限时。直接调用 [`DevicePolicy(project, live=False)`](sim2real.md#24-本地策略与发送接口)时另有时限。启用观测年龄检查时，原始输入仍须在首发时有效，接收新测量不会给旧计算结果续期。输入年龄从所有必需输入中最早的一路算起。计算完成后才开始计算这次结果的发送时限。每个新目标首次确认发布后，才开始计算该目标的换帧时限。重复发送不会重置换帧时限。日志中的 `elapsed`、`limit`、`overdue` 分别表示实际用时、可用时间和超出时间，单位为毫秒。
-
-`command_hz` 指定指令发送频率。引用预设时，控制频率来自 `config/runtime.yaml` 的 `control_hz`。以下默认值按控制周期 `T = 1 / control_hz` 计算，只用于真机策略和关节标定，不写回项目。
-
-| 省略或整项设为 `null` | 使用的默认值 | 含义 |
-| --- | --- | --- |
-| `io.clocks` | 板端单调时钟 | 原生后端从成功取包时起计时。接管时检查关节源是否推进，运行时同戳包不刷新时效 |
-| `io.freshness` | `max_age_s = 2T`，`max_skew_s = T` | 最旧测量的最大年龄，以及各路测量之间允许的最大时间差 |
-| `protection.sender_watchdog` | `ttl_s = 2T`，`health_s = 2T`，`target_timeout_s = ttl_s` | 计算完成后的发送时限、每路必需反馈的健康时限和真机策略的换帧时限 |
-
-例如 50 Hz 控制、500 Hz 发送时，默认测量年龄、发送时限、关节反馈健康时限和换帧时限都是 40 ms，双路偏差上限为 20 ms。以下是项目 `config/sim2real.yaml` 中两个可独立关闭的选项，单位为秒。
+**如何设置发送超时**　下例只检查反馈静默。三个时限彼此独立，均为可选的有限正数，以秒为单位。没有默认值。要停用某项，省略该键。省略整段时三项都不启用。
 
 ```yaml
-io:
-  freshness: {max_age_s: 0, max_skew_s: 0.02}
-protection:
-  sender_watchdog: {target_timeout_s: 0}
+sender_watchdog:
+  health_s: 0.06
 ```
 
-- `max_age_s: 0` 关闭关节与 IMU 的观测年龄上限。较晚返回的结果可能使用较早的观测。仍检查时间戳、输入更新和双路偏差。`max_skew_s: 0` 要求两路时间相同。
-- `target_timeout_s: 0` 只关闭真机策略的换帧超时。若计算进程卡住且其他条件仍满足，发送器可能持续重发最后一个有效目标。此设置不改变关节标定的计时。
-- 只填 `target_timeout_s` 时，`ttl_s` 和 `health_s` 仍取默认值。显式设置这两项时应一起提供正数。关节反馈中断仍可能触发 `health_s`，策略进程退出或连接丢失仍停止。
+| 可选字段 | 从何时开始计时 | 现场应核对的风险 |
+| --- | --- | --- |
+| `ttl_s` | 策略计算完成或标定目标生成，限首次发布 | 不限制计算本身。未启用时，迟到的结果仍可能发出 |
+| `health_s` | 每路必需物理话题的上次有效更新，按板端单调时钟计时 | 同一话题的多个字段共用计时，其他话题不能为它续期。未启用时，单路静默可能不触发停发 |
+| `target_timeout_s` | 新目标首次确认发布，限下一目标替换它的时间 | 原样重发不续期。未启用且计算卡住时，只要其他条件仍满足，发送器可能一直重发旧目标 |
 
-如果设备的测量时间始终为零，但有单独的发布时间，可在 `io.joint_state.fields` 增加 `publish_stamp: header.stamp`。接收时间模式下，发送器仅用这个字段判断消息是否在更新。`stamp` 仍指向真实的测量时间，指令中的 `meas_stamp` 原样回传，离线检查仍会报告无效的测量时间。
+上例中，任一路必需反馈静默达到 60 ms 都会触发超时。即使反馈一直更新，也不能保证控制器不断产生新目标。网页 `robot.alive` 续租、支持键盘遥控的策略响应检查、主动停止和进程异常处理各自独立。超时日志中的 `elapsed`、`limit`、`overdue` 分别是实际耗时、时限和超出量，单位为毫秒。
 
-接收时间只能衡量取包后的等待，无法确认从传感器采样到取包的延迟，也不能证明多路传感器已同步。若测量已经使用共同的 ROS 时钟，可配置 `clocks: {joint_state: ros, imu: ros}` 按源时间戳检查。只做关节标定时只检查关节输入。
+**ROS 1 的控制权检查**　接管时同步核对端点、类型、连接和 Master 注册信息。运行中由[后台线程](https://github.com/OpenLegged/onboard-magic-os/blob/main/src/omo/ros/ros1_graph.py)复查。发现输入来源不符、订阅丢失、其他指令发布者、指定接收者丢失或相关节点 URI 改变时，OMO 停止输出。控制采样和指令发送不等待 Master。通信中断时会记录警告并重试，期间可能漏检注册变化。`health_s` 只限制必需反馈的静默时间，不限制 Master 查询耗时。
 
 ### 板端启动耗时
 
@@ -287,12 +252,13 @@ protection:
 
 本地策略在组装 PD 指令帧时发生目标角裁剪，`omo-timing` 会增加 `q_des_clips`，按关节名汇总本次运行中发生裁剪的帧数。统计以发送器收到的有效策略回复为准。同一帧重复发布只计一次，未发生裁剪时省略此项。
 
-先看相邻两行。以第 28 步的请求为时间零点，假设其首次确认发布在 11.514 ms，换帧时限为 40 ms，则第 28 步的目标到 51.514 ms 才过期。若第 29 步在 21.302 ms 请求，`previous_left_ms` 为 30.212 ms。关闭换帧超时时，`previous_left_ms` 和 `output_deadline_ms` 均留空。
+先看相邻两行。以第 28 步的请求为时间零点，假设其首次确认发布在 11.514 ms，换帧时限为 40 ms，则第 28 步的目标到 51.514 ms 才过期。若第 29 步在 21.302 ms 请求，`previous_left_ms` 为 30.212 ms。未配置 `target_timeout_s` 时，`previous_left_ms` 和 `output_deadline_ms` 均留空。
 
 | 字段 | 读法 |
 | --- | --- |
 | `request_ms`、`interval_ms`、`late_ms` | 相对首次请求的时间、相邻请求间隔、比计划晚了多久 |
-| `age_ms`、`budget_ms`、`previous_left_ms` | 本步观测年龄、从请求到首发截止的总时长、请求时上一条已发布目标的剩余时间。尚未返回结果时只记录已知的观测预算 |
+| `age_ms`、`skew_ms` | 本步观测中最早一路的年龄、各路时间差，仅用于诊断 |
+| `budget_ms`、`previous_left_ms` | 从请求到首发截止的总时长、请求时上一目标距换帧截止的剩余时间。未启用相应时限或尚无截止时间时留空 |
 | `output_deadline_ms` | 目标换帧截止时刻，相对本次运行首次请求 |
 | `to_worker_ms`、`compute_ms`、`from_worker_ms` | 从请求到策略开始、策略计算、从计算结束到发送器读完结果。首尾两段包含进程调度、编解码和等待 |
 | `cpu_ms` | 策略计算线程实际占用的 CPU 时间，不包括其他推理线程。与 `compute_ms` 的差值包含等待及调度时间 |
@@ -313,36 +279,10 @@ protection:
 
 ## 关节标定
 
-第一条正弦指令在板端 ROS 发布成功时，标定曲线从 0 秒开始。准备会话、读取初始姿态和准备首帧的时间不计入正弦相位和标定时长。每条待发指令仍从生成时检查有效期，每份反馈仍从采样或接收时检查时效。首次发布后，标定发送器按最近一次新指令成功发布的时间检查发送间隔。重复发送同一帧不会延长时限。ROS 发布成功只能说明板端完成了发布调用。
+1. **检查预设和输出。** 每个关节都须映射 `position`。正弦标定从[机器人预设](sim2real.md#23-预设中的控制限制)顶层读取工作增益 `kp`、`kd`，可用统一数值或按 `jointNames` 排列的数组。保持增益须满足 `kp > 0` 和 `kd ≥ 0`。预设的 `limits.gains` 可选，填写后即使驱动不接收增益字段也会检查。
+2. **确认坐标。** 只读采集时核对标定状态。关节角按 `direction × (传感器角度 − zero_rad)` 计算，发送前反向换算。零点尚未对齐时，原始读数可能超出模型的角度范围。正弦标定不将预设的角度范围直接套到传感器坐标上。请先确认所选关节的完整行程和其余关节的保持位置。设置 `calibration.joints.<关节名>.zero_rad` 时填入关节在模型零位的传感器读数，单位为 rad。修改后重新部署、采集。
+3. **确认标定速度边界。** 在 `config/sim2real.yaml` 中为当前 `calibration.device_id` 配置 `calibration.sine_max_velocity`，单位为 rad/s。可填统一正数或覆盖全部关节名的正数映射，保持不动的关节也会检查反馈。标定专用上限只适用于匹配的设备。若预设已有 `limits.velocity`，可以只用该范围。两者都填时取交集，都缺失时仅拒绝正弦标定。启动请求不能覆盖速度边界。
+4. **核对动作。** 所选关节目标为 `q₀ + A sin(2πft)`，以接管后的首帧实测位置为中心，其余关节保持各自的首帧位置。全部关节的目标速度和前馈均为零。幅值（rad）、频率（Hz）和时长（秒）均须有限且大于零，频率低于 `io.command_hz` 的一半。峰值速度 `±2πfA` 必须满足标定速度边界和已填写的 `limits.slew`，静止在中心时的峰值力矩 `±kp × A` 必须落在允许的力矩范围内。运行中持续检查各关节的实测速度、力矩和估算的 PD 力矩。
+5. **查看结果。** 第一条正弦指令确认发布后，标定曲线从 0 秒开始。到时进入[正常结束流程](#正常结束与故障停机)。曲线比较原始目标、仿真反馈和实测反馈，试验不会自动改写方向、零位或增益。
 
-只订阅一路关节状态且订阅深度为 1 时，发送循环直接读取最新反馈。状态和指令在一轮内各转换一次。多路传感器反馈仍由 ROS 接收线程处理。标定和阻尼共用相同的 ROS 消息构造方式。
-
-零点尚未对齐时，传感器角度可能超出模型范围。真机关节标定忽略预设的 `jointPositionLimits`，不按模型范围拒绝实测角度或裁剪目标。这个规则同时适用于所选关节和其他保持姿态的关节。真机策略运行、HIL 和仿真预览仍按各自的配置执行。
-
-只有在 `sim2real.yaml` 显式填写 `limits.position` 时，标定才检查角度上下限。点击开始后，OMO 先用最新的只读观测检查所选关节的完整正弦行程和其他关节的保持位置。越界时，BotLab 显示关节名、角度或行程和允许范围。采集继续，OMO 不执行 `on_start`，也不发送控制指令。接管后会用新的实测值再次检查，并以这次测量为准。
-
-显式范围以弧度为单位，按各关节当前使用的坐标填写。OMO 按 `direction × (传感器角度 − zero_rad)` 计算关节角度，发送前按同一组参数反向换算目标。要修正零点，将 `calibration.joints.<关节名>.zero_rad` 设为该关节处于模型零位时的传感器角度，再重新部署项目。
-
-曲线从第一条确认发布的控制帧开始。若接管后首帧失败，日志会保留原始错误和停止结果。`control_output` 为 `not_attempted` 表示本次 OMO 尚未尝试发布控制帧，`unconfirmed` 表示已尝试但未确认。两种情况都不能证明设备已停止。
-
-使用 `robot.preset` 时，默认按预设的 `jointNames` 原生顺序读取 `kp` 和 `kd`。每个参数可以是全体关节共用的数值，也可以是与关节数量相同的数组。需要覆盖时，像下例一样显式填写完整的 `behaviors.hold`。覆盖项不完整或超限会直接报错。待机、站立、预设停止姿态和项目自检清单都不参与正弦测试。
-
-```yaml
-behaviors:
-  hold:
-    mode: position_pd
-    kp: {joint0: 10, joint1: 20}
-    kd: {joint0: 0.5, joint1: 0.8}
-limits:
-  position: {joint0: [-2, 2], joint1: [-2, 2]}
-  velocity: {joint0: [-5, 5], joint1: [-5, 5]}
-  effort: {joint0: [-8, 8], joint1: [-8, 8]}
-  gains:
-    kp: {joint0: [0, 25], joint1: [0, 25]}
-    kd: {joint0: [0, 1], joint1: [0, 1]}
-  slew: {joint0: 1, joint1: 1}
-```
-
-正弦标定要求每个关节都映射 `position`。保持增益应满足 `kp > 0` 和 `kd ≥ 0`。`limits.gains` 只限定范围，不提供增益值。所选关节以接管后的首次实测位置为中心，目标为 `q₀ + A sin(2πft)`。其他关节保持各自的首次实测角度，全部关节速度目标和前馈均为零。幅值用弧度、频率用 Hz、时长用秒，均须有限且大于零。频率需低于发送频率的一半。
-
-峰值速度 `2πfA` 必须满足双向速度范围。可选的 `limits.slew` 为每个关节设置额外的正数变化率上限，填写时峰值速度也必须满足这项限制。运行中检查数据有效性、显式角度限位、速度、力矩和按当前测量估算的 PD 力矩。到时进入与真机项目相同的正常结束流程。曲线比较的是原始目标角度、仿真反馈与实测反馈，试验不会自动改写方向、零位或增益。
+若接管后首帧失败，请同时查看原始错误和停止结果。`control_output` 为 `not_attempted` 表示尚未尝试发布控制帧，`unconfirmed` 表示已尝试但未确认。ROS 发布成功也只说明板端完成了发布调用，不能据此判断机器人是否停稳。

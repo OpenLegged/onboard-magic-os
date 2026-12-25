@@ -42,6 +42,22 @@ def _reject(error, operation, *args):
     raise AssertionError(f"{operation.__name__} accepted invalid input")
 
 
+def test_dynamic_message_support():
+    """Exercise both SDK loaders without opening a node or publishing."""
+    if importlib.util.find_spec("omo._ros_native") is None:
+        import pytest
+
+        pytest.skip("native ROS 2 extension is not built")
+    from omo import _ros_native as api
+
+    for kind in ("omo_missing_pkg/msg/Unknown", "std_msgs/msg/OmoMissing", "invalid"):
+        _reject(RuntimeError, api.check_message, kind)
+        # Release the libraries after each message, including conversion failures.
+        _reject(ValueError, api.check_message, "std_msgs/msg/Bool", {"data": 1})
+        assert api.check_message("std_msgs/msg/String", {"data": "ok"}) == {"data": "ok"}
+        assert api.check_message("sensor_msgs/msg/JointState", {"name": ["a"]})["name"] == ["a"]
+
+
 def _exercise():
     from omo import _clock as time
     from omo import _ros_native as api

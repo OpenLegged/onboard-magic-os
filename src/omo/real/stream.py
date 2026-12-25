@@ -8,6 +8,14 @@ from .samples import _field
 
 
 def _feedback_config(port):
+    routed = any("selectors" in spec for group in ("inputs", "outputs")
+                 for spec in port.io.get(group, {}).values())
+    if routed or (port._mapped and port._mapped.imu_source is not None):
+        if getattr(port._node.api, "VENDOR_ROUTES", None) != 1:
+            raise AdapterError("rebuild the native ROS extension for vendor_map paths and shared IMU")
+    if any("unused" in spec for spec in port.io.get("inputs", {}).values()):
+        if getattr(port._node.api, "UNUSED_INPUTS", None) != 1:
+            raise AdapterError("rebuild the native ROS extension for unused input slots")
     config = dict(io=port.io, imu_index=port._subscriptions.get("imu"),
                   receipt_clock=port.manifest.receipt_clock, background_receive=True)
     if port._mapped:
@@ -29,10 +37,6 @@ class FeedbackStream:
         self.port = port
         self.api, self.handle = port._node.api, port._node.handle
         config = _feedback_config(port)
-        if port.io["freshness"] is None:
-            # Use the monitor's existing discovery timeout for an incomplete
-            # profile. Preserve an explicitly configured zero age limit.
-            config["io"] = dict(port.io, freshness={"max_age_s": port.timeout})
         self.api.feedback_start(self.handle, config)
 
     def close(self):
@@ -89,10 +93,12 @@ class CommandStream:
             config["inspection"] = {role: values[0] for role, values in port._accepted.items()}
         self.api.stream_start(self.handle, self.index, config, port.io["rates"]["command_hz"],
                               guard.target_timeout, lease.deadline)
+        self.plan = None
+        if "outputs" in port.io:
+            self.fields = None  # each writer owns its prebound header paths
         if layout is not None:
             try:
                 self.plan = self.api.bind_outputs(self.handle, *layout)
-                self.fields = None  # each writer owns its prebound header paths
             except BaseException:
                 self.api.stream_stop(self.handle)
                 raise
@@ -103,6 +109,11 @@ class CommandStream:
     def prepare_outputs(self, frame):
         if frame.mode != self.mode or len(frame.targets) != len(self.order):
             raise AdapterError("mapped target layout changed during streaming")
+        if self.plan is None:
+            port = self.port
+            packets = port._encode_command.encode_checked(
+                frame, joint_state=port._source, stamp=port._stamp, sequence=frame.sequence)
+            return tuple(token for _, token in port._publisher.prepare(packets))
         return self.api.prepare_outputs(self.handle, self.plan, dict(frame.targets))
 
     def _frame_id(self, raw):

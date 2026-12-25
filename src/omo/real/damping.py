@@ -10,15 +10,17 @@ from .. import _clock as time
 from .._errors import AdapterError, AuthorityError
 from ..adapter import load_manifest
 from .commands import _check_paths, _command_mapping, _header, _names, _pack_rows
-from .graph import describe
+from .graph import describe, require_named_inputs
 from .mapped_outputs import OutputMap
 from .proposals import _limit
 from .samples import _joints, _number, _timestamp
+from .timing import DAMPING_TIMEOUT_S
 
 
 def require_damping(manifest, device):
     """A HIL exit may only issue zero-stiffness damping in sensor coordinates."""
     doc = manifest.document
+    require_named_inputs(doc["io"])
     if not manifest.lifecycle or not manifest.lifecycle.damping:
         raise AdapterError("no approved damping action")
     bound = (doc.get("calibration") or {}).get("device_id")
@@ -50,17 +52,13 @@ def require_damping(manifest, device):
 
 
 def _timing_limits(manifest):
-    # Disabling measurement age does not disable the local sender watchdog.
-    io = manifest.document["io"]
+    # Damping is an independent, bounded shutdown action. Never apply it
+    # from an indefinitely held sample, even when normal driving is untimed.
     watchdog = manifest.document["protection"].get("sender_watchdog") or {}
-    age = (io["freshness"] or {}).get("max_age_s")
-    health = watchdog.get("health_s")
-    if age is not None and _number(age) < 0:
-        raise AdapterError("damping requires nonnegative max_age_s")
-    if health is not None and _number(health) <= 0:
+    health = watchdog.get("health_s", DAMPING_TIMEOUT_S)
+    if _number(health) <= 0:
         raise AdapterError("damping requires positive health_s")
-    limit = min((v for v in (age, health) if v), default=.05)
-    return math.inf if age == 0 else limit, limit
+    return health
 
 
 def validate_damping(manifest):
@@ -68,22 +66,23 @@ def validate_damping(manifest):
     limits = manifest.document["limits"]
     rate = _number(manifest.document["io"]["rates"]["command_hz"])
     _timing_limits(manifest)
-    # Some devices specify a fixed gain for zero-stiffness damping separately
-    # from the per-joint policy gains. Never widen the policy's gate.
-    gains = limits["gains"]
+    # Damping is separately approved with the immutable lifecycle, including
+    # the device profile, kd and duration. Never widen the policy's gain gate.
+    if not manifest.lifecycle.damping_profile_sha256:
+        raise AdapterError("on_stop[0]: damping requires a bound device profile")
+    gains = limits.get("gains") or {}
+    # A legacy approval can still constrain the selected damping gain.
     dedicated = gains.get("safe_damping")
-    if dedicated is not None and (type(dedicated) not in (int, float)
-                                  or not math.isfinite(dedicated) or dedicated != step.kd):
+    if "safe_damping" in gains and (type(dedicated) not in (int, float)
+                                    or not math.isfinite(dedicated) or dedicated != step.kd):
         raise AdapterError("on_stop[0]: kd must match limits.gains.safe_damping")
     if step.duration_s * rate < 2:
         raise AdapterError("on_stop[0]: damping must span at least two command periods")
     for name in manifest.document["joints"]["canonical_order"]:
-        for key, value in (("kp", 0), ("kd", step.kd)):
-            if key == "kd" and dedicated is not None:
-                continue
-            bound = _limit(gains.get(key), f"gains.{key}", name)
-            if not bound.low <= value <= bound.high:
-                raise AdapterError(f"on_stop[0]: {name} damping outside limits.gains.{key}")
+        if "kp" in gains:
+            bound = _limit(gains["kp"], "gains.kp", name)
+            if not bound.low <= 0 <= bound.high:
+                raise AdapterError(f"on_stop[0]: {name} damping outside limits.gains.kp")
         effort = _limit(limits["effort"], "effort", name)
         if not effort.low <= 0 <= effort.high:
             raise AdapterError(f"on_stop[0]: {name} cannot use zero feedforward")
@@ -105,7 +104,7 @@ def _values(manifest, state, stamp, sequence, kd, *, outputs=None):
             raise AuthorityError(f"damping: {joint.name} exceeds effort limit")
         positions[joint.name] = joint.position
 
-    def row(key, factors, columns=None, effort_mode=None):
+    def row(key, factors, columns=None, feedforward=None):
         return dict(name=layout["vendor_map"][key], position=_number(positions[key] / factors.get("position", 1.)),
                     velocity=0., effort=0., kp=0., kd=_number(kd * factors.get("kd", 1.)))
 
@@ -130,7 +129,7 @@ def publish_damping(port, step):
         raise AuthorityError("sender is not ending control")
     period = 1 / port.io["rates"]["command_hz"]
     outputs = OutputMap(manifest.document) if "outputs" in port.io else None
-    max_age, health = _timing_limits(manifest)
+    health = _timing_limits(manifest)
     source_clock = (port.io["clocks"] or {}).get("joint_state")
     previous = None
     sequence = (guard.sent_sequence or 0) if guard else 0
@@ -150,8 +149,9 @@ def publish_damping(port, step):
         stamp = dict(sec=sec, nanosec=ns)
         if manifest.receipt_clock or (source_clock is None and "publish_stamp" in port.io["joint_state"]["fields"]):
             latest["joint_state"], joint = port._receipt("joint_state", latest["joint_state"], joint)
-        measured = _timestamp(joint, port.io["joint_state"]["fields"])
-        if source_clock == "ros" and (measured <= 0 or not 0 <= sec + ns * 1e-9 - measured <= max_age):
+        measured = (latest["joint_state"][0] if manifest.receipt_clock
+                    else _timestamp(joint, port.io["joint_state"]["fields"]))
+        if source_clock == "ros" and (measured <= 0 or not 0 <= sec + ns * 1e-9 - measured <= health):
             raise AuthorityError("damping: stale or future measurement")
         if previous is not None and measured < previous:
             raise AuthorityError("damping: out-of-order measurement")
@@ -176,7 +176,7 @@ def publish_damping(port, step):
             def recheck(expires=expires, measured=measured):
                 if time.monotonic() >= expires:
                     raise AuthorityError("damping: missed sender health deadline")
-                if source_clock == "ros" and not 0 <= port._now_ns() * 1e-9 - measured <= max_age:
+                if source_clock == "ros" and not 0 <= port._now_ns() * 1e-9 - measured <= health:
                     raise AuthorityError("damping: stale or future measurement")
 
             port._publisher.publish(message, recheck)

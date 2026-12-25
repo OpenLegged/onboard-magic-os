@@ -10,7 +10,6 @@ from collections import defaultdict, deque
 from contextlib import closing
 from dataclasses import replace
 from itertools import count
-from pathlib import Path
 
 import pytest
 import yaml
@@ -23,7 +22,8 @@ from omo.contract import ACTIVE, CONTROL, STOP, Receipt
 from omo.manage import EVENT, REPLY, REQUEST
 from omo.ownership_approval import fingerprint, review
 from omo.ros import serve
-from tests.omo.conftest import ARM_CONTROLLER, write_arm_project
+from tests.omo.conftest import ARM_CONTROLLER, profile_path, write_arm_project
+from tests.omo.deployment_fixture import controller_pythonpath
 from tests.omo.gateway_support import DEVICE, TOKEN, browser_socket, session_socket
 from tests.omo.test_board_gateway import open_pipe
 from tests.omo.test_manage import deploy_as_the_page
@@ -100,7 +100,7 @@ def check_timing(runs, run_id, generation, stats, *, blocked):
 
 def check_controller_restart(tmp_path, page, monkeypatch, *, handoff=False, block_first_save=False, static=False):
     # The controller starts in its own working directory for either connection.
-    monkeypatch.setenv("PYTHONPATH", str(Path(serve.__file__).resolve().parents[2]))
+    monkeypatch.setenv("PYTHONPATH", controller_pythonpath())
     monkeypatch.setattr("omo.manage.HIL_LOG_INTERVAL", 0)
     runs = tmp_path / "store" / "runs"
     messages = defaultdict(deque)
@@ -160,9 +160,9 @@ def check_controller_restart(tmp_path, page, monkeypatch, *, handoff=False, bloc
             "on_start": [{"command": [*prefix, down, str(marker)]}],
             "on_stop": [{"command": [*prefix, up, str(marker)]}],
         }
-        config = tmp_path / "sim2real.yaml"
+        config = profile_path(folder)
         config.write_text(yaml.safe_dump({"lifecycle": lifecycle}))
-        files.append(("config/sim2real.yaml", config.read_bytes()))
+        files.append((config.relative_to(folder).as_posix(), config.read_bytes()))
     if static:
         from botlab._project import PLAN_FILE, load_project
         from botlab._release import _compiled_plan
@@ -170,9 +170,6 @@ def check_controller_restart(tmp_path, page, monkeypatch, *, handoff=False, bloc
 
         from tests.omo import test_manage
 
-        if handoff:
-            (folder / "config").mkdir()
-            (folder / "config/sim2real.yaml").write_bytes(config.read_bytes())
         loaded = load_project(folder)
         files.append((PLAN_FILE, _compiled_plan(loaded)[1]))
         manifest = test_manage.controller_manifest(files)

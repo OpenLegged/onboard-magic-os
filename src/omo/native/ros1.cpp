@@ -412,35 +412,7 @@ inline void clear(Message& message, Budget& budget) {
     ros1_wire::detail::defaults(message.fields, *message.data, budget);
 }
 
-struct Column : ros1_wire::Path {
-    Column(const Members& layout, const std::string& path, bool array) : Path(layout, path) {
-        ros1_wire::check(field->array() == array, "command field shape differs from YAML");
-    }
-    const Members& nested() const {
-        ros1_wire::check(bool(field->nested), "expected nested ROS 1 command");
-        return *field->nested;
-    }
-    Data& base(void* data) const {
-        auto* slot = static_cast<Data*>(data);
-        for (auto index : indices) slot = &slot->children.at(index);
-        return *slot;
-    }
-    void resize(void* data, size_t size, Budget& budget) const {
-        if (field->array()) ros1_wire::detail::size_array(*field, base(data), size, budget);
-    }
-    Data* at(void* data, size_t i) const {
-        auto& slot = base(data);
-        return field->array() ? &slot.children.at(i) : &slot;
-    }
-    void name(void* data, size_t i, PyObject* value) const {
-        ros1_wire::check(field->kind == ros1_wire::Kind::String, "expected ROS 1 command string");
-        ros1_wire::detail::store_string(*at(data, i), value);
-    }
-    void number(void* data, size_t i, double value) const {
-        ros1_wire::check(field->kind == ros1_wire::Kind::Real, "expected ROS 1 command number");
-        field->set_real(*at(data, i), value);
-    }
-};
+using ros1_wire::Column;
 } // namespace ros_output
 #include "ros_output_plan.hpp"
 
@@ -595,4 +567,4 @@ PyModuleDef module = {
     nullptr, nullptr, nullptr, nullptr
 };
 } // namespace
-OMO_MODULE_INIT PyInit__ros1_native() { return PyModule_Create(&module); }
+OMO_MODULE_INIT PyInit__ros1_native() { return make_ros_module(&module); }

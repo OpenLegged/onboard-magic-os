@@ -56,8 +56,6 @@ struct Timing {
     double received = 0;
     int64_t stamp = 0, wall = 0;
     uint64_t sequence = 0;
-
-    double coordinate(bool receipt) const { return receipt ? received : stamp * 1e-9; }
 };
 
 inline std::string topic_name(PyObject* spec, const std::string& role) {
@@ -66,8 +64,8 @@ inline std::string topic_name(PyObject* spec, const std::string& role) {
 }
 
 // Each subscription renews its own deadline. Pass the next timer to expire
-// to the writer during the receiver's existing scan. Measurement age is a
-// separate constraint and can refer to a different physical source.
+// to the writer during the receiver's existing scan. Measurement age and
+// inter-topic skew are reported separately and never limit this deadline.
 struct InputTimes {
     double received = 0, next_expiry = std::numeric_limits<double>::infinity();
     int64_t stamp = 0;
@@ -96,35 +94,27 @@ struct InputTimes {
             std::to_string((elapsed - limit) * 1000) + " ms)");
     }
 
-    void check(double now, int64_t wall, bool receipt, double age, double health,
-               bool aligned = false) const {
+    void check(double now, double health) const {
         require(receiver && received > 0 && received <= now, "missing or future ROS feedback");
-        if (health > 0 && now >= next_expiry && (age == 0 || health <= age))
+        if (health > 0 && now >= next_expiry)
             stale("sender health stale", *timer, now - next_expiry + health, health);
-        const double elapsed = now - received;
-        if (age > 0 && elapsed > age)
-            stale(aligned ? "stale aligned ROS feedback" : "stale input at receiver",
-                  *receiver, elapsed, age);
-        if (receipt) return;
-        require(stamp <= wall, "future ROS feedback");
-        const double measured_age = (wall - stamp) * 1e-9;
-        if (age > 0 && measured_age > age)
-            stale(aligned ? "stale aligned ROS measurement" : "stale ROS measurement",
-                  *sensor, measured_age, age);
     }
 };
 
 // After the initial snapshot only the single receiving thread touches this state.
 struct Stream {
     ReaderBuffer& reader;
-    Stamp source;
+    std::optional<Stamp> source;
     uint64_t sequence = 0;
     int64_t last = 0;
     std::optional<Message> held;
 
-    Stream(ReaderBuffer& reader, PyObject* fields, bool receipt)
-        : reader(reader), source(reader.message.fields,
-            text(get(fields, receipt && get(fields, "publish_stamp", true) ? "publish_stamp" : "stamp"))) {}
+    Stream(ReaderBuffer& reader, PyObject* fields, bool receipt) : reader(reader) {
+        // Receipt time is sufficient unless the device explicitly identifies
+        // new publications with an independent monotonic marker.
+        if (auto* path = get(fields, receipt ? "publish_stamp" : "stamp", receipt))
+            source.emplace(reader.message.fields, text(path));
+    }
 
     void prepare(bool receipt, bool paired) {
         if ((receipt || paired) && !reader.staging) reader.staging.emplace(reader.type_name);
@@ -139,13 +129,13 @@ struct Stream {
         unsigned long long seq;
         PyObject* values;
         require(PyArg_ParseTuple(entry, "dLOK", &rx, &wall, &values, &seq), "invalid inspection sample");
-        const auto current = source.read(reader.message.data);
+        const auto current = source ? source->read(reader.message.data) : 0;
         if (seq == reader.sequence) return {rx, current, wall, seq};
         auto& previous = held ? *held : *reader.staging;
         require(omo_ros::write_fields(previous.fields, previous.data, values), "cannot restore inspection");
-        const auto stamp = source.read(previous.data);
+        const auto stamp = source ? source->read(previous.data) : 0;
         require(current >= stamp, "out-of-order sensor stamp");
-        if (receipt && stamp == current) {
+        if (receipt && source && stamp == current) {
             std::swap(previous.data, reader.message.data);
             reader.received = rx;
             reader.stamp = wall;
@@ -159,8 +149,13 @@ struct Stream {
                 reader.received <= omo::monotonic(),
                 "missing or future ROS feedback");
         if (reader.sequence == sequence) return false;
-        const auto stamp = source.read(reader.message.data);
-        require(reader.sequence > sequence && stamp > 0 && stamp >= last,
+        require(reader.sequence > sequence, "out-of-order sensor sequence");
+        if (!source) {
+            sequence = reader.sequence;
+            return true;
+        }
+        const auto stamp = source->read(reader.message.data);
+        require(stamp > 0 && stamp >= last,
                 "unset or out-of-order sensor stamp");
         if (receipt && stamp == last) return false;
         sequence = reader.sequence;
@@ -238,7 +233,7 @@ struct Joints : Stream {
 
 struct Vector {
     std::vector<Value> components;
-    std::optional<Value> covariance;
+    std::vector<Value> covariance;
     size_t length;
 
     Vector(const Members& layout, PyObject* fields, const char* name, size_t n) : length(n) {
@@ -249,11 +244,14 @@ struct Vector {
             for (size_t i = 0; i < n; ++i) components.emplace_back(layout, path + "." + "xyzw"[i]);
         }
         const auto cov = std::string(name) + "_covariance";
-        if (has_field(layout, cov)) covariance.emplace(layout, cov, true);
+        if (has_field(layout, cov)) covariance.emplace_back(layout, cov, true);
+        const auto dot = path.rfind('.');
+        if (dot != std::string::npos && has_field(Value(layout, path.substr(0, dot)).nested(), cov))
+            covariance.emplace_back(layout, path.substr(0, dot + 1) + cov, true);
     }
     void check(const void* msg) const {
-        if (covariance && covariance->count(msg))
-            require(covariance->number(msg) != -1, "unavailable IMU input");
+        for (const auto& cov : covariance)
+            if (cov.count(msg)) require(cov.number(msg) != -1, "unavailable IMU input");
         const bool array = components.size() == 1;
         if (array) require(components[0].count(msg) == length, "invalid IMU vector length");
         double squared = 0.;
@@ -266,15 +264,20 @@ struct Vector {
 };
 
 struct Imu : Stream {
-    Vector orientation, gyro, accel;
-    Imu(ReaderBuffer& reader, PyObject* fields, bool receipt)
-        : Stream(reader, fields, receipt), orientation(reader.message.fields, fields, "orientation", 4),
-          gyro(reader.message.fields, fields, "angular_velocity", 3),
-          accel(reader.message.fields, fields, "linear_acceleration", 3) {}
+    std::vector<Vector> signals;
+    Imu(ReaderBuffer& reader, PyObject* fields, bool receipt, bool monitor = false)
+        : Stream(reader, fields, receipt) {
+        // Keep timing and the raw frame for read(), which can report a bad
+        // optional IMU without losing the joints in the same message.
+        if (monitor) return;
+        signals.reserve(3);
+        signals.emplace_back(reader.message.fields, fields, "orientation", 4);
+        signals.emplace_back(reader.message.fields, fields, "angular_velocity", 3);
+        signals.emplace_back(reader.message.fields, fields, "linear_acceleration", 3);
+    }
     void check(const void* msg) const {
-        orientation.check(msg);
-        gyro.check(msg);
-        accel.check(msg);
+        require(!signals.empty(), "missing IMU validation");
+        for (const auto& signal : signals) signal.check(msg);
     }
     void check() const { check(reader.message.data); }
 };
@@ -285,7 +288,7 @@ struct Imu : Stream {
 class RosFeedback {
     const bool monitoring, receipt;
     const std::string joint_topic, imu_topic;
-    double age, skew, health;
+    const double health;
     std::optional<ros_feedback::Joints> single;
     std::unique_ptr<ros_feedback::MappedInputs> mapped;
     std::optional<ros_feedback::Imu> imu;
@@ -304,12 +307,7 @@ class RosFeedback {
         : monitoring(monitor), receipt(ros_live::get(io, "clocks") == Py_None),
           joint_topic(ros_feedback::topic_name(ros_live::get(io, "joint_state", true), "joint_state")),
           imu_topic(ros_feedback::topic_name(ros_live::get(io, "imu", true), "imu")),
-          age(ros_feedback::seconds(ros_live::get(io, "freshness"), "max_age_s",
-                                    monitor ? std::optional<double>(0.) : std::nullopt)),
-          skew(ros_feedback::seconds(ros_live::get(io, "freshness"), "max_skew_s",
-                                     monitor ? std::optional<double>(INFINITY) : std::nullopt)),
-          health(monitor ? 0. : ros_feedback::seconds(config, "health_s")) {
-        ros_feedback::require(monitor || health > 0, "invalid sender health limit");
+          health(monitor ? 0. : ros_feedback::seconds(config, "health_s", 0.)) {
         auto* index = ros_live::get(config, "imu_index");
         if (index != Py_None) {
             auto& reader = ros_feedback::input(node, index);
@@ -333,7 +331,7 @@ class RosFeedback {
                     if (receipt) imu->check();
                     const auto seed = imu->seed(ros_live::get(inspection, "imu"), receipt);
                     ros_feedback::require(seed.sequence && seed.sequence <= imu->reader.sequence &&
-                                          seed.stamp > 0 && (receipt || seed.stamp <= seed.wall),
+                                          (!imu->source || seed.stamp > 0) && (receipt || seed.stamp <= seed.wall),
                                           "invalid inspection IMU stamp");
                     imu->check(seed.sequence == imu->reader.sequence ? imu->reader.message.data : imu->held->data);
                     imu->last = seed.stamp;
@@ -377,8 +375,8 @@ class RosFeedback {
         if (imu && imu->reader.sequence) observe(imu->reader);
     }
 
-    // Always publish the independent input times, even if skew prevents
-    // replacing the coherent observation. Never renew its original age.
+    // A shared device-cycle echo may span packets. Physical receipt
+    // timers still advance independently of that protocol-level constraint.
     void commit(bool aligned, ros_feedback::InputTimes inputs = {}) {
         if (!mapped) inputs.include(joint_topic, pending.joint, pending.joint.received + health);
         if (imu) inputs.include(imu_topic, pending.inertial, pending.inertial.received + health);
@@ -393,9 +391,9 @@ class RosFeedback {
 
     bool align() {
         ros_feedback::InputTimes inputs;
-        const bool aligned = mapped->align(receipt, skew, imu ? &pending.inertial : nullptr,
+        const bool aligned = mapped->align(imu ? &pending.inertial : nullptr,
                                            pending.joint, pending.measured, inputs);
-        if (!receipt) pending.newest = mapped->latest_stamp;
+        if (!receipt) pending.newest = mapped->newest_measurement();
         commit(aligned, inputs);
         return aligned;
     }
@@ -420,7 +418,8 @@ class RosFeedback {
 
     PyObject* pair(PyObject* joint, const ros_feedback::Timing& accepted) {
         if (!joint) return nullptr;
-        auto* inertial = raw_imu ? raw_imu->latest()
+        auto* inertial = mapped && mapped->imu_source ? mapped->imu_entry()
+                       : raw_imu ? raw_imu->latest()
                        : accepted.sequence ? imu->entry(accepted) : Py_NewRef(Py_None);
         if (!inertial) {
             Py_DECREF(joint);
@@ -467,10 +466,8 @@ public:
                 pending.inertial = imu->timing();
             } else return true;
 
-            // Preserve a single coherent pair, including its original age.
-            // No queue, waiting for a second topic or renewal on skew.
-            if (imu && (!pending.joint.sequence || !pending.inertial.sequence ||
-                    std::abs(pending.joint.coordinate(receipt) - pending.inertial.coordinate(receipt)) > skew)) {
+            // Accept the newest valid value from each input independently.
+            if (imu && (!pending.joint.sequence || !pending.inertial.sequence)) {
                 if (joint) joints.preserve(latest.joint, previous);
                 else imu->preserve(latest.inertial, previous);
                 commit(false);
@@ -493,14 +490,13 @@ public:
         if (current.fault) std::rethrow_exception(current.fault);
         const auto now = omo::monotonic();
         const auto wall_ns = receipt ? 0 : ros_clock_ns();
-        ros_feedback::require(current.joint.sequence, "missing aligned ROS feedback or sensor skew");
+        ros_feedback::require(current.joint.sequence, "missing complete ROS feedback");
         ros_feedback::require(receipt || (current.newest <= wall_ns && current.joint.stamp <= wall_ns &&
                               current.inertial.stamp <= wall_ns), "future ROS feedback");
-        current.live.check(now, wall_ns, receipt || raw_joint, age, health);
-        // With measurement expiry disabled, a sender may accept historical
-        // ROS timestamps but must still bound how long it holds an old pair.
-        current.aligned.check(now, wall_ns, receipt || raw_joint || age == 0,
-                              age > 0 ? age : health, 0., true);
+        current.live.check(now, health);
+        // Pending fragments of a shared device cycle must not renew the
+        // lifetime of an earlier complete group.
+        if (mapped && health > 0) current.aligned.check(now, health);
         return current;
     }
 
