@@ -18,6 +18,7 @@ says unasked is a notice: an event, such as a run that ended.
     robot.observe/close     attach/detach a read-only ROS monitor on a paired device
     robot.alive             renew this browser's live session
     robot.input             replace the running policy's driving-key snapshot
+    ros.topics              list the active ROS graph's topics without writing to it
     start                   simulation by default, real only from a verified live session
     ownership.approve       confirm a pending handoff review, without starting a run
     reset                   reset the current HIL controller and scene in place
@@ -669,6 +670,7 @@ class Keeper:
         upgrade=None,
         ros: str | None = None,
         ros_version: int | None = None,
+        ros_topics: Callable[[], dict] | None = None,
         namespace: str = "/omo",
         timeout: float = 5.0,
         grace: float = GRACE_S,
@@ -694,6 +696,7 @@ class Keeper:
         self._upgrade = upgrade
         self._ros = ros
         self._ros_version = ros_version
+        self._ros_topics_provider = ros_topics
         self._namespace = namespace
         self._timeout = timeout
         self._grace = grace
@@ -724,6 +727,7 @@ class Keeper:
             "robot.close": self._detach,
             "robot.alive": self._alive,
             "robot.input": self._input,
+            "ros.topics": self._ros_topics,
             "ownership.approve": self._approve,
             "reset": self._reset,
             "stop": self._stop,
@@ -982,6 +986,20 @@ class Keeper:
             raise Refused("no read-only profile configured")
         return {"inspection": self._inspection()}
 
+    def _ros_topics(self, request: dict) -> dict:
+        if self._ros_topics_provider is not None:
+            result = self._ros_topics_provider()
+        else:
+            from .ros.topics import list_topics
+            result = list_topics()
+        if (not isinstance(result, dict) or result.get("ros_version") not in (1, 2)
+                or not isinstance(result.get("topics"), list)):
+            raise Refused("ROS topic query returned an invalid result")
+        ros = result.get("ros")
+        return {"ros_version": result["ros_version"],
+                "ros": self._ros if ros is None else ros,
+                "topics": result["topics"]}
+
     def _status(self, request: dict) -> dict:
         with self._lock:
             run = self._run.record if self._run is not None else self._last
@@ -999,6 +1017,7 @@ class Keeper:
                 **({"upgrade": self._upgrade.capability()} if paired and self._upgrade else {}),
                 **({"direct_link": DIRECT_LINK} if self._simulation is not None and self._channel is not None else {}),
                 **({"terminal": 1} if terminal.is_supported() else {}),
+                "ros_topics": True,
                 "projects": 1, "deploymentVersions": 1, "stagedDeploy": 1, "gzipUpload": 1,
             },
             "simulation": self._simulation.status() if self._simulation is not None else None,

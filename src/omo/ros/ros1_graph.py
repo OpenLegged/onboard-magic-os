@@ -239,6 +239,45 @@ class Ros1Graph:
                 if node in names and (service is None or service == key)
                 for _, kind in self.service_providers(key)]
 
+    def topic_names_and_types(self):
+        """All topics registered with the master, with their message types."""
+        publishers, subscribers, _ = self._registrations()
+        names = set(publishers) | set(subscribers)
+        types: dict[str, set[str]] = {}
+        listed = _call(self._graph_master, "getPublishedTopics", self._graph_caller, "/")
+        if not isinstance(listed, list):
+            raise AdapterError("Invalid ROS 1 getPublishedTopics response")
+        for row in listed:
+            try:
+                name, kind = row
+            except (TypeError, ValueError) as exc:
+                raise AdapterError(f"Invalid ROS 1 getPublishedTopics response: {exc}") from exc
+            if not isinstance(name, str) or not isinstance(kind, str):
+                raise AdapterError("Invalid ROS 1 getPublishedTopics response")
+            names.add(name)
+            types.setdefault(name, set()).add("*" if kind == "*" else _kind(kind, "msg"))
+        for name in names:
+            if types.get(name):
+                continue
+            # A topic with subscribers but no publisher may be absent from
+            # getPublishedTopics; resolve its type at the registered peer.
+            for nodes, method in ((publishers.get(name, ()), "getPublications"),
+                                  (subscribers.get(name, ()), "getSubscriptions")):
+                for node in nodes:
+                    rows = _call(self._peer_proxy(node), method, self._graph_caller)
+                    if not isinstance(rows, list):
+                        raise AdapterError(f"Invalid ROS 1 {method} response at {node}")
+                    for row in rows:
+                        try:
+                            topic, kind = row
+                        except (TypeError, ValueError) as exc:
+                            raise AdapterError(f"Invalid ROS 1 {method} response at {node}") from exc
+                        if topic == name:
+                            if not isinstance(kind, str):
+                                raise AdapterError(f"Invalid ROS 1 {method} response at {node}")
+                            types.setdefault(name, set()).add("*" if kind == "*" else _kind(kind, "msg"))
+        return [(name, sorted(types.get(name, ()))) for name in sorted(names)]
+
 
 class _MasterUnavailable(AdapterError):
     """The Master did not deliver a snapshot. No topology change was observed."""
