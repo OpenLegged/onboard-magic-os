@@ -26,6 +26,22 @@ class Durability(IntEnum):
     VOLATILE = 2
 
 
+class FoxyReliability(IntEnum):
+    RMW_QOS_POLICY_RELIABILITY_RELIABLE = 1
+    RELIABLE = RMW_QOS_POLICY_RELIABILITY_RELIABLE
+    RMW_QOS_POLICY_RELIABILITY_BEST_EFFORT = 2
+    BEST_EFFORT = RMW_QOS_POLICY_RELIABILITY_BEST_EFFORT
+    SYSTEM_DEFAULT = 0
+
+
+class FoxyDurability(IntEnum):
+    RMW_QOS_POLICY_DURABILITY_TRANSIENT_LOCAL = 1
+    TRANSIENT_LOCAL = RMW_QOS_POLICY_DURABILITY_TRANSIENT_LOCAL
+    RMW_QOS_POLICY_DURABILITY_VOLATILE = 2
+    VOLATILE = RMW_QOS_POLICY_DURABILITY_VOLATILE
+    UNKNOWN = 3
+
+
 @pytest.fixture
 def api(monkeypatch):
     monkeypatch.setitem(sys.modules, "rclpy.qos", SimpleNamespace(
@@ -36,6 +52,36 @@ def api(monkeypatch):
     module.open_node.return_value = object()
     monkeypatch.setattr(native, "import_module", lambda name: module)
     return module
+
+
+@pytest.mark.parametrize("policies", [(FoxyReliability, FoxyDurability), (Reliability, Durability)])
+@pytest.mark.parametrize("reliability,reliable", [("reliable", True), ("best_effort", False)])
+@pytest.mark.parametrize("durability,transient", [("transient_local", True), ("volatile", False)])
+def test_native_endpoints_preserve_qos(api, policies, reliability, reliable, durability, transient):
+    qos_module = sys.modules["rclpy.qos"]
+    qos_module.ReliabilityPolicy, qos_module.DurabilityPolicy = policies
+    qos = ros_port.ros_qos(dict(reliability=reliability, durability=durability, depth=3))
+    node = native.open_node("test")
+    kind = "std_msgs/msg/String"
+    node.create_publisher(kind, "/out", qos)
+    node.create_subscription(kind, "/in", None, qos)
+    assert [call.args for call in api.endpoint.call_args_list] == [
+        (node.handle, True, kind, "/out", 3, reliable, transient),
+        (node.handle, False, kind, "/in", 3, reliable, transient),
+    ]
+    node.destroy_node()
+
+
+@pytest.mark.parametrize("reliability,durability", [("system_default", "volatile"), ("reliable", "unknown")])
+def test_native_endpoint_rejects_unsupported_qos(api, reliability, durability):
+    qos_module = sys.modules["rclpy.qos"]
+    qos_module.ReliabilityPolicy, qos_module.DurabilityPolicy = FoxyReliability, FoxyDurability
+    qos = ros_port.ros_qos(dict(reliability=reliability, durability=durability, depth=1))
+    node = native.open_node("test")
+    with pytest.raises(AdapterError, match="QoS"):
+        node.create_publisher("std_msgs/msg/String", "/out", qos)
+    api.endpoint.assert_not_called()
+    node.destroy_node()
 
 
 def test_native_hil_uses_generic_messages_and_reliable_lockstep(api):

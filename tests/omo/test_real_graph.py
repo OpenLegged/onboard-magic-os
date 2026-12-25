@@ -8,8 +8,10 @@ import pytest
 import yaml
 
 from omo._cli import main
+from omo._errors import AdapterError
 from omo.adapter import load_manifest
 from omo.real import describe, inspect_graph, reader
+from omo.real.ros_port import _match
 from tests.omo.conftest import (
     ARM_CONTROLLER,
     EXAMPLE,
@@ -77,6 +79,46 @@ def test_graph_matches_topics_services_and_directions():
     assert report["differences"] == []
     assert all(ep["observed"][0]["node"] == "/bench/driver" for ep in report["endpoints"])
     assert not report["output_enabled"]
+
+
+@pytest.mark.parametrize("foxy", [False, True])
+@pytest.mark.parametrize("reliability,durability", [
+    ("best_effort", "volatile"), ("reliable", "transient_local"),
+])
+def test_graph_and_runtime_agree_on_ros2_policy_names(foxy, reliability, durability):
+    graph = Graph()
+    peers = graph.publishers["/bench/joints"]
+    qos = peers[0].qos_profile
+    qos.reliability.name = ("RMW_QOS_POLICY_RELIABILITY_" if foxy else "") + reliability.upper()
+    qos.durability.name = ("RMW_QOS_POLICY_DURABILITY_" if foxy else "") + durability.upper()
+    report = describe(load_manifest(EXAMPLE))
+    ep = next(ep for ep in report["endpoints"] if ep["name"] == "/bench/joints")
+    ep["qos"] = {"reliability": reliability, "durability": durability, "depth": 3}
+    inspect_graph(graph, report)
+    assert not report["differences"]
+    observed = ep["observed"][0]
+    assert (observed["reliability"], observed["durability"], observed["depth"]) == (reliability, durability, 0)
+    assert _match(ep, peers) == ep["qos"]
+
+
+@pytest.mark.parametrize("field,name,error", [
+    ("reliability", "RMW_QOS_POLICY_RELIABILITY_UNKNOWN", "unrecognized ROS QoS"),
+    ("reliability", "RMW_QOS_POLICY_DURABILITY_BEST_EFFORT", "unrecognized ROS QoS"),
+    ("durability", "OTHER_VOLATILE", "unrecognized ROS QoS"),
+    ("durability", "RMW_QOS_POLICY_RELIABILITY_VOLATILE", "unrecognized ROS QoS"),
+    ("reliability", "RMW_QOS_POLICY_RELIABILITY_RELIABLE", "QoS differs"),
+    ("durability", "RMW_QOS_POLICY_DURABILITY_TRANSIENT_LOCAL", "QoS differs"),
+])
+def test_graph_and_runtime_reject_invalid_or_conflicting_foxy_qos(field, name, error):
+    graph = Graph()
+    peers = graph.publishers["/bench/joints"]
+    getattr(peers[0].qos_profile, field).name = name
+    report = describe(load_manifest(EXAMPLE))
+    ep = next(ep for ep in report["endpoints"] if ep["name"] == "/bench/joints")
+    inspect_graph(graph, report)
+    assert any(field in issue for issue in report["differences"])
+    with pytest.raises(AdapterError, match=error):
+        _match(ep, peers)
 
 
 def test_command_recorder_does_not_replace_or_duplicate_the_configured_driver():
