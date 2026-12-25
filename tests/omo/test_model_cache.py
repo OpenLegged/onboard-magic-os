@@ -13,8 +13,8 @@ from tests.test_static_control_plan import deployed as deployed
 
 
 def test_reopen_reuses_compile_but_not_model_buffers_session_or_parameters(deployed, monkeypatch):
-    compile_model = Mock(wraps=runtime._load_model_with_transform)
-    monkeypatch.setattr(runtime, "_load_model_with_transform", compile_model)
+    compile_model = Mock(wraps=runtime._build_physics)
+    monkeypatch.setattr(runtime, "_build_physics", compile_model)
     folder = deployed.project_dir
     with reuse_models(folder):
         with closing(CompiledProject(folder)) as first:
