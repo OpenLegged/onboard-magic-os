@@ -4,6 +4,7 @@ io:
   # 1. 只读采集先填 inputs。标准 JointState 自动映射，关节异名时加 io.vendor_map。
   inputs:
     feedback:
+      # 仅只读采集原生 DDS 时可将下一行替换为 source: bare_dds，识别条件见 docs/sim2real.md。
       node: /robot/driver
       topic: /joint_states
       type: sensor_msgs/msg/JointState

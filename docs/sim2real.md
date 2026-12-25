@@ -59,7 +59,7 @@ physics_hz: 200
 
 #### 按项目名称绑定 ROS 话题
 
-`io.inputs` 和 `io.outputs` 下的键是项目别名。每项填写节点全名 `node`、话题全名 `topic` 和消息类型 `type`。输入指定发布方，输出指定接收方。以下片段使用标准关节与 IMU 输入，只有 `joint0` 在原厂消息中叫 `A`。
+`io.inputs` 和 `io.outputs` 下的键是项目别名。标准 ROS 端点填写节点全名 `node`、话题全名 `topic` 和消息类型 `type`。输入指定发布方，输出指定接收方。以下片段使用标准关节与 IMU 输入，只有 `joint0` 在原厂消息中叫 `A`。
 
 ```yaml
 io:
@@ -87,9 +87,27 @@ io:
 | 并列数组或结构体列表 | `fields.name` 指定名称字段。无名称时用 `joints: [joint1, joint0]` 声明数组顺序，未指定时按预设顺序。`fields.items` 指向列表时，关节字段相对每个元素解析，时间戳相对消息根解析 |
 | 具名传感器 | `sensor`、`size`、`field` 对应项目传感器名、维度和消息路径。`field` 可为路径列表，分量可写成 `{field: values, index: 2}`。多路拼成一个向量时，用 `indices` 指明各自在项目向量中的下标，从零开始 |
 
-每个项目关节的位置、速度和力矩各需一个实测来源。具名传感器的每个分量也只能有一个来源。多个别名共用同一物理话题时，节点、类型和 QoS 要一致。映射中的 `fields.device_ok` 和 `fields.manual_takeover` 可选，声明后必须收到有效布尔值。任何一路报告故障或人工接管都会阻止继续写入。
+每个项目关节的位置、速度和力矩各需一个实测来源。具名传感器的每个分量也只能有一个来源。多个别名共用同一物理话题时，来源（同一个 `node` 或同为 `source: bare_dds`）、类型和 QoS 要一致。映射中的 `fields.device_ok` 和 `fields.manual_takeover` 可选，声明后必须收到有效布尔值。任何一路报告故障或人工接管都会阻止继续写入。
 
 [多话题示例](config/sim2real-mapped.yaml)可替换 [`examples/arm`](https://github.com/OpenLegged/onboard-magic-os/tree/main/examples/arm) **副本**中的 `config/sim2real.yaml`。`q1` 和 `q2` 分别订阅 `/q1` 和 `/q2`。`pressure` 从 `/q1` 的同一条消息读取 `foot.pressure`，控制器可用 `robot.sensor_data("pressure", size=1)` 访问。`motor0` 向 `/target0` 发送五个数值字段，`motor1` 向 `/target1` 只发送目标角。该示例用于离线校验。
+
+#### 只读采集原生 DDS 发布者
+
+在 ROS 2 上查看 `ros2 topic info -v /joint_states`。如果唯一发布者的 `node_name` 和 `node_namespace` 都精确显示为 `_CREATED_BY_BARE_DDS_APP_`，可在 `io.inputs` 下用 `source: bare_dds` 替代 `node`。以下示例假设发布标准关节消息，使用自定义消息时仍要按实际类型填写字段映射。
+
+```yaml
+io:
+  inputs:
+    feedback:
+      source: bare_dds
+      topic: /joint_states
+      type: sensor_msgs/msg/JointState
+      qos: {reliability: reliable, durability: volatile}
+```
+
+仅在节点列表里找不到发布方、只有一个占位符、名称未知或存在多个发布者，都不能匹配。标准节点仍填完整名称，例如 `node: /device_manager_node`。同时填写 `node` 和 `source`（包括 `node: null`）、使用 `source: auto`，或在输出、服务上填写 `source` 都会被拒绝。
+
+占位符只能说明端点的发现特征，无法证明设备身份。话题、类型、唯一发布者和 QoS 校验仍然生效。含此来源的配置仅供只读采集与监控，不能用于真机控制、标定输出或停机阻尼。
 
 #### 按字段定义发送内容
 

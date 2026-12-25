@@ -22,7 +22,15 @@ from ..ros.native import Publisher, open_node
 from ..ros.runtime import include_system_packages, ros_version
 from .commands import CommandEncoder, _check_paths, _command_mapping
 from .freshness import InputTimes
-from .graph import INPUTS, _describe_peer, _node_name, describe, inspect_graph
+from .graph import (
+    INPUTS,
+    _describe_peer,
+    _node_name,
+    describe,
+    inspect_graph,
+    matches_source,
+    require_named_inputs,
+)
 from .mapped_inputs import InputMap
 from .reader import message_types, ros_qos
 from .ros_fields import make_command_builder, make_state_reader
@@ -62,6 +70,7 @@ def _positive(obj, path):
 
 def require_output(manifest: Manifest, device_id: str, *, calibration=False) -> Manifest:
     """Resolve one operation without modifying the project or inventing hardware feedback."""
+    require_named_inputs(manifest.document["io"])
     manifest = manifest.for_live(device_id, calibration=calibration)
     doc = manifest.document
     io = doc["io"]
@@ -145,10 +154,13 @@ def _match(endpoint, peers):
     if len(peers) != 1:
         raise AdapterError(f"{endpoint['name']}: expected exactly one ROS peer, got {len(peers)}")
     peer = _describe_peer(peers[0])
-    for key in ("node", "type"):
-        if endpoint[key] != peer[key]:
-            raise AdapterError(f"{endpoint['name']}: {key} differs from sim2real.yaml "
-                               f"(expected {endpoint[key]}, observed {peer[key]})")
+    if not matches_source(endpoint, peer):
+        raise AdapterError(f"{endpoint['name']}: node differs from sim2real.yaml "
+                           f"(expected {endpoint.get('source') or endpoint['node']}, "
+                           f"observed {peer.get('source') or peer['node']})")
+    if endpoint["type"] != peer["type"]:
+        raise AdapterError(f"{endpoint['name']}: type differs from sim2real.yaml "
+                           f"(expected {endpoint['type']}, observed {peer['type']})")
     if getattr(peers[0], "ros_version", None) == 1:
         # TCPROS has no DDS compatibility negotiation. Only the queue depth
         # is needed for an input with no requested subscription settings.

@@ -117,6 +117,8 @@ def _bindings(io, group, errors):
                 "items", "name", "meas_stamp", "frame_id", "device_ok", "manual_takeover",
             }
             units = set(_MEASUREMENTS)
+        if group == "inputs":
+            keys = keys | {"source"}
         _keys(spec, path, keys, errors)
         for key, valid in (("qos", {"reliability", "depth", "durability"}), ("fields", fields), ("units", units)):
             if key in spec:
@@ -189,6 +191,8 @@ def _endpoints(io):
             path = f"io.{group}.{alias}"
             service = group == "services"
             required = {"node", "type", "service"} if service else _ADDRESS
+            if group == "inputs" and "source" in spec:
+                required = {"topic", "type"}
             _require(all(_text(spec.get(k)) for k in required), path, f"expected {', '.join(sorted(required))}")
             qos = None if service else spec.setdefault("qos", {})
             if qos is not None:
