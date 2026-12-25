@@ -4,7 +4,7 @@
 #include <rcl/rcl.h>
 #include <rcl/error_handling.h>
 #include <rcl/graph.h>
-#include <rclcpp/typesupport_helpers.hpp>
+#include <utility>
 #include <rosidl_typesupport_introspection_cpp/message_introspection.hpp>
 #include <chrono>
 #include <array>
@@ -14,6 +14,7 @@
 #include <stdexcept>
 #include <string>
 #include <vector>
+#include "ros_typesupport.hpp"
 #include "ros_fields.hpp"
 #include "ros_joint_command.hpp"
 #include "periodic.hpp"
@@ -34,19 +35,20 @@ void finish(rcl_ret_t result) noexcept {
     if (result != RCL_RET_OK) rcl_reset_error();
 }
 
+namespace typesupport = omo_ros::typesupport;
+
 // Keep both shared libraries loaded until the endpoint and its message die.
 struct Message {
-    std::shared_ptr<rcpputils::SharedLibrary> support, introspection;
+    typesupport::Libraries libraries;
     const rosidl_message_type_support_t* type;
     const Members& fields;
     void* data = nullptr;
 
     explicit Message(const std::string& name)
-        : support(rclcpp::get_typesupport_library(name, "rosidl_typesupport_cpp")),
-          introspection(rclcpp::get_typesupport_library(name, "rosidl_typesupport_introspection_cpp")),
-          type(rclcpp::get_typesupport_handle(name, "rosidl_typesupport_cpp", *support)),
-          fields(*static_cast<const Members*>(rclcpp::get_typesupport_handle(
-              name, "rosidl_typesupport_introspection_cpp", *introspection)->data)) {
+        : libraries(typesupport::open_libraries(name)),
+          type(typesupport::load(name, typesupport::cpp_id, *libraries.support)),
+          fields(*static_cast<const Members*>(typesupport::load(
+              name, typesupport::introspection_id, *libraries.introspection)->data)) {
         reset();
     }
     void seal() {}  // rcl serializes the generated message at publish.
@@ -69,7 +71,7 @@ struct Message {
     }
     Message(const Message&) = delete;
     Message(Message&& other) noexcept
-        : support(other.support), introspection(other.introspection), type(other.type),
+        : libraries(other.libraries), type(other.type),
           fields(other.fields), data(std::exchange(other.data, nullptr)) {}
 };
 

@@ -67,7 +67,13 @@ Python 3.8 和 3.9 解析到 `websockets` 13.1 和 MuJoCo 3.2 或 3.3 系列。�
 | ROS 版本 | 所需 SDK | 独立构建命令 | 配对 HIL 和真机的话题收发 |
 | --- | --- | --- | --- |
 | ROS 1 | `roscpp` 头文件、库及 Boost 依赖 | `python -m omo._build_ros1` | 优先加载 `omo._ros1_native`，缺少时使用 `rospy` |
-| ROS 2 | `rclcpp`、`rcl` 及消息类型支持库 | `python -m omo._build_ros` | 优先加载 `omo._ros_native`，缺少时使用 `rclpy` |
+| ROS 2 | `rclcpp`、`rcpputils`、`rcl` 及消息类型支持库 | `python -m omo._build_ros` | 优先加载 `omo._ros_native`，缺少时使用 `rclpy` |
+
+ROS 2 构建时按 SDK 头文件选择加载方式。提供 `rclcpp/typesupport_helpers.hpp` 时使用 rclcpp（如 Humble）。缺少该头文件时（如 Foxy），扩展通过 `rcpputils` 查找消息包的 `__rosidl_typesupport_cpp` 和 `__rosidl_typesupport_introspection_cpp` 动态库。两份库必须来自同一安装目录。如果两份库的搜索结果来自不同目录，扩展会在加载前报错并列出两个路径。请检查消息包是否完整，并在干净的终端中加载同一套 ROS 和消息工作区的 `setup.bash`。
+
+配置使用 `包名/msg/类型名`。只编译一种类型支持实现的消息包可以从通用入口直接返回该实现的句柄。反射入口必须返回 `rosidl_typesupport_introspection_cpp` 句柄。缺库、缺符号或缺少必要的序列访问函数时会报错。
+
+在已构建的源码目录可运行 `PYTHONPATH=src python -m pytest -q tests/omo/test_ros_cpp_loop.py::test_dynamic_message_support`，无需启动节点或发布消息。确认测试通过且未跳过，再用 `PYTHONPATH=src python -c 'from omo import _ros_native as api; print(api.__file__)'` 核对扩展路径。
 
 两个版本都需要相应的 [Python 运行时与消息包](real-ros-port.md#板端依赖)。原生扩展只负责话题，服务调用仍由 Python 完成。独立运行 `omo ros sim`、`omo ros host` 或 `omo ros relay` 也使用 Python 收发。已安装的原生扩展加载失败时，配对 HIL 和真机会报告错误。
 

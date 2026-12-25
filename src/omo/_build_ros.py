@@ -14,7 +14,7 @@ from pathlib import Path
 PACKAGE = Path(__file__).resolve().parent
 ROS_ROOT = Path("/opt/ros")
 LIBRARIES = (
-    "rclcpp", "rcl", "rcutils", "rmw", "rosidl_runtime_c",
+    "rclcpp", "rcpputils", "rcl", "rcutils", "rmw", "rosidl_runtime_c",
     "rosidl_typesupport_cpp", "rosidl_typesupport_introspection_cpp",
 )
 
