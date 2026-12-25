@@ -8,10 +8,13 @@ import pytest
 
 
 @pytest.mark.parametrize("helpers", [False, True], ids=["foxy", "humble"])
-def test_native_typesupport(tmp_path, helpers):
+def test_native_typesupport(tmp_path, monkeypatch, helpers):
     compiler = shutil.which("c++")
     if not compiler:
         pytest.skip("requires a C++17 compiler")
+    # A sourced Humble workspace must not enable rclcpp helpers in the Foxy probe.
+    monkeypatch.delenv("CPATH", raising=False)
+    monkeypatch.delenv("CPLUS_INCLUDE_PATH", raising=False)
     source = Path(__file__).with_name("ros_typesupport_fixture.cpp")
     # The fixture supplies the SDK declarations. Header presence selects the actual loader.
     headers = ["rosidl_runtime_c/message_type_support_struct.h"]
