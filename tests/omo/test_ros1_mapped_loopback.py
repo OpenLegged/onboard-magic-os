@@ -72,7 +72,7 @@ def _profile(backend):
         # Two feedback topics, one position packet in fixed vendor order.
         io["outputs"] = {"arm": dict(
             node="/bench/aux", topic="/bench/positions", type="sensor_msgs/msg/JointState",
-            joints=["joint1", "joint0"], units=report["units"], effort_mode="feedforward",
+            joints=["joint1", "joint0"], units=report["units"],
             fields=dict(stamp="header.stamp", name="name", position="position",
                         velocity="velocity", effort="effort"),
         )}

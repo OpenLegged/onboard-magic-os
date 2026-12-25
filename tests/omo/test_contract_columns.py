@@ -82,6 +82,9 @@ def test_state_never_publishes_partial_coordinates_or_simulation_data(broken):
     ("target", [], "incomplete substepPd buffers"), ("target", [0, math.inf], "non-finite substepPd value"),
     ("kds", [0, -0.0], None), ("kds", [1], "incomplete substepPd buffers"),
     ("kds", (0, 1), "incomplete substepPd buffers"),
+    ("tauFf", [.1, -.25], None), ("tauFf", [1], "incomplete substepPd buffers"),
+    ("tauFf", [0, math.inf], "non-finite substepPd value"),
+    ("tauFf", [False, 0], "non-finite substepPd value"),
 ])
 def test_output_checks_give_the_verdict_and_diagnostic(key, value, verdict):
     pd = {"target": [.5, 1.0], "kps": [1, 2], "kds": [.25, .1],

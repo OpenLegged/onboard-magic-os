@@ -74,7 +74,7 @@ class Graph:
 
 def test_graph_matches_topics_services_and_directions():
     report = describe(load_manifest(EXAMPLE))
-    assert report["effort_mode"] == "feedforward"
+    assert "effort_mode" not in report
     inspect_graph(Graph(), report)
     assert report["differences"] == []
     assert all(ep["observed"][0]["node"] == "/bench/driver" for ep in report["endpoints"])

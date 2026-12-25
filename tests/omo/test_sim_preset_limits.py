@@ -362,3 +362,24 @@ def test_invalid_nested_curve_fails_at_the_adapter_boundary():
               "limits": {"torqueSpeed": {"hinge": dict(CURVE, rated_speed=6)}}}
     with pytest.raises(AdapterError, match=r"limits.torqueSpeed.hinge"):
         load_simulation_limits(None, {"": config})
+
+
+@pytest.mark.parametrize("web", [True, False])
+def test_pd_feedforward_survives_browser_and_joint_output_checks(tmp_path, web):
+    path = arm(tmp_path)
+    source = path / "controller.py"
+    source.write_text(source.read_text().replace("target=", "tau_ff=[.125, -.25], target="))
+    with closing(CompiledProject(path)) as project:
+        physics = project.physics
+        project.prepare(browser_info(physics.model) if web else None)
+        sample = SimAdapter(physics.model, physics.data).snapshot()
+        sample = browser_state(sample) if web else sample
+        result = project.compute(sample, simulation=True)
+        command = frame(project, sample, result)
+        if web:
+            assert command.output["substepPd"]["tauFf"] == [.125, -.25]
+        else:
+            assert [target.tau_ff for _, target in command.targets] == [.125, -.25]
+        result.substep_pd["tau_ff"][1] = np.nan
+        with pytest.raises(AdapterError, match="tau_ff"):
+            frame(project, sample, result)

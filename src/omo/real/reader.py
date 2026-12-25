@@ -122,6 +122,8 @@ def _sample(node, ros, report, count, timeout):
     if mapping:
         arrivals = [p["received_by_role_s"]["joint_state"] for p in pairs]
         reception["joint_state"] = [len(pairs), arrivals[0] if pairs else 0., arrivals[-1] if pairs else 0.]
+        if mapping.imu_source is not None:
+            reception["imu"] = reception[mapping.imu_source]
     report["quality"] = quality(report, reception)
     if mapping:
         report["quality"]["sources"] = {

@@ -8,7 +8,6 @@ from typing import Any
 
 from .._errors import AdapterError
 from ..adapter import Manifest
-from ..contract import POSITION_PD
 
 _BARE = "_CREATED_BY_BARE_DDS_APP_"
 _RESERVED = {_BARE, "_NODE_NAME_UNKNOWN_", "_NODE_NAMESPACE_UNKNOWN_"}
@@ -78,6 +77,7 @@ def describe(manifest: Manifest, *, joints_only=False) -> dict[str, Any]:
     differences = []
     endpoints = []
     bindings = {}
+    shared_imu = {}
     roles = ("joint_state", "joint_command") if joints_only else (*manifest.input_roles, "joint_command")
     for role in roles:
         if role == "joint_state" and "inputs" in io:
@@ -87,12 +87,16 @@ def describe(manifest: Manifest, *, joints_only=False) -> dict[str, Any]:
                 endpoints.append(_endpoint(key, spec, spec["qos"], differences,
                                            discover_qos=bool(manifest.live_mode)))
                 bindings[key] = spec["bindings"]
+                if "shared_imu" in spec:
+                    shared_imu[key] = spec["shared_imu"]
             continue
         if role == "joint_command" and "outputs" in io:
             from .mapped_outputs import output_endpoints
 
             for key, spec in output_endpoints(io).items():
                 endpoints.append(_endpoint(key, spec, spec.get("qos"), differences))
+                if any("encoder" in part or "constants" in part for part in spec["bindings"].values()):
+                    bindings[key] = spec["bindings"]
             continue
         if io[role] is None:
             if role == "joint_command" and manifest.control is not None:
@@ -100,8 +104,11 @@ def describe(manifest: Manifest, *, joints_only=False) -> dict[str, Any]:
             differences.append(f"io.{role}: unknown")
             continue
         qos = (io["qos"] or {}).get(role)
-        endpoints.append(_endpoint(role, io[role], qos, differences,
-                                   discover_qos=bool(manifest.live_mode and role in INPUTS)))
+        endpoint = _endpoint(role, io[role], qos, differences,
+                             discover_qos=bool(manifest.live_mode and role in INPUTS))
+        # Validate both logical sources even when they share a single subscription.
+        if role != "imu" or not shared_imu:
+            endpoints.append(endpoint)
     services = {} if joints_only else io.get("services") or {}
     for key, spec in services.items():
         endpoints.append(_endpoint(f"services.{key}", spec, None, differences))
@@ -116,21 +123,16 @@ def describe(manifest: Manifest, *, joints_only=False) -> dict[str, Any]:
             item.update({k: io[ep.role].get(k) for k in ("fields", "units")})
         if ep.role in bindings:
             item["bindings"] = bindings[ep.role]
+        if ep.role in shared_imu:
+            item["shared_imu"] = shared_imu[ep.role]
         endpoint_data.append(item)
-    uses_pd = "effort" in manifest.command_fields and POSITION_PD in manifest.controller_modes
-    effort = manifest.effort_mode if uses_pd else None
-    if uses_pd and "outputs" in io:
-        sources = {key: spec.get("effort_mode", "feedforward") for key, spec in io["outputs"].items()
-                   if "effort" in spec["fields"]}
-        effort = next(iter(sources.values())) if len(set(sources.values())) == 1 else sources
     return {
         "adapter": doc["adapter"], "model": doc["robot"]["model"],
         "command_fields": list(manifest.command_fields),
-        "effort_mode": effort,
         "pending": list(manifest.pending),
         "endpoints": endpoint_data,
         "receipt_clock": manifest.receipt_clock,
-        **({"vendor_map": doc["joints"]["vendor_map"]} if bindings else {}),
+        **({"vendor_map": doc["joints"]["vendor_map"]} if "inputs" in io else {}),
         "graph_checked": False,
         "differences": differences,
         "output_enabled": False,

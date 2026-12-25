@@ -189,7 +189,12 @@ def test_cached_actuator_plan_reuses_indices_but_reads_current_columns(monkeypat
         monkeypatch.setattr(layout, "_resolve_pd", resolve)
         columns["target"][0] = 0.123
         columns["kps"][0] = 7
+        with pytest.raises(AdapterError, match="one tau_ff"):
+            layout.targets(None, dict(columns, tau_ff=[1.]))
+        columns["tau_ff"] = [.25, -.75]
         targets = dict(layout.targets(None, columns))
+        assert targets["joint0"].tau_ff == .25
+        assert targets["joint1"].tau_ff == -.75
         assert targets["joint0"].q_des == pytest.approx(0.123)
         assert targets["joint0"].kp == 7
         resolve.assert_not_called()

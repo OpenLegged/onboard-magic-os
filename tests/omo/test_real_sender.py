@@ -440,16 +440,12 @@ def test_stop_port_failure_reports_the_original_health_reason(bench):
     bench.send.assert_not_called()
 
 
-@pytest.mark.parametrize(("mode", "first_effort", "next_effort"), [
-    (None, [-0.5, 0.25], [0.25, -0.5]),
-    ("feedforward", [-0.5, 0.25], [0.25, -0.5]),
-    ("zero", [0, 0], [0, 0]),
+@pytest.mark.parametrize(("field", "first_effort", "next_effort"), [
+    ("tau", [-0.5, 0.25], [0.25, -0.5]),
+    ({"constant": 0, "field": "tau"}, [0, 0], [0, 0]),
 ])
-def test_position_pd_effort_on_each_command_tick(bench, mode, first_effort, next_effort):
-    if mode is None:
-        bench.doc["io"]["joint_command"].pop("effort_mode", None)
-    else:
-        bench.doc["io"]["joint_command"]["effort_mode"] = mode
+def test_position_pd_effort_on_each_command_tick(bench, field, first_effort, next_effort):
+    bench.doc["io"]["joint_command"]["fields"]["effort"] = field
     frame = replace(bench.frame, targets=(
         ("joint0", pd(0.2, dq_des=0.3, tau_ff=0.25)),
         ("joint1", pd(0.4, kp=20, kd=0.8, dq_des=-0.2, tau_ff=0.5)),
@@ -481,10 +477,10 @@ def test_position_pd_effort_on_each_command_tick(bench, mode, first_effort, next
     bench.halt.assert_called_once()
 
 
-@pytest.mark.parametrize("mode", ["zero", "feedforward"])
+@pytest.mark.parametrize("field", [{"constant": 0, "field": "tau"}, "tau"])
 @pytest.mark.parametrize("bad", ["invalid_velocity", "missing_joint"])
-def test_held_pd_command_stops_on_bad_feedback(bench, mode, bad):
-    bench.doc["io"]["joint_command"]["effort_mode"] = mode
+def test_held_pd_command_stops_on_bad_feedback(bench, field, bad):
+    bench.doc["io"]["joint_command"]["fields"]["effort"] = field
     sender = start(bench)
     sender.tick(recording=bench.first, stamp=stamp(4), frame=bench.frame)
     bench.clock.sleep(sender.period_s)
@@ -500,9 +496,7 @@ def test_held_pd_command_stops_on_bad_feedback(bench, mode, bad):
     assert bench.guard.stop_sent and not bench.guard.stop_confirmed
 
 
-@pytest.mark.parametrize("mode", ["zero", "feedforward"])
-def test_position_pd_effort_mode_leaves_direct_effort_unchanged(bench, mode):
-    bench.doc["io"]["joint_command"]["effort_mode"] = mode
+def test_direct_effort_uses_the_controller_torque(bench):
     _effort_output(bench)
     sender = start(bench, curve=TorqueSpeed(5, 2, 4))
     frame = control(target_id="demo", expires_at=0.08, mode=EFFORT)
@@ -510,9 +504,9 @@ def test_position_pd_effort_mode_leaves_direct_effort_unchanged(bench, mode):
     assert bench.send.call_args.args[1]["tau"] == pytest.approx([1.2, 0.7])
 
 
-@pytest.mark.parametrize(("mode", "effort"), [("zero", 0), ("feedforward", 1)])
-def test_torque_speed_preserves_the_controller_pd_reference_at_no_load_speed(bench, mode, effort):
-    bench.doc["io"]["joint_command"]["effort_mode"] = mode
+@pytest.mark.parametrize(("field", "effort"), [({"constant": 0, "field": "tau"}, 0), ("tau", 1)])
+def test_torque_speed_preserves_the_controller_pd_reference_at_no_load_speed(bench, field, effort):
+    bench.doc["io"]["joint_command"]["fields"]["effort"] = field
     joints = bench.doc["joints"]["canonical_order"]
     bench.doc["limits"]["slew"] = dict.fromkeys(joints, 100)
     frame = replace(bench.frame, targets=(
@@ -529,3 +523,18 @@ def test_torque_speed_preserves_the_controller_pd_reference_at_no_load_speed(ben
     values = bench.send.call_args.args[1]
     assert values["q"] == pytest.approx([.5, -.3])
     assert values["tau"] == pytest.approx([effort, 0])
+
+
+@pytest.mark.parametrize("fixed", [False, True])
+def test_validate_only_the_transmitted_pd_feedforward_against_the_torque_budget(bench, fixed):
+    if fixed:
+        bench.doc["io"]["joint_command"]["fields"]["effort"] = {"field": "tau", "constant": 0}
+    sender = start(bench)
+    frame = replace(bench.frame, targets=(("joint0", pd(.2, tau_ff=6)), ("joint1", pd(.4))))
+    if fixed:
+        sender.tick(recording=bench.first, stamp=stamp(4), frame=frame)
+        assert bench.send.call_args.args[1]["tau"] == [0., 0.]
+    else:
+        with pytest.raises(AuthorityError, match="tau_ff"):
+            sender.tick(recording=bench.first, stamp=stamp(4), frame=frame)
+        bench.send.assert_not_called()

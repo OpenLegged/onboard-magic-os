@@ -104,7 +104,7 @@ def _values(manifest, state, stamp, sequence, kd, *, outputs=None):
             raise AuthorityError(f"damping: {joint.name} exceeds effort limit")
         positions[joint.name] = joint.position
 
-    def row(key, factors, columns=None, effort_mode=None):
+    def row(key, factors, columns=None, feedforward=None):
         return dict(name=layout["vendor_map"][key], position=_number(positions[key] / factors.get("position", 1.)),
                     velocity=0., effort=0., kp=0., kd=_number(kd * factors.get("kd", 1.)))
 

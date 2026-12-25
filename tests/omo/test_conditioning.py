@@ -70,10 +70,10 @@ def test_speed_curve_limits_only_motoring_and_accounts_for_pd_offset(speed, dire
     assert result == replace(raw, targets=(("joint", replace(raw.targets[0][1], q_des=position(result))),))
 
 
-@pytest.mark.parametrize(("mode", "expected"), [("zero", 0.6), ("feedforward", 0.4)])
-def test_speed_projection_only_counts_transmitted_feedforward(mode, expected):
+@pytest.mark.parametrize(("fields", "expected"), [({}, 0.6), ({"effort": "tau"}, 0.4)])
+def test_speed_projection_only_counts_transmitted_feedforward(fields, expected):
     profile = manifest({"torque_speed": {"joint": CURVE}})
-    profile.document["io"]["joint_command"] = {"effort_mode": mode}
+    profile.document["io"]["joint_command"] = {"fields": fields}
     conditioner = Conditioner(profile)
     raw = command(9, kp=10, kd=0, tau_ff=2, tau_min=-16, tau_max=16)
     held = conditioner.apply(raw, state())
