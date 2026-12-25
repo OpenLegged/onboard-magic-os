@@ -101,7 +101,7 @@ class ControlHost:
         controller: str = "omo",
         task: str = "run",
     ):
-        self._project = CompiledProject(project)
+        self._project = project if isinstance(project, CompiledProject) else CompiledProject(project)
         try:
             info = getattr(adapter, "info", None) if getattr(adapter, "remote", False) else None
             realtime = info is not None and info.web_hil and info.offers_realtime
