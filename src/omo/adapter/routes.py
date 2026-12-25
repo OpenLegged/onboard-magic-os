@@ -8,8 +8,7 @@ from .._errors import ManifestError
 from ..encoders import resolve
 from .manifest import COMMAND_FIELDS, _require, _text
 
-# Only the values of input/output objects use this grammar. In particular an old
-# vendor name containing brackets or consisting of digits stays a literal string.
+# Shared selectors are expanded to these same qualified routes before binding.
 _ROUTE = re.compile(
     r"(?P<alias>[a-zA-Z_][a-zA-Z0-9_-]*)\.joints\["
     r"(?:(?P<index>[0-9]+)|id=(?P<id>[0-9]+)|name=(?P<name>[^\[\]\r\n]+))\]"
@@ -96,6 +95,42 @@ def expand_groups(document):
                 clocks.setdefault(key, clocks[alias])
 
 
+def _joint_arrays(specs):
+    return {alias: spec for alias, spec in specs.items()
+            if "joint" not in spec and "sensor" not in spec and spec.get("role") != "imu"}
+
+
+def _expand_shared(io, source):
+    """Resolve bare joints[...] once, including fields supplied by an encoder."""
+    # Read-only projects have no output to bind. Count array aliases, not
+    # physical topics: a single message can contain multiple joint arrays.
+    candidates = {direction: _joint_arrays(io[direction + "s"])
+                  for direction in ("input", "output") if direction + "s" in io}
+    expanded = dict(source)
+    for key, value in source.items():
+        path = f"io.vendor_map.{key}"
+        if key != "$unused" and isinstance(value, dict) and value.keys() == {"name"}:
+            # A literal vendor name can itself look like a shared selector.
+            _require(_text(value["name"]), path, "expected a literal vendor name")
+            expanded[key] = value["name"]
+            continue
+        multiple = key == "$unused" and isinstance(value, list)
+        if multiple:
+            _require(value and all(isinstance(v, str) and v.startswith("joints[") for v in value),
+                     path, "expected a non-empty list of shared joints[...] paths")
+        elif not isinstance(value, str) or not value.startswith("joints["):
+            continue
+        routes = {}
+        for direction, arrays in candidates.items():
+            _require(len(arrays) == 1, path,
+                     f"shared selector requires one joint array in io.{direction}s, found {len(arrays)}. "
+                     f"Specify the {direction} alias explicitly")
+            prefix = next(iter(arrays)) + "."
+            routes[direction] = [prefix + v for v in value] if multiple else prefix + value
+        expanded[key] = routes
+    return expanded
+
+
 def _parse(value, path):
     match = _ROUTE.fullmatch(value) if isinstance(value, str) else None
     _require(match, path, "expected alias.joints[index], alias.joints[id=N] or alias.joints[name=X]")
@@ -116,7 +151,7 @@ def _unused(io, declaration):
              path, "expected input and/or output")
     for direction, routes in declaration.items():
         where = f"{path}.{direction}"
-        arrays = io.get(direction + "s", {})
+        arrays = _joint_arrays(io.get(direction + "s", {}))
         occupied = {}
         routes = routes if isinstance(routes, list) else [routes]
         _require(routes, where, "expected at least one unused range")
@@ -124,9 +159,7 @@ def _unused(io, declaration):
             match = isinstance(route, str) and _UNUSED.fullmatch(route)
             _require(match, where, "expected alias.joints[index] or alias.joints[start:stop]")
             alias, start, stop = match.groups()
-            spec = arrays.get(alias)
-            _require(spec and "joint" not in spec and "sensor" not in spec and spec.get("role") != "imu",
-                     where, f"{alias!r} must identify a joint array in io.{direction}s")
+            _require(alias in arrays, where, f"{alias!r} must identify a joint array in io.{direction}s")
             start = int(start)
             end = int(stop) if stop else start + 1
             _require(start < end <= _MAX_SLOTS, where, f"invalid unused range {route!r}")
@@ -221,8 +254,7 @@ def _default_input(spec, alias, vendor):
 def _direction(io, vendor, routes, direction):
     group = direction + "s"
     specs = io.get(group, {})
-    arrays = {alias: spec for alias, spec in specs.items()
-              if "joint" not in spec and "sensor" not in spec and spec.get("role") != "imu"}
+    arrays = _joint_arrays(specs)
     for name, (alias, _) in routes.items():
         _require(alias in arrays, f"io.vendor_map.{name}.{direction}",
                  f"{alias!r} must identify a joint array in io.{group}")
@@ -285,6 +317,7 @@ def compile_routes(io, names, original):
     _require("$unused" not in names, "io.vendor_map", "$unused is reserved for unused slots")
     _require(isinstance(source, dict) and set(source) <= {*names, "$unused"}, "io.vendor_map",
              "expected project joint names mapped to vendor names or paths")
+    source = _expand_shared(io, source)
     if "$unused" in source:
         _unused(io, source["$unused"])
     routes = {"input": {}, "output": {}}

@@ -19,19 +19,18 @@ io:
       topic: /lowcmd
       type: unitree_go/msg/LowCmd
       encoder: unitree_go.lowcmd.v1
+  # 收发使用同一个物理下标。编码器提供 lowcmd 的默认关节字段。
   vendor_map:
-    FR_hip:   {input: "lowstate.joints[0]",  output: "lowcmd.joints[0]"}
-    FR_thigh: {input: "lowstate.joints[1]",  output: "lowcmd.joints[1]"}
-    FR_calf:  {input: "lowstate.joints[2]",  output: "lowcmd.joints[2]"}
-    FL_hip:   {input: "lowstate.joints[3]",  output: "lowcmd.joints[3]"}
-    FL_thigh: {input: "lowstate.joints[4]",  output: "lowcmd.joints[4]"}
-    FL_calf:  {input: "lowstate.joints[5]",  output: "lowcmd.joints[5]"}
-    RR_hip:   {input: "lowstate.joints[6]",  output: "lowcmd.joints[6]"}
-    RR_thigh: {input: "lowstate.joints[7]",  output: "lowcmd.joints[7]"}
-    RR_calf:  {input: "lowstate.joints[8]",  output: "lowcmd.joints[8]"}
-    RL_hip:   {input: "lowstate.joints[9]",  output: "lowcmd.joints[9]"}
-    RL_thigh: {input: "lowstate.joints[10]", output: "lowcmd.joints[10]"}
-    RL_calf:  {input: "lowstate.joints[11]", output: "lowcmd.joints[11]"}
-    $unused:
-      input: lowstate.joints[12:20]
-      output: lowcmd.joints[12:20]
+    FR_hip:   joints[0]
+    FR_thigh: joints[1]
+    FR_calf:  joints[2]
+    FL_hip:   joints[3]
+    FL_thigh: joints[4]
+    FL_calf:  joints[5]
+    RR_hip:   joints[6]
+    RR_thigh: joints[7]
+    RR_calf:  joints[8]
+    RL_hip:   joints[9]
+    RL_thigh: joints[10]
+    RL_calf:  joints[11]
+    $unused:  joints[12:20]

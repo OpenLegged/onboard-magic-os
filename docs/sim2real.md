@@ -77,7 +77,7 @@ io:
     status: {node: /bench/driver, service: /bench/status, type: std_srvs/srv/Trigger}
 ```
 
-`io.vendor_map` 用项目关节名作为键，保留键 `$unused` 用于声明空槽。字符串值沿用原来的名称映射，输入和输出共用，省略的关节按同名处理，补齐后原厂名必须唯一。`joint`、`joints`、限位和标定始终使用预设的 `jointNames`。例如预设顺序为 `[joint0, joint1]`，反馈名为 `[joint1, A]` 时，按名称重排反馈，默认输出名仍为 `[A, joint1]`。
+`io.vendor_map` 用项目关节名作为键，保留键 `$unused` 用于声明空槽。普通字符串表示收发共用的原厂名，以 `joints[` 开头的字符串表示收发共用的数组选择器。省略的关节按同名处理，补齐后原厂名必须唯一。`joint`、`joints`、限位和标定始终使用预设的 `jointNames`。例如预设顺序为 `[joint0, joint1]`，反馈名为 `[joint1, A]` 时，按名称重排反馈，默认输出名仍为 `[A, joint1]`。
 
 | 输入形式 | 写法 |
 | --- | --- |
@@ -125,7 +125,11 @@ io:
 
 #### 分别指定反馈和指令中的电机
 
-在同一份 `vendor_map` 里，可以混用名称简写和按方向指定的路径。`input` 引用 `io.inputs` 下的别名，`output` 引用 `io.outputs` 下的别名。只写一个方向时，另一侧保留项目同名和原有数组顺序规则。
+收发使用同一下标、ID 或名称时，直接写 `joints[0]`、`joints[id=12]` 或 `joints[name=hip]`。例如 `FR_hip: joints[0]` 等价于在 `input` 写 `lowstate.joints[0]`、在 `output` 写 `lowcmd.joints[0]`。只配置了输入时，简写仅应用于输入。
+
+同一个 `fields` 下只能有一个 `joints` 键，不同话题别名各有自己的 `fields`。使用简写时，每个已配置的方向都必须恰好有一个关节数组。编码器提供的默认数组和旧版平铺数组都计入，IMU、具名传感器和 `joint` 单关节标量不计入。原厂名称本身以 `joints[` 开头时，用 `joint_a: {name: "joints[0]"}` 指定字面名称。
+
+同一方向有多个候选数组，或收发映射不同时，分开写明路径。`input` 引用 `io.inputs` 下的别名，`output` 引用 `io.outputs` 下的别名。只写一个方向时，另一侧保留项目同名和原有数组顺序规则。
 
 ```yaml
 io:
@@ -133,9 +137,7 @@ io:
     joint_a:
       input: lowstate.joints[3]
       output: lowcmd.joints[0]
-    joint_b:
-      input: lowstate.joints[id=12]
-      output: lowcmd.joints[id=12]
+    joint_b: joints[id=12]
     joint_c: motor_c
     joint_d:
       input: lowstate.joints[name=L_Ankle]
@@ -173,16 +175,12 @@ io:
       type: unitree_go/msg/LowCmd
       encoder: unitree_go.lowcmd.v1
   vendor_map:
-    FR_hip:
-      input: lowstate.joints[0]
-      output: lowcmd.joints[0]
+    FR_hip: joints[0]
     # 其余 11 个关节见完整示例
-    $unused:
-      input: lowstate.joints[12:20]
-      output: lowcmd.joints[12:20]
+    $unused: joints[12:20]
 ```
 
-`$unused` 只描述物理数组，永远不参与预设、标定、限位或控制维度。可以只写一个方向。下标从 0 开始，`[12:20]` 包含 12、不含 20。不连续的空槽可用路径列表，例如 `input: ["state.joints[1]", "state.joints[4:6]"]`。下标必须小于 4096。重叠、空范围、与活动关节下标冲突都会阻止加载。
+`$unused` 只描述物理数组，不参与预设、标定、限位或控制维度。下标从 0 开始，`[12:20]` 包含 12、不含 20。收发共用空槽时可写单个下标、区间或路径列表，如 `$unused: ["joints[1]", "joints[4:6]"]`。只声明反馈空槽时可写 `$unused: {input: "lowstate.joints[12:20]"}`。下标必须小于 4096。重叠、空范围、与活动关节下标冲突都会阻止加载。
 
 - 反馈在查找名称或 ID 前跳过空槽，保留原始下标。显式空槽超出实际消息长度时拒绝该帧。使用输入端 `$unused` 前须更新板端原生 ROS 扩展。
 - 输出先排除空槽，再按指定下标和顺序放入关节。显式 `joints` 列表只列活动关节。空槽只可用于 `items` 数组，必须由编码器提供完整的单行占位值。指令中有未声明的空缺或协议没有定义占位值时，加载失败。

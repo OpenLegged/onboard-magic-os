@@ -87,6 +87,19 @@ def test_go2_example_routes_both_directions_and_encodes_damping(go2):
     assert stop["crc"] != packet["crc"]
 
 
+def test_go2_shared_slots_match_explicit_routes_including_encoder_defaults(go2):
+    doc = read_yaml(GO2)
+    routes = doc["io"]["vendor_map"]
+    assert routes["FR_hip"] == "joints[0]" and routes["$unused"] == "joints[12:20]"
+    expected = validate_manifest(doc, path=go2).document
+    routes["$unused"] = ["joints[12]", "joints[13:20]"]
+    assert validate_manifest(doc, path=go2).document == expected
+    routes["$unused"] = "joints[12:20]"
+    doc["io"]["vendor_map"] = {key: dict(input="lowstate." + v, output="lowcmd." + v)
+                               for key, v in routes.items()}
+    assert validate_manifest(doc, path=go2).document == expected
+
+
 def test_stream_stages_complete_native_batch_before_submitting(go2):
     profile = load_manifest(go2)
     state = _sample(profile)
@@ -146,7 +159,7 @@ def test_encoder_needs_explicit_motor_order(go2):
     routes = doc["io"]["vendor_map"]
     for key in routes:
         if key != "$unused":
-            del routes[key]["output"]
+            routes[key] = {"input": "lowstate." + routes[key]}
     with pytest.raises(ManifestError, match="explicit joints"):
         validate_manifest(doc, path=go2)
     doc["io"]["outputs"]["lowcmd"]["joints"] = [name for name in routes if name != "$unused"]
@@ -155,7 +168,7 @@ def test_encoder_needs_explicit_motor_order(go2):
 
 def test_go2_cannot_redirect_joint_into_reserved_slot(go2):
     doc = read_yaml(GO2)
-    doc["io"]["vendor_map"]["FR_hip"]["output"] = "lowcmd.joints[19]"
+    doc["io"]["vendor_map"]["FR_hip"] = {"input": "lowstate.joints[0]", "output": "lowcmd.joints[19]"}
     with pytest.raises(ManifestError, match="conflicts with .*unused"):
         validate_manifest(doc, path=go2)
 
@@ -265,6 +278,8 @@ def test_go2_explicit_fields_match_protocol_and_cannot_override_it(go2):
 
 
 @pytest.mark.parametrize("unused", [
+    "joints[0]", "joints[12:21]", "joints[12:12]", "joints[id=12]", ["joints[12]", "joints[12:20]"],
+    ["joints[12]", 13], ["lowstate.joints[12:20]"],
     {}, [], {"bogus": "lowcmd.joints[12:20]"}, {"input": "lowcmd.joints[12:20]"},
     {"output": "wrong.joints[12:20]"}, {"input": "lowstate.joints[0]"},
     {"output": "lowcmd.joints[12:12]"}, {"input": "lowstate.joints[20:12]"},
@@ -282,8 +297,7 @@ def test_invalid_unused_routes_fail_at_load(go2, unused):
 
 def test_missing_or_short_output_range_cannot_silently_pad(go2):
     doc = read_yaml(GO2)
-    unused = doc["io"]["vendor_map"]["$unused"]
-    del unused["output"]
+    unused = doc["io"]["vendor_map"]["$unused"] = {"input": "lowstate.joints[12:20]"}
     with pytest.raises(ManifestError, match="unused"):
         validate_manifest(doc, path=go2)
     unused["output"] = "lowcmd.joints[12:19]"

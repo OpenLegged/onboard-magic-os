@@ -74,6 +74,57 @@ def _command(manifest, sample, frame=FRAME):
     return CommandEncoder(manifest)(frame, joint_state=sample, stamp=STAMP, sequence=6)["outputs.lowcmd"]
 
 
+@pytest.mark.parametrize(("hip", "knee", "identity"), [
+    ("joints[1]", "joints[0]", None),
+    ("joints[id=12]", "joints[id=3]", "id"),
+    ("joints[name=hip]", "joints[name=knee]", "name"),
+])
+def test_shared_selectors_match_explicit_input_and_output_routes(arm, hip, knee, identity):
+    io = arm["io"]
+    short = {"joint0": hip, "joint1": knee}
+    io["vendor_map"] = short.copy()
+    manifest = validate_manifest(arm, path=ARM)
+    assert io["vendor_map"] == short
+    io["vendor_map"] = {key: dict(input="lowstate." + route, output="lowcmd." + route)
+                        for key, route in short.items()}
+    assert manifest.document == validate_manifest(arm, path=ARM).document
+    rows = [dict(KNEE, id=3, name="knee"), dict(HIP, id=12, name="hip")]
+    _, samples = _capture(manifest, {"/state": {"motors": rows}})
+    sent = _command(manifest, samples[0])["cmd"]
+    if identity is None:
+        assert [row["q"] for row in sent] == pytest.approx([-.6, .4])
+    else:
+        assert [row["q"] for row in sent] == pytest.approx([.4, -.6])
+        assert [row[identity] for row in sent] == [row[identity] for row in reversed(rows)]
+
+
+def test_read_only_shared_selectors_ignore_non_joint_sources(arm):
+    io = arm["io"]
+    del io["outputs"], io["command_hz"]
+    io["inputs"]["pad"] = dict(node="/bench/driver", topic="/state", type="example_msgs/msg/LowState",
+                               sensor="pressure", size=1, field="pressure")
+    io["vendor_map"] = {"joint0": "joints[3]", "joint1": "joints[1]", "$unused": ["joints[0]", "joints[2]"]}
+    manifest = validate_manifest(arm, path=ARM)
+    assert manifest.document["io"]["joint_command"] is None
+    assert manifest.document["io"]["inputs"]["lowstate"]["unused"] == [0, 2]
+    _capture(manifest, {"/state": {"motors": [{}, KNEE, {}, HIP], "pressure": 1.}})
+
+
+@pytest.mark.parametrize(("group", "alias"), [("inputs", "lowstate"), ("outputs", "lowcmd")])
+def test_shared_selectors_require_unique_joint_array_in_each_direction(arm, group, alias):
+    io = arm["io"]
+    io[group]["other"] = dict(io[group][alias], topic="/other")
+    routes = io["vendor_map"] = {
+        "joint0": "joints[id=12]",
+        "joint1": {"input": "lowstate.joints[id=3]", "output": "lowcmd.joints[id=3]"},
+    }
+    routes["joint1"][group[:-1]] = "other.joints[id=3]"
+    with pytest.raises(ManifestError, match="ambiguous|alias|multiple"):
+        validate_manifest(arm, path=ARM)
+    routes["joint0"] = dict(input="lowstate.joints[id=12]", output="lowcmd.joints[id=12]")
+    validate_manifest(arm, path=ARM)
+
+
 def test_sparse_inputs_and_independent_output_slots_preserve_calibration_and_damping(arm):
     arm["lifecycle"]["on_stop"] = [dict(action="damping", kd=.7, duration_s=.2)]
     manifest = validate_manifest(arm, path=ARM).for_live("demo", calibration=True)
@@ -102,7 +153,7 @@ def test_sparse_inputs_and_independent_output_slots_preserve_calibration_and_dam
     assert all(row["kp"] == 0. and row["kd"] == .7 for row in rows)
 
 
-@pytest.mark.parametrize("literal", ["motor_c", "12", "lowstate.joints[1]", None])
+@pytest.mark.parametrize("literal", ["motor_c", "12", "lowstate.joints[1]", "joints[1]", None])
 def test_legacy_names_and_omitted_same_name_coexist_with_directional_names(arm, literal):
     io = arm["io"]
     io["inputs"]["lowstate"]["fields"]["joints"]["name"] = "label"
@@ -110,7 +161,7 @@ def test_legacy_names_and_omitted_same_name_coexist_with_directional_names(arm, 
     io["vendor_map"] = {"joint0": dict(input="lowstate.joints[name=Hip]",
                                       output="lowcmd.joints[name=Servo]")}
     if literal is not None:
-        io["vendor_map"]["joint1"] = literal
+        io["vendor_map"]["joint1"] = {"name": literal} if literal == "joints[1]" else literal
     original = deepcopy(arm)
     manifest = validate_manifest(arm, path=ARM)
     assert arm == original
@@ -230,6 +281,8 @@ def test_changing_a_route_invalidates_old_recordings_and_damping_approval(arm, d
 
 
 @pytest.mark.parametrize("route", [
+    {"name": 12}, {"name": " "}, {"name": "hip", "output": "lowcmd.joints[1]"},
+    "joints[-1]", "joints[id=-1]", "joints[name=]", "joints[1:3]", "joints[1]junk",
     3, {"input": 3}, {"input": "wrong.joints[1]"}, {"input": "lowcmd.joints[0]"},
     {"input": "lowstate.motors[0]"}, {"input": "lowstate.joints[-1]"},
     {"input": "lowstate.joints[id=1.5]"}, {"input": "lowstate.joints[name=]"},
