@@ -1,0 +1,49 @@
+{
+  "version": 1,
+  "what": "Read-only ros.topics replies: status.capabilities.ros_topics advertises the query; both ROS versions return topics sorted by name with their message types, and a query without a ROS runtime refuses instead of returning an empty list.",
+  "capability": {
+    "ros_topics": true
+  },
+  "ros2": {
+    "reply": {
+      "ok": true,
+      "ros_version": 2,
+      "ros": "humble",
+      "topics": [
+        {
+          "name": "/parameter_events",
+          "types": ["rcl_interfaces/msg/ParameterEvent"]
+        },
+        {
+          "name": "/rosout",
+          "types": ["rcl_interfaces/msg/Log"]
+        }
+      ]
+    }
+  },
+  "ros1": {
+    "reply": {
+      "ok": true,
+      "ros_version": 1,
+      "ros": "noetic",
+      "topics": [
+        {
+          "name": "/bench/imu",
+          "types": ["sensor_msgs/msg/Imu"]
+        },
+        {
+          "name": "/bench/joints",
+          "types": ["sensor_msgs/msg/JointState"]
+        },
+        {
+          "name": "/bench/targets",
+          "types": ["example_msgs/msg/JointCommand"]
+        }
+      ]
+    }
+  },
+  "refusal": {
+    "ok": false,
+    "error": "ROS 2 is not available to this interpreter; start it from a ROS 2 shell (source /opt/ros/<distro>/setup.bash)"
+  }
+}
