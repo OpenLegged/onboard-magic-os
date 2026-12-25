@@ -119,7 +119,15 @@ io:
 | `kp` | 刚度 | `Nm/rad` | `Nm/deg` |
 | `kd` | 阻尼 | `Nm/(rad/s)` | `Nm/(deg/s)` |
 
-当所有输出只选择 `effort` 这一种数值字段时，控制器提供直接力矩 `Effort.tau`。其余组合使用 `PositionPd`，其中 `effort` 默认发送前馈 `tau_ff`，即使力矩单独占用一个话题也是如此。可在对应输出的 `fields` 同级写 `effort_mode: zero` 固定前馈为零，默认是 `feedforward`。该选项不改变直接力矩。
+当所有输出的数值字段都只有 `effort` 时，控制器提供直接力矩 `Effort.tau`，必须映射到动态字段。其余组合使用 `PositionPd`。项目可在 `PolicyController(robot, target=target, kp=kp, kd=kd, tau_ff=ff)` 中提供前馈力矩 `ff`，单位为 N·m。可传标量、按目标关节排列的向量或信号，省略时默认为零。仿真把前馈加到 PD 力矩后再限幅。真机发送前会检查实际映射的前馈是否在该关节的指令力矩范围内。
+
+| `fields.joints` 中的写法 | 位置 PD 下的真机指令 |
+| --- | --- |
+| `effort: effort` 或 `effort: tau` | 将项目的 `tau_ff` 按标定方向写入对应的 ROS 字段，力矩可以单独使用一个话题 |
+| `effort: {constant: 0}` | 保留 `effort` 字段并固定为零。若驱动的字段名为 `tau`，写 `effort: {field: tau, constant: 0}` |
+| 省略 `effort` | 不映射力矩字段。停止阻尼要求保留该字段 |
+
+旧配置需要删除输出层的 `effort_mode`。`feedforward` 保留原字段映射，`zero` 改用上表的常量写法。直接力矩项目只需保留原映射。旧选项会触发配置错误。固定零只作用于真机报文，仿真仍使用项目给出的前馈。
 
 `limits.gains` 可省略。声明了某项增益范围时，工作值和实际下发值都须在该范围内。请核对驱动怎样处理未赋值字段和周期重发。若驱动把目标当成相对增量，每次重发都可能累加。正弦标定要求每个关节都映射 `position`，停止阻尼要求每个关节五个数值字段齐全。
 

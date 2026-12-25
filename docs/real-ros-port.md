@@ -176,8 +176,16 @@ io:
       node: /bench/driver
       topic: /bench/targets
       type: example_msgs/msg/JointCommand
-      fields: {stamp: header.stamp, sequence: sequence, name: name, position: position, velocity: velocity, effort: effort, kp: stiffness, kd: damping}
-      effort_mode: zero
+      fields:
+        stamp: header.stamp
+        sequence: sequence
+        joints:
+          name: name
+          position: position
+          velocity: velocity
+          effort: {constant: 0}
+          kp: stiffness
+          kd: damping
       qos: {durability: volatile}
   command_hz: 500
 lifecycle:

@@ -35,7 +35,8 @@ def _output_fields(spec, path):
         if not isinstance(group, dict):
             continue
         for key, value in list(group.items()):
-            if not isinstance(value, dict) or (scope == "packet" and key == "joints"):
+            # Effort remains a numeric command column even when fixed at zero.
+            if not isinstance(value, dict) or key == "effort" or (scope == "packet" and key == "joints"):
                 continue
             field = f"{path}.fields.{'joints.' if scope == 'joints' else ''}{key}"
             _require(value.keys() == {"constant"}, field, "expected {constant: value}")

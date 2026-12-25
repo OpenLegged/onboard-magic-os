@@ -125,6 +125,44 @@ def test_shared_selectors_require_unique_joint_array_in_each_direction(arm, grou
     validate_manifest(arm, path=ARM)
 
 
+@pytest.mark.parametrize("mode", ["zero", "feedforward"])
+def test_removed_output_option_points_to_the_field(arm, mode):
+    arm["io"]["outputs"]["lowcmd"]["effort_mode"] = mode
+    with pytest.raises(ManifestError, match=r"unknown field .*effort_mode.*fields.joints.effort"):
+        validate_manifest(arm, path=ARM)
+
+
+@pytest.mark.parametrize("value", [False, "0", None, 1, -1., float("nan"), [], {}])
+def test_constant_effort_requires_numeric_zero(arm, value):
+    arm["io"]["outputs"]["lowcmd"]["fields"]["joints"]["effort"] = {"constant": value}
+    with pytest.raises(ManifestError, match="fields.effort|Cannot fingerprint device profile"):
+        validate_manifest(arm, path=ARM)
+
+
+def test_direct_effort_cannot_be_replaced_by_a_constant(arm):
+    arm["io"]["outputs"]["lowcmd"]["fields"]["joints"] = {"items": "cmd", "effort": {"constant": 0}}
+    with pytest.raises(ManifestError, match="direct torque"):
+        validate_manifest(arm, path=ARM)
+
+
+@pytest.mark.parametrize(("field", "path", "expected"), [
+    ("tau", "tau", [-.5, .25]),
+    ({"constant": 0}, "effort", [0., 0.]),
+    ({"field": "tau", "constant": 0.}, "tau", [0., 0.]),
+])
+def test_effort_field_is_shared_by_policy_and_stop_damping(arm, field, path, expected):
+    arm["io"]["outputs"]["lowcmd"]["fields"]["joints"]["effort"] = field
+    arm["lifecycle"]["on_stop"] = [dict(action="damping", kd=.7, duration_s=.2)]
+    manifest = validate_manifest(arm, path=ARM).for_live("demo", calibration=True)
+    damping.validate_damping(manifest)
+    _, samples = _capture(manifest, {"/state": {"motors": [{}, KNEE, {}, HIP]}})
+    frame = control(target_id="demo", targets=(("joint0", pd(tau_ff=.25)), ("joint1", pd(tau_ff=.5))))
+    rows = _command(manifest, samples[0], frame)["cmd"]
+    assert [row[path] for row in rows] == expected
+    stop = damping._values(manifest, samples[0], STAMP, 7, .7)["outputs.lowcmd"]["cmd"]
+    assert all(row[path] == 0 and row["kd"] == .7 and row["kp"] == 0 for row in stop)
+
+
 def test_sparse_inputs_and_independent_output_slots_preserve_calibration_and_damping(arm):
     arm["lifecycle"]["on_stop"] = [dict(action="damping", kd=.7, duration_s=.2)]
     manifest = validate_manifest(arm, path=ARM).for_live("demo", calibration=True)

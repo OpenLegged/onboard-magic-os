@@ -8,7 +8,6 @@ from typing import Any
 
 from .._errors import AdapterError
 from ..adapter import Manifest
-from ..contract import POSITION_PD
 
 INPUTS = ("joint_state", "imu")
 TOPICS = (*INPUTS, "joint_command")
@@ -114,16 +113,9 @@ def describe(manifest: Manifest, *, joints_only=False) -> dict[str, Any]:
         if ep.role in shared_imu:
             item["shared_imu"] = shared_imu[ep.role]
         endpoint_data.append(item)
-    uses_pd = "effort" in manifest.command_fields and POSITION_PD in manifest.controller_modes
-    effort = manifest.effort_mode if uses_pd else None
-    if uses_pd and "outputs" in io:
-        sources = {key: spec.get("effort_mode", "feedforward") for key, spec in io["outputs"].items()
-                   if "effort" in spec["fields"]}
-        effort = next(iter(sources.values())) if len(set(sources.values())) == 1 else sources
     return {
         "adapter": doc["adapter"], "model": doc["robot"]["model"],
         "command_fields": list(manifest.command_fields),
-        "effort_mode": effort,
         "pending": list(manifest.pending),
         "endpoints": endpoint_data,
         "receipt_clock": manifest.receipt_clock,

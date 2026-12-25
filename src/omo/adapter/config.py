@@ -75,6 +75,8 @@ def _keys(obj, path, allowed, errors):
             continue
         full = prefix + name
         hint = _REPLACEMENTS.get(full)
+        if name == "effort_mode" and path.startswith("io.outputs."):
+            hint = "fields.joints.effort: effort or fields.joints.effort: {constant: 0}"
         near = difflib.get_close_matches(name, sorted(allowed), n=1, cutoff=.67)
         message = f"unknown field {full!r}"
         if hint:
@@ -99,7 +101,7 @@ def _bindings(io, group, errors):
             _keys(spec, path, {"node", "type", "service"}, errors)
             continue
         if group == "outputs":
-            keys = _BINDING | {"joint", "joints", "units", "effort_mode", "constants", "encoder"}
+            keys = _BINDING | {"joint", "joints", "units", "constants", "encoder"}
             fields = {*COMMAND_FIELDS, "stamp", "name", "id", "items", "sequence", "frame_id", "meas_stamp"}
             units = set(COMMAND_FIELDS)
         elif "sensor" in spec:

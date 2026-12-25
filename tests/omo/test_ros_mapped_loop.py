@@ -233,9 +233,9 @@ def _stream_profile(prefix, names, case):
         if case == "position":
             io["outputs"][name] = dict(
                 node=driver, topic=f"{driver}/{name}_out", type="sensor_msgs/msg/JointState",
-                joints=[name], units=joint["units"], effort_mode="zero",
+                joints=[name], units=joint["units"],
                 fields=dict(stamp="header.stamp", name="name", position="position",
-                            velocity="velocity", effort="effort"),
+                            velocity="velocity", effort={"constant": 0}),
             )
             continue
         io["outputs"][name] = dict(

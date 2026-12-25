@@ -100,8 +100,6 @@ def _print(report):
     print(report["output_blocked"])
     if report.get("command_fields"):
         print("command fields=" + ", ".join(report["command_fields"]))
-    if report.get("effort_mode"):
-        print(f"effort_mode={report['effort_mode']}")
     for ep in report["endpoints"]:
         print(f"{ep['role']} {ep['direction']} {ep['name']} {ep['type']} @ {ep['node']} "
               f"qos={ep['qos']}")

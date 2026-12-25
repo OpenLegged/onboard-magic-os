@@ -6,13 +6,13 @@ import re
 
 from .._errors import AdapterError, ManifestError
 from ..adapter.constants import compile_constants
-from ..adapter.manifest import COMMAND_FIELDS, PD_EFFORT_MODES
+from ..adapter.manifest import COMMAND_FIELDS, resolve_effort, sends_feedforward
 from ..encoders import resolve
 from .commands import _HEADER, _SI, _check_paths, _header, _mapping, _pack_rows, _put
 
 _ID = re.compile(r"[a-zA-Z_][a-zA-Z0-9_-]*")
 _ENDPOINT = ("node", "topic", "type", "qos")
-_KEYS = {*_ENDPOINT, "joint", "joints", "fields", "units", "effort_mode", "selectors",
+_KEYS = {*_ENDPOINT, "joint", "joints", "fields", "units", "selectors",
          "constants", "encoder", "unused", "padding"}
 
 
@@ -131,8 +131,7 @@ def normalize_outputs(document):
             _require(covered[name].isdisjoint(numeric), alias, f"duplicate joint assignment for {name}")
             covered[name].update(numeric)
         columns.update(fields)
-        effort_mode = spec.get("effort_mode", "feedforward")
-        _require(effort_mode in PD_EFFORT_MODES, alias, "invalid effort_mode")
+        resolve_effort(spec, f"io.outputs.{alias}")
         history = spec.setdefault("qos", qos.get("joint_command"))
         try:
             _endpoint(f"outputs.{alias}", spec, history, [])
@@ -147,6 +146,9 @@ def normalize_outputs(document):
     missing = [n for n in names if not covered[n]]
     _require(not missing, "", f"missing project joints {', '.join(missing)}")
 
+    if columns.intersection(COMMAND_FIELDS) == {"effort"}:
+        for alias, spec in specs.items():
+            _require(sends_feedforward(spec), alias, "direct torque requires a dynamic effort field")
     endpoints = output_endpoints(io)
     for role, ep in endpoints.items():
         try:
@@ -173,7 +175,7 @@ class _Part:
         self.fields = dict(fields)
         self.scalar = "joint" in spec
         self.keys = (spec["joint"],) if self.scalar else tuple(spec["joints"])
-        self.effort_mode = spec.get("effort_mode", "feedforward")
+        self.feedforward = sends_feedforward(spec)
         selectors = spec.get("selectors", ())
         self.names = {key: sel["name"] for key, sel in zip(self.keys, selectors) if "name" in sel}
         self.ids = {key: sel["id"] for key, sel in zip(self.keys, selectors) if "id" in sel}
@@ -183,7 +185,7 @@ class _Part:
         for key in self.keys:
             name, joint, sign, zero = by_joint[key]
             rows.append((self.names.get(key, name), joint, sign, zero))
-        layout = self.scalar, tuple(rows), self.fields, self.factors, self.effort_mode == "feedforward"
+        layout = self.scalar, tuple(rows), self.fields, self.factors, self.feedforward
         if self.ids:
             return (*layout, tuple(self.ids.get(key) for key in self.keys))
         return layout
@@ -191,7 +193,7 @@ class _Part:
     def encode(self, packet, row):
         rows = []
         for key in self.keys:
-            values = row(key, self.factors, self.columns, self.effort_mode)
+            values = row(key, self.factors, self.columns, self.feedforward)
             if key in self.names:
                 values["name"] = self.names[key]
             if key in self.ids:
