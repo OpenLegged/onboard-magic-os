@@ -54,8 +54,8 @@ MAX_FRAME = MAX_FRAME_BYTES - _LENGTH.size
 ON_CONNECT = (INFO, STATE)
 
 _CHUNK = 65536
-#: Adjacent small frames leave as one message so the peer decrypts and wakes once.
-_JOINED = 256 * 1024
+#: Small frames of one publication leave as one message. Beyond this a copy costs more.
+_JOINED = 65536
 
 
 def _coalesce_frames(frames: list[bytes]) -> list[bytes]:

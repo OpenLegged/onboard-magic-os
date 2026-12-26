@@ -111,7 +111,7 @@ def neutral_inputs():
 
 def test_the_fixture_is_the_frozen_bp_browser_trace():
     assert GOLDEN["version"] == 1
-    assert len(CASES) == 63
+    assert len(CASES) == 65
 
 
 @pytest.mark.parametrize(
