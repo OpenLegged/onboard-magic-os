@@ -10,7 +10,7 @@ from .. import _clock as time
 from .._errors import AdapterError, AuthorityError
 from ..adapter import load_manifest
 from .commands import _check_paths, _command_mapping, _header, _names, _pack_rows
-from .graph import describe
+from .graph import describe, require_named_inputs
 from .mapped_outputs import OutputMap
 from .proposals import _limit
 from .samples import _joints, _number, _timestamp
@@ -20,6 +20,7 @@ from .timing import DAMPING_TIMEOUT_S
 def require_damping(manifest, device):
     """A HIL exit may only issue zero-stiffness damping in sensor coordinates."""
     doc = manifest.document
+    require_named_inputs(doc["io"])
     if not manifest.lifecycle or not manifest.lifecycle.damping:
         raise AdapterError("no approved damping action")
     bound = (doc.get("calibration") or {}).get("device_id")
@@ -103,7 +104,7 @@ def _values(manifest, state, stamp, sequence, kd, *, outputs=None):
             raise AuthorityError(f"damping: {joint.name} exceeds effort limit")
         positions[joint.name] = joint.position
 
-    def row(key, factors, columns=None, effort_mode=None):
+    def row(key, factors, columns=None, feedforward=None):
         return dict(name=layout["vendor_map"][key], position=_number(positions[key] / factors.get("position", 1.)),
                     velocity=0., effort=0., kp=0., kd=_number(kd * factors.get("kd", 1.)))
 

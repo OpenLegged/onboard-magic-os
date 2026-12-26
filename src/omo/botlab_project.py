@@ -16,6 +16,7 @@ import numpy as np
 from ._errors import AdapterError, ManifestError, OmoError
 from .gravity_guard import load_gravity_guard, policy_gravity
 from .hil_subscription import simulation_fields
+from .model_cache import open_project
 from .observations import Observations
 from .output import BrowserOutput, OutputLayout
 from .sim import limits as simulation_limits
@@ -69,7 +70,6 @@ class CompiledProject:
 
     def __init__(self, directory):
         """Open the project for compute-only stepping."""
-        from botlab import open_headless
         from botlab._runtime import _tape
         from botlab.control_plan import BotLabError
 
@@ -84,7 +84,7 @@ class CompiledProject:
         self._directory = directory
         self._gravity_guard = load_gravity_guard(directory)
         try:
-            self._run = open_headless(directory)
+            self._run = open_project(directory)
         except BotLabError as exc:
             raise AdapterError(str(exc)) from exc
         from botlab._control import ControllerInput

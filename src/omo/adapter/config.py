@@ -27,6 +27,7 @@ from .manifest import (
     _validate_profile,
 )
 from .project import resources
+from .routes import compile_routes, expand_groups
 
 _TOP = {"io", "lifecycle", "calibration", "inference", "sender_watchdog", "selfcheck"}
 _IO = {"inputs", "outputs", "command_hz", "vendor_map", "services", "clocks"}
@@ -74,6 +75,8 @@ def _keys(obj, path, allowed, errors):
             continue
         full = prefix + name
         hint = _REPLACEMENTS.get(full)
+        if name == "effort_mode" and path.startswith("io.outputs."):
+            hint = "fields.joints.effort: effort or fields.joints.effort: {constant: 0}"
         near = difflib.get_close_matches(name, sorted(allowed), n=1, cutoff=.67)
         message = f"unknown field {full!r}"
         if hint:
@@ -98,8 +101,8 @@ def _bindings(io, group, errors):
             _keys(spec, path, {"node", "type", "service"}, errors)
             continue
         if group == "outputs":
-            keys = _BINDING | {"joint", "joints", "units", "effort_mode"}
-            fields = {*COMMAND_FIELDS, "stamp", "name", "items", "sequence", "frame_id", "meas_stamp"}
+            keys = _BINDING | {"joint", "joints", "units", "constants", "encoder"}
+            fields = {*COMMAND_FIELDS, "stamp", "name", "id", "items", "sequence", "frame_id", "meas_stamp"}
             units = set(COMMAND_FIELDS)
         elif "sensor" in spec:
             keys = _BINDING | {"sensor", "field", "indices", "size"}
@@ -114,9 +117,11 @@ def _bindings(io, group, errors):
         else:
             keys = _BINDING | {"joint", "joints", "index", "role", "units"}
             fields = _CLOCKS | set(_MEASUREMENTS) | {
-                "items", "name", "meas_stamp", "frame_id", "device_ok", "manual_takeover",
+                "items", "name", "id", "meas_stamp", "frame_id", "device_ok", "manual_takeover",
             }
             units = set(_MEASUREMENTS)
+        if group == "inputs":
+            keys = keys | {"source"}
         _keys(spec, path, keys, errors)
         for key, valid in (("qos", {"reliability", "depth", "durability"}), ("fields", fields), ("units", units)):
             if key in spec:
@@ -189,6 +194,8 @@ def _endpoints(io):
             path = f"io.{group}.{alias}"
             service = group == "services"
             required = {"node", "type", "service"} if service else _ADDRESS
+            if group == "inputs" and "source" in spec:
+                required = {"topic", "type"}
             _require(all(_text(spec.get(k)) for k in required), path, f"expected {', '.join(sorted(required))}")
             qos = None if service else spec.setdefault("qos", {})
             if qos is not None:
@@ -236,6 +243,8 @@ def _packed(io, raw):
     if not io.get("imu") or len(io["inputs"]) != 1:
         return
     alias, spec = next(iter(io["inputs"].items()))
+    if "selectors" in spec or spec["topic"] == io["imu"]["topic"]:
+        return
     fields = spec["fields"]
     if "name" not in fields or "stamp" not in fields or "joint" in spec or "joints" in raw["inputs"][alias]:
         return
@@ -247,19 +256,14 @@ def _packed(io, raw):
 
 def compile_manifest(source, path):
     """Derive identities, controls and the device contract from verified project files."""
-    check_keys(source)
-    path = Path(path) if path is not None else None
     doc = deepcopy(source)
+    expand_groups(doc)
+    check_keys(doc)
+    path = Path(path) if path is not None else None
     raw = doc.get("io")
     _require(raw, "io", "expected device inputs")
     asset, ref, preset, hz = resources(path)
     names = preset["jointNames"]
-    vendor = raw.pop("vendor_map", {})
-    _require(isinstance(vendor, dict) and set(vendor) <= set(names) and all(map(_text, vendor.values())),
-             "io.vendor_map", "expected project joint names mapped to non-empty vendor names")
-    vendor = {name: vendor.get(name, name) for name in names}
-    _require(all(name.strip() == name for name in vendor.values()), "io.vendor_map", "unexpected whitespace")
-    _require(len(set(vendor.values())) == len(names), "io.vendor_map", "duplicate vendor joint after name expansion")
     rates = {"control_hz": hz}
     if "command_hz" in raw:
         rates["command_hz"] = _positive(raw.pop("command_hz"), "io.command_hz")
@@ -267,6 +271,7 @@ def compile_manifest(source, path):
     _require("outputs" not in raw or "command_hz" in rates, "io.command_hz", "required with outputs")
     try:
         _endpoints(raw)
+        vendor = compile_routes(raw, names, source["io"])
         limits = resolve_limits(preset)
         curves, check_range = load_simulation_limits(path.parent.parent, {"": preset})
     except ValueError as exc:

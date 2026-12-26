@@ -30,8 +30,10 @@ from .sim.commands import Slew, endpoint
 #: The columns of a step's substep-PD payload (``ControllerOutput.substep_pd``): the values
 #: ``check_output`` reads as "effortMin" and its peers, and where each index column may point.
 PD_COLUMNS = ("target", "kps", "kds", "effort_min", "effort_max")
+PD_WITH_FF = (*PD_COLUMNS, "tau_ff")
 PD_INDICES = {"ctrl_indices": "nu", "qpos_indices": "nq", "qvel_indices": "nv"}
 PD_KEYS = {*PD_COLUMNS, *PD_INDICES}
+PD_KEY_SETS = (PD_KEYS, PD_KEYS | {"tau_ff"})
 #: The index columns in the order ``pd_check`` reports them, by the name the wire carries.
 PD_INDEX_NAMES = ("ctrlIndices", "qposIndices", "qvelIndices")
 
@@ -144,8 +146,8 @@ class BrowserOutput:
                 q = _preset_position(name, pd["target"][i], self._preset.joints[name])
                 if stop is not None:
                     q = min(max(q, stop.low), stop.high)
-                target = PositionPd(q, 0., pd["kps"][i], pd["kds"][i], 0.,
-                                    pd["effortMin"][i], pd["effortMax"][i])
+                target = PositionPd(q, 0., pd["kps"][i], pd["kds"][i],
+                                    pd["tauFf"][i] if "tauFf" in pd else 0., pd["effortMin"][i], pd["effortMax"][i])
                 target = self._preset.checked(name, target)
                 target = _pd_budget(name, target, self._preset, effort)
                 # Write only to the wire copy, never the controller's live buffers.
@@ -179,14 +181,14 @@ class BrowserOutput:
                 raise AdapterError(f"expected finite ctrl[{nu}]")
             return
         width = len(pd["target"])
-        if pd.keys() != PD_KEYS or any(len(column) != width for column in pd.values()):
+        if (pd.keys() not in PD_KEY_SETS
+                or any(len(column) != width or getattr(column, "ndim", 1) != 1 for column in pd.values())):
             raise AdapterError("incomplete substepPd buffers")  # a group's PD covers its own joints
-        # The five value columns as one float64 (5, width) frame: the frame botlab-python
-        # filled for a single plan, or stacked for a composed one.
-        columns = [pd[key] for key in PD_COLUMNS]
-        frame = columns[0].base
-        if (frame is None or frame.ndim != 2 or frame.dtype != np.float64 or frame.shape[0] != len(PD_COLUMNS)
-                or any(column.base is not frame for column in columns)):
+        # Reuse the SDK's frame, including the optional sixth feedforward row.
+        columns = [pd[key] for key in (PD_WITH_FF if "tau_ff" in pd else PD_COLUMNS)]
+        frame = getattr(columns[0], "base", None)
+        if (not isinstance(frame, np.ndarray) or frame.dtype != np.float64 or frame.shape != (len(columns), width)
+                or any(getattr(column, "base", None) is not frame for column in columns)):
             frame = np.stack([np.asarray(column, dtype=np.float64) for column in columns])
         indices = [pd[key] if type(pd[key]) is np.ndarray and pd[key].dtype == np.int64 else
                    np.asarray(pd[key], dtype=np.int64) for key in PD_INDICES]
@@ -199,7 +201,7 @@ class BrowserOutput:
         code, column, index = problem >> 56, (problem >> 48) & 0xFF, problem & 0xFFFFFFFFFFFF
         kind = self._codes[code]
         if kind == "value":
-            return f"non-finite substepPd value in {PD_COLUMNS[column]} at index {index}"
+            return f"non-finite substepPd value in {PD_WITH_FF[column]} at index {index}"
         if kind == "bounds":
             return f"substepPd effortMin exceeds effortMax at index {index}"
         if kind == "duplicate":
@@ -320,10 +322,14 @@ class OutputLayout:
         if indices != self._pd_indices:
             self._pd_names = self._resolve_pd(pd)
             self._pd_indices = indices
+        ff = pd.get("tau_ff")
+        if "tau_ff" in pd and np.shape(ff) != (len(self._pd_names),):
+            raise AdapterError("expected one tau_ff per PD actuator")
         return tuple(
-            (name, PositionPd(self._pd_position(name, q), 0.0, float(kp), float(kd), 0.0, float(low), float(high)))
-            for name, q, kp, kd, low, high in zip(
-                self._pd_names, pd["target"], pd["kps"], pd["kds"], pd["effort_min"], pd["effort_max"], strict=True,
+            (name, PositionPd(self._pd_position(name, q), 0.0, float(kp), float(kd), float(tau), float(low), float(high)))
+            for name, q, kp, kd, low, high, tau in zip(
+                self._pd_names, pd["target"], pd["kps"], pd["kds"], pd["effort_min"], pd["effort_max"],
+                ff if ff is not None else (0.,) * len(self._pd_names), strict=True,
             )
         )
 

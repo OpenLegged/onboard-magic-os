@@ -15,7 +15,7 @@ import pytest
 import yaml
 from botlab.hil.wsstream import WebSocketStream
 
-from omo import AuthorityError, authority, transport, wire
+from omo import AuthorityError, authority, standby, transport, wire
 from omo.adapter.manifest import project_lifecycle
 from omo.bus import COMMAND, INFO, RECEIPT, RESET, STATE
 from omo.contract import ACTIVE, CONTROL, STOP, Receipt
@@ -67,6 +67,13 @@ def test_local_hil_stop_while_paused_and_restart(tmp_path, page, monkeypatch, ha
     check_controller_restart(tmp_path, page, monkeypatch, handoff=handoff)
 
 
+@pytest.mark.skipif(not standby.SUPPORTED, reason="needs local descriptor passing")
+@pytest.mark.parametrize("handoff", [False, True])
+def test_static_control_plan_reuses_one_worker_across_paired_hil_runs(tmp_path, page, monkeypatch, handoff):
+    monkeypatch.setattr("omo.control_loop.ready", lambda: True)
+    check_controller_restart(tmp_path, page, monkeypatch, static=True, handoff=handoff)
+
+
 def test_csv_collision_does_not_change_stop_or_block_the_next_run(tmp_path, page, monkeypatch):
     check_controller_restart(tmp_path, page, monkeypatch, block_first_save=True)
 
@@ -91,7 +98,7 @@ def check_timing(runs, run_id, generation, stats, *, blocked):
     assert all(float(r["receipt_ms"]) >= 0 and float(r["compute_ms"]) >= 0 for r in rows)
 
 
-def check_controller_restart(tmp_path, page, monkeypatch, *, handoff=False, block_first_save=False):
+def check_controller_restart(tmp_path, page, monkeypatch, *, handoff=False, block_first_save=False, static=False):
     # The controller starts in its own working directory for either connection.
     monkeypatch.setenv("PYTHONPATH", controller_pythonpath())
     monkeypatch.setattr("omo.manage.HIL_LOG_INTERVAL", 0)
@@ -156,6 +163,19 @@ def check_controller_restart(tmp_path, page, monkeypatch, *, handoff=False, bloc
         config = profile_path(folder)
         config.write_text(yaml.safe_dump({"lifecycle": lifecycle}))
         files.append((config.relative_to(folder).as_posix(), config.read_bytes()))
+    if static:
+        from botlab._project import PLAN_FILE, load_project
+        from botlab._release import _compiled_plan
+        from botlab.hil.artifacts import build_digest
+
+        from tests.omo import test_manage
+
+        loaded = load_project(folder)
+        files.append((PLAN_FILE, _compiled_plan(loaded)[1]))
+        manifest = test_manage.controller_manifest(files)
+        manifest["project_digest"] = loaded.project_digest
+        manifest["build_id"] = build_digest(manifest)
+        monkeypatch.setattr(test_manage, "controller_manifest", lambda _: manifest)
     project = deploy_as_the_page(ask, files)
     if handoff:
         assert marker.exists()
@@ -164,7 +184,10 @@ def check_controller_restart(tmp_path, page, monkeypatch, *, handoff=False, bloc
         assert marker.exists()
     state = reset(1)
     sessions = set()
+    pids = set()
     for run_id in (1, 2):
+        if static:
+            ask("projects.load", project_id=project["id"], build_id=project["current_build_id"])
         run = ask("start", project_id=project["id"], build_id=project["current_build_id"])["run"]
         assert (run["id"], run["state"], run["mode"]) == (run_id, "running", "simulation")
         generation, _ = transport.decode_web_reset(take(RESET))
@@ -228,6 +251,10 @@ def check_controller_restart(tmp_path, page, monkeypatch, *, handoff=False, bloc
             assert marker.with_suffix(".active.log").read_text() == "-+" * run_id
             assert ended["lifecycle"] == {"on_start": 1, "on_stop": 1, "failed": None}
         assert json.loads(take(EVENT)) == {"event": "run.ended", "run": ended}
-        if os.name == "posix":
+        if static:
+            pids.add(run["pid"])
+            assert len(pids) == 1
+            assert "omo-standby:" in (runs / f"{run_id}.log").read_text()
+        elif os.name == "posix":
             with pytest.raises(ProcessLookupError):
                 os.kill(run["pid"], 0)

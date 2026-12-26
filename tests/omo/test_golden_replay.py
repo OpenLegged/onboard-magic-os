@@ -1,8 +1,8 @@
 """Replay the browser-frozen processor traces through botlab-python's plan executor.
 
 ``tests/fixtures/processors.json`` is a byte-for-byte copy of botlab-python's
-native-runtime fixture exported from BotLab's TypeScript processors. Each of
-its 61 cases becomes a small plan whose target node is the recorded processor.
+native-runtime fixture exported from BotLab's TypeScript processors. Each
+case becomes a small plan whose target node is the recorded processor.
 The plan is compiled with the executor OMO runs in production, stepped with the
 recorded float32 inputs, and compared value by value with the recorded outputs.
 """
@@ -111,7 +111,7 @@ def neutral_inputs():
 
 def test_the_fixture_is_the_frozen_bp_browser_trace():
     assert GOLDEN["version"] == 1
-    assert len(CASES) == 61
+    assert len(CASES) == 63
 
 
 @pytest.mark.parametrize(

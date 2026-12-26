@@ -187,7 +187,19 @@ inline bool valid_size(const Field& field, size_t n) {
     return !field.array_size_ || n == field.array_size_;
 }
 
-inline PyObject* read_array(const Field& field, const void* ptr) {
+// Older introspection SDKs lack copy hooks for non-addressable elements.
+// Never assume a particular sequence layout when the generated accessor is absent.
+template<class T, class = void>
+struct CopyHooks {
+    static constexpr bool available = false;
+};
+template<class T>
+struct CopyHooks<T, std::void_t<decltype(T::fetch_function), decltype(T::assign_function)>> {
+    static constexpr bool available = true;
+};
+
+template<class T>
+inline PyObject* read_array(const T& field, const void* ptr) {
     if (!field.size_function) {
         error(field, "missing sequence size function");
         return nullptr;
@@ -203,9 +215,11 @@ inline PyObject* read_array(const Field& field, const void* ptr) {
         // vector<bool> has no addressable element. Use the generated copy hook.
         bool flag;
         const void* item = field.get_const_function ? field.get_const_function(ptr, i) : nullptr;
-        if (!item && field.type_id_ == ROS_TYPE_BOOLEAN && field.fetch_function) {
-            field.fetch_function(ptr, i, &flag);
-            item = &flag;
+        if constexpr (CopyHooks<T>::available) {
+            if (!item && field.type_id_ == ROS_TYPE_BOOLEAN && field.fetch_function) {
+                field.fetch_function(ptr, i, &flag);
+                item = &flag;
+            }
         }
         if (!item) {
             error(field, "missing sequence reader");
@@ -229,7 +243,8 @@ inline bool size_array(const Field& field, void* ptr, size_t n) {
     return true;
 }
 
-inline bool write_array(const Field& field, void* ptr, PyObject* values) {
+template<class T>
+inline bool write_array(const T& field, void* ptr, PyObject* values) {
     if (!PyList_CheckExact(values) && !PyTuple_CheckExact(values))
         return error(field, "expected a list or tuple");
     const auto n = static_cast<size_t>(PySequence_Fast_GET_SIZE(values));
@@ -239,7 +254,9 @@ inline bool write_array(const Field& field, void* ptr, PyObject* values) {
         void* item = field.get_function ? field.get_function(ptr, i) : nullptr;
         if (item) {
             if (!write_one(field, item, value)) return false;
-        } else if (field.type_id_ == ROS_TYPE_BOOLEAN && field.assign_function) {
+        } else if constexpr (CopyHooks<T>::available) {
+            if (field.type_id_ != ROS_TYPE_BOOLEAN || !field.assign_function)
+                return error(field, "missing sequence writer");
             bool flag;
             if (!write_one(field, &flag, value)) return false;
             field.assign_function(ptr, i, &flag);

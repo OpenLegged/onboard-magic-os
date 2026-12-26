@@ -113,6 +113,7 @@ def _run_service(bus, wire, root, *, namespace, timeout, inspection, device, por
 
         simulation = LocalSimulation(wire, timeout=timeout)
         options["channel"] = simulation
+        options["preload"] = True
     else:
         simulation = WebSimulation(bus, wire, timeout=timeout)
     keeper = Keeper(

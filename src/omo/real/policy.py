@@ -25,7 +25,7 @@ class DevicePolicy:
     even when policy inference stalls. No code here acquires a device.
     """
 
-    def __init__(self, project, *, live=False):
+    def __init__(self, project, *, live=False, prepared=None):
         manifest = load_manifest(project)
         if live:
             # The computation worker consumes measurements only. The sender owns ROS.
@@ -35,7 +35,7 @@ class DevicePolicy:
         io = manifest.document["io"]
         if not io["rates"].get("command_hz"):
             raise AdapterError("missing io.rates.command_hz")
-        self.controller = ReplayController(project, manifest=manifest)
+        self.controller = ReplayController(project, manifest=manifest, prepared=prepared)
         try:
             mode = self.controller.project.output.mode
             if mode not in manifest.controller_modes:

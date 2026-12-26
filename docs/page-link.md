@@ -9,8 +9,8 @@
 ## 现在的分工
 
 - **服务进程**（`omo serve --device`）只管设备：配对、部署、版本、启停、升级、运行记录。没有运行时，它也读网页：收到描述和状态，才能回答 `status`、判断场景是否就绪。
-- **控制器进程**（`omo wire host`）在运行期间直接读写网页的连接：读 WebSocket 帧、解密、解 OMOB、校验、计算、编 OMOB、加密、写回。每拍不经过任何进程边界。
-- 两个进程之间只有一条私有的 socketpair，上面走的是管理帧和交接记录，没有每拍数据。
+- **控制器进程**（`omo wire host` 或已预热的静态控制器）在运行期间直接读写网页的连接：读 WebSocket 帧、解密、解 OMOB、校验、计算、编 OMOB、加密、写回。每拍不经过任何进程边界。
+- 每次运行都有独立的私有 socketpair，传递管理帧和交接记录。已预热的计算进程还通过另一条私有 socketpair 接收本轮的文件描述符、确认接收和报告退出状态。两条通道都不转发每拍的状态和控制指令。
 
 板卡有没有 ROS 都一样：配对服务的 HIL 控制器不再使用 ROS 话题，也不再需要自己的 ROS 节点。服务进程仍保留 ROS 上下文，供真机阻尼、启停命令和检查使用。
 
@@ -35,7 +35,7 @@
 
 记录层（[直连协议](board-channel.md)）的 IV 是每个方向从 0 起的计数。交接时**密钥和计数随 socket 一起走**，不重新开始，所以同一连接、同一方向不会重复使用 IV，网页解密时计数连续。两端用同一份 golden 回放证明这一点：网页 `src/platform/hil/golden/omo-direct-link.json` 与 OMO `tests/fixtures/omo-direct-link.json` 逐字节相同，由 `tests/omo/test_wire_records.py` 与 BotLab 的 `boardChannel.test.ts` 各自回放。
 
-密钥经子进程继承的 socketpair 传递，不出现在命令行、环境变量或日志里。
+密钥经本次交接专用的 socketpair 传递，不出现在命令行、环境变量或日志里。新进程在启动时继承描述符，预热进程通过 `SCM_RIGHTS` 接收。服务在接收方确认后才释放交接期间保留的描述符副本。
 
 ## 控制器进程异常退出
 

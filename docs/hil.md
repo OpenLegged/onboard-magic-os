@@ -175,11 +175,20 @@ head 42.timing.csv             # 查看逐帧记录
 - [版本库](https://github.com/OpenLegged/onboard-magic-os/blob/main/src/omo/hil/store.py)（基于 botlab-python 的 `botlab.hil.artifacts`）按 `project_id` 归组。保留项目的 `botlab.identity.json`。配套网页优先采用 `botlab.yaml` 中显式声明的 ID，内置示例可另有稳定的 `deploymentId`。部署 ID 由 1 至 80 个英文字母、数字、下划线或连字符组成。
 - 清单声明 `execution_kind=controller`、`backend=omo`。`build_id` 是对去除自身字段后的规范化清单计算的 SHA-256，覆盖 `project_digest` 和资源摘要。控制器构建带一个项目归档，归档 SHA-256 用于对象校验和去重。归档上限为 512 MiB、4096 个文件，根目录须有 `main.py` 和 `controller.py`。
 - [管理服务](https://github.com/OpenLegged/onboard-magic-os/blob/main/src/omo/manage.py)处理 `projects.stage`。缺少的对象通过 `blob.put` 分块上传，再用 `projects.commit` 提交，取消使用 `projects.cancel`。`status` 的 `capabilities.gzipUpload` 为 1 时，分块可带 `encoding: "gzip"`：`data` 是一个原始分块单独压成的一个 gzip member 的 base64，`sha256`、`size`、`chunk` 和上传进度仍指原始字节；板端只接受完整且唯一的 member，解出的分块须非空且不超过分块上限，尾随数据、损坏数据或其他 `encoding` 一律拒绝。不带 `encoding` 时与原先相同。`system.put`（OMO 升级包）不压缩。升级包的格式与体积见[升级与回退](install-release.md#由板卡安装器管理的服务)：`status` 的 `capabilities.upgrade` 除 `machine`、`python`、`libc` 外，在板卡能带上推理库时如实声明 `accelerator`（目前只有 Rockchip NPU 的 `rknn`），网页据此给打包命令加 `--accelerator`；只认格式 1 的旧版 OMO 对带推理库的格式 2 明确报错。无论已部署还是新上传，网页都通过 `projects.load` 确认所选版本，以设备返回的 `current_build_id` 为准。每个项目只有一个当前版本。
-- 网页 HIL 以 `project_id` 和 `build_id` 发出 `start`，省略 `seconds`。服务核验清单和归档，在本次运行的私有临时目录中展开项目并启动控制器，结束后清理。命令行可用 `--seconds` 做定长对照。真实设备输出另走绑定设备与采集会话的启动请求。
+- 网页 HIL 以 `project_id` 和 `build_id` 发出 `start`，省略 `seconds`。服务核验清单和归档，按下述规则准备控制器，结束后清理本轮的私有目录。命令行可用 `--seconds` 做定长对照。真实设备输出另走绑定设备与采集会话的启动请求。
+
+### 启动与复用
+
+配对服务收到 `projects.load` 后，可以在后台为选中的静态 `control-plan.json` 准备一个独立计算进程。它加载依赖、控制图、MuJoCo 模型和推理会话。预热不执行项目 Python、生命周期命令或策略步进，也不接收页面连接和设备通道。仅含 Python 源码的工程仍按次启动。首次编译控制循环和首次转换新模型仍可能耗时。
+
+- 启动时会重新核对构建清单、归档 SHA-256 和目标能力。服务在内存中保留最近四个构建的文件位置及已通过的目标校验。HIL 和真机分别校验。命中预热时，只需把设备配置、预设和运行设置复制到本轮目录。
+- 日志中的 `omo-standby: ready compute process` 后面是计算进程号。同一进程可以执行多轮，运行 ID、会话、键盘输入、控制历史和计时记录均独立。正常结束后，进程保留编译好的模型，复制模型并重新建立物理状态、控制图和推理会话，准备下一轮。空闲时会多占用一份计算进程及模型的内存。
+- 切换构建、移除项目、计算进程出错、工作目录或加速产物变化时，旧进程不能用于下一轮。准备失败可在交接前回到普通启动流程。已交接的运行失败时不自动重试。没有描述符传递能力的平台继续使用原有路径。
+- 真机每次都新建发送进程，重新检查运行授权、设备状态、反馈时效和控制权。预热只复用策略计算进程。标定和只读采集保持独立。真机启动不会为了尚未完成的模型转换而等待。
 
 ### 统一状态与指令
 
-板卡安装器配置的 `omo-hil-controller.service` 运行 `omo serve --device ID --direct-token-file 文件路径`。[服务进程](https://github.com/OpenLegged/onboard-magic-os/blob/main/src/omo/ros/serve.py)包含网关和部署管理。每次 HIL 项目启动时，服务创建独立的控制器进程，并把网页连接的 socket 交给它：运行期间网页的每一帧都由控制器进程直接读写，服务只中转设备管理帧（[页面链路与控制器进程](page-link.md)）。网页与 OMO 间使用网页 HIL 协议 v3，离线关节后端使用 v2。网关初始握手使用 HIL v2，打开管道后由仿真端点核对 v3。
+板卡安装器配置的 `omo-hil-controller.service` 运行 `omo serve --device ID --direct-token-file 文件路径`。[服务进程](https://github.com/OpenLegged/onboard-magic-os/blob/main/src/omo/ros/serve.py)包含网关和部署管理。每次 HIL 项目启动时，服务把网页连接的 socket 交给独立的控制器进程。运行期间网页的每一帧都由控制器进程直接读写，服务只中转设备管理帧（[页面链路与控制器进程](page-link.md)）。网页与 OMO 间使用网页 HIL 协议 v3，离线关节后端使用 v2。网关初始握手使用 HIL v2，打开管道后由仿真端点核对 v3。
 
 - 配对服务按[板端环境](real-ros-port.md#选择-ros-版本)选择 ROS 1 或 ROS 2 加载，但网页 HIL 不经过 ROS：控制子进程与网页直接收发，服务与控制器之间是私有套接字对。`RosSimulation` 与 `omo ros host --managed` 仍是 ROS 话题上的通用仿真节点实现，供独立 `omo ros serve` 之外的链路使用。
 - 仿真与真机共用 [RosEndpoints](https://github.com/OpenLegged/onboard-magic-os/blob/main/src/omo/ros/endpoints.py)，话题收发优先加载对应的 [C++ 扩展](install-release.md#执行内核)。ROS 1 使用 `omo._ros1_native`，缺少时使用 `rospy`。ROS 2 使用 `omo._ros_native`，缺少时使用 `rclpy`。已有扩展加载失败时报告错误。独立运行 `omo ros sim`、`omo ros host` 或 `omo ros relay` 时仍使用各自的 Python 后端。
