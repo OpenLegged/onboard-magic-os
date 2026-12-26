@@ -413,8 +413,8 @@ class ControlHost:
         info = self.adapter.info if self.adapter.remote else None
         self._web_hil = info is not None and info.web_hil
         self._realtime = self._web_hil and info.offers_realtime
-        if self._realtime:
-            self.adapter.repeat(self._project.control_hz)
+        # Web HIL runs over reliable ordered TCP/WebSocket and the page holds the last
+        # control across periods; repeating identical commands at 200 Hz only creates redundant traffic.
         try:
             self._project.prepare(info)
             # Compiling a large project can outlive the page's idle sample.

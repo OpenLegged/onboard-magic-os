@@ -28,6 +28,7 @@ import dataclasses
 import json
 import math
 import struct
+import threading
 import time
 
 import numpy as np
@@ -234,6 +235,101 @@ def _receipt(view) -> Receipt:
     )
 
 
+_TELEMETRY_HEADER = struct.Struct("<BBHHHIddd")
+_TELEMETRY_NAME_LEN = struct.Struct("<H")
+_TELEMETRY_FLOAT = struct.Struct("<d")
+_OMOB_WIRE_HEADER = struct.Struct("<IBBBBIIdII")
+_TELEMETRY_BIN_VERSION = 1
+_TELEMETRY_FLAG_RECEIPT_MS = 0x01
+_TELEMETRY_FLAG_EXTRA_JSON = 0x02
+
+
+def _encode_binary_telemetry(omob, telemetry: dict, seq: int, generation: int) -> bytes:
+    """Compact binary OMO_TELEMETRY frame: zero JSON on the 200 Hz hot path unless extra fields exist."""
+    metrics = telemetry.get("metrics") or {}
+    readback = telemetry.get("readback") or {}
+    receipt_ms = telemetry.get("receipt_ms")
+    extra = {
+        key: telemetry[key]
+        for key in ("sceneEvents", "decisions", "claimedKeys")
+        if key in telemetry and telemetry[key] is not None
+    }
+    flags = (_TELEMETRY_FLAG_RECEIPT_MS if receipt_ms is not None else 0) | (
+        _TELEMETRY_FLAG_EXTRA_JSON if extra else 0
+    )
+    parts = [
+        _TELEMETRY_HEADER.pack(
+            _TELEMETRY_BIN_VERSION,
+            flags,
+            len(metrics),
+            len(readback),
+            0,
+            int(telemetry.get("calls", 0)),
+            float(telemetry.get("inference_ms", 0.0)),
+            float(telemetry.get("compute_ms", 0.0)),
+            float(receipt_ms) if receipt_ms is not None else 0.0,
+        )
+    ]
+    for scalars in (metrics, readback):
+        for name, value in scalars.items():
+            encoded = name.encode("utf-8")
+            parts.append(_TELEMETRY_NAME_LEN.pack(len(encoded)))
+            parts.append(encoded)
+            parts.append(_TELEMETRY_FLOAT.pack(float(value)))
+    if extra:
+        parts.append(json.dumps(extra, separators=(",", ":"), allow_nan=False).encode("utf-8"))
+    payload = b"".join(parts)
+    header = _OMOB_WIRE_HEADER.pack(
+        omob.OMOB_MAGIC,
+        omob.OMOB_VERSION,
+        0,
+        omob.OMO_TELEMETRY,
+        omob.OMOB_HEADER_BYTES,
+        seq,
+        len(payload),
+        0.0,
+        generation,
+        0,
+    )
+    return header + payload
+
+
+def _decode_binary_telemetry(payload: memoryview) -> dict:
+    version, flags, metric_count, readback_count, _, calls, inference_ms, compute_ms, receipt_val = (
+        _TELEMETRY_HEADER.unpack_from(payload, 0)
+    )
+    if version != _TELEMETRY_BIN_VERSION:
+        raise ValueError(f"unsupported binary telemetry version {version}")
+    offset = _TELEMETRY_HEADER.size
+
+    def read_scalars(count: int) -> dict[str, float]:
+        nonlocal offset
+        out: dict[str, float] = {}
+        for _ in range(count):
+            (name_len,) = _TELEMETRY_NAME_LEN.unpack_from(payload, offset)
+            offset += 2
+            name = bytes(payload[offset:offset + name_len]).decode("utf-8")
+            offset += name_len
+            (val,) = _TELEMETRY_FLOAT.unpack_from(payload, offset)
+            offset += 8
+            out[name] = val
+        return out
+
+    metrics = read_scalars(metric_count)
+    readback = read_scalars(readback_count)
+    doc: dict = {
+        "metrics": metrics,
+        "readback": readback,
+        "calls": calls,
+        "inference_ms": inference_ms,
+        "compute_ms": compute_ms,
+        "receipt_ms": receipt_val if (flags & _TELEMETRY_FLAG_RECEIPT_MS) else None,
+    }
+    if flags & _TELEMETRY_FLAG_EXTRA_JSON:
+        doc.update(json.loads(bytes(payload[offset:]).decode("utf-8")))
+    return doc
+
+
 def _command_text(command, telemetry=None) -> str:
     """The JSON wire's text of an OMOB command: the document a JSON peer would
     have sent for it, so that every reader reads it the same way — and what
@@ -302,6 +398,17 @@ class PendingState:
         self.last_applied_command_seq = last_applied_command_seq
         self._samples = samples
         self._parameters = parameters
+
+    def await_sensors(self, expected: frozenset[str], timeout: float = 0.5) -> None:
+        """Wait briefly for the dedicated omo-sensor lane to deliver the initial generation's
+        subscribed sensors when STATE arrives ahead of SENSOR across the two TCP sockets."""
+        if not expected:
+            return
+        if self._samples is not None and expected <= self._samples.keys():
+            return
+        waited = self._link.wait_for_sensors(self.generation, expected, timeout=timeout)
+        if waited is not None:
+            self._samples = waited
 
     def decode(self) -> RobotState:
         """The whole state, with references of its own to its images."""
@@ -478,6 +585,7 @@ class OmobLink:
         self._topics = frames.topics  # control frame type -> topic
         self._types = {topic: kind for kind, topic in frames.topics.items()}  # topic -> control frame type
         self._samples = {}  # sensor id -> its latest samples
+        self._sensor_lock = threading.Condition()
         self._generation = None  # the generation those samples and the last state are of
         self._parameters = None
         self._awaiting = None  # (command, sequence, generation): one that announced a telemetry frame
@@ -509,6 +617,30 @@ class OmobLink:
             raise OmoError(str(error)) from error
         except ImportError as error:  # no JPEG decoder on this board
             raise OmoError(str(error)) from error
+
+    def receive_sensor(self, buffer) -> bytes:
+        """Read OMO_SENSOR frames arriving on the dedicated sensor lane without
+        touching the main lane's framing or awaiting state."""
+        view = memoryview(buffer)
+        at, size = 0, len(buffer)
+        omob = self._omob
+        while size - at >= HEADER_BYTES:
+            magic, _, _, kind, _, _, payload, _, generation, _ = self._header.unpack_from(buffer, at)
+            if magic != self._magic:
+                raise OmoError("[omo] what came on the sensor lane is not an OMOB v1 frame")
+            if payload > self._max_payload:
+                raise OmoError("[omo] sensor frame exceeds gateway limit")
+            end = at + HEADER_BYTES + payload
+            if end > size:
+                break
+            if kind != omob.OMO_SENSOR:
+                raise OmoError(f"[omo] unexpected frame type 0x{kind:02x} on sensor lane")
+            try:
+                self._sensor(bytes(view[at:end]), generation)
+            except (ValueError, ImportError) as error:
+                raise OmoError(str(error)) from error
+            at = end
+        return bytes(view[at:]) if at < size else b""
 
     def _receive(self, buffer, arrived: list) -> bytes:
         """The frames of an immutable ``buffer`` are read through views of it:
@@ -568,7 +700,11 @@ class OmobLink:
             if waiting is None or (seq, generation) != waiting[1:]:
                 raise OmoError(_STRAY)
             self._awaiting = None
-            telemetry = omob.decode_omo_control_frame(frame).document
+            payload = memoryview(frame)[omob.OMOB_HEADER_BYTES:]
+            if payload and payload[0] == _TELEMETRY_BIN_VERSION:
+                telemetry = _decode_binary_telemetry(payload)
+            else:
+                telemetry = omob.decode_omo_control_frame(frame).document
             return COMMAND, _command_text(waiting[0], telemetry), False
         topic = self._topics.get(kind)
         if topic is None:
@@ -680,10 +816,11 @@ class OmobLink:
             raise _broken("STATE flags and string references disagree on its reason or session")
         last_applied = (_STATE_TAIL.unpack_from(mv, _STATE_TAIL_AT)[0]
                         if flags & 0x02 else None)
-        samples = dict(self._samples) if self._generation == generation else None
-        if self._generation is None or generation > self._generation:
-            self._samples.clear()
-            self._generation = generation
+        with self._sensor_lock:
+            samples = dict(self._samples) if self._generation == generation else None
+            if self._generation is None or generation > self._generation:
+                self._samples.clear()
+                self._generation = generation
         return PendingState(
             self, frame, target_id, generation, seq, stamp,
             omob.STATUS_NAMES[status_code], bool(flags & 0x01), reason, session,
@@ -701,23 +838,43 @@ class OmobLink:
         omob = self._omob
         if generation == omob.OMOB_NO_GENERATION:
             raise ValueError("[omo] a sensor frame names no generation")
-        if self._generation is None or generation > self._generation:
-            self._samples.clear()
-            self._generation = generation
-        elif generation < self._generation:
-            return  # of a generation the robot has left
-        samples = self._samples
-        for entry in omob.decode_omo_sensor_frame(frame):
-            kept = samples.get(entry.id)
-            if kept is None:
-                kept = samples[entry.id] = _Samples()
-            elif self._realtime:
-                kept = samples[entry.id] = kept.copied()
-            kept.keep(entry)
+        decoded = omob.decode_omo_sensor_frame(frame)
+        with self._sensor_lock:
+            if self._generation is None or generation > self._generation:
+                self._samples.clear()
+                self._generation = generation
+            elif generation < self._generation:
+                return  # of a generation the robot has left
+            samples = self._samples
+            for entry in decoded:
+                kept = samples.get(entry.id)
+                if kept is None:
+                    kept = samples[entry.id] = _Samples()
+                elif self._realtime:
+                    kept = samples[entry.id] = kept.copied()
+                kept.keep(entry)
+            self._sensor_lock.notify_all()
+
+    def wait_for_sensors(self, generation: int, expected: frozenset[str], timeout: float = 0.5):
+        """Wait up to ``timeout`` seconds for ``expected`` sensor ids of ``generation``."""
+        if not expected:
+            return None
+        deadline = time.monotonic() + timeout
+        with self._sensor_lock:
+            while True:
+                if self._generation == generation and expected <= self._samples.keys():
+                    return dict(self._samples)
+                if self._generation is not None and self._generation > generation:
+                    return None
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return dict(self._samples) if self._generation == generation and self._samples else None
+                self._sensor_lock.wait(remaining)
 
     def _sensors(self):
         """Every sensor's slots in the order the controller reads them, or ``None`` with no sample."""
-        return self._sensors_of(self._samples)
+        with self._sensor_lock:
+            return self._sensors_of(dict(self._samples))
 
     @staticmethod
     def _sensors_of(samples):
@@ -821,9 +978,7 @@ class OmobLink:
             frames = [shape.frame if shape is not None else
                       omob.encode_omo_command_frame(_command_document(frame, telemetry, stamp))]
         if telemetry is not None:
-            frames.append(omob.encode_omo_control_frame(
-                omob.OMO_TELEMETRY, document=telemetry, seq=frame.sequence, generation=frame.generation,
-            ))
+            frames.append(_encode_binary_telemetry(omob, telemetry, frame.sequence, frame.generation))
         return frames
 
     def _write_state(self, message) -> list:

@@ -63,6 +63,17 @@ PROC = Path("/proc")
 ROS_RECORD = "ros.env"
 # The NPU tools a package carries, as install_board.py packs them for ~/.omo/npu.
 NPU_ARCHIVE = "npu.tar.gz"
+RKNN = "2.5.0"
+RKNN_RUNTIME = (
+    f"https://raw.githubusercontent.com/airockchip/rknn-toolkit2/v{RKNN}/rknpu2/runtime/Linux/"
+    "librknn_api/aarch64/librknnrt.so"
+)
+RKNN_RUNTIME_SHA256 = "4b6cc575bedf8952b13db4b1190fa3b3d2ac213f00be774ff6ccd19d651970c0"
+_ONLINE_ORT_PACKAGES = {
+    "tensorrt": "onnxruntime-gpu",
+    "openvino": "onnxruntime-openvino",
+    "qnn": "onnxruntime-qnn",
+}
 
 
 def digest(value: str) -> str:
@@ -791,6 +802,176 @@ def upgrade(root: Path, package: Path, identifier: str) -> None:
         shutil.rmtree(package.parent, ignore_errors=True)
 
 
+def _pip_python(root: Path) -> Path:
+    """Prefer the active release venv's python (which always has pip), falling back to sys.executable."""
+    try:
+        release = installed_release(root)
+    except (ValueError, OSError):
+        release = None
+    if release is not None:
+        candidate = release / "bin" / "python"
+        if candidate.is_file():
+            return candidate
+    return Path(sys.executable)
+
+
+def _download_online_plugin(root: Path, accelerator: str, staged: Path) -> str:
+    """Download and stage an online-installable accelerator plugin directly on the board."""
+    major, minor = sys.version_info[:2]
+    pip = [
+        str(_pip_python(root)), "-m", "pip", "--disable-pip-version-check", "--no-input",
+        "install", "--quiet", "--no-compile",
+    ]
+    if accelerator == "rknn":
+        version = f"rknn {RKNN} python {major}.{minor}"
+        run_step([*pip, "--only-binary=:all:", "--target", staged / "compiler",
+                  f"rknn-toolkit2=={RKNN}", "setuptools<80"])
+        run_step([*pip, "--only-binary=:all:", "--target", staged / "runtime",
+                  f"rknn-toolkit-lite2=={RKNN}"])
+        library = staged / "lib" / "librknnrt.so"
+        library.parent.mkdir(parents=True, exist_ok=True)
+        from urllib.request import urlopen
+        with urlopen(RKNN_RUNTIME, timeout=90) as response, library.open("wb") as output:
+            shutil.copyfileobj(response, output)
+        if sha256(library) != RKNN_RUNTIME_SHA256:
+            raise ValueError("Unexpected librknnrt.so contents")
+        (staged / "version").write_text(version, encoding="ascii")
+        return version
+    package = _ONLINE_ORT_PACKAGES.get(accelerator)
+    if package is not None:
+        version = f"{accelerator} python {major}.{minor}"
+        run_step([*pip, "--only-binary=:all:", "--target", staged / "site-packages", package])
+        (staged / "version").write_text(version, encoding="ascii")
+        return version
+    raise ValueError(f"Accelerator {accelerator!r} does not support online installation")
+
+
+def _install_plugin_archive(root: Path, url: str, expected_sha256: str, identifier: str) -> None:
+    """Download a verified OMO upgrade archive (e.g. from GitHub Release) and run upgrade()."""
+    if not url.startswith("https://"):
+        raise ValueError("Plugin package URL must use https://")
+    if not re.fullmatch(r"[0-9a-f]{64}", expected_sha256):
+        raise ValueError("Plugin package sha256 must be a lower-case SHA-256 digest")
+    folder = root / "upgrade"
+    archive = folder / "package.tar"
+    package = folder / "package"
+    shutil.rmtree(folder, ignore_errors=True)
+    folder.mkdir(mode=0o700, parents=True)
+    try:
+        from urllib.request import urlopen
+        digest = hashlib.sha256()
+        with urlopen(url, timeout=300) as response, archive.open("wb") as out:
+            while True:
+                chunk = response.read(256 * 1024)
+                if not chunk:
+                    break
+                digest.update(chunk)
+                out.write(chunk)
+        if digest.hexdigest() != expected_sha256:
+            raise ValueError("Downloaded plugin archive SHA-256 mismatch")
+        package.mkdir(mode=0o700)
+        with tarfile.open(archive, "r:") as packed:
+            for member in packed:
+                if not member.isfile() or not _within(member.name):
+                    raise ValueError(f"Unexpected entry in plugin archive: {member.name!r}")
+                target = package / member.name
+                target.parent.mkdir(parents=True, exist_ok=True)
+                with packed.extractfile(member) as source, target.open("wb") as out:
+                    shutil.copyfileobj(source, out, 256 * 1024)
+                os.chmod(target, 0o755 if member.mode & 0o111 else 0o644)
+        archive.unlink(missing_ok=True)
+        upgrade(root, package, identifier)
+    except (ValueError, OSError, tarfile.TarError, subprocess.SubprocessError) as exc:
+        state_path = root / "upgrade.json"
+        existing = None
+        if state_path.is_file():
+            try:
+                existing = json.loads(state_path.read_text(encoding="utf-8"))
+            except (ValueError, OSError):
+                existing = None
+        if not isinstance(existing, dict) or existing.get("state") != "failed":
+            atomic_write(
+                state_path,
+                json.dumps({"id": identifier, "revision": "plugin-archive", "state": "failed",
+                            "error": str(exc), "restored": False}),
+            )
+        shutil.rmtree(folder, ignore_errors=True)
+        raise
+
+
+def install_plugin(
+    root: Path,
+    accelerator: str,
+    identifier: str,
+    *,
+    url: str | None = None,
+    expected_sha256: str | None = None,
+) -> None:
+    """Download an accelerator plugin on the board, switch it in atomically, and restart OMO."""
+    if not re.fullmatch(r"[a-z][a-z0-9_-]{0,31}", accelerator):
+        raise ValueError(f"Invalid accelerator id: {accelerator!r}")
+    if url is not None or expected_sha256 is not None:
+        if url is None or expected_sha256 is None:
+            raise ValueError("Both --url and --sha256 are required together")
+        _install_plugin_archive(root, url, expected_sha256, identifier)
+        return
+    state = {"id": identifier, "revision": f"plugin:{accelerator}"}
+
+    def report(name: str, **details) -> None:
+        atomic_write(root / "upgrade.json", json.dumps({**state, "state": name, **details}))
+
+    home = Path.home() / ".omo"
+    if accelerator == "rknn":
+        live, staged, kept = home / "npu", home / "npu.new", home / "npu.old"
+    else:
+        backends = home / "backends"
+        live = backends / accelerator
+        staged = backends / f"{accelerator}.new"
+        kept = backends / f"{accelerator}.old"
+
+    replaced = False
+    restarting = False
+    try:
+        shutil.rmtree(staged, ignore_errors=True)
+        staged.mkdir(mode=0o700, parents=True)
+        version = _download_online_plugin(root, accelerator, staged)
+        report("restarting")
+        restarting = True
+        live.parent.mkdir(parents=True, exist_ok=True)
+        shutil.rmtree(kept, ignore_errors=True)
+        had_live = live.exists() or live.is_symlink()
+        if had_live:
+            os.rename(live, kept)
+        try:
+            os.rename(staged, live)
+        except OSError:
+            if had_live:
+                os.rename(kept, live)
+            raise
+        replaced = True
+        restart_release(root, root / "board_services.py")
+        shutil.rmtree(kept, ignore_errors=True)
+        if accelerator == "rknn":
+            for old in (home / "accelerators").glob("*/*.failed"):
+                old.unlink()
+        print(f"OMO: plugin {version} installed", file=sys.stderr)
+        report("done")
+    except (ValueError, OSError, subprocess.SubprocessError) as exc:
+        if replaced:
+            shutil.rmtree(live, ignore_errors=True)
+            if kept.exists() or kept.is_symlink():
+                os.rename(kept, live)
+        if restarting:
+            try:
+                restart_release(root, root / "board_services.py")
+            except (ValueError, OSError, subprocess.SubprocessError):
+                pass
+        report("failed", error=str(exc), restored=replaced)
+        raise
+    finally:
+        shutil.rmtree(staged, ignore_errors=True)
+
+
 def connection_details(device: str) -> None:
     """Report network candidates even if the service is stopped or still starting."""
     from omo.network import private_addresses
@@ -923,6 +1104,14 @@ def main(argv=None) -> int:
     cmd.add_argument("--root", type=Path, required=True)
     cmd.add_argument("--package", type=Path, required=True)
     cmd.add_argument("--id", required=True)
+    plugin_cmd = commands.add_parser(
+        "install-plugin", help="Download and install an accelerator plugin online. Used by the OMO service"
+    )
+    plugin_cmd.add_argument("--root", type=Path, required=True)
+    plugin_cmd.add_argument("--accelerator", required=True)
+    plugin_cmd.add_argument("--id", required=True)
+    plugin_cmd.add_argument("--url", help="Optional HTTPS URL of a verified OMO plugin upgrade archive")
+    plugin_cmd.add_argument("--sha256", help="Expected lower-case SHA-256 digest for --url")
     connect = commands.add_parser("connect", help="Start OMO as needed and authorize BotLab for this SSH session")
     connect.add_argument("--root", type=Path, default=Path("~/.omo/runtime"))
     connect.add_argument("--origin", required=True)
@@ -936,6 +1125,8 @@ def main(argv=None) -> int:
                 return 0
         elif args.op == "upgrade":
             upgrade(root, args.package.resolve(strict=True), args.id)
+        elif args.op == "install-plugin":
+            install_plugin(root, args.accelerator, args.id, url=args.url, expected_sha256=args.sha256)
         elif args.op == "start":
             start_board(root, args.show_token, args.autostart)
         elif args.op == "status":

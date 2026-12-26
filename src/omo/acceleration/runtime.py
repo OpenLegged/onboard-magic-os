@@ -83,6 +83,27 @@ def verified(folder: Path) -> bool:
     return True
 
 
+def verification_benchmark(folder: Path) -> tuple[str, float | None, float | None]:
+    """Return ``(recommended, cpu_median_ms, accel_median_ms)`` from ``verified.json``.
+
+    Older artifacts without benchmark fields default to ``"accelerator"``.
+    """
+    try:
+        record = json.loads((folder / "verified.json").read_bytes())
+    except (OSError, ValueError):
+        return "accelerator", None, None
+    if not isinstance(record, dict):
+        return "accelerator", None, None
+    rec = record.get("recommended")
+    cpu_ms = record.get("cpu_median_ms")
+    accel_ms = record.get("accel_median_ms")
+    return (
+        rec if rec in ("cpu", "accelerator") else "accelerator",
+        float(cpu_ms) if isinstance(cpu_ms, (int, float)) else None,
+        float(accel_ms) if isinstance(accel_ms, (int, float)) else None,
+    )
+
+
 def selected() -> dict[str, Selection]:
     """The operator's explicit artifacts, otherwise the ones made for this board's NPU or BPU."""
     value = os.environ.get("OMO_ACCELERATORS")

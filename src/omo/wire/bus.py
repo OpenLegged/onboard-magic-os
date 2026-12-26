@@ -54,8 +54,35 @@ MAX_FRAME = MAX_FRAME_BYTES - _LENGTH.size
 ON_CONNECT = (INFO, STATE)
 
 _CHUNK = 65536
-#: Small frames of one publication leave as one message. Beyond this a copy costs more.
-_JOINED = 65536
+#: Adjacent small frames leave as one message so the peer decrypts and wakes once.
+_JOINED = 256 * 1024
+
+
+def _coalesce_frames(frames: list[bytes]) -> list[bytes]:
+    """Join adjacent small frames up to ``_JOINED`` without copying oversized frames."""
+    if len(frames) <= 1:
+        return frames
+    out: list[bytes] = []
+    batch: list[bytes] = []
+    size = 0
+    for frame in frames:
+        length = len(frame)
+        if length > _JOINED:
+            if batch:
+                out.append(batch[0] if len(batch) == 1 else b"".join(batch))
+                batch.clear()
+                size = 0
+            out.append(frame)
+            continue
+        if size + length > _JOINED:
+            out.append(batch[0] if len(batch) == 1 else b"".join(batch))
+            batch.clear()
+            size = 0
+        batch.append(frame)
+        size += length
+    if batch:
+        out.append(batch[0] if len(batch) == 1 else b"".join(batch))
+    return out
 #: How long :meth:`WireBus.spin_forever` spins at a time.
 _SLICE = 0.1
 _CLOSED = "this bus is closed"
@@ -271,6 +298,38 @@ class WireBus:
                 self._drop("page disconnected")
                 self._gone = None
 
+    def serve_sensor_peer(self, stream) -> None:
+        """Dedicated inbound lane for OMO_SENSOR camera frames so large images
+        never head-of-line block 200 Hz STATE/COMMAND or interactive terminal frames."""
+        buf = bytearray()
+        try:
+            while not self._closed:
+                try:
+                    stream.settimeout(None)
+                    chunk = stream.recv(_CHUNK)
+                except _IDLE:
+                    continue
+                except OSError:
+                    return
+                if not chunk:
+                    return
+                link = self._link
+                if link is None:
+                    with self._lock:
+                        if self._link is None:
+                            self._link = self._page_link()
+                        link = self._link
+                data = bytes(buf) + chunk if buf else chunk
+                buf.clear()
+                try:
+                    rest = link.receive_sensor(data)
+                except OmoError:
+                    return
+                if rest:
+                    buf += rest
+        finally:
+            _shut(stream)
+
     def close(self) -> None:
         """End this bus, from whichever thread. A spin in progress ends
         quietly; a later one is an error."""
@@ -319,13 +378,10 @@ class WireBus:
             if self._subscribers.get(topic):
                 self._frames.append((topic, text, keep, True))  # told here too, in a spin
             if self._stream is not None:
-                # A command and its telemetry go as one message: the page waits for both, and
+                # Coalesce adjacent small frames (e.g. command + telemetry) into one record:
                 # each message costs an encryption and a system call.
-                if len(frames) > 1 and sum(map(len, frames)) <= _JOINED:
-                    self._write(b"".join(frames))
-                else:
-                    for frame in frames:
-                        self._write(frame)
+                for chunk in _coalesce_frames(frames):
+                    self._write(chunk)
 
     @property
     def takes_frames(self) -> bool:

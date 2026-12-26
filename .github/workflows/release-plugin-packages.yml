@@ -1,0 +1,97 @@
+name: Release OMO Plugin Packages
+
+on:
+  workflow_dispatch:
+    inputs:
+      revision:
+        description: "OMO git tag or commit SHA to package (defaults to current commit)"
+        required: false
+        default: ""
+      platform:
+        description: "Target board platform (machine-python-glibc)"
+        required: true
+        default: "aarch64-3.10.12-2.35"
+      accelerator:
+        description: "Accelerator plugin ID (e.g. rknn, tensorrt, openvino, qnn)"
+        required: true
+        default: "rknn"
+      release_tag:
+        description: "GitHub Release tag to attach the .tar package to (defaults to revision)"
+        required: false
+        default: ""
+
+permissions:
+  contents: write
+
+jobs:
+  pack-and-release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout OMO
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Pack OMO upgrade archive with accelerator plugin
+        id: pack
+        env:
+          INPUT_REVISION: ${{ inputs.revision }}
+          INPUT_PLATFORM: ${{ inputs.platform }}
+          INPUT_ACCELERATOR: ${{ inputs.accelerator }}
+          INPUT_TAG: ${{ inputs.release_tag }}
+        run: |
+          REV="${INPUT_REVISION:-${GITHUB_SHA}}"
+          TAG="${INPUT_TAG:-${REV}}"
+          ASSET="omo-${INPUT_ACCELERATOR}-${INPUT_PLATFORM}.tar"
+          python3 scripts/install_board.py \
+            --pack "${ASSET}" \
+            --platform "${INPUT_PLATFORM}" \
+            --accelerator "${INPUT_ACCELERATOR}" \
+            --revision "${REV}"
+          SHA256="$(sha256sum "${ASSET}" | awk '{print $1}')"
+          BYTES="$(stat -c%s "${ASSET}")"
+          URL="https://github.com/${GITHUB_REPOSITORY}/releases/download/${TAG}/${ASSET}"
+          echo "rev=${REV}" >> "$GITHUB_OUTPUT"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "asset=${ASSET}" >> "$GITHUB_OUTPUT"
+          echo "sha256=${SHA256}" >> "$GITHUB_OUTPUT"
+          echo "bytes=${BYTES}" >> "$GITHUB_OUTPUT"
+          echo "url=${URL}" >> "$GITHUB_OUTPUT"
+
+      - name: Upload package to GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.pack.outputs.tag }}
+          ASSET: ${{ steps.pack.outputs.asset }}
+        run: |
+          if gh release view "${TAG}" >/dev/null 2>&1; then
+            gh release upload "${TAG}" "${ASSET}" --clobber
+          else
+            gh release create "${TAG}" "${ASSET}" --title "OMO ${TAG}" --notes "Prebuilt OMO board plugin package."
+          fi
+
+      - name: Print BotLab omo-plugins.json entry
+        env:
+          REV: ${{ steps.pack.outputs.rev }}
+          PLATFORM: ${{ inputs.platform }}
+          ACCELERATOR: ${{ inputs.accelerator }}
+          URL: ${{ steps.pack.outputs.url }}
+          SHA256: ${{ steps.pack.outputs.sha256 }}
+          BYTES: ${{ steps.pack.outputs.bytes }}
+        run: |
+          cat <<EOF >> "$GITHUB_STEP_SUMMARY"
+          ### BotLab \`public/omo-plugins.json\` entry
+          \`\`\`json
+          {
+            "revision": "${REV}",
+            "platform": "${PLATFORM}",
+            "accelerator": "${ACCELERATOR}",
+            "url": "${URL}",
+            "sha256": "${SHA256}",
+            "bytes": ${BYTES}
+          }
+          \`\`\`
+          EOF

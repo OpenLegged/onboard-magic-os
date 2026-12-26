@@ -61,20 +61,15 @@ def _gateway(device, port, root, wire, *, direct_token_file=None):
     if not token:
         raise OmoError("the board gateway needs BOTLAB_HIL_GATEWAY_TOKEN")
 
-    # All interfaces feed one wire, including the HIL handshake before attach.
-    # Lock after authentication and release only once the previous peer is gone.
+    # Separate exclusive locks for the main control pipe (`omo`) and the dedicated
+    # camera/sensor lane (`omo-sensor`), so both lanes can stay connected concurrently.
     owner = threading.Lock()
+    sensor_owner = threading.Lock()
 
     def paired(stream):
-        if not owner.acquire(blocking=False):
-            stream.websocket.close(1008, "device busy")
-            return
-        try:
-            # Past the pipe, the page is read through the service's page link: the
-            # stream the WireBus keeps while a run's controller takes the socket.
-            serve_controller(stream, wire, wrap=PageStream)
-        finally:
-            owner.release()
+        # Past the pipe, the main lane is read through the service's page link: the
+        # stream the WireBus keeps while a run's controller takes the socket.
+        serve_controller(stream, wire, wrap=PageStream, owner=owner, sensor_owner=sensor_owner)
 
     if direct_token_file is not None:
         from ..board_channel import private_server, read_token

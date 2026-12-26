@@ -319,3 +319,65 @@ def test_a_package_with_npu_tools_is_refused_unless_whole_and_for_this_board(rig
         with pytest.raises(Refused, match="no upgrade upload"):
             rig.upgrade.install()
     assert not any(call[0] == "systemd-run" for call in rig.calls)
+
+
+def test_online_plugin_install_validates_and_launches_unit(rig, tmp_path, monkeypatch):
+    monkeypatch.setattr(
+        module,
+        "_accelerators",
+        lambda: [
+            {"id": "rknn", "label": "Rockchip RKNN", "installed": False, "online_install": True},
+            {"id": "bpu", "label": "RDK BPU", "installed": False, "online_install": False},
+        ],
+    )
+    for bad in (None, "", "RKNN", "rknn;rm"):
+        with pytest.raises(Refused, match="valid accelerator id"):
+            rig.upgrade.install_plugin({"accelerator": bad})
+    with pytest.raises(Refused, match="does not report"):
+        rig.upgrade.install_plugin({"accelerator": "tensorrt"})
+    with pytest.raises(Refused, match="cannot be installed online"):
+        rig.upgrade.install_plugin({"accelerator": "bpu"})
+
+    bus = Mock()
+    bus.paired_browser.return_value = True
+    keeper = Keeper(bus, tmp_path / "store", channel=Mock(), device="dev", upgrade=rig.upgrade)
+    keeper._thread = Mock()
+    keeper._run = Mock()
+    with pytest.raises(Refused, match="Stop the active controller"):
+        keeper._system({"op": "system.install_plugin", "accelerator": "rknn"})
+    keeper._run = None
+
+    reply = keeper._system({"op": "system.install_plugin", "accelerator": "rknn"})
+    state = reply["upgrade"]
+    assert state["state"] == "installing"
+    assert state["revision"] == "plugin:rknn"
+    assert module._SHA256.fullmatch(state["id"])
+    assert rig.upgrade.status() == state
+    run_calls = [call for call in rig.calls if call[0] == "systemd-run"]
+    assert len(run_calls) == 1
+    assert "install-plugin" in run_calls[0]
+    assert "--accelerator" in run_calls[0] and "rknn" in run_calls[0]
+    assert "--id" in run_calls[0] and state["id"] in run_calls[0]
+
+    # GitHub Release URL + sha256 passes through to board_services install-plugin.
+    rig.unit.state = "inactive"
+    gh_url = "https://github.com/OpenLegged/onboard-magic-os/releases/download/v1/omo-rknn.tar"
+    gh_sha = "b" * 64
+    for bad_req in (
+        {"accelerator": "rknn", "url": "http://insecure.example/a.tar", "sha256": gh_sha},
+        {"accelerator": "rknn", "url": gh_url, "sha256": "not-a-sha"},
+        {"accelerator": "rknn", "url": gh_url},
+    ):
+        with pytest.raises(Refused):
+            rig.upgrade.install_plugin(bad_req)
+    gh_reply = keeper._system({
+        "op": "system.install_plugin",
+        "accelerator": "rknn",
+        "url": gh_url,
+        "sha256": gh_sha,
+    })
+    assert gh_reply["upgrade"]["id"] == gh_sha
+    assert "--url" in rig.calls[-1] and gh_url in rig.calls[-1]
+    assert "--sha256" in rig.calls[-1] and gh_sha in rig.calls[-1]
+
+

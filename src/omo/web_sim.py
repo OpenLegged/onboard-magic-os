@@ -124,6 +124,7 @@ class WebSimulation:
         # effect on the page's new description or first state.
         self._clock = None
         self._pending_clock = None
+        self._pending_sensors: frozenset[str] = frozenset()
         self._pending_reset = False
         self._pending_generation = None
         self._latest = None  # latest state read at its fixed meta, waiting for delivery
@@ -281,7 +282,9 @@ class WebSimulation:
         with self._lock:
             if self._connected() and self._stop and not self._confirmed:
                 return
-            pending_reset, pending_clock = self._pending_reset, self._pending_clock
+            pending_reset, pending_clock, pending_sensors = (
+                self._pending_reset, self._pending_clock, self._pending_sensors,
+            )
             self._link = self.page.connection
             self._clear(None)
             try:
@@ -292,6 +295,8 @@ class WebSimulation:
                 self._reason = str(error)
                 return
             self.info = info
+            if pending_reset and pending_sensors:
+                self._pending_sensors = pending_sensors
             if (pending_reset and isinstance(pending_clock, dict)
                     and pending_clock.get("mode") == "realtime" and info.offers_realtime):
                 self._clock = dict(pending_clock)
@@ -415,6 +420,16 @@ class WebSimulation:
         if meta.last_applied is not None and (
                 self._max_applied is None or meta.last_applied > self._max_applied):
             self._max_applied = meta.last_applied
+            if self._unanswered:
+                now = time.monotonic()
+                acked = [
+                    (key, frame) for key, frame in self._unanswered.items()
+                    if key[2] <= meta.last_applied
+                ]
+                for key, frame in acked:
+                    del self._unanswered[key]
+                    if self._timing is not None:
+                        self._timing.receipt(True, now, sequence=frame.sequence)
         self._meta = meta
         self._seen = time.monotonic()
         self._trusted_stamp = meta.stamp
@@ -483,6 +498,11 @@ class WebSimulation:
         return reason
 
     def _deliver_realtime(self, value, meta):
+        expected_sensors = self._pending_sensors
+        if expected_sensors:
+            self._pending_sensors = frozenset()
+            if isinstance(value, PendingState):
+                value.await_sensors(expected_sensors)
         if isinstance(value, PendingState):
             try:
                 state = value.decode()
@@ -741,8 +761,12 @@ class WebSimulation:
                 if self._timing is not None:
                     self._timing.interrupt("reset")
                 clock = project.get("clock") if isinstance(project, dict) else None
+                sensors = project.get("sensors") if isinstance(project, dict) else None
                 self._pending_reset = True
                 self._pending_clock = dict(clock) if isinstance(clock, dict) else None
+                self._pending_sensors = frozenset(
+                    s["id"] for s in sensors if isinstance(s, dict) and isinstance(s.get("id"), str)
+                ) if isinstance(sensors, list) else frozenset()
                 self._pending_generation = self.state.generation - self._offset
                 self._drop_latest()
                 self.page.publish(RESET, transport.encode_reset(requested - self._offset, project=project),

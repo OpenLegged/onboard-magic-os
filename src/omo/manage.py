@@ -678,14 +678,17 @@ class Keeper:
         self._timeout = timeout
         self._grace = grace
         self._queue: queue.Queue = queue.Queue()
+        self._terminal_queue: queue.Queue = queue.Queue()
         self._deferred = deque()  # only the management thread touches this
         self._thread: threading.Thread | None = None
+        self._terminal_thread: threading.Thread | None = None
         self._preparation: threading.Thread | None = None
         self._closing = threading.Event()
         self._lock = threading.Lock()
         self._run: _Run | None = None
         self._last: dict | None = None
         self._connection = None
+        self._terminal_connection = None
         self._approval: PendingApproval | None = None
         self._owner = object()
         self._terminals = terminal.TerminalManager(
@@ -711,6 +714,7 @@ class Keeper:
             "system.stage": self._system,
             "system.put": self._system,
             "system.install": self._system,
+            "system.install_plugin": self._system,
             "terminal.open": self._terminal_open,
             "terminal.input": self._terminal_input,
             "terminal.resize": self._terminal_resize,
@@ -724,6 +728,8 @@ class Keeper:
         self._bus.subscribe(REQUEST, self._asked)
         self._thread = threading.Thread(target=self._work, name="omo-manage", daemon=True)
         self._thread.start()
+        self._terminal_thread = threading.Thread(target=self._work_terminal, name="omo-terminal-ops", daemon=True)
+        self._terminal_thread.start()
 
     def prepare(self) -> None:
         """Do the one-time work of the installation and of every deployed project now, in the
@@ -747,12 +753,18 @@ class Keeper:
             if self._preparation is not None:
                 self._preparation.join()
             thread = self._thread
-            if thread is None:
+            terminal_thread = self._terminal_thread
+            if thread is None and terminal_thread is None:
                 return
             self._thread = None
+            self._terminal_thread = None
             self._queue.put(None)
+            self._terminal_queue.put(None)
             # Finish any in-flight start step before service exit.
-            thread.join()
+            if thread is not None:
+                thread.join()
+            if terminal_thread is not None:
+                terminal_thread.join()
             with self._lock:
                 run = self._run
             if run is not None:
@@ -781,7 +793,44 @@ class Keeper:
             or not isinstance(request.get("op"), str)
         ):
             return
+        if request["op"] in ("terminal.open", "terminal.input", "terminal.resize", "terminal.close"):
+            # Interactive terminal ops run on their own lane so play/deploy/start preparation never blocks them.
+            self._terminal_queue.put((self._bus.connection, request))
+            return
         self._queue.put((self._bus.connection, request, time.monotonic()))
+
+    def _work_terminal(self) -> None:
+        try:
+            while True:
+                try:
+                    if self._closing.is_set():
+                        break
+                    asked = self._terminal_queue.get(timeout=0.5)
+                except queue.Empty:
+                    if (self._terminal_connection is not None
+                            and not self._bus.is_current(self._terminal_connection)):
+                        self._terminals.close_all()
+                        self._terminal_connection = None
+                    continue
+                if asked is None or self._terminal_thread is None:
+                    break
+                connection, request = asked
+                if not self._bus.is_current(connection):
+                    continue
+                if self._terminal_connection != connection:
+                    self._terminals.close_all()
+                    self._terminal_connection = connection
+                try:
+                    op = self._ops[request["op"]]
+                    answer = {"ok": True, **op(request)}
+                except (OmoError, HilError) as error:
+                    answer = {"ok": False, "error": str(error)}
+                except Exception as error:
+                    answer = {"ok": False, "error": f"the service failed: {type(error).__name__}: {error}"}
+                self._bus.publish(REPLY, json.dumps({"id": request["id"], **answer}),
+                                  expected_connection=connection)
+        finally:
+            self._terminals.close_all()
 
     def _work(self) -> None:
         try:
@@ -917,7 +966,8 @@ class Keeper:
 
     def _terminal_event(self, event: dict) -> None:
         """Terminal output and exit go to the page that owns the session."""
-        self._bus.publish(EVENT, json.dumps(event), expected_connection=self._connection)
+        connection = self._terminal_connection if self._terminal_connection is not None else self._connection
+        self._bus.publish(EVENT, json.dumps(event), expected_connection=connection)
 
     # -- the requests ----------------------------------------------------------
 
@@ -1001,6 +1051,8 @@ class Keeper:
             return self._upgrade.stage(request)
         if self.running or self._monitor is not None:
             raise Refused("Stop the active controller and close robot debugging before upgrading OMO")
+        if request["op"] == "system.install_plugin":
+            return self._upgrade.install_plugin(request)
         return self._upgrade.install()
 
     def _not_upgrading(self) -> None:
