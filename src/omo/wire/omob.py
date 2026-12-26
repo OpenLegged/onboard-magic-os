@@ -986,7 +986,9 @@ class OmobLink:
             frames = [shape.frame if shape is not None else
                       omob.encode_omo_command_frame(_command_document(frame, telemetry, stamp))]
         if telemetry is not None:
-            frames.append(_encode_binary_telemetry(omob, telemetry, frame.sequence, frame.generation))
+            frames.append(omob.encode_omo_control_frame(
+                omob.OMO_TELEMETRY, document=telemetry, seq=frame.sequence, generation=frame.generation,
+            ))
         return frames
 
     def _write_state(self, message) -> list:
