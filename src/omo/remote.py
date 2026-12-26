@@ -435,6 +435,29 @@ class RemoteAdapter:
             self._received_at = self._bus.now
         self._state = state
         self._arrivals += 1
+        if (self._realtime and state.last_applied_command_seq is not None
+                and state.session is not None and self._unanswered):
+            self._acknowledge_through(state.session, state.generation, state.last_applied_command_seq)
+
+    def _acknowledge_through(self, session: str, generation: int, sequence: int) -> None:
+        """Clear unanswered realtime controls already applied in a STATE frame and update RTT."""
+        acked = [
+            (key, entry) for key, entry in self._unanswered.items()
+            if key[0] == session and key[1] == generation and key[2] <= sequence
+        ]
+        if not acked:
+            return
+        latest_seq = -1
+        latest_sent = 0.0
+        for key, (frame, sent_at) in acked:
+            del self._unanswered[key]
+            if frame.kind == CONTROL:
+                self._session = frame.session
+            if key[2] > latest_seq:
+                latest_seq = key[2]
+                latest_sent = sent_at
+        if latest_seq >= 0:
+            self.receipt_ms = (self._bus.now - latest_sent) * 1000
 
     def _on_receipt(self, text: str | Receipt) -> None:
         if self._realtime:

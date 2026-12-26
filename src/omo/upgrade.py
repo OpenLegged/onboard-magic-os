@@ -203,6 +203,54 @@ class Upgrade:
         self._expected = None  # the upgrade unit owns the package now
         return {"upgrade": state}
 
+    def install_plugin(self, request: dict) -> dict:
+        """Download and install an accelerator plugin directly on the board over the network.
+
+        When ``url`` and ``sha256`` are supplied (for example a GitHub Release package), the
+        board fetches that verified upgrade archive directly; otherwise it installs via pip.
+        """
+        accelerator = request.get("accelerator")
+        if not isinstance(accelerator, str) or not ACCELERATOR_ID_RE.fullmatch(accelerator):
+            raise Refused("accelerator must be a valid accelerator id")
+        url = request.get("url")
+        expected_sha256 = request.get("sha256")
+        if url is not None or expected_sha256 is not None:
+            if not isinstance(url, str) or not url.startswith("https://") or any(ch.isspace() for ch in url):
+                raise Refused("plugin package url must be an https:// URL")
+            if not isinstance(expected_sha256, str) or not _SHA256.fullmatch(expected_sha256):
+                raise Refused("plugin package sha256 must be a lower-case SHA-256 digest")
+        detected = {entry["id"]: entry for entry in _accelerators()}
+        entry = detected.get(accelerator)
+        if entry is None:
+            raise Refused(f"this board does not report accelerator {accelerator!r}")
+        if url is None and entry.get("online_install") is False:
+            raise Refused(
+                f"accelerator {accelerator!r} cannot be installed online; use an offline upgrade package"
+            )
+        self._idle()
+        self.cancel()
+        digest = (
+            expected_sha256
+            if expected_sha256 is not None
+            else hashlib.sha256(f"plugin:{accelerator}:{os.urandom(16).hex()}".encode()).hexdigest()
+        )
+        state = {"id": digest, "state": "installing", "revision": f"plugin:{accelerator}"}
+        self._folder.mkdir(mode=0o700, exist_ok=True)
+        self._write(state)
+        command = [
+            "systemd-run", "--user", "--quiet", "--collect", f"--unit={UNIT}",
+            "--description=OMO plugin install", "--property=UMask=0077",
+            str(Path(sys.executable).resolve()), "-I", str(self._root / "board_services.py"),
+            "install-plugin", "--root", str(self._root), "--accelerator", accelerator, "--id", digest,
+        ]
+        if url is not None and expected_sha256 is not None:
+            command.extend(["--url", url, "--sha256", expected_sha256])
+        started = _systemd(command, 30)
+        if started.returncode:
+            self._write({**state, "state": "failed", "error": "systemd refused the plugin install"})
+            raise Refused(f"cannot start the plugin install: {started.stderr.strip()[-500:]}")
+        return {"upgrade": state}
+
     def _write(self, state: dict) -> None:
         staged = self._folder / "state.json"
         staged.write_text(json.dumps(state), encoding="utf-8")

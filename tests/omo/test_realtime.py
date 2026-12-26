@@ -659,3 +659,28 @@ def test_measure_single_intermediate_state_processing_time():
     number = 300
     best = min(timer.repeat(repeat=3, number=number)) / number * 1e6
     print(f"service intermediate state processing: {best:.2f} us/frame", flush=True)
+
+
+def test_realtime_acknowledges_controls_from_state_last_applied_command_seq():
+    bus = MemoryBus()
+    bus.publish(INFO, transport.encode_info(REALTIME_BROWSER), keep=True)
+    first = [True]
+
+    def initial():
+        if first[0]:
+            first[0] = False
+            bus.publish(STATE, transport.encode_state(INITIAL))
+
+    bus.every(0.005, initial)
+    adapter = RemoteAdapter(bus, timeout_s=0.5)
+    assert adapter.realtime
+    receipt = adapter.command(control_frame(adapter, 1))
+    assert receipt.accepted
+    assert len(adapter._unanswered) == 1
+    assert adapter.receipt_ms is None
+    # Advance bus clock and deliver STATE carrying last_applied_command_seq = 1 without any RECEIPT frame.
+    bus.spin(0.003)
+    bus.publish(STATE, transport.encode_state(active_state(1, 0.02, generation=1, last_applied_command_seq=1)))
+    bus.spin(0.001)
+    assert len(adapter._unanswered) == 0
+    assert adapter.receipt_ms is not None and adapter.receipt_ms > 0

@@ -312,8 +312,14 @@ class Framer:
             raise Protocol(f"a message of {size} bytes is past the {self.max_size} byte limit", TOO_BIG)
 
     def write(self, opcode: int, payload: bytes) -> None:
+        head = _head(len(payload), opcode)
         with self._writing:
-            self._send(_head(len(payload), opcode) + payload)
+            # Small frames coalesce into one send() syscall; large frames avoid copying the whole payload.
+            if len(payload) <= 65536:
+                self._send(head + payload)
+            else:
+                self._send(head)
+                self._send(payload)
 
     def send(self, data: bytes) -> None:
         """Raw bytes, as the handshake's answer: not a frame."""
