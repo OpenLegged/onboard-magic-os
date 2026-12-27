@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import base64
+import hashlib
 import os
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -11,6 +12,9 @@ from botlab.hil.artifacts import build_digest
 from botlab.hil.protocol import HilError
 
 from omo import manage
+from omo.adapter import load_manifest
+from tests.omo.conftest import EXAMPLE
+from tests.omo.deployment_fixture import deployment_files, ownership_document
 from tests.omo.test_manage import ARM, controller_manifest, pack_archive
 
 
@@ -21,14 +25,19 @@ def keeper(tmp_path):
     service.close()
 
 
-def deploy(keeper, files=ARM, **attributes):
+def deploy(keeper, files=ARM, *, assets=(), **attributes):
     manifest = dict(controller_manifest(files), **attributes)
-    manifest["build_id"] = build_digest(manifest)
     resource, = manifest["resources"]
-    keeper._store.deploy({
-        "manifest": manifest,
-        "files": {resource["path"]: base64.b64encode(pack_archive(files)).decode()},
-    })
+    blobs = {resource["path"]: base64.b64encode(pack_archive(files)).decode()}
+    for name, data in assets:
+        digest = hashlib.sha256(data).hexdigest()
+        blobs[f"blobs/{digest}"] = base64.b64encode(data).decode()
+        manifest["resources"].append({
+            "kind": "asset", "id": name, "path": f"blobs/{digest}",
+            "sha256": digest, "size": len(data), "config": {"path": name},
+        })
+    manifest["build_id"] = build_digest(manifest)
+    keeper._store.deploy({"manifest": manifest, "files": blobs})
     return manifest["project"]["id"], manifest["build_id"]
 
 
@@ -104,8 +113,8 @@ def test_profiles_and_failed_target_checks_do_not_authorize_a_full_run(keeper, t
     assert not keeper._archives
     unpack(keeper, selection, tmp_path / "hil")
     with pytest.raises(manage.Refused, match="unavailable"):
-        unpack(keeper, selection, tmp_path / "denied", target="real")
-    unpack(keeper, selection, tmp_path / "real", target="real")
+        unpack(keeper, selection, tmp_path / "denied", target="real", prepared=True)
+    unpack(keeper, selection, tmp_path / "real", target="real", prepared=True)
     unpack(keeper, selection, tmp_path / "real-again", target="real")
     unpack(keeper, selection, tmp_path / "calibration", target="real", profile_only=True)
     assert not (tmp_path / "calibration" / "controller.py").exists()
@@ -145,13 +154,42 @@ def test_partial_kernel_copy_resumes_at_the_right_offset(keeper, tmp_path, monke
         assert (tmp_path / "next" / name).read_bytes() == data
 
 
-def test_warm_handoff_materializes_only_settings(keeper, tmp_path):
-    settings = [("config/runtime.yaml", b"{}"), ("config/sim2real.yaml", b"{}"),
-                ("assets/robot.preset.yaml", b"{}")]
-    files = [*ARM, *settings, ("assets/model.onnx", b"model")]
+def test_warm_handoff_without_device_io_needs_only_the_settings_file(keeper, tmp_path):
+    settings = {"config/sim2real.yaml": b"inference: {ort_threads: 2}"}
+    files = [*ARM, *settings.items(), ("config/runtime.yaml", b"{}"), ("assets/robot.preset.yaml", b"{}"),
+             ("assets/model.onnx", b"model")]
     selection = deploy(keeper, files)
     unpack(keeper, selection, tmp_path / "worker")
     run = tmp_path / "run"
     unpack(keeper, selection, run, prepared=True)
+    assert manage.project_settings(run / manage.MANIFEST_PATH).ort_threads == 2
     assert {path.relative_to(run).as_posix(): path.read_bytes()
-            for path in run.rglob("*") if path.is_file()} == dict(settings)
+            for path in run.rglob("*") if path.is_file()} == settings
+
+
+@pytest.mark.parametrize("metadata", [True, False])
+def test_warm_handoff_resolves_device_profile_from_checked_ranges(keeper, tmp_path, monkeypatch, metadata):
+    files = dict(deployment_files(ownership_document(), ARM))
+    if not metadata:
+        del files[".omo/robot.json"]
+        files["controller.py"] = (EXAMPLE / "controller.py").read_bytes()
+    # The model includes a split asset. Unrelated policy and motion blobs stay in the worker.
+    assets = [("assets/parts/arm.xml", files["assets/robot.xml"]), ("assets/motion.npz", b"unused"),
+              ("config/runtime.yaml", (EXAMPLE / "config/runtime.yaml").read_bytes())]
+    files["assets/robot.xml"] = b'<mujoco><include file="parts/arm.xml"/></mujoco>'
+    files["policy.onnx"] = b"unused"
+    selection = deploy(keeper, list(files.items()), assets=assets)
+    worker = tmp_path / "worker"
+    unpack(keeper, selection, worker)
+    expected = load_manifest(worker)
+    assert expected.settings.lifecycle is not None
+    monkeypatch.setattr(manage, "_read_archive", Mock(side_effect=AssertionError("reparsed the tar")))
+    run = tmp_path / "run"
+    unpack(keeper, selection, run, prepared=True)
+    assert manage.project_settings(run / manage.MANIFEST_PATH) == expected.settings
+    assert load_manifest(run).document == expected.document
+    assert (run / ".omo/robot.json").is_file() == metadata
+    assert (run / "controller.py").is_file() == (not metadata)
+    assert (run / "assets/parts/arm.xml").read_bytes() == assets[0][1]
+    assert not (run / "policy.onnx").exists()
+    assert not (run / "assets/motion.npz").exists()

@@ -273,36 +273,40 @@ def _extract_member(archive: tarfile.TarFile, member: tarfile.TarInfo, where: Pa
 
 
 def _extract_profile(
-    archive: tarfile.TarFile,
-    members: dict,
     where: Path,
+    members: dict,
+    copy_member: Callable[[str], None],
     assets: dict[str, tuple[Path, int]] | None = None,
 ) -> None:
     """Resolve only the device profile's inputs, independent of archive order."""
     from .adapter.manifest import read_yaml
 
-    manifest = members.get(MANIFEST_PATH.as_posix())
-    if manifest is None:
+    def stage(name: str) -> bool:
+        if name in members:
+            copy_member(name)
+        elif assets and name in assets:
+            blob_path, size = assets[name]
+            materialize_blob(blob_path, where / name, size)
+        else:
+            return False
+        return True
+
+    if not stage(MANIFEST_PATH.as_posix()):
         return
-    _extract_member(archive, manifest, where)
     document = read_yaml(where / MANIFEST_PATH)
     if not isinstance(document, dict) or "io" not in document:
         return
     from .adapter.project import ROBOT_METADATA, needs_model, robot_metadata, robot_paths
 
-    # Metadata is emitted by the project compiler. A local static declaration
-    # also works. Neither inspection path runs the deployed controller.
-    declaration = ROBOT_METADATA if ROBOT_METADATA in members else "controller.py"
-    for name in (declaration, "config/runtime.yaml"):
-        if name in members:
-            _extract_member(archive, members[name], where)
+    # Neither inspection path runs the deployed controller.
+    declaration = ROBOT_METADATA
+    if not stage(ROBOT_METADATA):
+        declaration = "controller.py"
+        stage(declaration)
+    stage("config/runtime.yaml")
     model, preset, _ = robot_paths(where)
     for name in {model, preset} - {declaration, "config/runtime.yaml", MANIFEST_PATH.as_posix()}:
-        if name in members:
-            _extract_member(archive, members[name], where)
-        elif assets and name in assets:
-            blob_path, size = assets[name]
-            materialize_blob(blob_path, where / name, size)
+        stage(name)
 
     if (where / model).is_file() and (where / preset).is_file():
         from botlab._errors import BotLabError
@@ -311,16 +315,9 @@ def _extract_profile(
         config = read_yaml(where / preset)
         metadata = robot_metadata(where) if declaration == ROBOT_METADATA else {}
         if isinstance(config, dict) and (needs_model(config) or "resolutions" in metadata):
-            def stage(relative):
-                rel = relative.as_posix()
-                member = members.get(rel)
-                if member is not None:
-                    _extract_member(archive, member, where)
-                elif assets and rel in assets:
-                    blob_path, size = assets[rel]
-                    materialize_blob(blob_path, where / rel, size)
             try:
-                mjcf_dependencies((where / model).resolve(), root=where.resolve(), materialize=stage)
+                mjcf_dependencies((where / model).resolve(), root=where.resolve(),
+                                  materialize=lambda relative: stage(relative.as_posix()))
             except BotLabError as exc:
                 raise Refused(str(exc)) from exc
 
@@ -373,7 +370,7 @@ def _read_archive(
                     if where is not None and not profile_only:
                         materialize_blob(blob_path, where / rel, asset_size)
             if where is not None and profile_only:
-                _extract_profile(archive, seen, where, assets=assets)
+                _extract_profile(where, seen, lambda name: _extract_member(archive, seen[name], where), assets)
             if index is not None:
                 index.files = {name: (item.offset_data, item.size) for name, item in seen.items()}
                 index.assets = dict(assets) if assets else {}
@@ -1356,7 +1353,13 @@ class Keeper:
                 _check_plan(path, deployed, target, extra_paths=set(index.assets))
                 index.targets.add(target)
             try:
-                index.copy_to(path, folder, settings_only=prepared)
+                if prepared:
+                    # The worker owns the policy. Profile validation and the live sender still
+                    # need the same robot declaration and model dependencies as observation.
+                    with path.open("rb", buffering=0) as source:
+                        _extract_profile(folder, index.files, partial(index.copy_member, source, folder), index.assets)
+                else:
+                    index.copy_to(path, folder)
             except OSError as error:
                 raise Refused(f"cannot write the project: {error}") from error
             archives.move_to_end(key)

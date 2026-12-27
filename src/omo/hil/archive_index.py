@@ -17,22 +17,20 @@ class ArchiveIndex:
     assets: dict[str, tuple[Path, int]] = field(default_factory=dict)
     targets: set[str] = field(default_factory=set)
 
-    def copy_to(self, archive: Path, folder: Path, *, settings_only=False) -> None:
+    def copy_member(self, source, folder: Path, name: str) -> None:
+        """Copy one verified range from an open, unbuffered archive."""
+        offset, size = self.files[name]
+        path = folder / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with path.open("xb") as out:
+            _copy(source, out, offset, size)
+        path.chmod(0o644)
+
+    def copy_to(self, archive: Path, folder: Path) -> None:
         """Materialize the admitted regular files without traversing the tar."""
         with archive.open("rb", buffering=0) as source:
-            for name, (offset, size) in self.files.items():
-                # A prepared worker already owns all policy assets. The new
-                # sender and lifecycle runner need only the device profile.
-                if (settings_only and name not in ("config/sim2real.yaml", "config/runtime.yaml")
-                        and not name.endswith(".preset.yaml")):
-                    continue
-                path = folder / name
-                path.parent.mkdir(parents=True, exist_ok=True)
-                with path.open("xb") as out:
-                    _copy(source, out, offset, size)
-                path.chmod(0o644)
-        if settings_only:
-            return
+            for name in self.files:
+                self.copy_member(source, folder, name)
         for name, (blob_path, size) in self.assets.items():
             materialize_blob(blob_path, folder / name, size)
 
