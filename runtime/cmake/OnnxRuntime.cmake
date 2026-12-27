@@ -7,13 +7,15 @@ endif()
 option(OMO_FETCH_ORT_HEADER "Fetch the pinned ONNX Runtime C API header into the build directory" OFF)
 if(OMO_FETCH_ORT_HEADER)
     # API v20 works with the matching SDK and newer ORT 1.x releases.
+    include("${CMAKE_CURRENT_LIST_DIR}/FetchOrtHeader.cmake")
     set(OMO_ORT_INCLUDE_DIR "${CMAKE_CURRENT_BINARY_DIR}/omo-ort/include")
     file(MAKE_DIRECTORY "${OMO_ORT_INCLUDE_DIR}")
-    file(DOWNLOAD
-        "https://raw.githubusercontent.com/microsoft/onnxruntime/v1.20.1/include/onnxruntime/core/session/onnxruntime_c_api.h"
-        "${OMO_ORT_INCLUDE_DIR}/onnxruntime_c_api.h"
-        EXPECTED_HASH SHA256=573a117ae6b83ead7f53da6cedaa0d7b7d9cdb45c0ba4726bac9081e67696a82
-        TLS_VERIFY ON TIMEOUT 60)
+    set(_ort_version v1.20.1)
+    set(_ort_header include/onnxruntime/core/session/onnxruntime_c_api.h)
+    omo_fetch_ort_header("${OMO_ORT_INCLUDE_DIR}/onnxruntime_c_api.h"
+        573a117ae6b83ead7f53da6cedaa0d7b7d9cdb45c0ba4726bac9081e67696a82
+        "https://raw.githubusercontent.com/microsoft/onnxruntime/${_ort_version}/${_ort_header}"
+        "https://api.github.com/repos/microsoft/onnxruntime/contents/${_ort_header}?ref=${_ort_version}")
 else()
     find_path(OMO_ORT_INCLUDE_DIR NAMES onnxruntime_c_api.h
               HINTS ENV ONNXRUNTIME_ROOT
