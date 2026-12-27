@@ -15,7 +15,7 @@ from omo.contract import ACTIVE, InputStatus
 from omo.sim import SimAdapter
 from omo.web_sim import WebSimulation
 from tests.omo.conftest import browser_info, browser_state, write_arm_project
-from tests.omo.test_web_sim import INITIAL, Page
+from tests.omo.support import INITIAL, Page
 
 CONTROLLER = '''from botlab import PolicyController, Robot, Sensor, concat, project
 

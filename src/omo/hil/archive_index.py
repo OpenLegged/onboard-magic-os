@@ -14,6 +14,7 @@ from pathlib import Path
 @dataclass
 class ArchiveIndex:
     files: dict[str, tuple[int, int]] = field(default_factory=dict)
+    assets: dict[str, tuple[Path, int]] = field(default_factory=dict)
     targets: set[str] = field(default_factory=set)
 
     def copy_to(self, archive: Path, folder: Path, *, settings_only=False) -> None:
@@ -30,6 +31,18 @@ class ArchiveIndex:
                 with path.open("xb") as out:
                     _copy(source, out, offset, size)
                 path.chmod(0o644)
+        if settings_only:
+            return
+        for name, (blob_path, size) in self.assets.items():
+            materialize_blob(blob_path, folder / name, size)
+
+
+def materialize_blob(blob_path: Path, target: Path, size: int) -> None:
+    """Copy one content-addressed asset blob into a run workspace using in-kernel range copy when available."""
+    target.parent.mkdir(parents=True, exist_ok=True)
+    with blob_path.open("rb", buffering=0) as source, target.open("xb") as out:
+        _copy(source, out, 0, size)
+    target.chmod(0o644)
 
 
 def _copy(source, out, offset: int, size: int) -> None:

@@ -12,8 +12,8 @@ from omo.real.commands import encode_command
 from omo.real.ros_port import RosPort, require_output
 from tests.omo.conftest import control, pd, remove_field, set_field
 from tests.omo.robot_samples import printed
+from tests.omo.support import _profile
 from tests.omo.test_mapped_inputs import _doc as mapped_document
-from tests.omo.test_ros_port import _profile
 from tests.omo.test_ros_port import ros as ros
 
 

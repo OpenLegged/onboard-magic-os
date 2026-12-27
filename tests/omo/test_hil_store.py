@@ -115,8 +115,21 @@ def test_exactly_one_controller_resource_and_no_legacy_models():
     assert validate_manifest(manifest) == manifest
     manifest["resources"].append(dict(manifest["resources"][0], id="other"))
     manifest["build_id"] = build_digest(manifest)
-    with pytest.raises(HilError, match="exactly one"):
+    with pytest.raises(HilError, match="split assets"):
         validate_manifest(manifest)
+    # Split content-addressed assets beside the project archive are admitted within the total limits.
+    split = controller()
+    asset_sha = "b" * 64
+    split["resources"].append({
+        "kind": "asset",
+        "id": "assets/policy.onnx",
+        "sha256": asset_sha,
+        "path": f"blobs/{asset_sha}",
+        "size": 1024,
+        "config": {"path": "assets/policy.onnx"},
+    })
+    split["build_id"] = build_digest(split)
+    assert validate_manifest(split) == split
     legacy = artifact()["manifest"]
     legacy.update(execution_kind="controller", backend="omo")
     legacy["build_id"] = build_digest(legacy)

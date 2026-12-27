@@ -28,6 +28,7 @@ from functools import wraps
 from pathlib import Path
 
 from botlab.hil.artifacts import (
+    MAX_RESOURCES_PER_DEPLOYMENT,
     MODEL_KINDS,
     PROJECT_ID,
     STAGING_ID,
@@ -46,9 +47,11 @@ from botlab.hil.artifacts import validate_manifest as botlab_validate_manifest
 from botlab.hil.onnx import require_embedded_tensors
 from botlab.hil.protocol import SHA256, HilError
 
-#: What a controller deployment may hold: one archive of the project.
+#: What a controller deployment may hold: one archive of the project, optionally
+#: accompanied by content-addressed split asset blobs.
 MAX_CONTROLLER_BYTES = 512 * 1024 * 1024
 MAX_CONTROLLER_FILES = 4096
+MAX_ASSET_PATH = 255
 CONTROLLER = "controller"
 #: The staged-upload operations botlab-python's ``dispatch_upload`` serves;
 #: it works on a :class:`ControllerStore` as it is, through the methods below.
@@ -65,6 +68,18 @@ __all__ = [
 ]
 
 
+def _valid_asset_path(path: object) -> bool:
+    if not isinstance(path, str) or not path or len(path) > MAX_ASSET_PATH:
+        return False
+    if "\\" in path or "\x00" in path or path.startswith("/"):
+        return False
+    try:
+        path.encode("utf-8")
+    except UnicodeEncodeError:
+        return False
+    return not any(part in ("", ".", "..") for part in path.split("/"))
+
+
 def validate_manifest(value):
     """botlab-python's manifest rules, and beside them the controller deployment.
 
@@ -72,9 +87,10 @@ def validate_manifest(value):
     structural rules (keys, digests, the resource record, ``build_id``) are
     botlab-python's, applied to the same document read as a model service.
     What differs is checked first: the backend, whole-number frequencies,
-    exactly one ``archive`` resource named ``project`` with its file count, and
-    the archive size cap. ``omo`` is reserved for controllers: a model-service
-    manifest may not name it as its backend.
+    one ``archive`` resource named ``project`` with its file count, optional
+    content-addressed ``asset`` resources, and the total file/size caps.
+    ``omo`` is reserved for controllers: a model-service manifest may not name
+    it as its backend.
     """
     if not isinstance(value, dict) or value.get("execution_kind") != CONTROLLER:
         if isinstance(value, dict) and value.get("backend") == "omo":
@@ -87,18 +103,36 @@ def validate_manifest(value):
         if type(value.get(field)) is not int or value[field] <= 0:
             raise HilError("Controller frequencies must be positive integers")
     resources = value.get("resources")
-    if not isinstance(resources, list) or len(resources) != 1:
-        raise HilError("Controller deployments require exactly one project archive")
+    if not isinstance(resources, list) or not 1 <= len(resources) <= MAX_RESOURCES_PER_DEPLOYMENT:
+        raise HilError("Controller deployments require a project archive")
     entry = resources[0]
-    if isinstance(entry, dict):
-        if entry.get("kind") != "archive" or entry.get("id") != "project":
-            raise HilError("Controller resource must be the project archive")
-        config = entry.get("config")
-        if (not isinstance(config, dict) or set(config) != {"files"}
-                or type(config["files"]) is not int or not 1 <= config["files"] <= MAX_CONTROLLER_FILES):
-            raise HilError(f"Controller archive must declare 1–{MAX_CONTROLLER_FILES} files")
-        if type(entry.get("size")) is int and entry["size"] > MAX_CONTROLLER_BYTES:
-            raise HilError("Controller archive exceeds the 512 MiB limit")
+    if not isinstance(entry, dict) or entry.get("kind") != "archive" or entry.get("id") != "project":
+        raise HilError("Controller resource must be the project archive")
+    config = entry.get("config")
+    if (not isinstance(config, dict) or set(config) != {"files"}
+            or type(config["files"]) is not int or not 1 <= config["files"] <= MAX_CONTROLLER_FILES):
+        raise HilError(f"Controller archive must declare 1–{MAX_CONTROLLER_FILES} files")
+    total_files = config["files"]
+    total_bytes = entry["size"] if type(entry.get("size")) is int else 0
+    asset_paths: set[str] = set()
+    for asset in resources[1:]:
+        if not isinstance(asset, dict) or asset.get("kind") != "asset":
+            raise HilError("Additional controller resources must be split assets")
+        asset_config = asset.get("config")
+        if (not isinstance(asset_config, dict) or set(asset_config) != {"path"}
+                or not _valid_asset_path(asset_config["path"])
+                or asset.get("id") != asset_config["path"]):
+            raise HilError("Invalid split asset resource path")
+        if asset_config["path"] in asset_paths:
+            raise HilError(f"Duplicate split asset path {asset_config['path']!r}")
+        asset_paths.add(asset_config["path"])
+        total_files += 1
+        if type(asset.get("size")) is int:
+            total_bytes += asset["size"]
+    if total_files > MAX_CONTROLLER_FILES:
+        raise HilError(f"Controller deployment exceeds {MAX_CONTROLLER_FILES} files")
+    if total_bytes > MAX_CONTROLLER_BYTES:
+        raise HilError("Controller archive exceeds the 512 MiB limit")
     model = {**value, "execution_kind": "model-service", "backend": "onnxruntime"}
     botlab_validate_manifest({**model, "build_id": build_digest(model)})
     if value.get("build_id") != build_digest(value):

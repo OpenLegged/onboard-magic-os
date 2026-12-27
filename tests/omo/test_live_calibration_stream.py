@@ -231,7 +231,7 @@ def exercise_calibration(port, expected):
     from unittest.mock import patch
 
     from omo.real.supervisor import MotionConsent, Supervisor
-    from tests.omo.test_authority import START, STOP, Board
+    from tests.omo.support import START, STOP, Board
 
     board = Board()
     guard = Supervisor(port.manifest, "demo", 1, "s1", ttl_s=.3, health_s=.3, confirmation_s=.1)

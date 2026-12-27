@@ -19,9 +19,8 @@ from omo.real.proposals import compute_proposals
 from omo.real.ros_port import RosPort
 from omo.real.samples import map_recording
 from tests.omo.conftest import EXAMPLE, ROOT, control, profile_path
-from tests.omo.test_authority import Clock
+from tests.omo.support import Clock, _arm, _profile
 from tests.omo.test_real_graph import peer
-from tests.omo.test_ros_port import _arm, _profile
 from tests.omo.test_ros_port import ros as ros
 
 MOTOR = "example_msgs/msg/MotorState"

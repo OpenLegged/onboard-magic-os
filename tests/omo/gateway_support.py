@@ -7,15 +7,23 @@ in like a resident agent.
 from __future__ import annotations
 
 import inspect
+import json
+import secrets
 import threading
 import time
 
 import pytest
 from botlab.hil.agent import AgentState, serve_stream
-from botlab.hil.protocol import HilError
+from botlab.hil.protocol import HilError, receive, send
 from botlab.hil.wsstream import WebSocketStream, connect_gateway
+from cryptography.hazmat.primitives import hashes
+from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 
+from omo import wire
+from omo.contract import WEB_PROTOCOL
 from omo.hil.gateway import BoardGateway, make_server
+from omo.manage import REPLY, REQUEST
 
 pytest.importorskip("websockets")
 from websockets.exceptions import ConnectionClosed, InvalidStatus  # noqa: E402
@@ -24,9 +32,38 @@ from websockets.sync.client import connect as ws_connect  # noqa: E402
 TOKEN = "gateway-test-token"
 DEVICE = "bench-board"
 ORIGIN = "https://botlab.enkeebot.com"
+BOARD_TOKEN = "omo1." + "A" * 43
 # Dial loopback directly. Older clients already default to a direct, persistent connection.
 CONNECT_OPTIONS = {name: value for name, value in {"proxy": None, "legacy": True}.items()
                    if name in inspect.signature(ws_connect).parameters}
+
+
+class Client:
+    """Independent browser peer. Record boundaries stay outside HIL."""
+
+    def __init__(self, socket, token=BOARD_TOKEN, origin=ORIGIN, challenge=None):
+        self.raw = socket
+        self.challenge = challenge or secrets.token_bytes(32)
+        socket.send(self.challenge)
+        reply = socket.recv(timeout=5)
+        assert len(reply) == 32
+        material = HKDF(algorithm=hashes.SHA256(), length=64, salt=self.challenge + reply,
+                        info=f"BotLab OMO direct v1\0{DEVICE}\0{origin}".encode()).derive(token.encode())
+        self.write, self.read = AESGCM(material[:32]), AESGCM(material[32:])
+        self.sent = self.received = 0
+
+    def close(self):
+        self.raw.close()
+
+    def send(self, data):
+        self.last = self.write.encrypt(self.sent.to_bytes(12, "big"), data, None)
+        self.raw.send(self.last)
+        self.sent += 1
+
+    def recv(self, timeout=5):
+        body = self.read.decrypt(self.received.to_bytes(12, "big"), self.raw.recv(timeout=timeout), None)
+        self.received += 1
+        return body
 
 
 class EchoBackend:
@@ -172,8 +209,33 @@ def wait_owners(server, count):
         time.sleep(0.01)
 
 
+def open_pipe(ws):
+    stream = WebSocketStream(ws)
+    stream.settimeout(4)
+    send(stream, {"op": "hello"})
+    device = receive(stream)["device"]
+    assert device["backend"] == "omo"
+    assert device["execution_kind"] == "controller"
+    assert device["protocol"] == 2
+    assert device["capabilities"] == {"web_hil": WEB_PROTOCOL}
+    assert "provider" in device
+    assert device["pipes"] == ["omo"]
+    send(stream, {"op": "pipe.open", "name": "omo"})
+    assert receive(stream) == {"ok": True, "pipe": "omo", "version": 2}
+
+
+def status(ws, n):
+    ws.send(wire.encode(REQUEST, json.dumps({"id": n, "op": "status"})))
+    topic, text, _ = wire.decode(bytearray(ws.recv(timeout=5)))
+    reply = json.loads(text)
+    assert topic == REPLY and reply["ok"] and reply["id"] == n
+    assert reply["capabilities"]["hardware_output"] is False
+    assert reply["ros_version"] is None and reply["ros"] is None
+    return reply["simulation"]
+
+
 __all__ = [
-    "DEVICE", "EchoBackend", "InvalidStatus", "ORIGIN", "TOKEN", "WebSocketStream",
+    "BOARD_TOKEN", "Client", "DEVICE", "EchoBackend", "InvalidStatus", "ORIGIN", "TOKEN", "WebSocketStream",
     "browser_socket", "dial", "dial_agent", "expect_close", "gateway",
-    "session_socket", "wait_owners", "wait_registered", "wait_replaced", "wait_unregistered",
+    "open_pipe", "session_socket", "status", "wait_owners", "wait_registered", "wait_replaced", "wait_unregistered",
 ]

@@ -14,8 +14,8 @@ from omo.contract import ACTIVE, CONTROL, Receipt
 from omo.remote import RemoteAdapter, ResetRequested
 from omo.ros.managed import RosSimulation, controller_bus
 from omo.ros.runtime import ros_node, ros_session
+from tests.omo.support import BROWSER, FRAME, INITIAL
 from tests.omo.test_local import Browser
-from tests.omo.test_web_sim import BROWSER, FRAME, INITIAL
 from tests.omo.test_wire import soon
 
 _RUN = [sys.executable, "-m", "tests.omo.test_ros1_hil"]

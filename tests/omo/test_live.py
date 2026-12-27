@@ -24,13 +24,12 @@ from tests.omo.deployment_fixture import (
     write_deployment,
 )
 from tests.omo.robot_samples import printed
-from tests.omo.test_authority import BOTH, Board
+from tests.omo.support import BOTH, Board, _profile
+from tests.omo.test_authority_lifecycle import deploy
 from tests.omo.test_manage import ARM, PROJECT, Managed
-from tests.omo.test_manage_ownership import deploy
 from tests.omo.test_real_policy import project as project
 from tests.omo.test_real_sender import stamp
 from tests.omo.test_real_supervisor import rig as rig
-from tests.omo.test_ros_port import _profile
 from tests.omo.test_ros_port import ros as ros
 
 STREAM = "read-test-123456789"
@@ -1247,7 +1246,7 @@ print('omo-result: ' + {json.dumps(report)!r})
 
 @pytest.mark.parametrize("case", ["user", "timeout", "setup", "detach", "empty", "disconnected"])
 def test_only_project_commands_run_after_writer_removal(ros, tmp_path, monkeypatch, capsys, case):
-    from tests.omo.test_authority import START, STOP
+    from tests.omo.support import START, STOP
 
     monkeypatch.setenv("HOME", str(tmp_path))
     board = Board(running=BOTH)

@@ -1,4 +1,6 @@
-"""Web controller telemetry measures actual inference, independently of project ticks."""
+"""Runtime measurements: controller telemetry, sensor policy isolation and the in-memory bus."""
+
+from __future__ import annotations
 
 import json
 from contextlib import closing, contextmanager
@@ -7,10 +9,22 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+import yaml
 
+from omo import _clock as time
+from omo._errors import AuthorityError
+from omo.adapter import load_manifest
 from omo.botlab_project import CompiledProject
+from omo.bus import MemoryBus
+from omo.real.worker import open_policy
 from omo.sim import SimAdapter
-from tests.omo.conftest import write_arm_project
+from tests.omo.conftest import profile_path, write_arm_project
+from tests.omo.test_real_policy import project as project
+from tests.omo.test_real_supervisor import rig as rig
+from tests.omo.test_step_wire import STATE
+
+# -- project metrics --------------------------------------------------
+
 
 pytest.importorskip("mujoco")
 pytest.importorskip("onnxruntime")
@@ -134,3 +148,112 @@ def test_only_finite_project_scalars_are_serialized(tmp_path):
         result.metrics.update({"ok": 0.25, "bad": float("nan"), "invalid": True})
         result.readback["gain"] = float("inf")
         assert json.loads(json.dumps(project.telemetry(), allow_nan=False)) == {**EMPTY, "metrics": {"ok": 0.25}}
+
+# -- sensor policy ----------------------------------------------------
+
+
+@pytest.fixture
+def pressure(project, rig):
+    source = project / "controller.py"
+    text = source.read_text().replace("import Robot", "import concat, Robot")
+    source.write_text(text.replace("target=constant([0.9, -1.4]).action()",
+                                   'target=concat([robot.sensor_data("pressure", size=1), constant([0])]).action()'))
+    profile = profile_path(project)
+    doc = yaml.safe_load(profile.read_text())
+    io = doc["io"]
+    del io["inputs"]["imu"], doc["calibration"]["imu"]
+    io["clocks"] = {"joints": "ros", "pad": "ros"}
+    io["inputs"]["pad"] = dict(sensor="pressure", size=1, field="data", node="/bench/driver",
+                               topic="/bench/pad", type="example_msgs/msg/Reading",
+                               fields={"stamp": "header.stamp"})
+    profile.write_text(yaml.safe_dump(doc))
+    guard = rig.guard
+    guard.manifest = load_manifest(project).for_live("demo")
+    guard.clock = time.monotonic
+    return project, guard
+
+
+def test_hardware_only_sensor_passes_from_sender_to_isolated_policy_without_imu(pressure):
+    folder, guard = pressure
+    assert guard.manifest.input_roles == ("joint_state",)
+    with open_policy(folder, lambda: True, guard) as link:
+        state = replace(STATE, inputs=STATE.inputs[:1], imu=None, measurements={"pressure": (.125,)})
+        link.request(guard, (state, None, (state.stamp,), .001), guard.clock())
+        until = guard.clock() + 2
+        while guard.clock() < until:
+            frame = link.poll(guard)
+            if frame or link.end:
+                break
+            time.sleep(.001)
+        assert frame, link.end
+        assert [t.q_des for _, t in frame.targets] == [.125, 0.]
+
+
+def test_worker_refuses_sensor_layout_disagreement_at_handshake(pressure):
+    folder, guard = pressure
+    guard.manifest.document["io"]["inputs"]["pad"]["sensor"] = "humidity"
+    with pytest.raises(AuthorityError, match="layouts differ"):
+        with open_policy(folder, lambda: True, guard):
+            pytest.fail("mismatched sensor names reached a live session")
+
+# -- memory bus -------------------------------------------------------
+
+
+def test_a_message_waits_for_a_spin_and_time_waits_too():
+    bus = MemoryBus()
+    got = []
+    bus.subscribe("state", got.append)
+    bus.publish("state", "one")
+    bus.publish("state", "two")
+    assert (got, bus.now) == ([], 0.0)
+    bus.spin(0.5)
+    assert (got, bus.now) == (["one", "two"], 0.5)
+
+
+def test_what_a_delivery_publishes_is_delivered_in_the_same_spin():
+    bus = MemoryBus()
+    bus.subscribe("ping", lambda text: bus.publish("pong", text + "!"))
+    got = []
+    bus.subscribe("pong", got.append)
+    bus.publish("ping", "ping")
+    bus.spin(0.1)
+    assert got == ["ping!"]
+
+
+def test_a_kept_message_reaches_a_subscriber_that_joins_late_and_others_do_not():
+    bus = MemoryBus()
+    bus.publish("info", "kept", keep=True)
+    bus.publish("state", "missed")
+    late, kept = [], []
+    bus.subscribe("state", late.append)
+    bus.subscribe("info", kept.append, keep=True)
+    assert (late, kept) == ([], ["kept"])
+
+
+def test_a_timer_runs_when_its_time_comes_within_a_spin():
+    bus = MemoryBus()
+    fired = []
+    bus.every(0.02, lambda: fired.append(bus.now))
+    bus.spin(0.01)
+    assert (fired, bus.now) == ([], 0.01)
+    bus.spin(0.045)
+    assert fired == [0.02, 0.04]
+    assert bus.now == pytest.approx(0.055)
+
+
+def test_a_cut_bus_still_hands_over_what_was_published_before_the_cut():
+    bus = MemoryBus()
+    got, fired = [], []
+    bus.subscribe("state", got.append)
+    bus.every(0.01, lambda: fired.append(1))
+    bus.publish("state", "already on the wire")
+    bus.cut()
+    bus.publish("state", "too late")
+    bus.spin(1.0)
+    assert (got, fired, bus.now) == (["already on the wire"], [], 1.0)
+
+
+@pytest.mark.parametrize("call", [lambda bus: bus.spin(0), lambda bus: bus.spin(-1.0), lambda bus: bus.every(0, print)])
+def test_time_and_periods_must_be_positive(call):
+    with pytest.raises(ValueError):
+        call(MemoryBus())

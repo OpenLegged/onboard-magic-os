@@ -17,11 +17,10 @@ from omo.real import damping
 from omo.real.ros_port import require_output
 from tests.omo.conftest import profile_path
 from tests.omo.deployment_fixture import write_deployment
-from tests.omo.test_authority import BOTH, START, Board
+from tests.omo.support import BOTH, START, Board, _profile
+from tests.omo.test_authority_lifecycle import deploy
 from tests.omo.test_live import _damping
 from tests.omo.test_manage import Managed, a_host
-from tests.omo.test_manage_ownership import deploy
-from tests.omo.test_ros_port import _profile
 from tests.omo.test_ros_port import ros as ros
 
 

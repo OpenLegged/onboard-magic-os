@@ -28,11 +28,17 @@ from omo.sim import SimAdapter
 from omo.web_sim import WebSimulation
 from omo.wire import WireBus, omob
 from tests.omo.conftest import browser_info, browser_state, write_arm_project
-from tests.omo.gateway_support import DEVICE, TOKEN, browser_socket, session_socket
-from tests.omo.test_board_gateway import open_pipe, status
+from tests.omo.gateway_support import (
+    DEVICE,
+    TOKEN,
+    browser_socket,
+    open_pipe,
+    session_socket,
+    status,
+)
+from tests.omo.support import BROWSER, INITIAL
 from tests.omo.test_hil_subscription import CONTROLLER
 from tests.omo.test_omob_wire import decoded, floats, jpeg
-from tests.omo.test_web_sim import BROWSER, INITIAL
 
 if omob.load() is None:  # a broken pin or install, never a reason to skip (see test_omob_wire.py)
     pytest.fail(f"the OMOB v1 codec cannot be loaded: {omob.missing()}", pytrace=False)

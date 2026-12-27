@@ -18,7 +18,7 @@ from omo.sim import SimAdapter
 from omo.sim.node import SimNode
 from omo.web_sim import WebSimulation
 from tests.omo.conftest import ARM_CONTROLLER, browser_info, browser_state, write_arm_project
-from tests.omo.test_web_sim import Page
+from tests.omo.support import Page
 
 NODE = {"id": "commands", "type": "obs-commands", "data": {"commandMode": "keyboard"}}
 PLAN = {"owner": None, "nodes": [NODE]}

@@ -174,17 +174,11 @@ PD = dict(q_des=0.0, dq_des=0.0, kp=10.0, kd=0.5, tau_ff=0.0, tau_min=-5.0, tau_
 HUGE = 10**400
 
 
+# The contract suite already covers generic gate validation. These cases keep
+# the JSON-specific types, shapes and huge integers that transport decoding adds.
 @pytest.mark.parametrize(("changes", "reason"), [
     ({"sequence": "1"}, "frame.sequence: must be a non-negative integer"),
     ({"sequence": 1.0}, "frame.sequence: must be a non-negative integer"),
-    ({"sequence": True}, "frame.sequence: must be a non-negative integer"),
-    ({"generation": -1}, "frame.generation: must be a non-negative integer"),
-    ({"session": ""}, "frame.session: must be a non-empty string"),
-    ({"kind": "halt"}, "frame.kind: 'halt' is not one of control, stop"),
-    ({"mode": "velocity"}, "frame.mode: 'velocity' is not one of effort, position_pd, mujoco_ctrl, botlab"),
-    ({"targets": []}, "frame.targets: must be a non-empty list of (joint name, target)"),
-    ({"targets": [["joint0"]]},
-     "frame.targets: each entry is a (joint name, target) pair"),
     ({"targets": [["joint0", [0.0, 0.0, 10.0, 0.5, 0.0, -5.0, 5.0]]]},
      "joint 'joint0': position_pd frames carry PositionPd targets"),
     ({"targets": [["joint0", dict(PD, extra=1.0)]]},
