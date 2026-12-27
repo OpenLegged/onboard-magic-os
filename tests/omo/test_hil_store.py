@@ -23,7 +23,6 @@ from botlab.hil.protocol import HilError
 
 from omo.hil.agent import BoardAgent
 from omo.hil.store import (
-    MAX_CONTROLLER_BYTES,
     MAX_CONTROLLER_FILES,
     ControllerStore,
     dispatch_upload,
@@ -94,7 +93,7 @@ def artifact():
     ("control_hz", 50.0), ("control_hz", True), ("control_hz", 0), ("physics_hz", 2.5),
     ("physics_hz", -1), ("project_digest", "absent"), ("resources", []),
     ("resources", None), ("kind", "model"), ("id", "another"), ("path", f"objects/{DIGEST}"),
-    ("size", MAX_CONTROLLER_BYTES + 1), ("size", 0), ("size", True),
+    ("size", 0), ("size", True),
     ("config", {"files": MAX_CONTROLLER_FILES + 1}), ("config", {"files": 0}),
     ("config", {"files": 1.0}), ("config", {"files": True}), ("config", {}),
     ("config", {"files": 1, "extra": 0}),
@@ -110,14 +109,14 @@ def test_controller_contract_is_strict(field, bad):
 
 def test_exactly_one_controller_resource_and_no_legacy_models():
     manifest = controller()
-    manifest["resources"][0].update(size=MAX_CONTROLLER_BYTES, config={"files": MAX_CONTROLLER_FILES})
+    manifest["resources"][0].update(size=512 * 1024 * 1024 + 1, config={"files": MAX_CONTROLLER_FILES})
     manifest["build_id"] = build_digest(manifest)
     assert validate_manifest(manifest) == manifest
     manifest["resources"].append(dict(manifest["resources"][0], id="other"))
     manifest["build_id"] = build_digest(manifest)
     with pytest.raises(HilError, match="split assets"):
         validate_manifest(manifest)
-    # Split content-addressed assets beside the project archive are admitted within the total limits.
+    # Split assets may also exceed the former 512 MiB deployment limit.
     split = controller()
     asset_sha = "b" * 64
     split["resources"].append({
@@ -125,7 +124,7 @@ def test_exactly_one_controller_resource_and_no_legacy_models():
         "id": "assets/policy.onnx",
         "sha256": asset_sha,
         "path": f"blobs/{asset_sha}",
-        "size": 1024,
+        "size": 512 * 1024 * 1024 + 1,
         "config": {"path": "assets/policy.onnx"},
     })
     split["build_id"] = build_digest(split)
