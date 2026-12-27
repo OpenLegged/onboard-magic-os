@@ -155,8 +155,17 @@ def prepare(folder: Path, tags: list[str], revision: str | None = None) -> None:
     with urlopen(url, timeout=90) as response, archive.open("wb") as output:
         shutil.copyfileobj(response, output)
     with zipfile.ZipFile(archive) as source:
+        # GitHub may omit the leading v from a release tag in the ZIP directory.
+        # Keep the original ref for the download and the upgrade manifest.
+        expected = {f"onboard-magic-os-{ref}"}
+        if re.match(r"v[0-9]", ref):
+            expected.add(f"onboard-magic-os-{ref[1:]}")
+        roots = {path.partition("/")[0] for path in source.namelist()}
+        if len(roots) != 1 or not roots <= expected:
+            raise ValueError(f"Unexpected archive root for OMO {ref}")
+        root, = roots
         for name in ("install_release.py", "board_services.py"):
-            (folder / name).write_bytes(source.read(f"onboard-magic-os-{ref}/scripts/{name}"))
+            (folder / name).write_bytes(source.read(f"{root}/scripts/{name}"))
     pip = [sys.executable, "-m", "pip", "--disable-pip-version-check", "--no-input"]
     # The wheel is pure Python. install_release.py builds the optional ROS
     # extensions on the board after transferring the portable sources.
