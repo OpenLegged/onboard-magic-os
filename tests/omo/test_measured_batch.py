@@ -7,7 +7,6 @@ import numpy as np
 import pytest
 
 from omo._errors import AdapterError
-from omo._kernel import native
 from omo.contract import EFFORT, IDLE, Actuation, ImuSample, InputStatus, JointSample, RobotState
 from omo.observations import Observations
 from tests.omo.conftest import arm_xml
@@ -16,7 +15,7 @@ mujoco = pytest.importorskip("mujoco")
 
 
 def binding(kind, dim, **config):
-    from botlab._runtime._observations import ObservationProcessor
+    from botlab.observations import ObservationProcessor
 
     processor = ObservationProcessor()
     processor.init({"dim": dim})
@@ -34,42 +33,34 @@ def measurements(floating):
     return model, SimpleNamespace(actuation=entries, mode=EFFORT), state
 
 
-@pytest.mark.skipif(native is None, reason="optional extension not built")
 @pytest.mark.parametrize("floating", [False, True])
-def test_measured_batch_matches_general_readers_and_preserves_snapshots(floating, monkeypatch):
+def test_measured_readers_match_general_readers(floating):
     model, layout, state = measurements(floating)
     nodes = [
         binding("obs-dof-pos", 2, defaultAngles=[-.15, .1]),
         binding("obs-dof-vel", 2, scale=.05),
-        binding("obs-actions", 2),
+        dict(binding("obs-actions", 2), owner="arm"),
         binding("obs-base-ang-vel", 3, imuSensors=True),
         binding("obs-projected-gravity", 3),
         binding("obs-imu", 7),
     ]
     reads = Observations(model, layout, nodes)
-    calls = []
-    original = native.fill_observations
-
-    def track(*args):
-        calls.append(original(*args))
-        return calls[-1]
-
-    monkeypatch.setattr(native, "fill_observations", track)
     action = np.array([.5, -.1], np.float32)
     data = reads.fill(state, action, {}, simulation=False)
-    assert calls == [True]
     np.testing.assert_array_equal(data.qpos[-2:], [.4, -.2])
     assert np.isnan(data.qpos[:-2]).all() and np.isnan(data.qvel[:-2]).all()
-    held = [b["processor"].output_buffers[0] for b in nodes]
-    frozen = [v.tobytes() for v in held]
+    frozen = [b["processor"].output_buffers[0].tobytes() for b in nodes]
     changed = replace(state, joints=state.joints[::-1], imu=replace(state.imu, angular_velocity=(3., 4., 5.)))
     reads.fill(changed, None, {}, simulation=False)
-    assert calls == [True, True]
     assert reads.values()["obs-base-ang-vel"] == [3., 4., 5.]
     assert reads.values()["obs-imu"][-3:] == [3., 4., 5.]
-    assert frozen == [v.tobytes() for v in held]
-    reads._readers = ()
+    np.testing.assert_array_equal(reads.values()["obs-actions"], [0., 0.])
     reads.fill(state, action, {}, simulation=False)
+    assert frozen == [b["processor"].output_buffers[0].tobytes() for b in nodes]
+    # The same state through the readers of botlab-python, one binding at a time.
+    general = Observations(model, layout, nodes)
+    general._runner.usable = lambda program, action: False
+    general.fill(state, action, {}, simulation=False)
     assert frozen == [b["processor"].output_buffers[0].tobytes() for b in nodes]
 
 

@@ -3,12 +3,13 @@
 from copy import deepcopy
 
 import pytest
+from botlab.compat import zip
 
 from omo._errors import AdapterError
 from omo.real.ros_port import RosPort
 from omo.real.samples import LiveMapping, LiveSample, map_recording
 from omo.real.sender import latest_sample
-from tests.omo.test_ros_port import _arm, _profile
+from tests.omo.support import _arm, _profile
 from tests.omo.test_ros_port import ros as ros
 
 
@@ -48,8 +49,8 @@ def test_repeated_snapshot_still_checks_device_and_ages(paused):
     sec, ns = divmod(stamp["nanosec"] + 1_000_000, 10**9)
     later = sender.read_sample(recording, {"sec": stamp["sec"] + sec, "nanosec": ns})
     assert later[-1] - initial[-1] == pytest.approx(.001, abs=1e-6)
-    with pytest.raises(AdapterError, match="stale measurement"):
-        sender.read_sample(recording, dict(stamp, sec=stamp["sec"] + 1))
+    delayed = sender.read_sample(recording, dict(stamp, sec=stamp["sec"] + 1))
+    assert delayed[-1] - initial[-1] == pytest.approx(1.)
     with pytest.raises(AdapterError, match="device_id or model"):
         sender.read_sample(dict(recording, device_id="another"), stamp)
     with pytest.raises(AdapterError, match="calibration version"):

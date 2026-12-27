@@ -4,6 +4,7 @@ import json
 from dataclasses import replace
 
 import pytest
+from botlab._compat import zip
 
 from omo import transport
 from omo._errors import OmoError
@@ -11,35 +12,16 @@ from omo.bus import COMMAND, INFO, RECEIPT, RESET, STATE, MemoryBus
 from omo.contract import (
     Actuation,
     AdapterInfo,
-    CommandFrame,
     InputStatus,
     JointSample,
     Receipt,
-    RobotState,
 )
+from omo.hil.timing import HilTiming
 from omo.manage import Refused
 from omo.ros.serve import _inspection, run
 from omo.web_sim import WebSimulation
 from omo.wire import bus as wire
-
-BROWSER = AdapterInfo.browser(nq=1, nv=1, nu=1, control_period=.02, timestep=.005)
-INITIAL = RobotState("sim", 1, 0, 0, "idle", (), (InputStatus("simulation", True),),
-                     qpos=(0.0,), qvel=(0.0,))
-FRAME = CommandFrame("sim", 1, "session", "c", "task", 1, 0.04, mode="botlab", output={"ctrl": [0.0]})
-
-
-class Page(MemoryBus):
-    connected = True
-    connection = 1
-
-    def publish(self, topic, text, *, keep=False, expected_connection=None):
-        if expected_connection is None or expected_connection == self.connection:
-            super().publish(topic, text, keep=keep)
-
-    def handshake(self):
-        self.publish(INFO, transport.encode_info(BROWSER))
-        self.publish(STATE, transport.encode_state(INITIAL))
-        self.spin(0.01)
+from tests.omo.support import BROWSER, FRAME, INITIAL, Page
 
 
 def test_idle_marker_excludes_prior_commands_and_reconnections_even_after_reset():
@@ -105,7 +87,7 @@ def test_relay_keeps_explicit_pause_on_rewritten_heartbeat_only():
     web.check_ready()
     assert states[-2:] == [replace(state, generation=2) for state in (paused, resumed)]
     assert "paused" not in json.loads(transport.encode_state(resumed))
-    broken = json.loads(transport.encode_state(paused)) | {"paused": 1}
+    broken = dict(json.loads(transport.encode_state(paused)), paused=1)
     assert not all(item.valid for item in transport.decode_state(json.dumps(broken)).inputs)
 
 
@@ -313,6 +295,8 @@ def test_invalid_state_blocks_start_and_reaches_running_host(bad):
 def test_oversize_expanded_state_faults_the_host_and_keeps_the_stop_clock(monkeypatch):
     bus, page = wire.WireBus(), Page()
     sim = WebSimulation(bus, page)
+    timing = HilTiming()
+    sim.set_timing(timing)
     commands, samples = [], []
     page.subscribe(COMMAND, lambda text: commands.append(transport.decode_frame(text)))
     bus.subscribe(STATE, lambda text: samples.append(transport.decode_state(text)))
@@ -340,6 +324,8 @@ def test_oversize_expanded_state_faults_the_host_and_keeps_the_stop_clock(monkey
     bus.spin(.01)
     with pytest.raises(Refused, match="simulation state too large"):
         sim.check_ready()
+    row, = timing.rows
+    assert row.status == "fault" and row.period_ms is None and row.receipt_ms is not None
     fault = samples[-1]
     assert fault == sim.state and fault.status == "fault" and fault.sensors is None
     assert fault.inputs == (InputStatus(transport.UNREADABLE, False),)

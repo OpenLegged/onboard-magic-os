@@ -199,10 +199,7 @@ def hosted(sim: Loopback, project, **options) -> ControlHost:
 def test_over_a_bus_the_chain_reproduces_the_native_torque_sequence(tmp_path, order, mapping, floating):
     options = dict(order=order, mapping=mapping, target=FAR, floating=floating)
     reference = native(write_arm_project(tmp_path / "native", **options))
-    with (
-        Loopback(tmp_path / "sim", **options) as sim,
-        hosted(sim, tmp_path / "host", **options) as host,
-    ):
+    with Loopback(tmp_path / "sim", **options) as sim, hosted(sim, tmp_path / "host", **options) as host:
         sim.record()
         summary = host.run(0.8)
     assert (summary.state, summary.steps, summary.accepted, summary.rejected) == (STANDBY, 40, 40, 0)
@@ -308,10 +305,7 @@ def test_a_run_starts_from_the_reset_state_however_many_periods_passed_before_it
 
 
 def test_the_same_state_again_is_not_the_state_after_the_last_one(tmp_path):
-    with (
-        Loopback(tmp_path / "sim", node=SaysItsStateAgain) as sim,
-        hosted(sim, tmp_path / "host") as host,
-    ):
+    with Loopback(tmp_path / "sim", node=SaysItsStateAgain) as sim, hosted(sim, tmp_path / "host") as host:
         sim.bus.spin(0.015)  # the adapter's next period falls after this tick, not inside it
         host.start()
         first = host.tick()
@@ -334,10 +328,7 @@ def test_a_reset_request_for_an_older_generation_is_ignored(tmp_path):
 
 
 def test_remote_torque_conflict_is_refused_before_the_first_reset(tmp_path):
-    with (
-        Loopback(tmp_path / "sim", ctrlrange=' ctrlrange="-3 3"') as sim,
-        hosted(sim, tmp_path / "host") as host,
-    ):
+    with Loopback(tmp_path / "sim", ctrlrange=' ctrlrange="-3 3"') as sim, hosted(sim, tmp_path / "host") as host:
         assert host.state == NOT_READY
         assert "wider than the effort range" in host.reason
         assert sim.adapter.generation == 1
@@ -369,10 +360,7 @@ def test_a_command_that_cannot_live_a_control_period_is_a_fault(tmp_path):
 
 
 def test_a_first_command_that_arrives_after_the_adapters_next_period_is_not_a_fault(tmp_path):
-    with (
-        Loopback(tmp_path / "sim", node=RunsItsPeriodFirst) as sim,
-        hosted(sim, tmp_path / "host") as host,
-    ):
+    with Loopback(tmp_path / "sim", node=RunsItsPeriodFirst) as sim, hosted(sim, tmp_path / "host") as host:
         host.start()
         first = host.tick()
         # the period ran before the frame was taken: its state is older than the receipt says
@@ -388,10 +376,7 @@ def test_a_first_command_that_arrives_after_the_adapters_next_period_is_not_a_fa
 
 
 def test_an_adapter_that_reports_idle_after_it_took_the_frame_is_a_fault(tmp_path):
-    with (
-        Loopback(tmp_path / "sim", node=SaysIdleAfterItTookTheFrame) as sim,
-        hosted(sim, tmp_path / "host") as host,
-    ):
+    with Loopback(tmp_path / "sim", node=SaysIdleAfterItTookTheFrame) as sim, hosted(sim, tmp_path / "host") as host:
         host.start()
         report = host.tick()
         assert host.state == FAULT
@@ -417,10 +402,7 @@ def test_a_state_that_cannot_be_read_stops_the_host_before_any_command(tmp_path)
 
 
 def test_a_state_after_the_command_that_is_not_readable_is_the_adapters_fault(tmp_path):
-    with (
-        Loopback(tmp_path / "sim", node=GarblesAfterCommand) as sim,
-        hosted(sim, tmp_path / "host") as host,
-    ):
+    with Loopback(tmp_path / "sim", node=GarblesAfterCommand) as sim, hosted(sim, tmp_path / "host") as host:
         host.start()
         report = host.tick()
         assert host.state == FAULT
@@ -430,10 +412,7 @@ def test_a_state_after_the_command_that_is_not_readable_is_the_adapters_fault(tm
 
 
 def test_a_state_that_lost_a_joint_is_not_mirrored(tmp_path):
-    with (
-        Loopback(tmp_path / "sim", node=LosesAJoint) as sim,
-        hosted(sim, tmp_path / "host") as host,
-    ):
+    with Loopback(tmp_path / "sim", node=LosesAJoint) as sim, hosted(sim, tmp_path / "host") as host:
         host.start()
         assert host.tick().ended is None  # the state after the reset is whole
         report = host.tick()
@@ -462,10 +441,7 @@ def test_a_command_frame_delivered_twice_is_refused_once_and_costs_the_run_nothi
     refusal of it is not the answer to the command then in flight: taken for
     one, it ended the run as a refusal of a command that was in fact taken."""
     reference = native(write_arm_project(tmp_path / "native"), steps=5)
-    with (
-        Loopback(tmp_path / "sim", node=DeliversEachCommandTwice) as sim,
-        hosted(sim, tmp_path / "host") as host,
-    ):
+    with Loopback(tmp_path / "sim", node=DeliversEachCommandTwice) as sim, hosted(sim, tmp_path / "host") as host:
         sim.record()
         answered = []
         sim.bus.subscribe(RECEIPT, lambda text: answered.append(transport.decode_receipt(text)))
@@ -482,12 +458,9 @@ def test_a_command_frame_delivered_twice_is_refused_once_and_costs_the_run_nothi
 
 
 def test_a_receipt_that_answers_another_command_is_no_answer(tmp_path):
-    with (
-        Loopback(tmp_path / "sim", node=AnswersADeliveredTwiceWithNothingMore) as sim,
-        ControlHost(
+    with Loopback(tmp_path / "sim", node=AnswersADeliveredTwiceWithNothingMore) as sim, ControlHost(
             write_arm_project(tmp_path / "host"), adapter=RemoteAdapter(sim.bus, timeout_s=0.2)
-        ) as host,
-    ):
+        ) as host:
         host.start()
         assert host.tick().receipt.accepted
         report = host.tick()
@@ -501,10 +474,7 @@ def test_a_receipt_that_answers_another_command_is_no_answer(tmp_path):
 
 
 def test_no_state_after_an_accepted_command_is_a_silent_adapter(tmp_path):
-    with (
-        Loopback(tmp_path / "sim", node=GoneAfterAnswering) as sim,
-        hosted(sim, tmp_path / "host") as host,
-    ):
+    with Loopback(tmp_path / "sim", node=GoneAfterAnswering) as sim, hosted(sim, tmp_path / "host") as host:
         host.start()
         report = host.tick()
         assert host.state == FAULT
@@ -534,10 +504,7 @@ def test_missing_floating_base_is_refused_before_reset(tmp_path):
         def _publish_state(self):
             self._bus.publish(STATE, transport.encode_state(self.adapter.state()))
 
-    with (
-        Loopback(tmp_path / "sim", floating=True, node=DropsCoordinates) as sim,
-        hosted(sim, tmp_path / "host", floating=True) as host,
-    ):
+    with Loopback(tmp_path / "sim", floating=True, node=DropsCoordinates) as sim, hosted(sim, tmp_path / "host", floating=True) as host:
         assert host.state == NOT_READY
         with pytest.raises(HostError, match="floating base"):
             host.start()
@@ -603,10 +570,7 @@ def test_stop_requires_its_own_matching_receipt_and_blocks_restart(tmp_path, cha
                 )
                 self._bus.publish(RECEIPT, transport.encode_receipt(dataclasses.replace(answer, **changes)))
 
-    with (
-        Loopback(tmp_path / "sim", node=NoStopAnswer) as sim,
-        hosted(sim, tmp_path / "host") as host,
-    ):
+    with Loopback(tmp_path / "sim", node=NoStopAnswer) as sim, hosted(sim, tmp_path / "host") as host:
         summary = host.run(0.02)
         assert summary.state == FAULT
         assert "stop unconfirmed" in summary.reason

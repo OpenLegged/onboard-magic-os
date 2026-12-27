@@ -2,6 +2,7 @@
 chain reproduces the native runner's torque sequence, and every failure ends
 in a stop frame."""
 import dataclasses
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
@@ -11,7 +12,14 @@ from omo._errors import HostError
 from omo.contract import CONTROL, POSITION_PD, STOP, InputStatus, JointLimits, PositionPd, Range
 from omo.host import DISCONNECTED, FAULT, NOT_READY, RUNNING, STANDBY, ControlHost
 from omo.sim import ACTIVE, STOPPED, SimAdapter
-from tests.omo.conftest import CUSTOM_CONTROLLER, FAR, NO_PLAN_MAIN, native, write_arm_project
+from tests.omo.conftest import (
+    ARM_CONTROLLER,
+    CUSTOM_CONTROLLER,
+    FAR,
+    NO_PLAN_MAIN,
+    native,
+    write_arm_project,
+)
 
 pytest.importorskip("mujoco")
 pytest.importorskip("onnxruntime")
@@ -68,6 +76,15 @@ def test_the_chain_reproduces_the_native_torque_sequence(tmp_path, floating, ord
     actual = through_omo(write_arm_project(tmp_path / "omo", **options))
     assert np.array_equal(actual, reference)
     assert np.max(np.abs(reference[:, -2:])) == 7.0
+
+
+def test_feedforward_reaches_each_physics_substep_before_clipping_in_actuator_order(tmp_path):
+    source = ARM_CONTROLLER.replace("target=", "kp=0., kd=0., tau_ff=constant([8., -.25]), target=")
+    options = dict(order=(1, 0), mapping=[1, 0], controller=source)
+    reference = native(write_arm_project(tmp_path / "native", **options))
+    actual = through_omo(write_arm_project(tmp_path / "omo", **options))
+    assert np.array_equal(actual, reference)
+    np.testing.assert_array_equal(actual[:, -2:], np.tile([-.25, 5.], (len(actual), 1)))
 
 
 def test_the_lifecycle_runs_from_standby_and_back(tmp_path):
@@ -252,3 +269,27 @@ def test_closing_a_running_host_stops_first(tmp_path):
     host.close()
     assert host.state == DISCONNECTED
     assert (host.adapter.status, host.adapter.session) == (STOPPED, None)
+
+
+def test_the_page_is_told_display_numbers_at_ten_hertz_and_news_at_once():
+    timings = {"compute_ms": 3.0, "receipt_ms": None}
+    host = SimpleNamespace(
+        _advanced=0, _told=None, adapter=SimpleNamespace(receipt_ms=1.0),
+        _project=SimpleNamespace(control_hz=50, telemetry=lambda: {"calls": 1}),
+        _timings=SimpleNamespace(latest_ms=lambda: dict(timings)),
+    )
+
+    def tell(step, code=0, keys=("KeyW",), events=(), compute=3.0):
+        host._advanced, timings["compute_ms"] = step, compute
+        result = SimpleNamespace(
+            decisions=[{"nodeId": "gait", "stateCode": code, "elapsedSteps": step, "simTime": step / 50}],
+            claimed_keys=list(keys), scene_events=list(events))
+        return ControlHost._telemetry(host, result)
+
+    assert [tell(step) is not None for step in range(11)] == [step % 5 == 0 for step in range(11)]
+    assert tell(11, events=[{"push": 1}]) == {"calls": 1, "compute_ms": 3.0, "receipt_ms": 1.0}
+    assert tell(12) is None
+    assert tell(13, code=1) is not None and tell(14, code=1) is None  # a switch, once
+    assert tell(16, code=1, keys=("KeyA", "KeyW")) is not None
+    assert tell(17, code=1, keys=("KeyA", "KeyW")) is None
+    assert tell(18, code=1, keys=("KeyA", "KeyW"), compute=20.5)["compute_ms"] == 20.5  # late

@@ -1,6 +1,6 @@
 # OMO 板卡补充指南
 
-这些 skill 记录板卡特有的接线、环境和排查信息。仅在确认硬件型号后查阅对应指南。安装、升级和网页配对统一按[中文两步指南](../docs/hil-assistant.md)或 [English guide](../docs/hil-assistant.en.md) 操作。需要了解服务与版本管理时，见[安装与回退](../docs/install-release.md)。
+这些 skill 记录板卡特有的接线、环境和排查信息。仅在确认硬件型号后查阅对应指南。安装、升级和网页配对统一按[中文两步指南](../docs/omo-assistant.md)或 [English guide](../docs/omo-assistant.en.md) 操作。需要了解服务与版本管理时，见[安装与回退](../docs/install-release.md)。
 
 | 指南 | 硬件 | 验证范围 |
 | --- | --- | --- |

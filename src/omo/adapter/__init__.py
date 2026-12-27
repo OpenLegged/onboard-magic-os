@@ -4,7 +4,7 @@ from __future__ import annotations
 from .manifest import (
     ADAPTER_INTERFACE_VERSION,
     CALIBRATION_SCHEMA,
-    COMMAND_MODES,
+    COMMAND_FIELDS,
     MANIFEST_PATH,
     CommandStep,
     DampingStep,
@@ -18,7 +18,7 @@ from .manifest import (
 __all__ = [
     "ADAPTER_INTERFACE_VERSION",
     "CALIBRATION_SCHEMA",
-    "COMMAND_MODES",
+    "COMMAND_FIELDS",
     "MANIFEST_PATH",
     "CommandStep",
     "DampingStep",

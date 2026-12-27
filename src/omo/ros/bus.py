@@ -1,21 +1,23 @@
-""":class:`omo.bus.Bus` on one ROS 2 node: every topic is a
+""":class:`omo.bus.Bus` on one ROS 1 or ROS 2 node: every topic is a
 ``std_msgs/String`` named ``NAMESPACE/topic``.
 
 How a sample travels is decided here, per topic, and not inherited from the
 middleware: the adapter's description is kept for a host that joins late; the
-state stream is best effort, because a state that arrives late is worth
-nothing and the next one is one period away; commands, receipts and reset
-requests are reliable.
+state stream prefers the latest value; commands, receipts and reset
+requests are reliable. ROS 1 uses latching and depth-one TCPROS queues.
 """
 
 from __future__ import annotations
 
 import time
 from collections.abc import Callable
+from contextlib import contextmanager
 
 from .._errors import AdapterError, OmoError
 from ..bus import COMMAND, INFO, RECEIPT, RESET, STATE
 from .endpoints import RosEndpoints
+from .runtime import require_ros as require_ros
+from .runtime import ros_node
 
 #: topic -> (kept for a late subscriber?, delivered reliably?)
 POLICY = {
@@ -33,22 +35,21 @@ RESTARTED = "restarted"
 _LOCKSTEP = {**POLICY, STATE: (True, True), RESTART: (False, True), RESTARTED: (False, True)}
 
 
-def require_ros():
-    """The ``rclpy`` module, or an error that says what to do about it."""
-    try:
-        import rclpy
-    except ImportError as error:
-        raise OmoError(
-            "ROS 2 is not available to this interpreter; start it from a ROS 2 shell "
-            "(source /opt/ros/<distro>/setup.bash)"
-        ) from error
-    return rclpy
-
-
 def topic_name(namespace: str, topic: str) -> str:
     """The full topic name, as a subscriber elsewhere writes it."""
     root = namespace.strip("/")
     return f"/{root}/{topic}" if root else f"/{topic}"
+
+
+@contextmanager
+def simulation_bus(name, namespace):
+    """Own the standalone adapter's node and bus until spinning has ended."""
+    with ros_node(name) as node:
+        bus = RosBus(node, namespace, publish=(INFO, STATE, RECEIPT))
+        try:
+            yield bus
+        finally:
+            bus.dispose()
 
 
 #: What a spin ends with once the node was shut down.
@@ -134,7 +135,21 @@ class RosBus:
         self._io.close()
 
     def _publisher(self, topic: str):
-        return self._io.publisher(self._string, self.name(topic), _qos(topic, self._policy))
+        return self._io.publisher(self._string, self.name(topic), self._qos(topic))
+
+    def _qos(self, topic):
+        keep, reliable = self._policy[topic]
+        if self._io.ros1:
+            return {"depth": 1, "durability": "transient_local" if keep else "volatile",
+                    "reliability": "reliable" if reliable else "best_effort"}
+        from rclpy.qos import DurabilityPolicy, HistoryPolicy, QoSProfile, ReliabilityPolicy
+
+        return QoSProfile(
+            history=HistoryPolicy.KEEP_LAST,
+            depth=1,
+            reliability=ReliabilityPolicy.RELIABLE if reliable else ReliabilityPolicy.BEST_EFFORT,
+            durability=DurabilityPolicy.TRANSIENT_LOCAL if keep else DurabilityPolicy.VOLATILE,
+        )
 
     def subscribe(
         self, topic: str, callback: Callable[[str], None], *, keep: bool = False
@@ -146,7 +161,7 @@ class RosBus:
                 self._handled += 1
                 callback(message["data"] if self._io.native else message.data)
 
-        self._io.subscribe(self._string, self.name(topic), on_message, _qos(topic, self._policy))
+        self._io.subscribe(self._string, self.name(topic), on_message, self._qos(topic))
 
     def every(self, period: float, callback: Callable[[], None]) -> None:
         # The callback gets nothing whatever rclpy hands a timer: on Humble
@@ -205,15 +220,3 @@ class RosBus:
     def _require_up(self) -> None:
         if not self._up():
             raise OmoError(_SHUT_DOWN)
-
-
-def _qos(topic: str, policy=POLICY):
-    from rclpy.qos import DurabilityPolicy, HistoryPolicy, QoSProfile, ReliabilityPolicy
-
-    keep, reliable = policy[topic]
-    return QoSProfile(
-        history=HistoryPolicy.KEEP_LAST,
-        depth=1,
-        reliability=ReliabilityPolicy.RELIABLE if reliable else ReliabilityPolicy.BEST_EFFORT,
-        durability=DurabilityPolicy.TRANSIENT_LOCAL if keep else DurabilityPolicy.VOLATILE,
-    )

@@ -21,10 +21,10 @@ import base64
 import json
 import math
 from dataclasses import asdict
-from functools import cache
+
+from botlab.compat import cache
 
 from ._errors import AdapterError
-from ._kernel import native
 from .contract import (
     _OUTPUT_KEYS,
     ACTIVE,
@@ -65,10 +65,21 @@ _VECTORS = (("orientation", 4), ("angular_velocity", 3), ("linear_acceleration",
 
 def encode_info(info: AdapterInfo) -> str:
     if info.protocol == WEB_PROTOCOL:
-        return _dump({
+        document = {
             "target_id": info.target_id, "protocol": info.protocol, "modes": list(info.modes),
             "control_period": info.control_period, "timestep": info.timestep, "dimensions": info.dimensions,
-        })
+        }
+        if info.wire is not None:
+            document["wire"] = info.wire
+        if info.protocol_minor is not None:
+            document["protocol_minor"] = info.protocol_minor
+        if info.clock_modes is not None:
+            document["clock_modes"] = list(info.clock_modes)
+        if info.default_clock_mode is not None:
+            document["default_clock_mode"] = info.default_clock_mode
+        if info.max_step_substeps is not None:
+            document["max_step_substeps"] = info.max_step_substeps
+        return _dump(document)
     return _dump(
         {
             "target_id": info.target_id,
@@ -123,6 +134,8 @@ def encode_state(state: RobotState) -> str:
             **({"sensors": {name: [base64.b64encode(raw).decode("ascii") for raw in slots]
                             for name, slots in state.sensors.items()}} if state.sensors is not None else {}),
             **({"session": state.session} if state.session is not None or state.qpos is not None else {}),
+            **({"last_applied_command_seq": state.last_applied_command_seq}
+               if state.last_applied_command_seq is not None else {}),
         }
     )
 
@@ -170,6 +183,55 @@ def _limits(value, joints) -> dict[str, JointLimits]:
     return limits
 
 
+#: What a page's description is made of on this, its protocol.
+_PAGE = frozenset({"target_id", "protocol", "modes", "control_period", "timestep", "dimensions"})
+#: What a page running BotLab's binary wire adds to it: the wire it speaks and the camera encodings
+#: it has and, with ``protocol_minor``, the clocks it can run on. This host commands in lockstep,
+#: which needs none of them: they are checked, and read no further.
+_PAGE_WIRE = frozenset({
+    "wire", "camera_encodings", "protocol_minor", "clock_modes", "default_clock_mode", "max_step_substeps",
+})
+
+
+def _page_wire(document) -> str | None:
+    """The name of what a page added that is not understood, or ``None``."""
+    if "wire" in document and not _text(document["wire"]):
+        return "wire"
+    encodings = document.get("camera_encodings")
+    if "camera_encodings" in document and not (isinstance(encodings, list) and all(map(_text, encodings))):
+        return "camera_encodings"
+    if "protocol_minor" in document and not _count(document["protocol_minor"]):
+        return "protocol_minor"
+    modes = document.get("clock_modes")
+    if "clock_modes" in document and not (
+        isinstance(modes, list) and modes and all(map(_text, modes)) and len(set(modes)) == len(modes)
+    ):
+        return "clock_modes"
+    if "default_clock_mode" in document and document["default_clock_mode"] not in (modes or []):
+        return "default_clock_mode"
+    if "max_step_substeps" in document and not (
+        _count(document["max_step_substeps"]) and document["max_step_substeps"] > 0
+    ):
+        return "max_step_substeps"
+    return None
+
+
+def _clock(value) -> bool:
+    """The clock a host asks a page to run on, as the page reads it: lockstep, with an optional
+    default number of physics steps a period; or realtime at a state rate, a command held for a time."""
+    if not isinstance(value, dict) or value.get("mode") not in ("lockstep", "realtime"):
+        return False
+    if value["mode"] == "lockstep":
+        return not value.keys() - {"mode", "default_substeps"} and (
+            "default_substeps" not in value
+            or (_count(value["default_substeps"]) and value["default_substeps"] > 0)
+        )
+    return value.keys() == {"mode", "state_rate_hz", "command_timeout_s"} and all(
+        _number(value[name]) is not None and value[name] > 0
+        for name in ("state_rate_hz", "command_timeout_s")
+    )
+
+
 def decode_info(text: str) -> AdapterInfo:
     """The adapter's description. Raises :class:`AdapterError` naming the
     field that is not understood: nothing can be driven without it."""
@@ -181,14 +243,25 @@ def decode_info(text: str) -> AdapterInfo:
     if _count(protocol) and protocol == WEB_PROTOCOL:
         dimensions = document.get("dimensions")
         if (target_id != "sim" or modes != [BOTLAB]
-                or document.keys() - {"target_id", "protocol", "modes", "control_period", "timestep", "dimensions"}):
+                or document.keys() - _PAGE - _PAGE_WIRE):
             raise AdapterError("web HIL requires BotLab project outputs")
+        problem = _page_wire(document)
+        if problem is not None:
+            raise AdapterError(f"the adapter's description is not understood: {problem}")
         if (_number(period) is None or _number(step) is None or not 0 < step <= period):
             raise AdapterError("invalid simulation control_period/timestep")
         if (not isinstance(dimensions, dict) or dimensions.keys() != {"nq", "nv", "nu"}
                 or not all(map(_count, dimensions.values()))):
             raise AdapterError("invalid simulation dimensions")
-        return AdapterInfo.browser(**dimensions, control_period=period, timestep=step)
+        clock_modes = document.get("clock_modes")
+        return AdapterInfo.browser(
+            **dimensions, control_period=period, timestep=step,
+            wire=document.get("wire"),
+            protocol_minor=document.get("protocol_minor"),
+            clock_modes=None if clock_modes is None else tuple(clock_modes),
+            default_clock_mode=document.get("default_clock_mode"),
+            max_step_substeps=document.get("max_step_substeps"),
+        )
     joints = document.get("joints")
     actuation = document.get("actuation")
     problem = None
@@ -239,9 +312,14 @@ def decode_info(text: str) -> AdapterInfo:
 
 @cache
 def _input_parser():
-    from botlab._runtime._display import parse_input_snapshot
+    from botlab.display import parse_input_snapshot
 
     return parse_input_snapshot
+
+
+def decode_controls(value) -> tuple:
+    """The page's user input as the contract carries it. Raises for what is not a snapshot."""
+    return _input_parser()(value)
 
 
 def _sensor_buffers(document, previous):
@@ -324,6 +402,15 @@ def decode_state(text: str, *, previous: RobotState | None = None) -> RobotState
     session = document.get("session")
     if session is not None and not _text(session):
         session, bad = None, True
+    last_applied = None
+    if "last_applied_command_seq" in document:
+        value = document["last_applied_command_seq"]
+        if value is None:
+            pass
+        elif _count(value):
+            last_applied = value
+        else:
+            bad = True
     qpos = qvel = None
     if "qpos" in document or "qvel" in document:
         qpos = _float_column(document.get("qpos"))
@@ -351,7 +438,7 @@ def decode_state(text: str, *, previous: RobotState | None = None) -> RobotState
             bad = True
         else:
             try:
-                controls = _input_parser()(document["controls"])
+                controls = decode_controls(document["controls"])
             except (ImportError, ValueError, OverflowError):
                 bad = True
     # Only the ordered page connection may reuse a slot. Internal subscribers
@@ -384,7 +471,7 @@ def decode_state(text: str, *, previous: RobotState | None = None) -> RobotState
     return RobotState(
         target_id, counts[0], counts[1], float(stamp), status,
         tuple(joints), inputs, imu, reason, qpos, qvel, session, sim_data, controls,
-        parameters, sensors, paused,
+        parameters, sensors, paused, None, last_applied,
     )
 
 
@@ -459,6 +546,19 @@ def decode_web_command(text: str):
 _FRAME_FIELDS = frozenset(CommandFrame.__dataclass_fields__)
 
 
+class RelayCommand(str):
+    """A command's JSON text, with the frame and display data the relay read from it.
+    The page's binary wire writes those. Reading the text again would double the work.
+    A command of a host in this process never had a text: it is empty."""
+
+    __slots__ = ("frame", "telemetry")
+
+    def __new__(cls, text, frame, telemetry):
+        command = super().__new__(cls, text)
+        command.frame, command.telemetry = frame, telemetry
+        return command
+
+
 def decode_relay_command(text: str):
     """Decode once and identify unchanged BotLab controls for the web relay.
 
@@ -499,32 +599,36 @@ _DISPLAY_FIELDS = frozenset(_DISPLAY_KEYS)
 
 
 def _web_command(document, text):
-    frame = frame_from_document(document, text)
-    telemetry = document.get("telemetry")
-    if not isinstance(telemetry, dict) or document.get("kind") != CONTROL:
-        return frame, None
-    # An invalid display sample must never prevent the next command or stop.
+    telemetry = document.get("telemetry") if document.get("kind") == CONTROL else None
+    return frame_from_document(document, text), displayed(telemetry)
+
+
+def displayed(telemetry) -> dict | None:
+    """What of a step's telemetry the page is shown; ``None`` when it cannot be read.
+    An invalid display sample must never prevent the next command or stop."""
+    if not isinstance(telemetry, dict):
+        return None
     if (not _count(telemetry.get("calls"))
             or _number(telemetry.get("inference_ms")) is None
             or _number(telemetry.get("compute_ms")) is None
             or (telemetry.get("receipt_ms") is not None and _number(telemetry["receipt_ms"]) is None)):
-        return frame, None
+        return None
     for name in ("metrics", "readback"):
         values = telemetry.get(name)
         if not isinstance(values, dict):
-            return frame, None
+            return None
         for value in values.values():
             if _number(value) is None:
-                return frame, None
+                return None
     if telemetry.keys() == _DISPLAY_FIELDS:
-        return frame, telemetry
+        return telemetry
     display = {k: telemetry.get(k) for k in _DISPLAY_KEYS}
     decisions = telemetry.get("decisions")
     events = telemetry.get("sceneEvents")
     keys = telemetry.get("claimedKeys")
-    if isinstance(keys, list) and keys and all(map(_text, keys)):
+    if isinstance(keys, (list, tuple)) and keys and all(map(_text, keys)):
         display["claimedKeys"] = keys
-    if isinstance(events, list) and events and all(isinstance(item, dict) for item in events):
+    if isinstance(events, (list, tuple)) and events and all(isinstance(item, dict) for item in events):
         # Event payloads are the only free-form display values. JSON exponent
         # overflow inside one must not break the command or other metrics.
         try:
@@ -533,13 +637,13 @@ def _web_command(document, text):
             pass
         else:
             display["sceneEvents"] = events
-    if isinstance(decisions, list) and all(
+    if isinstance(decisions, (list, tuple)) and all(
         isinstance(item, dict) and set(item) == {"nodeId", "stateCode", "elapsedSteps", "simTime"}
         and _text(item["nodeId"]) and type(item["stateCode"]) is int and _count(item["elapsedSteps"])
         and _number(item["simTime"]) is not None for item in decisions
     ):
         display["decisions"] = decisions
-    return frame, display
+    return display
 
 
 def frame_from_document(document, fallback=None):
@@ -567,7 +671,8 @@ def decode_reset(text: str) -> int | None:
 
 
 def decode_web_reset(text: str) -> tuple[int, dict | None] | None:
-    """The browser also accepts the controller's input and observation subscription."""
+    """The browser also accepts the controller's input and observation subscription, and the clock
+    the host asks it to run on."""
     document = _object(text)
     generation = document.get("generation")
     if not _count(generation):
@@ -576,7 +681,9 @@ def decode_web_reset(text: str) -> tuple[int, dict | None] | None:
         return generation, None
     project = document.get("project")
     if (len(document) != 2 or not isinstance(project, dict) or not {"plans", "fields"} <= project.keys()
-            or project.keys() - {"plans", "fields", "robot", "sensors", "parameters", "motionReset"}):
+            or project.keys() - {"plans", "fields", "robot", "clock", "sensors", "parameters", "motionReset"}):
+        return None
+    if "clock" in project and not _clock(project["clock"]):
         return None
     if "motionReset" in project:
         spec = project["motionReset"]
@@ -602,11 +709,15 @@ def decode_web_reset(text: str) -> tuple[int, dict | None] | None:
             return None
         seen = set()
         for node in nodes:
-            if (not isinstance(node, dict) or node.keys() != {"id", "type", "dims", "data"}
+            if (not isinstance(node, dict)
+                    or not {"id", "type", "dims", "data"} <= node.keys()
+                    or node.keys() - {"id", "type", "dims", "data", "rate_hz"}
                     or not _text(node["id"]) or node["id"] in seen or not isinstance(node["data"], dict)
                     or node["type"] not in SCENE_NODES
                     or not isinstance(node["dims"], list) or not node["dims"]
-                    or any(not _count(n) or not n for n in node["dims"])):
+                    or any(not _count(n) or not n for n in node["dims"])
+                    or ("rate_hz" in node and (
+                        _number(node["rate_hz"]) is None or node["rate_hz"] <= 0))):
                 return None
             seen.add(node["id"])
     fields, plans = project["fields"], project["plans"]
@@ -717,21 +828,11 @@ _decode = json.JSONDecoder(parse_constant=_reject).decode
 
 
 def _dump(value):
-    if native is not None:
-        encoded = native.encode_json(value)
-        if encoded is not NotImplemented:
-            return encoded
     return _encode(value)
 
 
 def _object(text, *, object_pairs_hook=None) -> dict:
     """The JSON object in ``text``; ``{}`` when the text is not one."""
-    if native is not None:
-        # Native decoding only succeeds for objects with unique keys at
-        # every level. A duplicate must visit the relay's pairs hook below.
-        value = native.decode_json(text)
-        if value is not NotImplemented:
-            return value if isinstance(value, dict) else {}
     try:
         if object_pairs_hook is None and isinstance(text, str):
             value = _decode(text)

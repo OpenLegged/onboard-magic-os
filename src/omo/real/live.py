@@ -16,41 +16,49 @@ import select
 import signal
 import sys
 import threading
-import time
-from contextlib import suppress
+from contextlib import ExitStack, suppress
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
+from botlab.compat import SLOTS
+
+from .. import _clock as time
 from .._errors import AuthorityError
 from ..adapter import load_manifest
-from ..contract import CONTROL, EFFORT, CommandFrame, RobotState
+from ..contract import CONTROL, EFFORT, POSITION_PD, CommandFrame, RobotState
+from ..wire import robot_sample
 from .control_log import ControlLog
+from .freshness import Freshness, InputTimes
 from .monitor import PULSE, USER_STOP
 from .ros_port import RosPort, require_output
 from .samples import LiveSample
 from .sender import Sender
 from .supervisor import MotionConsent, Supervisor
+from .timing import StartupTiming
 from .worker import compute_worker, open_policy
 
 
-def packet(state, calibrated=True, warnings=(), available=True):
+def packet(state, calibrated=True, warnings=(), available=True, joint_coordinates=None):
     return {
         "time": state.stamp, "calibrated": calibrated, "warnings": warnings, "available": available,
+        "joint_coordinates": joint_coordinates or ("calibrated" if calibrated else "sensor"),
         "joints": {j.name: {"position": j.position, "velocity": j.velocity, "effort": j.effort}
                    for j in state.joints},
         "imu": asdict(state.imu) if state.imu is not None else None,
+        **({"measurements": state.measurements} if state.measurements else {}),
     }
 
 
 def shadow(frame, manifest, elapsed, period):
     targets = {}
+    feedforward = manifest.feedforward_joints
     for name, value in frame.targets:
         if frame.mode == EFFORT:
             targets[name] = {"effort": value.tau}
         else:
             targets[name] = {
                 "position": value.q_des, "velocity": value.dq_des, "kp": value.kp, "kd": value.kd,
-                "effort": 0 if manifest.effort_mode == "zero" else value.tau_ff,
+                "effort": value.tau_ff if name in feedforward else 0,
                 "min": value.tau_min, "max": value.tau_max,
             }
     return {"mode": frame.mode, "time": elapsed, "period": period, "targets": targets}
@@ -107,7 +115,7 @@ class Lease:
             raise AuthorityError("start cancelled during handoff")
 
 
-@dataclass(frozen=True, slots=True)
+@dataclass(frozen=True, **SLOTS)
 class _Display:
     """Immutable references only. Building browser dictionaries belongs to the display thread."""
 
@@ -119,9 +127,11 @@ class _Display:
     sequence: int
     stats: dict | None
     first: bool
+    times: InputTimes | None = None
 
     def render(self, manifest, report):
-        sample = packet(self.state, calibrated=not manifest.sensor_coordinates)
+        corrections = manifest.corrections_for(self.state.target_id)
+        sample = packet(self.state, calibrated=corrections.complete, joint_coordinates=corrections.joint_coordinates)
         sample["command"] = shadow(self.sent, manifest, self.elapsed, self.period_s)
         if self.reference is not None:
             for name, value in self.reference.targets:
@@ -138,9 +148,7 @@ _RESTORING = object()
 
 
 def _send_loop(guard, port, alive, display, policy=None, sine=None, log=None):
-    port.enable(guard)
-    if policy is not None:
-        policy.log = log
+    sender = None
 
     def publish(frame):
         nonlocal before, after
@@ -162,14 +170,19 @@ def _send_loop(guard, port, alive, display, policy=None, sine=None, log=None):
 
     before = after = None
     stream = None
-    requested_state = queued_view = None
+    requested_state = requested_times = queued_view = None
 
     def on_written(sent, published_at):
-        state, sequence, telemetry = queued_view
-        display(_Display(state, sent, published_at - guard.first_control_at, sender.period_s,
-                         None, sequence, telemetry, True))
+        state, sequence, telemetry, reference, times = queued_view
+        elapsed = sine.elapsed if sine is not None else published_at - guard.first_control_at
+        display(_Display(state, sent, elapsed, sender.period_s, reference, sequence, telemetry, True, times))
 
-    sender = Sender(guard, send_checked=publish if log is not None else port.send, stop=port.stop)
+    def stop(frame):
+        if not guard.manifest.lifecycle.damping:
+            with suppress(Exception):
+                display(_RESTORING)
+        return port.stop(frame)
+
     failure = None
     last_view = None
     last_step = 0
@@ -177,7 +190,9 @@ def _send_loop(guard, port, alive, display, policy=None, sine=None, log=None):
 
     def wait(wake):
         if stream is not None:
-            wake = min(wake, guard.clock() + guard.health_s * .5, alive.deadline)
+            # Poll the lease and asynchronous writer even with no watchdog.
+            poll = .05 if guard.health_s is None else min(.05, guard.health_s * .5)
+            wake = min(wake, guard.clock() + poll, alive.deadline)
         deadline = guard.output_deadline
         if stream is None and deadline is not None:
             wake = min(wake, deadline)
@@ -214,28 +229,37 @@ def _send_loop(guard, port, alive, display, policy=None, sine=None, log=None):
             if guard.phase in ("armed", "active"):
                 guard._request_stop(str(failure) if failure is not None else "sender interrupted")
         if guard.phase == "stopping" and not guard.stop_sent:
-            sender.tick()
-        if guard.phase == "stopping" and guard.stop_sent:
-            receipt, stopped = port.confirm_stop()
-            # A broken or back-pressured pipe cannot delay restoration.
-            with suppress(Exception):
-                display(_RESTORING)
-            guard.confirm_stop(receipt, device_stopped=stopped)
+            if sender is not None:
+                sender.tick()
+            elif not guard.manifest.lifecycle.damping:
+                # Setup failed after takeover, before the first write.
+                guard.finish_commands(guard.pending, port.detach_writer)
 
     try:
+        port.enable(guard)
+        sender = Sender(guard, send_checked=publish if log is not None else port.send, stop=stop)
         if policy is not None:
-            stream = sender.delegate(port, policy.wire.mode, alive, log)
-            if stream is not None:
-                stream.on_written = on_written
+            policy.log = log
+        if policy is not None or sine is not None:
+            mode = POSITION_PD if sine is not None else policy.wire.mode
+            stream = sender.delegate(port, mode, alive, log, per_write=sine is not None,
+                                     duration_s=sine.duration_s if sine is not None else None)
+        if stream is not None:
+            stream.on_written = on_written
         while guard.phase in ("armed", "active"):
             # Observe physical takeover even on the final tick. Neither a
             # page cancellation nor a policy exception may use older health.
             if stream is not None:
                 stream.collect()
+                # A synchronous source needs the actual first-write time before
+                # sampling again. Let the native slot pace it, never a second timer.
+                if sine is not None and stream.pending is not None and alive():
+                    stream.collect(wait=True)
             started = guard.clock()
-            snapshot = stream is None or policy.due_at(started)
+            snapshot = stream is None or sine is not None or policy.due_at(started)
             if snapshot:
                 health, recording, stamp = port.sample()
+                times = getattr(port, "input_times", None)
                 if log is not None:
                     log.sample(started, guard.clock(), new_request=stream is not None)
             else:
@@ -251,9 +275,16 @@ def _send_loop(guard, port, alive, display, policy=None, sine=None, log=None):
             measured = None
             if sine is not None:
                 measured = read(recording, stamp)
-                frame = sine.tick(guard, measured[0])
+                requested_state, _, _, age = measured
+                requested_times = times
+                due = sender.next_due
+                if stream is not None and sine.requested_at is not None:
+                    due = sine.requested_at + sender.period_s
+                frame = sine.tick(guard, requested_state)
                 if frame is not None and log is not None:
-                    log.sine_result(sine.requested_at, guard.clock(), sender.next_due, measured[-1], frame.expires_at)
+                    log.sine_result(sine.requested_at, guard.clock(), due, age, frame.expires_at)
+                    if times is not None:
+                        log.current.skew_ms = times.skew_ms
                 end = "completed" if frame is None else None
             else:
                 frame = policy.poll(guard)
@@ -263,6 +294,9 @@ def _send_loop(guard, port, alive, display, policy=None, sine=None, log=None):
                     # The same mapped snapshot goes to both the worker and this write.
                     measured = read(recording, stamp)
                     policy.request(guard, measured, now, sampled_at=started)
+                    requested_times = times
+                    if log is not None and times is not None:
+                        log.current.skew_ms = times.skew_ms
                     if stream is not None:
                         # A static target and its display refer to this request.
                         # The native receiver tracks live health and header fields.
@@ -281,15 +315,19 @@ def _send_loop(guard, port, alive, display, policy=None, sine=None, log=None):
             if end == "completed":
                 finish("completed", normal=True)
                 break
-            if policy is not None:
-                if stream is not None:
-                    if frame is not None:
-                        guard.submit(frame, requested_at=policy.requested_at)
-                        queued_view = requested_state, policy.sequence, policy.telemetry
-                        port.send(frame)
-                        last_step = policy.sequence
+            source = sine if sine is not None else policy
+            if stream is not None:
+                if frame is not None:
+                    command = sender.limit(frame, requested_state)
+                    guard.submit(command, requested_at=source.requested_at)
+                    last_step = policy.sequence if policy is not None else 0
+                    queued_view = (requested_state, last_step, policy.telemetry if policy else None,
+                                   frame if sine is not None else None, requested_times)
+                    port.send(command)
+                if policy is not None:
                     wait(policy.deadline if policy.waiting else policy.due)
-                    continue
+                continue
+            if policy is not None:
                 if frame is None and policy.waiting and (
                     guard.sent_sequence is None or sender.period_s == policy.period_s
                 ):
@@ -299,7 +337,6 @@ def _send_loop(guard, port, alive, display, policy=None, sine=None, log=None):
                     continue
                 if measured is None:
                     measured = read(recording, stamp)
-            source = sine if sine is not None else policy
             if log is not None:
                 prepare = guard.clock()
             sent = sender.tick(health, recording=recording, stamp=stamp, frame=frame, sample=measured,
@@ -321,7 +358,7 @@ def _send_loop(guard, port, alive, display, policy=None, sine=None, log=None):
                     last_view, last_view_time = sent.targets, elapsed
                     display(_Display(measured[0], sent, elapsed, sender.period_s,
                                      frame if sine else None, last_step,
-                                     policy.telemetry if policy else None, first))
+                                     policy.telemetry if policy else None, first, times))
             wake = sender.next_due
             if policy is not None and not policy.waiting and last_step == policy.sequence:
                 wake = min(wake, policy.due)
@@ -345,24 +382,44 @@ def _send_loop(guard, port, alive, display, policy=None, sine=None, log=None):
         raise AuthorityError(guard.reason or "stop or on_stop unconfirmed")
 
 
-def _drive(folder, manifest, device, options, alive, log=None):
-    from contextlib import nullcontext
-
+def _prepare(folder, manifest, device, options):
     from .sine import Sine
+
+    if manifest is None:
+        manifest = load_manifest(folder)
     manifest = require_output(manifest, device, calibration="calibration" in options)
     if options.get("confirm_motion") is not True or "checks" in options:
         raise AuthorityError("motion confirmation required")
     consent = MotionConsent(device, options["generation"])
     protection = manifest.document["protection"]
-    watchdog = protection["sender_watchdog"]
+    watchdog = protection.get("sender_watchdog") or {}
     guard = Supervisor(manifest, device, options["generation"], secrets.token_hex(16),
-                       ttl_s=watchdog["ttl_s"], health_s=watchdog["health_s"],
-                       confirmation_s=(protection["stop_receipt"]["timeout_s"] if manifest.uses_stop_service
-                                       else watchdog["health_s"]))
+                       ttl_s=watchdog.get("ttl_s"), health_s=watchdog.get("health_s"),
+                       confirmation_s=manifest.lifecycle.command_timeout_s)
     sine = Sine(manifest, options["calibration"]) if "calibration" in options else None
+    return manifest, guard, consent, sine
+
+
+def _drive(folder, manifest, device, options, alive, log=None):
+    startup = StartupTiming(options)
+
+    def report_startup():
+        if log is not None:
+            # Diagnostics must never mask a control failure or prevent the stop report.
+            with suppress(Exception):
+                print("omo-startup: " + _encode(startup.report(log.first)), flush=True)
+
+    try:
+        with startup.phase("manifest"):
+            manifest, guard, consent, sine = _prepare(folder, manifest, device, options)
+    except BaseException:
+        report_startup()
+        raise
+
     updates = queue.Queue(maxsize=2)
 
     def show():
+        freshness = Freshness()
         while True:
             entry = updates.get()
             if entry is None:
@@ -381,10 +438,12 @@ def _drive(folder, manifest, device, options, alive, log=None):
                         report = {"metrics": {}, "readback": {}}
                 pack = time.monotonic()
                 sample = item.render(manifest, report)
+                if item.times is not None:
+                    sample["freshness"] = freshness.report(item.times)
                 start = time.monotonic()
                 if row is not None:
                     row.max_pack_ms = max(row.max_pack_ms or 0., (start - pack) * 1000)
-                line = "omo-live: " + _encode(sample)
+                line = robot_sample.line(sample)
                 encoded = time.monotonic()
                 print(line, flush=True)
                 if row is not None:
@@ -408,11 +467,31 @@ def _drive(folder, manifest, device, options, alive, log=None):
     monitor.start()
     port = None
     try:
-        with nullcontext() if sine else open_policy(folder, alive, guard) as policy, RosPort(manifest, device, output=True) as port:
-            # Collect the import and discovery object graph before takeover.
-            gc.collect()
-            guard.acquire_and_arm(port.inspect_health, consent, check=alive.check)
-            _send_loop(guard, port, alive, display, policy, sine, log)
+        with ExitStack() as stack:
+            policy = None
+            if sine is None:
+                with startup.phase("policy"):
+                    kwargs = {key: options[key] for key in ("keyboard_fd", "warm_policy") if key in options}
+                    policy = stack.enter_context(
+                        open_policy(folder, alive, guard, options.get("policy_cpus"),
+                                     prefer=options.get("policy_prefer") is True, **kwargs))
+            with startup.phase("ros"):
+                port = stack.enter_context(RosPort(manifest, device, output=True))
+            with startup.phase("gc"):
+                gc.collect()
+
+            def inspect():
+                with startup.phase("inspect"):
+                    return port.inspect_health()
+
+            with startup.phase("handoff"):
+                guard.acquire_and_arm(inspect, consent, check=alive.check, startup=startup)
+            try:
+                _send_loop(guard, port, alive, display, policy, sine, log)
+            except Exception:
+                if guard.first_control_at is None and not guard.cancelled_before_control:
+                    startup.failed = "first_publish"
+                raise
     finally:
         if monitor.is_alive():
             try:
@@ -420,6 +499,7 @@ def _drive(folder, manifest, device, options, alive, log=None):
                 monitor.join(.2)
             except queue.Full:
                 pass
+        report_startup()
         if log is not None:
             try:
                 summary = log.save(guard.generation)
@@ -429,6 +509,8 @@ def _drive(folder, manifest, device, options, alive, log=None):
                 print("omo-timing: " + _encode(summary), flush=True)
         result = {"stop_confirmed": guard.stop_confirmed, "released": guard.released,
                   "lifecycle": guard.lifecycle_report()}
+        if guard.released and not manifest.lifecycle.damping:
+            result["on_stop_completed"] = True
         if port is not None and not guard.released and guard.sent_sequence is None:
             result["control_output"] = "unconfirmed" if port.publish_attempted else "not_attempted"
         if guard.damping_sent:
@@ -440,23 +522,26 @@ def _drive(folder, manifest, device, options, alive, log=None):
 
 def main(args):
     if args[0] == "compute":
-        compute_worker(Path(args[1]), int(args[2]), int(args[3]))
+        compute_worker(Path(args[1]), *map(int, args[2:]))
         return
     folder, device = Path(args[1]), args[2]
     alive = Lease()
     for sig in (signal.SIGINT, signal.SIGTERM):
         signal.signal(sig, alive.cancel)
-    manifest = load_manifest(folder)
     if args[0] == "observe":
+        manifest = load_manifest(folder)
+        freshness = Freshness()
         with RosPort(manifest, device) as port:
             while alive():
                 read = port.read()
-                sample = packet(read.state, read.calibrated, read.warnings, read.available)
+                sample = packet(read.state, read.calibrated, read.warnings, read.available, read.joint_coordinates)
+                if port.input_times is not None:
+                    sample["freshness"] = freshness.report(port.input_times)
                 sample["_observed"] = time.monotonic()
-                print("omo-live: " + _encode(sample), flush=True)
+                print(robot_sample.line(sample), flush=True)
                 time.sleep(1 / 30)
     elif args[0] == "drive":
-        _drive(folder, manifest, device, json.loads(args[3]), alive, log=ControlLog())
+        _drive(folder, None, device, json.loads(args[3]), alive, log=ControlLog())
 
 
 if __name__ == "__main__":

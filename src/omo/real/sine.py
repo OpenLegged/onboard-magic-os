@@ -5,9 +5,10 @@ from __future__ import annotations
 import math
 
 from .._errors import AdapterError, AuthorityError
-from ..contract import POSITION_PD, CommandFrame, PositionPd, RobotState, _number
-from .proposals import _limit, _position_limit
+from ..contract import POSITION_PD, CommandFrame, PositionPd, Range, RobotState, _number
+from .proposals import _gain_limits, _limit, _position_limit, _velocity_limit
 from .supervisor import Supervisor
+from .timing import command_deadline
 
 
 def _require(condition, message):
@@ -26,7 +27,9 @@ def calibration_gains(manifest):
     doc = manifest.document
     names = doc["joints"]["canonical_order"]
     _require(names, "missing canonical joint order")
-    _require(POSITION_PD in (doc["capabilities"]["command_modes"] or ()), "position_pd required")
+    _require(POSITION_PD in manifest.controller_modes
+             and all("position" in fields for fields in manifest.joint_output_fields.values()),
+             "position_pd calibration requires a position output for every joint")
     gains = doc["behaviors"].get("hold")
     if gains is None:
         source = "robot.preset"
@@ -35,15 +38,37 @@ def calibration_gains(manifest):
     else:
         source = "behaviors.hold"
         _require(gains.get("mode") == POSITION_PD, "behaviors.hold.mode must be position_pd")
-    limits = doc["limits"]["gains"] or {}
+    limits = _gain_limits(manifest)
     for key in ("kp", "kd"):
         values = gains.get(key)
         _require(isinstance(values, dict) and values.keys() == set(names), f"{source}.{key} must cover all joints")
         for name, value in values.items():
-            _within(value, _limit(limits.get(key), f"gains.{key}", name), name, key)
+            bounds = limits[name].get(key)
+            _within(value, bounds, name, key)
             _require(value > 0 if key == "kp" else value >= 0,
                      f"{name}: expected positive kp and nonnegative kd")
     return {"kp": gains["kp"], "kd": gains["kd"]}
+
+
+def calibration_velocity_limits(manifest):
+    """Preflight feedback bounds for the selected joint and every held joint."""
+    calibration = manifest.document.get("calibration") or {}
+    maximum = calibration.get("sine_max_velocity")
+    if maximum is not None:
+        device = calibration.get("device_id")
+        _require(device and device == manifest.live_device, "sine_max_velocity requires a matching device_id")
+    result = {}
+    for name in manifest.document["joints"]["canonical_order"]:
+        velocity = _velocity_limit(manifest, name)
+        if maximum is not None:
+            cap = maximum.get(name) if isinstance(maximum, dict) else maximum
+            _require(_number(cap) and cap > 0, f"{name}: invalid sine_max_velocity")
+            velocity = (Range(-cap, cap) if velocity is None else
+                        Range(max(-cap, velocity.low), min(cap, velocity.high)))
+        _require(velocity is not None, f"{name}: provide calibration.sine_max_velocity or limits.velocity")
+        _within(0, velocity, name, "hold velocity")
+        result[name] = velocity
+    return result
 
 
 class Sine:
@@ -60,23 +85,30 @@ class Sine:
         self._names = tuple(doc["joints"]["canonical_order"] or ())
         _require(self._joint in self._names, "unknown canonical joint")
         self._amplitude = settings["amplitude"]
-        self._duration = settings["duration"]
+        self.duration_s = settings["duration"]
         self._omega = math.tau * settings["frequency"]
         hz = (doc["io"]["rates"] or {}).get("command_hz")
-        _require(_number(hz) and 2 * settings["frequency"] < hz and _number(self._omega * self._duration),
+        _require(_number(hz) and 2 * settings["frequency"] < hz and _number(self._omega * self.duration_s),
                  "frequency must be below half the command rate and phase must be finite")
         hold = calibration_gains(manifest)
+        velocities = calibration_velocity_limits(manifest)
         self._settings = {}
         limits = doc["limits"]
         slew = limits.get("slew")
         for name in self._names:
             position = _position_limit(manifest, name, calibration=True)
-            velocity, effort = (_limit(limits[k], k, name) for k in ("velocity", "effort"))
+            velocity = velocities[name]
+            effort = _limit(limits["effort"], "effort", name)
             kp, kd = hold["kp"][name], hold["kd"][name]
             _within(0, effort, name, "feedforward")
             speed = self._omega * self._amplitude if name == self._joint else 0
             _within(speed, velocity, name, "peak velocity")
             _within(-speed, velocity, name, "peak velocity")
+            # Also bound amplitude independently of frequency. A stationary
+            # joint at the measured origin must tolerate either target peak.
+            if name == self._joint:
+                _within(kp * self._amplitude, effort, name, "amplitude PD effort")
+                _within(-kp * self._amplitude, effort, name, "amplitude PD effort")
             if slew is not None:
                 rate = slew.get(name)
                 _require(_number(rate) and rate > 0, f"limits.slew.{name}: expected a positive rate")
@@ -121,7 +153,7 @@ class Sine:
             self._guard = guard
         self.requested_at = now
         self.elapsed = 0. if guard.first_control_at is None else now - guard.first_control_at
-        if self.elapsed >= self._duration:
+        if self.elapsed >= self.duration_s:
             return None
         offset = self._amplitude * math.sin(self._omega * self.elapsed)
         targets = []
@@ -137,4 +169,4 @@ class Sine:
             targets.append((name, PositionPd(q, 0., kp, kd, 0., effort.low, effort.high)))
         self._sequence += 1
         return CommandFrame(guard.target, guard.generation, guard.session, "omo", "calibration",
-                            self._sequence, now + guard.ttl, mode=POSITION_PD, targets=tuple(targets))
+                            self._sequence, command_deadline(now, guard.ttl), mode=POSITION_PD, targets=tuple(targets))

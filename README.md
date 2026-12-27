@@ -1,50 +1,88 @@
+English | [中文](README.zh.md)
+
 # Onboard Magic OS (OMO)
 
-OMO 把 BotLab 项目部署到 Linux 板卡上，运行项目的控制器、控制图和模型。网页和板卡共用一套项目格式。切换到真机时，OMO 按项目的 `config/sim2real.yaml` 连接原厂 ROS 2 接口。
+OMO deploys BotLab projects to Linux boards and runs their controllers, control plans, and models. The browser and the board share one project format. For real robots, OMO connects to the vendor's ROS 1 or ROS 2 interfaces through the project's `config/sim2real.yaml`.
 
-- **[网页 HIL](docs/hil.md)**　板卡计算控制指令，网页收到指令后推进物理仿真。普通 HIL 无需实体机器人，也可以在电脑上验证。
-- **[真机调试](docs/real-ros-port.md)**　从工具箱启动数据采集或关节标定，也可以在板卡上运行项目。进入模式本身不会采集数据或启动电机。
+## Features
 
-[文档索引](docs/README.md) · [当前架构](docs/architecture.md) · [机型配置](docs/sim2real.md) · [English setup](docs/hil-assistant.en.md) · [Python SDK and CLI](docs/sdk-cli.md)
+- **Control plans and onboard tasks** — Static control plans can be deployed directly; independent onboard tasks are started and managed explicitly on the board. See [Control plans and onboard tasks](docs/control-plan.md).
+- **Web HIL** — The board runs the complete controller, including model inference, and the browser steps MuJoCo physics. During a run, the controller process reads and writes the page connection directly over the OMOB v1 binary wire, with no per-frame gateway or ROS relay ([page link](docs/page-link.md)). HIL supports **lockstep** mode (one control period per matched state/command pair, for frame-by-frame comparison) and **realtime** mode (physics advances on the wall clock; the controller consumes the latest state each period and reports skipped periods; `state_hz` is configurable in `config/runtime.yaml`). See [Web HIL](docs/hil.md).
+- **Pluggable inference acceleration** — On supported boards, models run on the NPU or BPU by default after verification against CPU output; a CPU-vs-accelerator benchmark keeps the CPU path when it is faster. Built-in backends are `rknn`, `bpu`, `tensorrt`, `openvino`, `qnn`, `cann`, and `huixi`; third-party packages can register more under the `botlab.inference.backends` entry-point group. Use `omo accelerate prepare` / `omo accelerate verify`, `--accelerator`, `--no-accelerators`, or `OMO_ACCELERATORS` to choose or disable acceleration. A selected accelerator fails loudly instead of silently falling back to CPU. See [Controller model acceleration](docs/acceleration.md).
+- **Real-robot debugging and ROS 1/2** — Map vendor nodes, topics, message types, fields, units, and joint order in `config/sim2real.yaml`. ROS 1 and ROS 2 are both supported, including ROS 2 Foxy native typesupport and QoS handling, and explicit read-only bare DDS inputs (`source: bare_dds`). Optional native C++ transport extensions are used when available, with `rospy`/`rclpy` fallbacks. BotLab provides read-only capture, joint calibration, policy output, lifecycle start/stop steps, stop damping, and per-frame timing logs. The management protocol also exposes the `ros.topics` read-only query for the active ROS graph's topics without creating publishers or writing topics. See [Real-robot debugging](docs/real-ros-port.md) and [Sim2Real configuration](docs/sim2real.md).
+- **Board terminal** — On POSIX boards, the management channel provides interactive PTY terminal sessions (`terminal.open`, `terminal.input`, `terminal.resize`, `terminal.close`, with `terminal.output` and `terminal.exit` events); device `status` advertises `capabilities.terminal`.
+- **Board deployment and upgrades** — Deploy and switch versioned builds per project, inspect runtime status, upgrade OMO over the existing WebSocket connection with automatic rollback on failure, or install and upgrade offline over SSH. See [Installation and releases](docs/install-release.md).
 
-## 两步连接 BotLab
+## Connect BotLab in two steps
 
-使用支持 `omo` 管道和网页 HIL 协议 v3 的 BotLab。打开「硬件 → 添加设备 → 安装引导」，在手动安装区填写板卡的 SSH 地址。以下是 macOS 和 Linux 示例，请把 `user@board.local` 换成实际地址。Windows PowerShell、环境要求和排错见[安装指南](docs/hil-assistant.md)。
+**Install once over SSH, then connect directly over LAN or USB by default.** Both connection methods share one OMO service, device ID, `~/botlab` project directory, and exclusive device lock. After connecting, you can deploy projects, run Web HIL, and debug a real robot. Stop the task and wait for the board to confirm before switching connections.
 
-**1. 在电脑的空目录中执行安装命令。** 电脑从 GitHub `main` 下载并通过 SSH 安装到板卡。首次安装自动生成设备 ID，也可在命令末尾添加 `--device ID`。安装器会在工具链可用时编译 [C++ 扩展](docs/install-release.md#执行内核)。首次安装完成后服务保持停止。
+Open **Hardware → Add device → Setup guide**, expand **Manual setup** (collapsed by default), and enter the board's SSH address. The examples below are for macOS and Linux; replace `user@board.local` with the real address. Windows PowerShell, requirements, and troubleshooting are in the [OMO usage guide (for AI assistants)](docs/omo-assistant.en.md) ([中文](docs/omo-assistant.md)).
+
+**1. Run the installer from an empty directory on your computer.** Prefer the revision-specific command from the setup guide. The example below downloads from GitHub `main`, prepares the packages on the computer, and installs over SSH; the board needs no internet access. A first install generates a device ID; add `--device ID` to choose one. If the board has ROS 1 or ROS 2, add `--ros-setup /absolute/path/setup.bash` for the environment script the robot actually uses (the installer never looks for it). Add `--token TOKEN` to set a custom direct-connect token; the default `botworld` is public. OMO is pure Python and ships no C++ compute kernel, so the board needs no C++ compiler. When a matching C++ toolchain and CPython `Python.h` are available, the installer builds and verifies the optional ROS 1/ROS 2 transport extensions; otherwise it skips them. The service stays stopped after a first install.
 
 ```bash
 (curl -fL --connect-timeout 8 --max-time 30 -o install_board.py -H 'Accept: application/vnd.github.raw+json' 'https://api.github.com/repos/OpenLegged/onboard-magic-os/contents/scripts/install_board.py?ref=main' ||
  curl -fL --connect-timeout 8 --max-time 30 -o install_board.py 'https://raw.githubusercontent.com/OpenLegged/onboard-magic-os/main/scripts/install_board.py') && python3 install_board.py user@board.local
 ```
 
-**2. 在电脑上执行网页生成的连接命令，保持终端打开。** 这一步建立 SSH 转发，检查并按需启动 OMO，等待网关就绪后授权当前网页。`--origin` 应与正在使用的网页来源完全一致。以下以 `https://botlab.enkeebot.com` 为例。
+The installer creates `~/.local/bin/omo` on the board without modifying shell configuration. Use `omo` in a new login session; if your shell cannot find it, use `~/.local/bin/omo` (for example `~/.local/bin/omo status`).
+
+**2. Start OMO and connect directly over [LAN or USB](docs/hil.md#局域网和-usb-直连).** From the computer, using the installing account:
 
 ```bash
-ssh -t -o ExitOnForwardFailure=yes -o ServerAliveInterval=15 -L 127.0.0.1:50060:127.0.0.1:50060 user@board.local '~/.omo/runtime/current/bin/python -I ~/.omo/runtime/board_services.py connect --origin https://botlab.enkeebot.com'
+ssh user@board.local '~/.local/bin/omo start --autostart'
 ```
 
-回到「添加设备」，只填终端显示的**设备 ID** 和 **WS 地址**（默认 `ws://127.0.0.1:50060`），保存后点「连接」。下次连接只需重做第 2 步。Ctrl+C 会结束转发并撤销本次网页授权，板端服务可继续运行。
+Confirm the output contains `OMO: running` and `Boot autostart: yes`. `--autostart` enables lingering for that account and `omo-hil.target`, so OMO keeps running after SSH exits and starts at boot; boot only starts OMO, not a project. To start the service while preserving existing settings, run `omo start` on the board. See [troubleshooting](docs/omo-assistant.en.md#4-troubleshooting) if permissions are missing or an older version is installed.
 
-## 第一次运行
+On the board, `omo status` shows service state, linger and autostart settings, device ID, and addresses without starting the service or displaying tokens. Run `omo token` to show the device ID and current direct token without starting the service.
 
-打开可信项目，在编辑或演示模式启动网页 HIL。BotLab 会编译、部署并启动当前版本。单独「部署当前项目」只更新板卡上的版本。结束时点「停止」，等设备返回结果再切换版本或断开连接。
+In BotLab's **Add device**, enter the device ID and a board private-network address reachable from the computer (for example `ws://192.168.1.20:50060`). No Linux password or SSH tunnel is needed. New devices prefill the default token `botworld`; replace it if the board uses another token. Allow local-network access when the browser prompts. Because `botworld` is public, set a custom token with `--token` during installation on shared networks.
 
-**HIL 也可能使真机运动。** 板卡会执行项目 Python 代码。HIL 的策略输出只送到网页，但项目还可声明板端启停命令和真机停止阻尼。运行前请在 BotLab 查看[启停步骤与授权](docs/sim2real.md#板端控制权交接)。保存授权本身不会启动项目。
+**Fallback · SSH tunnel** — If the computer cannot reach the board's private port directly but SSH allows port forwarding, expand **Manual setup** and **SSH tunnel options** in the setup guide, then run the generated command on the computer and keep the terminal open. The command first runs `omo start --autostart` on the board and only opens the tunnel if the service starts with lingering and boot autostart verified; it then forwards SSH and authorizes the current web origin through `board_services.py connect --origin`. `--origin` must exactly match the web origin in use. The example below uses `https://botlab.enkeebot.com`.
 
-## 继续阅读
+```bash
+ssh -t -o ExitOnForwardFailure=yes -o ServerAliveInterval=15 -L 127.0.0.1:50060:127.0.0.1:50060 user@board.local '~/.local/bin/omo start --autostart && ~/.omo/runtime/current/bin/python -I ~/.omo/runtime/board_services.py connect --origin https://botlab.enkeebot.com'
+```
 
-| 要做的事 | 文档 |
+Back in **Add device**, enter the **device ID** shown in the terminal and the WS address `ws://127.0.0.1:50060`, then save and click **Connect**. Allow loopback access if prompted. SSH authorization on the board does not automatically grant browser access. Ctrl+C ends the tunnel and revokes this web authorization while the board service keeps running.
+
+## First run
+
+Open a trusted project and start Web HIL in Edit or Presentation mode. BotLab compiles, deploys, and starts the current version. **Deploy current project** alone only updates the version on the board. Click **Stop** and wait for the board to confirm before switching versions or disconnecting.
+
+**HIL can also move a physical robot.** The board executes project Python code. HIL policy outputs go only to the browser, but a project can declare board-side start/stop commands and real-robot stop damping. Review the [start/stop steps and authorization](docs/sim2real.md#板端控制权交接) in BotLab before running. Saving an approval does not start the project.
+
+## Common commands
+
+| Task | Command |
 | --- | --- |
-| 理解进程、消息路径和时钟 | [当前架构](docs/architecture.md) |
-| 查看部署版本、监控和耗时 | [网页 HIL](docs/hil.md) |
-| 接入机型、检查 ROS 映射 | [配置契约](docs/sim2real.md) · [YAML 模板](docs/config/sim2real.yaml) |
-| 采集数据、标定关节、运行策略 | [真机调试](docs/real-ros-port.md) |
-| 升级、离线安装或回退 | [安装与发行](docs/install-release.md) |
-| 创建项目、运行本机仿真或控制网页 | [项目搭建](docs/project-setup.md) · [SDK 与 CLI](docs/sdk-cli.md) · [网页控制](docs/control-assistant.md) |
-| 查询旧版推理服务、历史计划和性能对照 | [文档归档](docs/archive/README.md) |
+| Show version | `omo --version` |
+| Show board service status | `omo status` |
+| Start service / enable boot autostart | `omo start` / `omo start --autostart` |
+| Show direct-connect token | `omo token` |
+| Run local MuJoCo simulation | `omo sim PROJECT --seconds 2` |
+| Check Sim2Real configuration | `omo adapter check PROJECT` |
+| Prepare / verify an accelerator artifact | `omo accelerate prepare MODEL --backend rknn --out DIR --options '{"target_platform":"rk3588"}'` / `omo accelerate verify MODEL --artifact DIR --samples SAMPLES.npz` |
+| Force CPU or select an artifact | `omo sim PROJECT --no-accelerators` / `omo sim PROJECT --accelerator DIR` |
+| Development checks | `uv sync --locked --extra dev`, `uv run ruff check .`, `uv run pytest` |
 
-OMO 发行包已包含 `botlab` SDK。已有项目可以继续使用 `from botlab import ...`。请使用独立的 Python 3.10+ 环境，避免与旧的 `botlab-python` 同时写入 `botlab/`。安装后可运行 `botlab docs` 查找随包文档。
+## Documentation
+
+| Topic | Documentation |
+| --- | --- |
+| Start here | [Documentation index](docs/README.md) · [Current architecture](docs/architecture.md) |
+| Install, connect, upgrade, rollback | [OMO usage guide (for AI assistants)](docs/omo-assistant.en.md) ([中文](docs/omo-assistant.md)) · [Installation and releases](docs/install-release.md) |
+| Web HIL, direct link, realtime and lockstep | [Web HIL](docs/hil.md) · [Direct board protocol](docs/board-channel.md) · [Page link and controller process](docs/page-link.md) |
+| Model acceleration and plugins | [Controller model acceleration](docs/acceleration.md) |
+| Robot profiles and ROS 1/2 | [Sim2Real configuration](docs/sim2real.md) · [YAML templates](docs/config/sim2real.yaml) · [Real-robot debugging](docs/real-ros-port.md) |
+| Control plans and native runtime | [Control plans and onboard tasks](docs/control-plan.md) · [Standalone C++ runtime](docs/native-runtime.md) |
+| Projects, SDK, and CLI | [Project setup](docs/project-setup.md) · [Python SDK and CLI](docs/sdk-cli.md) · [Error guide](docs/error-guide.md) |
+| Control the browser page from a CLI | [Control CLI runbook](docs/control-assistant.md) ([English](docs/control-assistant.en.md)) |
+| Legacy designs and experiments | [Documentation archive](docs/archive/README.md) |
+
+OMO uses a pinned [botlab-python](https://github.com/OpenLegged/botlab-python) for the SDK and shared runtime. Existing projects can keep using `from botlab import ...`. Install OMO in an isolated Python 3.8+ environment. `botlab docs` locates the SDK documentation; OMO documentation ships in `omo/docs/`. The board installer installs the `runtime` extra and configures `omo serve`.
 
 ## License
 

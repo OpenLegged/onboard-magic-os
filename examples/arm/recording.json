@@ -1,7 +1,7 @@
 {
   "device_id": "demo",
-  "model": "ExampleArm",
-  "adapter": {"id": "bench", "version": "1.0.0", "interface_version": 1},
+  "model": "OMO arm",
+  "adapter": {"id": "robot-683c51c2e8589019", "version": "9c327a0a10d95a37e917968f2f76dafebae189a24ac2cf49218109f6dda9be50", "interface_version": 1},
   "samples": [
     {
       "received_s": 100.004,

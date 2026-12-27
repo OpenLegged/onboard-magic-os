@@ -1,6 +1,6 @@
 # OMO 文档归档
 
-新项目从[当前架构](../architecture.md)、[安装与配对](../hil-assistant.md)、[网页 HIL](../hil.md) 和[真机调试](../real-ros-port.md)开始。下列文档用于了解历史设计、复核试验或维护已有部署。
+新项目从[当前架构](../architecture.md)、[安装与配对](../omo-assistant.md)、[网页 HIL](../hil.md) 和[真机调试](../real-ros-port.md)开始。下列文档用于了解历史设计、复核试验或维护已有部署。
 
 | 内容 | 适用范围 |
 | --- | --- |

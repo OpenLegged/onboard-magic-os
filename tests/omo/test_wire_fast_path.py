@@ -1,13 +1,11 @@
 """The usual envelope and numeric shortcuts keep the portable wire format."""
 
 import json
-import math
 
 import pytest
 
 from omo import transport
 from omo._errors import OmoError
-from omo._kernel import native
 from omo.wire import decode, encode
 from tests.omo.test_forward_web_command import DISPLAY, FRAME
 
@@ -53,28 +51,3 @@ def test_matching_telemetry_keys_still_require_valid_values(change):
     assert transport.decode_relay_command(wire) == (FRAME, None, False)
 
 
-@pytest.mark.skipif(native is None, reason="optional C++ extension")
-def test_small_whole_values_keep_sign_type_and_decimal_boundaries():
-    values = [-0.0, 0.0, 0, 1, -1, 999999999, -999999999.0, 1e9, -1e9,
-              math.nextafter(1e9, 0), math.nextafter(1.0, 0)]
-    assert native.encode_json(values) == json.dumps(values, separators=(",", ":"))
-    for token in ("-0", "-0.0", "0e0", "-0.0e3", "1e0", "10.01", "10.00", "12.0e-2",
-                  "999999999", "-999999999.0", "1000000000", "1.0000000000000002"):
-        assert repr(native.decode_json(token)) == repr(json.loads(token))
-
-
-@pytest.mark.skipif(native is None, reason="optional C++ extension")
-@pytest.mark.parametrize("topic", ["state", "receipt"])
-def test_complete_browser_envelope_requires_its_exact_length_and_escaping(topic):
-    for text in ("", '{"stamp":1.25,"target_id":"sim"}', '\\', 'a"b\\c', '"', "x" * 60000):
-        frame = encode(topic, text)
-        assert native.decode_envelope(frame) == decode(bytearray(frame)) == (topic, text, False)
-        for bad in (frame[:-1], frame + frame, frame[1:], encode(topic, text, keep=True)):
-            assert native.decode_envelope(bad) is NotImplemented
-    for text in ("雪", "\r", "\0", "a\nb"):
-        frame = encode(topic, text)
-        assert native.decode_envelope(frame) is NotImplemented
-        assert decode(bytearray(frame)) == (topic, text, False)
-    for raw in (b'bad"', b'a\\x', b'\xff', b'\x01', b'a\\', b'a", "text": "b'):
-        frame = packet(b'{"topic": "' + topic.encode() + b'", "text": "' + raw + b'", "keep": false}')
-        assert native.decode_envelope(frame) is NotImplemented

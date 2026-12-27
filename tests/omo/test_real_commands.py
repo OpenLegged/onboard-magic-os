@@ -9,16 +9,15 @@ from types import SimpleNamespace
 import pytest
 
 from omo._errors import AdapterError
-from omo.adapter import load_manifest, validate_manifest
-from omo.adapter.manifest import ManifestError
+from omo.adapter.manifest import ManifestError, _validate_profile
 from omo.contract import EFFORT, Effort
 from omo.real.commands import CommandEncoder, encode_command, fill_command
-from tests.omo.conftest import EXAMPLE, control, pd, set_field, stop
+from tests.omo.conftest import control, direct_document, pd, set_field, stop
 
 
 @pytest.fixture
 def arm():
-    doc = load_manifest(EXAMPLE).document
+    doc = direct_document()
     doc["calibration"]["joints"]["joint1"]["zero_rad"] = -0.125
     doc["io"]["joint_state"]["fields"].update(items="joints")
     doc["io"]["joint_command"].update(
@@ -52,18 +51,18 @@ def arm():
 
 
 def encode(arm):
-    return encode_command(validate_manifest(arm.doc), arm.frame, **arm.args)
+    return encode_command(_validate_profile(arm.doc), arm.frame, **arm.args)
 
 
-@pytest.mark.parametrize("mode", ["pd_error", None, "pd", "", False, 1, [], {}])
-def test_unknown_effort_mode_fails_during_manifest_validation(arm, mode):
+@pytest.mark.parametrize("mode", ["zero", "feedforward", "pd_error", None, False])
+def test_removed_effort_mode_fails_during_manifest_validation(arm, mode):
     arm.spec["effort_mode"] = mode
     with pytest.raises(ManifestError, match=r"io\.joint_command\.effort_mode"):
-        validate_manifest(arm.doc)
+        _validate_profile(arm.doc)
 
 
 def test_zero_suppresses_nonzero_feedforward_without_needing_sensor_values(arm):
-    arm.spec["effort_mode"] = "zero"
+    arm.spec["fields"]["effort"] = {"constant": 0}
     assert [row["effort"] for row in encode(arm)["joints"]] == [0.0, 0.0]
 
 
@@ -119,6 +118,8 @@ def test_nested_effort_and_custom_header_paths_preserve_zero_measurement(arm):
     )
     arm.state["src"] = {"id": "tool", "measured": {"sec": 0, "nanosec": 0}}
     arm.spec["fields"].update(items="data.rows", effort="motor.tau")
+    for key in ("position", "velocity", "kp", "kd"):
+        del arm.spec["fields"][key], arm.spec["units"][key]
     values = encode(arm)
     assert values["header"]["meas_stamp"] == {"sec": 0, "nanosec": 0}
     assert values["header"]["frame_id"] == "tool"
@@ -140,7 +141,7 @@ def test_parallel_state_to_item_command_uses_current_order_on_each_call(arm):
 
 def test_prepared_encoder_reuses_mapping_but_reads_each_frame_and_vendor_order(arm, monkeypatch):
     arm.spec["units"].update(position="deg", kp="Nm/deg")
-    encoder = CommandEncoder(validate_manifest(arm.doc))
+    encoder = CommandEncoder(_validate_profile(arm.doc))
     encoder.prepare(arm.frame.target_id, arm.frame.mode)
     monkeypatch.setattr("omo.real.commands._mapping", lambda *_: pytest.fail("mapping rebuilt during send"))
     first = encoder(arm.frame, **arm.args)
@@ -165,7 +166,7 @@ def test_prepared_encoder_reuses_mapping_but_reads_each_frame_and_vendor_order(a
 
 @pytest.mark.parametrize("bad", ["duplicate", "target", "stamp", "device"])
 def test_cached_layout_rejects_invalid_input_and_recovers(arm, bad):
-    encoder = CommandEncoder(validate_manifest(arm.doc))
+    encoder = CommandEncoder(_validate_profile(arm.doc))
     first = encoder(arm.frame, **arm.args)
     args = copy.deepcopy(arm.args)
     frame = arm.frame
@@ -189,7 +190,14 @@ def test_cached_layout_rejects_invalid_input_and_recovers(arm, bad):
     ("joints.command_space", "motor", "identity"),
     ("joints.state_space", "motor", "identity"),
     ("joints.transmission_plugin", "unknown", "identity"),
-    ("capabilities.command_modes", ["effort"], "unsupported"),
+])
+def test_invalid_contract_is_not_mapped(arm, field, value, error):
+    set_field(arm.doc, field, value)
+    with pytest.raises(AdapterError, match=error):
+        encode(arm)
+
+
+@pytest.mark.parametrize(("field", "value", "error"), [
     ("io.joint_command.fields.kp", "position", "conflicting"),
     ("io.joint_command.fields.frame_id", "header.stamp.sec", "conflicting"),
     ("io.joint_command.fields.kd", "invalid..path", "field path"),
@@ -201,17 +209,34 @@ def test_cached_layout_rejects_invalid_input_and_recovers(arm, bad):
     ("io.joint_command.units.position", "turns", "unit"),
     ("io.joint_command.units.velocity", "rpm", "unit"),
 ])
-def test_invalid_contract_is_not_mapped(arm, field, value, error):
+def test_invalid_command_layout_fails_during_manifest_validation(arm, field, value, error):
     set_field(arm.doc, field, value)
-    with pytest.raises(AdapterError, match=error):
+    with pytest.raises(ManifestError, match=error):
+        _validate_profile(arm.doc)
+
+
+def test_effort_and_pd_targets_must_match_declared_numeric_fields(arm):
+    frame = arm.frame
+    arm.frame = control(target_id="demo", mode=EFFORT)
+    with pytest.raises(AdapterError, match="unsupported"):
+        encode(arm)
+    arm.frame = frame
+    arm.spec.update(fields={"name": "ids", "effort": "tau"}, units={"effort": "Nm"})
+    with pytest.raises(AdapterError, match="unsupported"):
         encode(arm)
 
 
-@pytest.mark.parametrize("missing", ["name", "effort", "position", "velocity", "kp", "kd"])
-def test_pd_does_not_drop_required_fields(arm, missing):
-    del arm.spec["fields"][missing]
-    with pytest.raises(AdapterError, match="fields"):
-        encode(arm)
+@pytest.mark.parametrize("omitted", ["name", "effort", "position", "velocity", "kp", "kd"])
+def test_pd_sends_only_declared_fields(arm, omitted):
+    expected = encode(arm)
+    path = arm.spec["fields"].pop(omitted)
+    if omitted != "name":
+        with pytest.raises(ManifestError, match="units"):
+            _validate_profile(arm.doc)
+        del arm.spec["units"][omitted]
+    for row in expected["joints"]:
+        del row[path]
+    assert encode(arm) == expected
 
 
 @pytest.mark.parametrize("bad", ["duplicate", "extra", "missing", "wrong_names", "no_measurement"])

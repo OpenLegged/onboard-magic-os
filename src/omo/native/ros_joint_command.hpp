@@ -21,7 +21,7 @@ struct JointRows {
         return PyUnicode_CheckExact(key) ? field_detail::member(members, key) : nullptr;
     }
 
-    bool begin(PyObject* items, PyObject* paths, Py_ssize_t count) {
+    bool begin(PyObject* items, PyObject* paths, Py_ssize_t count, const omo_joint::Columns& selected) {
         using namespace rosidl_typesupport_introspection_cpp;
         sequence = column(root, items);
         if (!sequence || !sequence->is_array_ || !sequence->get_function ||
@@ -32,8 +32,9 @@ struct JointRows {
         for (Py_ssize_t j = 0; j < width; ++j) {
             auto* field = column(*members, PyTuple_GET_ITEM(paths, j));
             if (!field || field->is_array_) return false;
-            if (j == 0 ? field->type_id_ != ROS_TYPE_STRING
-                       : field->type_id_ != ROS_TYPE_FLOAT && field->type_id_ != ROS_TYPE_DOUBLE)
+            if (selected.order[j] == omo_joint::Name
+                    ? field->type_id_ != ROS_TYPE_STRING
+                    : field->type_id_ != ROS_TYPE_FLOAT && field->type_id_ != ROS_TYPE_DOUBLE)
                 return false;
             columns[j] = field;
         }
@@ -41,14 +42,18 @@ struct JointRows {
         return field_detail::size_array(*sequence, data, count);
     }
 
-    bool write(Py_ssize_t i, const omo_joint::Row& row) const {
+    bool write(Py_ssize_t i, const omo_joint::Row& row, const omo_joint::Columns& selected) const {
         auto* base = static_cast<unsigned char*>(sequence->get_function(data, i));
-        if (!base || !field_detail::write_one(*columns[0], base + columns[0]->offset_, row.name))
-            return false;
-        for (Py_ssize_t j = 1; j < width; ++j) {
+        if (!base) return false;
+        for (Py_ssize_t j = 0; j < width; ++j) {
             const auto& field = *columns[j];
             auto* ptr = base + field.offset_;
-            const double value = row.values[j - 1];  // conversion already checked finiteness
+            const auto source = selected.order[j];
+            if (source == omo_joint::Name) {
+                if (!field_detail::write_one(field, ptr, row.name)) return false;
+                continue;
+            }
+            const double value = row.values[source];  // conversion already checked finiteness
             if (field.type_id_ == rosidl_typesupport_introspection_cpp::ROS_TYPE_DOUBLE)
                 field_detail::as<double>(ptr) = value;
             else if (!field_detail::store_real<float>(field, ptr, value)) return false;

@@ -1,7 +1,9 @@
 """``python -m omo``: the check and sim commands and their exit statuses."""
+import importlib.util
 import json
 import os
 import re
+import shutil
 import signal
 import socket
 import subprocess
@@ -14,14 +16,49 @@ import yaml
 
 from omo import manage
 from omo._cli import build_parser, main
+from omo.adapter import load_manifest
 from tests.omo.conftest import (
     EXAMPLE,
     ROOT,
     TEMPLATE,
-    complete_document,
+    hide_ros,
     profile_path,
     remove_field,
 )
+
+
+@pytest.mark.parametrize("action", ["start", "status", "token"])
+def test_board_command_requires_managed_install(tmp_path, monkeypatch, capsys, action):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    assert main([action]) == 1
+    assert "step 1" in capsys.readouterr().err
+    assert not (tmp_path / ".omo").exists()
+
+
+@pytest.mark.skipif(os.name != "posix", reason="managed board installations use symlinks")
+@pytest.mark.parametrize("argv", [["start"], ["start", "--autostart"], ["status"], ["token"]])
+def test_board_command_uses_installed_interpreter_and_keeps_exit_status(tmp_path, monkeypatch, capfd, argv):
+    home = tmp_path / "board home"
+    root = home / ".omo/runtime"
+    python = root / "current/bin/python"
+    python.parent.mkdir(parents=True)
+    python.symlink_to(sys.executable)
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("PYTHONPATH", str(tmp_path))
+    (root / "board_services.py").write_text(
+        "import json, sys\n"
+        "assert sys.flags.isolated\n"
+        "print(json.dumps(sys.argv[1:]))\n"
+        "sys.exit(7)\n"
+    )
+    with pytest.raises(SystemExit) as help_exit:
+        main([argv[0], "--help"])
+    assert help_exit.value.code == 0
+    help_text = capfd.readouterr().out
+    assert f"omo {argv[0]}" in help_text
+    assert ("--autostart" in help_text) == (argv[0] == "start")
+    assert main(argv) == 7
+    assert json.loads(capfd.readouterr().out) == argv
 
 
 def write_manifest(directory, document) -> str:
@@ -29,39 +66,41 @@ def write_manifest(directory, document) -> str:
     return str(directory)
 
 
-def test_check_lists_the_pending_fields_of_a_template(capsys):
-    assert main(["adapter", "check", str(TEMPLATE)]) == 2
+def test_check_lists_the_pending_fields_of_a_template(tmp_path, capsys):
+    shutil.copytree(EXAMPLE, tmp_path, dirs_exist_ok=True)
+    path = write_manifest(tmp_path, yaml.safe_load(TEMPLATE.read_text()))
+    assert main(["adapter", "check", path]) == 2
     out = capsys.readouterr().out
-    assert out.startswith("adapter (pending) (pending) (interface (pending))\nready: no\n")
-    assert "pending: protection.sender_watchdog\n" in out
+    assert "pending: calibration" in out and "sender_watchdog" not in out
 
 
-def test_check_passes_a_complete_manifest(tmp_path, capsys):
-    assert main(["adapter", "check", write_manifest(tmp_path, complete_document())]) == 0
-    assert capsys.readouterr().out == "adapter example 1.0.0 (interface 1)\nready: yes\n"
+def test_check_passes_a_complete_manifest(capsys):
+    assert main(["adapter", "check", str(EXAMPLE)]) == 0
+    profile = load_manifest(EXAMPLE)
+    assert capsys.readouterr().out == f"adapter {profile.id} {profile.version} (interface 1)\nready: yes\n"
 
 
 def test_check_json_names_every_pending_field(tmp_path, capsys):
-    document = complete_document()
-    document["io"]["joint_command"]["topic"] = None
+    shutil.copytree(EXAMPLE, tmp_path, dirs_exist_ok=True)
+    document = yaml.safe_load(profile_path(tmp_path).read_text())
+    del document["io"]["outputs"]
     document["calibration"]["imu"]["sensor_to_body_wxyz"] = None
     assert main(["adapter", "check", write_manifest(tmp_path, document), "--json"]) == 2
     report = json.loads(capsys.readouterr().out)
-    assert report["adapter"] == document["adapter"]
+    assert report["adapter"] == load_manifest(tmp_path).document["adapter"]
     assert report["ready"] is False
-    assert "io.joint_command.topic" in report["pending"]
+    assert "io.outputs" in report["pending"]
     assert "calibration.imu.sensor_to_body_wxyz" in report["pending"]
 
 
 def test_check_fails_naming_the_offending_field(tmp_path, capsys):
-    document = complete_document()
+    shutil.copytree(EXAMPLE, tmp_path, dirs_exist_ok=True)
+    document = yaml.safe_load(profile_path(tmp_path).read_text())
     remove_field(document, "lifecycle.on_start")
     assert main(["adapter", "check", write_manifest(tmp_path, document)]) == 1
     captured = capsys.readouterr()
     assert captured.out == ""
-    assert captured.err == (
-        "omo: error: lifecycle.on_start: missing, use [] for no steps\n"
-    )
+    assert "lifecycle.on_start: missing, use [] for no steps" in captured.err
 
 
 @pytest.mark.parametrize("command", [["wire", "host", "example", "--to", "localhost:1"], ["ros", "host", "example"]])
@@ -79,9 +118,17 @@ def test_module_entry_point_runs_the_cli():
         [sys.executable, "-m", "omo", "adapter", "check", str(EXAMPLE)],
         env=env, capture_output=True, text=True,
     )
-    assert done.returncode == 2
-    assert done.stdout.startswith("adapter bench 1.0.0 (interface 1)\nready: no\n")
-    assert done.stderr == ""
+    assert done.returncode == 0
+    assert done.stdout.endswith("(interface 1)\nready: yes\n")
+    # The arm preset deliberately bounds both joints even though the MJCF
+    # has no mechanical stops. This diagnostic must not affect CLI output.
+    if importlib.util.find_spec("mujoco") is None:
+        assert done.stderr == ""
+    else:
+        assert re.fullmatch(
+            r"[^\n]+: UserWarning: arm\.preset\.yaml: limits\.position differs from MJCF for joint0, joint1, "
+            r"using preset\. MJCF constraints still apply\.\n  [^\n]+\n", done.stderr,
+        )
 
 
 def test_replay_uses_the_project_containing_the_named_profile(tmp_path, capsys):
@@ -97,7 +144,7 @@ def test_replay_uses_the_project_containing_the_named_profile(tmp_path, capsys):
                 "--device-id", "demo", "--json", "--compute"]
         assert main(args) == 0
         report = json.loads(capsys.readouterr().out)
-        assert report["calibration_version"] == "1"
+        assert report["calibration_version"] == load_manifest(project).calibration["version"]
         assert report["proposals"] and not report["output_enabled"]
 
 
@@ -297,7 +344,7 @@ def test_wire_host_says_when_the_adapter_cannot_be_reached(tmp_path, capsys):
 
 
 def test_the_ros_commands_say_when_ros_is_missing(monkeypatch, capsys, tmp_path):
-    monkeypatch.setitem(sys.modules, "rclpy", None)
+    hide_ros(monkeypatch)
     commands = (
         ("host", str(tmp_path / "missing")),
         ("sim", str(tmp_path / "missing")),

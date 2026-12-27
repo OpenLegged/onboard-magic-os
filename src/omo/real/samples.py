@@ -6,8 +6,9 @@ import math
 from itertools import chain
 from operator import is_, itemgetter
 
+from botlab.compat import zip
+
 from .._errors import AdapterError
-from .._kernel import native
 from ..adapter import CALIBRATION_SCHEMA, Manifest
 from ..contract import IDLE, ImuSample, InputStatus, JointSample, RobotState
 
@@ -47,10 +48,6 @@ def _scale(unit, expected, alt):
 
 
 def _joints(msg, spec, layout, calibration, *, raw=False):
-    if native is not None and hasattr(native, "joint_state"):
-        joints = native.joint_state(msg, spec, layout, calibration, raw, JointSample)
-        if joints is not NotImplemented:
-            return joints
     return _python_joints(msg, spec, layout, calibration, raw=raw)
 
 
@@ -121,10 +118,15 @@ def _mount(calibration):
 
 def _imu_values(msg, fields):
     def read(name):
-        covariance = msg.get(f"{name}_covariance")
-        if covariance and covariance[0] == -1:
-            raise AdapterError(f"IMU {name} is unavailable")
-        return _field(msg, fields[name])
+        path = fields[name]
+        value = _field(msg, path)
+        parent = path.rpartition(".")[0]
+        packets = (msg, _field(msg, parent)) if parent else (msg,)
+        for packet in packets:
+            covariance = packet.get(f"{name}_covariance")
+            if covariance and covariance[0] == -1:
+                raise AdapterError(f"IMU {name} is unavailable")
+        return value
 
     return (_quat(read("orientation")), _vector(read("angular_velocity")), _vector(read("linear_acceleration")))
 
@@ -150,13 +152,14 @@ def _imu(msg, spec, calibration, *, raw=False, mount=None, values=None):
 class LiveSample(dict):
     """Port-local sensor generations. Only the raw fields are part of a recording."""
 
-    __slots__ = ("cache", "joint_sequence", "imu_sequence")
+    __slots__ = ("cache", "joint_sequence", "imu_sequence", "measurements")
 
     def __init__(self, data, entries, cache):
         super().__init__(data)
         self.joint_sequence = entries["joint_state"][3]
         self.imu_sequence = entries["imu"][3] if "imu" in entries else None
         self.cache = cache
+        self.measurements = data.get("measurements")
 
 
 class LiveMapping:
@@ -176,7 +179,7 @@ class LiveMapping:
 
     def measured(self, sample, stamp, now):
         """Map the native receiver's verified pair without building a recording."""
-        raw, roles, io, layout, _, _, _ = self.layout
+        raw, roles, io, layout, _ = self.layout
         calibration = self.manifest.calibration
         stamps = sample_times(self.manifest, sample)
         if not self.manifest.receipt_clock:
@@ -184,7 +187,8 @@ class LiveMapping:
         corrections = None if raw else calibration["joints"]
         joints = _joints(sample["joint_state"], io["joint_state"], layout, corrections, raw=raw)
         imu = self.imu(sample, io["imu"], calibration["imu"]) if "imu" in roles else None
-        state = RobotState(self.device_id, 1, 1, stamps[0], IDLE, joints, self.inputs, imu)
+        state = RobotState(self.device_id, 1, 1, stamps[0], IDLE, joints, self.inputs, imu,
+                           measurements=sample.get("measurements"))
         return state, sample["joint_state"], stamps, now - min(stamps)
 
     def _joint_values(self, msg, fields):
@@ -238,23 +242,30 @@ def sample_times(manifest, sample):
     return tuple(_timestamp(sample[role], io[role]["fields"]) for role in manifest.input_roles)
 
 
-def _check_capture(recording, io, roles):
+def _check_capture(recording, io, roles, physical=None):
     """An inspect snapshot retains its input source and clock-field identity."""
+    from .graph import matches_source
+
     if "action" not in recording:
         return  # bare offline fixture with raw data
     if (recording["action"] != "inspect" or recording.get("output_enabled") is not False
             or recording.get("graph_checked") is not True):
         raise AdapterError("expected a read-only inspect recording")
     for role in roles:
-        expected = io[role]
+        expected = physical[role] if physical and role in physical else io[role]
         matches = [ep for ep in recording["endpoints"] if ep["role"] == role]
         if len(matches) != 1 or len(matches[0].get("observed", [])) != 1:
             raise AdapterError(f"{role}: missing or ambiguous recorded source")
         endpoint = matches[0]
         observed = endpoint["observed"][0]
         if (endpoint["name"] != expected["topic"] or observed["type"] != expected["type"]
-                or observed["node"] != expected["node"] or endpoint["direction"] != "read"):
+                or not matches_source(expected, observed) or endpoint["direction"] != "read"):
             raise AdapterError(f"{role}: recorded ROS source differs from the profile")
+        if "bindings" in expected:
+            if (endpoint.get("bindings") != expected["bindings"]
+                    or endpoint.get("shared_imu") != expected.get("shared_imu")):
+                raise AdapterError(f"{role}: recorded input bindings differ from the profile")
+            continue
         for key in ("fields", "units"):
             if endpoint.get(key) is not None and endpoint[key] != expected[key]:
                 raise AdapterError(f"{role}: recorded {key} differ from the profile")
@@ -291,16 +302,12 @@ def _layout(manifest, device_id):
         raise AdapterError("missing required joint_state or imu capability")
     if not manifest.receipt_clock and any(io["clocks"][role] != "ros" for role in roles):
         raise AdapterError("both inputs require a verified common ROS clock")
-    age = _number(io["freshness"]["max_age_s"])
-    skew = _number(io["freshness"]["max_skew_s"])
-    if age < 0 or skew < 0:
-        raise AdapterError("max_age_s and max_skew_s must be nonnegative")
-    return raw, roles, io, layout, version, age, skew
+    return raw, roles, io, layout, version
 
 
 def _map(manifest, device_id, recording):
     doc, calibration = manifest.document, manifest.calibration
-    raw, roles, io, layout, version, age, skew = _layout(manifest, device_id)
+    raw, roles, io, layout, version = _layout(manifest, device_id)
     if recording["device_id"] != device_id or recording["model"] != doc["robot"]["model"]:
         raise AdapterError("recording: device_id or model mismatch")
     if any(recording["adapter"][k] != doc["adapter"][k] for k in ("id", "version")):
@@ -310,24 +317,67 @@ def _map(manifest, device_id, recording):
         raise AdapterError("recording: adapter interface version mismatch")
     if "calibration_version" in recording and recording["calibration_version"] != version:
         raise AdapterError("recording: calibration version mismatch")
-    if "action" in recording:
-        _check_capture(recording, io, roles)
+    mapping = physical = None
+    captured = roles
     if not isinstance(recording["samples"], list) or not recording["samples"]:
         raise AdapterError("empty or invalid recording")
-    states, previous = [], None
+    first = recording["samples"][0]
+    local = ("action" not in recording and len(recording["samples"]) == 1
+             and isinstance(first, LiveSample) and first.cache.manifest is manifest)
+    # The live port has already assembled the sample from its compiled map.
+    # Offline samples and discovery snapshots always verify their own sources.
+    if "inputs" in io and not local:
+        from .mapped_inputs import InputMap, input_endpoints
+
+        physical = input_endpoints(io, manifest.live_mode == "calibration")
+        mapping = InputMap([dict(role=k, direction="read", **v) for k, v in physical.items()],
+                           layout["vendor_map"])
+        captured = tuple(physical) if mapping.imu_source is not None else (*physical, *roles[1:])
+    if "action" in recording:
+        if mapping and recording.get("vendor_map") != layout["vendor_map"]:
+            raise AdapterError("recorded vendor_map differs from the profile")
+        _check_capture(recording, io, captured, physical)
+    states, previous, progress = [], None, {}
     for index, sample in enumerate(recording["samples"], 1):
+        measurements = sample.measurements if local else None
+        if mapping:
+            # Reconstruct the joint columns from the recorded physical
+            # packets. Never trust an edited cached aggregate in a replay.
+            received_at = {k: _number(v) for k, v in sample["source_received_s"].items()}
+            if set(received_at) != set(physical) or set(sample["sources"]) != set(physical):
+                raise AdapterError("missing or unexpected recorded input")
+            joint, measurements, markers = mapping.assemble(
+                sample["sources"], received_at, receipt=manifest.receipt_clock,
+                previous=progress,
+            )
+            if any(v <= progress.get(k, 0) for k, v in markers.items()):
+                raise AdapterError("repeated or out-of-order mapped stamp")
+            progress = markers
+            if (joint != sample["joint_state"] or max(received_at.values()) > sample["received_s"]
+                    or min(received_at.values()) != sample["received_by_role_s"]["joint_state"]):
+                raise AdapterError("inconsistent mapped input snapshot")
+            if mapping.imu_source is not None:
+                source = mapping.imu_source
+                if (sample["imu"] != sample["sources"][source]
+                        or sample["received_by_role_s"]["imu"] != received_at[source]):
+                    raise AdapterError("inconsistent shared IMU snapshot")
         received = _number(sample["received_s"])
         stamps = sample_times(manifest, sample)
+        publications = []
         for role, stamp in zip(roles, stamps, strict=True):
             arrival = _number(sample["received_by_role_s"][role]) if "received_by_role_s" in sample else received
-            if stamp <= 0 or not stamp <= arrival <= received or (age > 0 and received - stamp > age):
-                field = io[role]["fields"]["stamp"]
-                raise AdapterError(f"sample {index} {role}.{field}: stale, unset or future stamp")
-        current = (*stamps, received)
+            if stamp <= 0 or not stamp <= arrival <= received:
+                field = "receipt" if manifest.receipt_clock else io[role]["fields"]["stamp"]
+                raise AdapterError(f"sample {index} {role}.{field}: unset or future stamp")
+            path = io[role]["fields"].get("publish_stamp")
+            if manifest.receipt_clock and path:
+                published = _timestamp(sample[role], {"stamp": path})
+                if published <= 0:
+                    raise AdapterError(f"sample {index} {role}.{path}: unset publication stamp")
+                publications.append(published)
+        current = (*stamps, *publications, received)
         if previous and any(t <= old for t, old in zip(current, previous, strict=True)):
             raise AdapterError(f"sample {index}: repeated or out-of-order stamp")
-        if max(stamps) - min(stamps) > skew:
-            raise AdapterError(f"sample {index}: excessive sensor skew")
         previous = current
         corrections = None if raw else calibration["joints"]
         if isinstance(sample, LiveSample) and sample.cache.manifest is manifest:
@@ -340,6 +390,6 @@ def _map(manifest, device_id, recording):
             imu = _imu(sample["imu"], io["imu"], calibration["imu"]) if "imu" in roles else None
         states.append(RobotState(
             target_id=device_id, generation=1, sequence=index, stamp=stamps[0], status=IDLE,
-            joints=joints, imu=imu, inputs=inputs,
+            joints=joints, imu=imu, inputs=inputs, measurements=measurements or None,
         ))
     return states

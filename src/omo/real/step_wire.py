@@ -11,8 +11,9 @@ import math
 import struct
 from operator import attrgetter, itemgetter
 
+from botlab.compat import zip
+
 from .._errors import AuthorityError
-from .._kernel import native
 from ..contract import (
     CONTROL,
     EFFORT,
@@ -32,15 +33,13 @@ _joint_name = attrgetter("name")
 _target_name = itemgetter(0)
 
 
-def _unpack(layout, payload, integers=0):
+def _unpack(layout, payload, header=0):
     try:
         values = layout.unpack(payload)
     except (struct.error, TypeError, BufferError) as exc:
         raise AuthorityError(f"invalid policy payload, expected {layout.size} bytes") from exc
-    # Struct.unpack yields plain floats after the two unsigned reply counters.
-    finite = (native.finite_coordinates(values[integers:]) if native is not None
-              else all(map(math.isfinite, values)))
-    if not finite:
+    # Only the reply counters and clip flags precede the binary64 fields.
+    if not all(map(math.isfinite, values[header:])):
         raise AuthorityError("non-finite policy payload")
     return values
 
@@ -48,7 +47,7 @@ def _unpack(layout, payload, integers=0):
 class StepWire:
     """One measured state per request and one actuator target per joint per reply."""
 
-    def __init__(self, names, roles, mode):
+    def __init__(self, names, roles, mode, measurements=()):
         if isinstance(names, str) or mode not in MODES:
             raise AuthorityError("invalid policy layout")
         self.names, self.roles, self.mode = tuple(names), tuple(roles), mode
@@ -59,15 +58,27 @@ class StepWire:
         self._keys = frozenset(self.names)
         self._inputs = tuple(InputStatus(role, True) for role in self.roles)
         self._imu = "imu" in self.roles
-        # Request time, age, source stamps, joint triples, optional IMU (4 + 3 + 3).
+        # Request time, age, source stamps, joint triples, optional IMU, then named vectors.
         self._offset = 2 + len(self.roles)
         count = self._offset + 3 * len(self.names) + (10 if self._imu else 0)
+        self._imu_end = count
+        self._measurements = {}
+        for spec in measurements:
+            if not isinstance(spec, (list, tuple)) or len(spec) != 2:
+                raise AuthorityError("invalid policy measurement layout")
+            name, size = spec
+            if (not isinstance(name, str) or not name.strip() or name in self._measurements
+                    or type(size) is not int or size <= 0):
+                raise AuthorityError("invalid policy measurement layout")
+            self._measurements[name] = slice(count, count + size)
+            count += size
         self._request = struct.Struct(f"<{count}d")
         self._joints = tuple((name, self._offset + 3 * i) for i, name in enumerate(self.names))
-        # Sequence, calls, expiry, worker start, compute, inference, CPU, targets.
+        # One flag per PD joint, sequence, calls, expiry, worker start, compute, inference, CPU, targets.
         width = 1 if mode == EFFORT else 7
-        self._reply = struct.Struct(f"<QQ{5 + width * len(self.names)}d")
-        self._targets = tuple((name, 7 + width * i) for i, name in enumerate(self.names))
+        self._no_clips = bytes(0 if mode == EFFORT else len(self.names))
+        self._reply = struct.Struct(f"<{len(self._no_clips)}sQQ{5 + width * len(self.names)}d")
+        self._targets = tuple((name, 8 + width * i) for i, name in enumerate(self.names))
         self.request_size = self._request.size
         self.reply_size = self._reply.size
 
@@ -95,6 +106,15 @@ class StepWire:
                 values.extend(imu.orientation)
                 values.extend(imu.angular_velocity)
                 values.extend(imu.linear_acceleration)
+            if self._measurements or state.measurements is not None:
+                vectors = state.measurements
+                if not isinstance(vectors, dict) or vectors.keys() != self._measurements.keys():
+                    raise AuthorityError("policy measurement layout mismatch")
+                for name, span in self._measurements.items():
+                    vector = vectors[name]
+                    if not isinstance(vector, tuple) or len(vector) != span.stop - span.start:
+                        raise AuthorityError(f"invalid policy measurement shape for {name!r}")
+                    values.extend(vector)
             if not _finite_column(values) or age < 0 or min(stamps) <= 0:
                 raise AuthorityError("invalid policy observation")
             return self._request.pack(*values)
@@ -108,8 +128,12 @@ class StepWire:
         if age < 0 or min(stamps) <= 0:
             raise AuthorityError("invalid policy observation time")
         joints = tuple(JointSample(name, data[i], data[i + 1], data[i + 2]) for name, i in self._joints)
-        imu = ImuSample(data[-10:-6], data[-6:-3], data[-3:]) if self._imu else None
-        state = RobotState(session.target, session.generation, 1, stamps[0], IDLE, joints, self._inputs, imu)
+        end = self._imu_end
+        imu = ImuSample(data[end-10:end-6], data[end-6:end-3], data[end-3:end]) if self._imu else None
+        measurements = ({name: data[span] for name, span in self._measurements.items()}
+                        if self._measurements else None)
+        state = RobotState(session.target, session.generation, 1, stamps[0], IDLE, joints, self._inputs, imu,
+                           measurements=measurements)
         return requested_at, state, stamps, age
 
     def pack_reply(self, frame, stats):
@@ -127,17 +151,28 @@ class StepWire:
                     values.extend((t.q_des, t.dq_des, t.kp, t.kd, t.tau_ff, t.tau_min, t.tau_max))
             if type(frame.sequence) is not int or type(stats["calls"]) is not int or not _finite_column(values):
                 raise AuthorityError("invalid numeric policy reply")
-            return self._reply.pack(*values)
+            flags = self._no_clips
+            if clipped := stats.get("clipped_joints"):
+                names = set(clipped)
+                if self.mode == EFFORT or not names <= self._keys or len(names) != len(clipped):
+                    raise AuthorityError("invalid clipped joints")
+                flags = bytes(name in names for name in self.names)
+            return self._reply.pack(flags, *values)
         except (AttributeError, TypeError, ValueError, KeyError, IndexError, struct.error) as exc:
             raise AuthorityError("malformed policy reply") from exc
 
     def unpack_reply(self, payload, session):
-        data = _unpack(self._reply, payload, integers=2)
-        sequence, calls, expires_at, start, compute, inference, cpu = data[:7]
+        data = _unpack(self._reply, payload, header=3)
+        flags, sequence, calls, expires_at, start, compute, inference, cpu = data[:8]
+        stats = dict(_worker_start=start, compute_ms=compute, inference_ms=inference, calls=calls, cpu_ms=cpu)
+        if flags != self._no_clips:
+            if max(flags) > 1:
+                raise AuthorityError("invalid policy clip flags")
+            stats["clipped_joints"] = tuple(name for name, flag in zip(self.names, flags, strict=True) if flag)
         if self.mode == EFFORT:
-            targets = tuple((name, Effort(tau)) for name, tau in zip(self.names, data[7:], strict=True))
+            targets = tuple((name, Effort(tau)) for name, tau in zip(self.names, data[8:], strict=True))
         else:
             targets = tuple((name, PositionPd(*data[i:i + 7])) for name, i in self._targets)
         frame = CommandFrame(session.target, session.generation, session.session, "omo", "run",
                              sequence, expires_at, CONTROL, self.mode, targets)
-        return frame, dict(_worker_start=start, compute_ms=compute, inference_ms=inference, calls=calls, cpu_ms=cpu)
+        return frame, stats

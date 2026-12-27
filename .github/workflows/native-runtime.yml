@@ -1,0 +1,57 @@
+name: Standalone C++ runtime
+
+on:
+  pull_request:
+    paths:
+      - 'runtime/**'
+      - 'src/**'
+      - 'examples/**'
+      - 'tests/assets/**'
+      - 'uv.lock'
+      - '.github/workflows/native-runtime.yml'
+  push:
+    branches: [main, dev]
+
+permissions:
+  contents: read
+
+jobs:
+  native:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install JSON parser
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libsimdjson-dev
+      - name: Build and exercise the standalone loop without ONNX or Python
+        run: |
+          cmake -S runtime -B build/core -DCMAKE_BUILD_TYPE=Release
+          cmake --build build/core --parallel 2
+          ctest --test-dir build/core --output-on-failure
+      - uses: astral-sh/setup-uv@v5
+        with:
+          python-version: '3.12'
+          enable-cache: true
+      - name: Install reference runner and CPU inference library
+        run: uv sync --locked --extra dev
+      - name: Build with the pinned ORT C header and the wheel's shared library
+        run: |
+          ort="$(find .venv/lib -name 'libonnxruntime.so.*' -type f -print -quit)"
+          test -n "$ort"
+          cmake -S runtime -B build/onnx -DCMAKE_BUILD_TYPE=Release \
+            -DOMO_WITH_ONNX=ON -DOMO_FETCH_ORT_HEADER=ON -DOMO_ORT_LIBRARY="$PWD/$ort"
+          cmake --build build/onnx --parallel 2
+          ctest --test-dir build/onnx --output-on-failure
+      - name: Verify the native process and the reference replay agree
+        run: |
+          for variant in core onnx; do
+            export OMO_RUNTIME_BIN="$PWD/build/$variant/omo-runtime"
+            export OMO_RUNTIME_ONNX=0
+            if [ "$variant" = onnx ]; then export OMO_RUNTIME_ONNX=1; fi
+            ldd "$OMO_RUNTIME_BIN"
+            if ldd "$OMO_RUNTIME_BIN" | grep -E 'libpython|not found'; then exit 1; fi
+            uv run --no-sync pytest runtime/tests
+          done
+          uv run --no-sync python runtime/export_plan.py examples/floating-arm build/policy
+          env -i build/onnx/omo-runtime bench build/policy/control-plan.json 26 250

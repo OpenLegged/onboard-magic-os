@@ -16,8 +16,7 @@ import math
 import operator
 from collections.abc import Mapping
 from dataclasses import dataclass
-
-from ._kernel import native
+from typing import Union
 
 CONTROL = "control"
 STOP = "stop"
@@ -96,17 +95,39 @@ class AdapterInfo:
     modes: tuple[str, ...] = ()
     limits: Mapping[str, JointLimits] | None = None
     dimensions: Mapping[str, int] | None = None
+    # BotLab wire negotiation (protocol minor 1): optional clock declaration.
+    wire: str | None = None
+    protocol_minor: int | None = None
+    clock_modes: tuple[str, ...] | None = None
+    default_clock_mode: str | None = None
+    max_step_substeps: int | None = None
 
     @classmethod
-    def browser(cls, *, nq, nv, nu, control_period, timestep):
+    def browser(cls, *, nq, nv, nu, control_period, timestep, wire=None,
+                protocol_minor=None, clock_modes=None, default_clock_mode=None,
+                max_step_substeps=None):
         """The scene advertises array widths, without a joint or drive table."""
         return cls("sim", (), {}, WEB_PROTOCOL, control_period, timestep, (BOTLAB,),
-                   dimensions={"nq": nq, "nv": nv, "nu": nu})
+                   dimensions={"nq": nq, "nv": nv, "nu": nu},
+                   wire=wire, protocol_minor=protocol_minor,
+                   clock_modes=None if clock_modes is None else tuple(clock_modes),
+                   default_clock_mode=default_clock_mode,
+                   max_step_substeps=max_step_substeps)
 
     @property
     def web_hil(self) -> bool:
         return (self.protocol == WEB_PROTOCOL and self.target_id == "sim"
                 and self.modes == (BOTLAB,) and self.dimensions is not None)
+
+    @property
+    def offers_realtime(self) -> bool:
+        """Whether the page asked for realtime on BotLab's wire. Everything else
+        stays on the lockstep contract, byte for byte."""
+        return (self.web_hil and self.wire == "omob/1"
+                and self.default_clock_mode == "realtime"
+                and self.clock_modes is not None
+                and "realtime" in self.clock_modes
+                and self.protocol_minor is not None and self.protocol_minor >= 1)
 
     def matches_step(self, before: RobotState, after: RobotState, frame: CommandFrame | None) -> bool:
         """One browser control advances one period, from any initial simulation time."""
@@ -217,6 +238,10 @@ class RobotState:
     sensors: Mapping[str, tuple[bytes, ...]] | None = None
     # A browser heartbeat holding the pending control at the last physics boundary.
     paused: bool = False
+    # Hardware vectors mapped by sensor name, independent of browser observation slots.
+    measurements: dict[str, tuple[float, ...]] | None = None
+    # Realtime only: the sequence of the command in effect when this state was sampled.
+    last_applied_command_seq: int | None = None
 
 
 @dataclass(frozen=True)
@@ -224,8 +249,9 @@ class PositionPd:
     """Position and velocity targets, gains and controller-supplied feedforward.
 
     The simulator limits the total PD plus feedforward torque to
-    ``[tau_min, tau_max]`` and any narrower motor limits. The device encoder
-    sends the targets and gains with either zero or ``tau_ff`` as configured.
+    ``[tau_min, tau_max]`` and any narrower motor limits. The ROS mappings
+    select which targets and gains to send. A mapped effort field carries
+    zero or ``tau_ff`` as configured.
     """
 
     q_des: float
@@ -251,7 +277,7 @@ class MujocoCtrl:
     ctrl: float
 
 
-Target = PositionPd | Effort | MujocoCtrl
+Target = Union[PositionPd, Effort, MujocoCtrl]
 TARGET_TYPES = {
     EFFORT: Effort, POSITION_PD: PositionPd, MUJOCO_CTRL: MujocoCtrl,
 }
@@ -296,6 +322,8 @@ class Gate:
     session: str | None = None
     last_sequence: int = -1
     dimensions: Mapping[str, int] | None = None
+    # Physical drivers receive feedforward directly, without the simulation clamp.
+    feedforward_joints: frozenset[str] = frozenset()
 
 
 @dataclass(frozen=True)
@@ -398,7 +426,7 @@ _OUTPUT_KEYS = {"ctrl", "substepPd"}
 _PD_COLUMNS = ("target", "kps", "kds", "effortMin", "effortMax")
 _PD_INDICES = {"ctrlIndices": "nu", "qposIndices": "nq", "qvelIndices": "nv"}
 _PD_KEYS = {*_PD_COLUMNS, *_PD_INDICES}
-_pd_columns = operator.itemgetter(*_PD_COLUMNS, *_PD_INDICES)
+_PD_KEY_SETS = (_PD_KEYS, _PD_KEYS | {"tauFf"})
 _NUMERIC_TYPES = {int, float}
 _INDEX_TYPES = {int}
 
@@ -415,10 +443,6 @@ def _plain_column(values, types):
 
 
 def _finite_column(values):
-    if native is not None:
-        result = native.finite_column(values)
-        if result is not NotImplemented:
-            return result
     return _python_finite_column(values)
 
 
@@ -435,18 +459,10 @@ def _float_column(values) -> tuple[float, ...] | None:
     """Validate and unpack one state vector in the simulator's original order."""
     if not isinstance(values, list):
         return None
-    if native is not None:
-        result = native.float_column(values)
-        if result is not NotImplemented:
-            return result
     return tuple(map(float, values)) if _python_finite_column(values) else None
 
 
 def _valid_indices(values, length):
-    if native is not None:
-        result = native.valid_indices(values, length)
-        if result is not NotImplemented:
-            return result
     if _plain_column(values, _INDEX_TYPES):
         return min(values) >= 0 and max(values) < length
     for i in values:
@@ -467,15 +483,12 @@ def check_output(output, dimensions) -> str | None:
     if "substepPd" not in output:
         return None
     pd = output["substepPd"]
-    if not isinstance(pd, dict) or pd.keys() != _PD_KEYS:
+    if not isinstance(pd, dict) or pd.keys() not in _PD_KEY_SETS:
         return "incomplete substepPd buffers"
-    if (native is not None and type(pd) is dict and type(dimensions) is dict
-            and native.pd_columns(_pd_columns(pd), (nu, dimensions.get("nq"), dimensions.get("nv")))):
-        return None
     if (not all(isinstance(v, list) for v in pd.values())
             or not pd["target"] or len(set(map(len, pd.values()))) != 1):
         return "incomplete substepPd buffers"
-    for key in _PD_COLUMNS:
+    for key in pd.keys() - _PD_INDICES.keys():
         if not _finite_column(pd[key]):
             return "non-finite substepPd value"
     if any(map(operator.gt, pd["effortMin"], pd["effortMax"])):
@@ -503,6 +516,9 @@ def _check_targets(frame: CommandFrame, gate: Gate) -> str | None:
         problem = _check_target(name, target, limits)
         if problem is not None:
             return problem
+        if (name in gate.feedforward_joints and isinstance(target, PositionPd)
+                and not target.tau_min <= target.tau_ff <= target.tau_max):
+            return f"joint {name!r}: tau_ff {target.tau_ff:g} is outside [{target.tau_min:g}, {target.tau_max:g}]"
     # Every seen name is unique and authorized. Only a short frame needs a scan.
     if len(seen) != len(gate.joints):
         missing = [name for name in gate.joints if name not in seen]

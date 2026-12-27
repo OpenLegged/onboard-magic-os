@@ -17,11 +17,14 @@ says unasked is a notice: an event, such as a run that ended.
     projects.remove         remove one inactive controller build
     robot.observe/close     attach/detach a read-only ROS monitor on a paired device
     robot.alive             renew this browser's live session
+    robot.input             replace the running policy's driving-key snapshot
+    ros.topics              list the active ROS graph's topics without writing to it
     start                   simulation by default, real only from a verified live session
     ownership.approve       confirm a pending handoff review, without starting a run
     reset                   reset the current HIL controller and scene in place
     stop                    end the run: interrupt, then terminate, then kill
     log                     what the run printed, from a line on
+    system.stage/put/install   replace the installed OMO itself, see omo.upgrade
 
 The on-disk run record outlives the link. A real session requires continuing
 heartbeats from its original paired browser. Reconnecting cannot resume it.
@@ -32,6 +35,7 @@ keeper sits on the stream's side of any bus.
 
 from __future__ import annotations
 
+import base64
 import io
 import json
 import os
@@ -44,37 +48,58 @@ import sys
 import tarfile
 import tempfile
 import threading
-import time
-from collections import deque
+import zlib
+from collections import OrderedDict, deque
 from collections.abc import Callable, Iterable
-from contextlib import nullcontext, suppress
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack, contextmanager, suppress
 from dataclasses import asdict
+from functools import partial
 from importlib import metadata
 from pathlib import Path
 
-from botlab.hil.artifacts import (
+from botlab.hil.protocol import MAX_CHUNK_BYTES, HilError
+
+from . import __version__, authority, control_loop, plan_contract, standby, terminal
+from . import _clock as time
+from ._errors import AuthorityError, OmoError
+from .acceleration.auto import TIMEOUT, converts, prepare_project
+from .adapter.manifest import DEFAULT_ORT_THREADS, MANIFEST_PATH, ProjectSettings, project_settings
+from .affinity import controller_command, controller_cpus, loading_cpus, placement
+from .bus import MANAGE_EVENT, MANAGE_REPLY, MANAGE_REQUEST
+from .hil import timing as hil_timing
+from .hil.archive_index import ArchiveIndex, materialize_blob
+from .hil.store import (
     MAX_CONTROLLER_BYTES,
     MAX_CONTROLLER_FILES,
     UPLOAD_OPS,
-    ProjectStore,
+    ControllerStore,
     dispatch_upload,
 )
-from botlab.hil.protocol import HilError
-
-from . import __version__, authority
-from ._errors import AuthorityError, OmoError
-from .adapter.manifest import MANIFEST_PATH, project_lifecycle
 from .ownership_approval import ApprovalRequired, PendingApproval, require_approved
+from .wire import robot_sample
 
 #: The topic a request travels on, and the two the device answers on.
-REQUEST = "omo/manage/request"
-REPLY = "omo/manage/reply"
-EVENT = "omo/manage/event"
+REQUEST = MANAGE_REQUEST
+REPLY = MANAGE_REPLY
+EVENT = MANAGE_EVENT
+#: What a paired service with a simulation endpoint declares in ``status``:
+#: a run's page link is handed to the controller process whole — socket, record
+#: keys and counts — and the controller answers the page itself, with nothing
+#: of a control period forwarded through the service. A page that requires it
+#: refuses an OMO without it instead of running on a forwarding path.
+DIRECT_LINK = {"version": 1}
 
-#: One deployment chunk as it travels: raw bytes in base64 inside a JSON
-#: envelope, a third larger than the bytes — a quarter of the bus's longest
-#: message.
-CHUNK = 256 * 1024
+#: One deployment chunk as it travels (1 MiB). Older clients cap to their own
+#: chunk limit; newer clients transfer 4x fewer chunks and ACKs over LAN/USB.
+CHUNK = 1024 * 1024
+#: A chunk may travel as one gzip member instead (``blob.put`` with ``encoding``
+#: ``"gzip"``, which ``status`` offers as ``gzipUpload``). What the member may
+#: add to a chunk that did not compress — its header and trailer, and the
+#: headers of the blocks deflate stores such data in — so that no chunk is
+#: refused for its encoding that its raw form takes. What it holds is bounded
+#: by the chunk limit itself, never by what the member says.
+GZIP_OVERHEAD = 1024
 #: What one deployment may hold. The device's disk is the limit beyond this.
 MAX_ARCHIVE = MAX_CONTROLLER_BYTES
 MAX_FILES = MAX_CONTROLLER_FILES
@@ -84,6 +109,9 @@ MAX_PATH = 255
 KEPT_LINES = 200
 #: Runs kept on disk, a record and a log each; the oldest go first.
 KEPT_RUNS = 20
+#: At most MAX_FILES checked ranges per build. No file contents are retained.
+KEPT_ARCHIVES = 4
+HIL_LOG_INTERVAL = 5.0
 #: How long a run gets to end on each signal.
 INTERRUPT_S = 5.0
 TERMINATE_S = 2.0
@@ -113,6 +141,17 @@ _ORPHAN_GUARD = (
 
 class Refused(OmoError):
     """A request the device answers with its reason, and does nothing for."""
+
+
+if sys.version_info >= (3, 10):
+    _Workspace = partial(tempfile.TemporaryDirectory, ignore_cleanup_errors=True)
+else:
+    class _Workspace(tempfile.TemporaryDirectory):
+        """A failed cleanup must not hide the controller's handoff outcome."""
+
+        def cleanup(self) -> None:
+            with suppress(OSError):
+                super().cleanup()
 
 
 # -- the archive ---------------------------------------------------------------
@@ -215,18 +254,93 @@ def unpack_archive(data: bytes, where: Path) -> list[str]:
     return _read_archive(io.BytesIO(data), where)
 
 
-def _read_archive(stream, where: Path | None) -> list[str]:
+def _extract_member(archive: tarfile.TarFile, member: tarfile.TarInfo, where: Path) -> None:
+    """Copy one regular file whose project-relative path and size have been checked."""
+    source = archive.extractfile(member)
+    if source is None:
+        raise Refused(f"{member.name} has no content")
+    target = where / member.name
+    target.parent.mkdir(parents=True, exist_ok=True)
+    left = member.size
+    with source, open(target, "wb") as out:
+        while left > 0:
+            piece = source.read(min(CHUNK, left))
+            if not piece:
+                raise Refused(f"{member.name} is shorter than it says it is")
+            out.write(piece)
+            left -= len(piece)
+    os.chmod(target, 0o644)
+
+
+def _extract_profile(
+    archive: tarfile.TarFile,
+    members: dict,
+    where: Path,
+    assets: dict[str, tuple[Path, int]] | None = None,
+) -> None:
+    """Resolve only the device profile's inputs, independent of archive order."""
+    from .adapter.manifest import read_yaml
+
+    manifest = members.get(MANIFEST_PATH.as_posix())
+    if manifest is None:
+        return
+    _extract_member(archive, manifest, where)
+    document = read_yaml(where / MANIFEST_PATH)
+    if not isinstance(document, dict) or "io" not in document:
+        return
+    from .adapter.project import ROBOT_METADATA, needs_model, robot_metadata, robot_paths
+
+    # Metadata is emitted by the project compiler. A local static declaration
+    # also works. Neither inspection path runs the deployed controller.
+    declaration = ROBOT_METADATA if ROBOT_METADATA in members else "controller.py"
+    for name in (declaration, "config/runtime.yaml"):
+        if name in members:
+            _extract_member(archive, members[name], where)
+    model, preset, _ = robot_paths(where)
+    for name in {model, preset} - {declaration, "config/runtime.yaml", MANIFEST_PATH.as_posix()}:
+        if name in members:
+            _extract_member(archive, members[name], where)
+        elif assets and name in assets:
+            blob_path, size = assets[name]
+            materialize_blob(blob_path, where / name, size)
+
+    if (where / model).is_file() and (where / preset).is_file():
+        from botlab._errors import BotLabError
+        from botlab._mjcf import mjcf_dependencies
+
+        config = read_yaml(where / preset)
+        metadata = robot_metadata(where) if declaration == ROBOT_METADATA else {}
+        if isinstance(config, dict) and (needs_model(config) or "resolutions" in metadata):
+            def stage(relative):
+                rel = relative.as_posix()
+                member = members.get(rel)
+                if member is not None:
+                    _extract_member(archive, member, where)
+                elif assets and rel in assets:
+                    blob_path, size = assets[rel]
+                    materialize_blob(blob_path, where / rel, size)
+            try:
+                mjcf_dependencies((where / model).resolve(), root=where.resolve(), materialize=stage)
+            except BotLabError as exc:
+                raise Refused(str(exc)) from exc
+
+
+def _read_archive(
+    stream,
+    where: Path | None,
+    *,
+    profile_only=False,
+    index: ArchiveIndex | None = None,
+    assets: dict[str, tuple[Path, int]] | None = None,
+) -> list[str]:
     """Inspect before publishing a release. Unpack only for one private run."""
-    written: list[str] = []
     size = 0
     try:
         with tarfile.open(fileobj=stream, mode="r:") as archive:
-            seen: set[str] = set()
+            seen: dict[str, tarfile.TarInfo] = {}
             directories: set[str] = set()
-            while True:
-                member = archive.next()
-                if member is None:
-                    break
+            # On Python 3.8–3.10, calling archive.next() directly on an empty tar seeks to -1.
+            for member in archive:
                 if not member.isfile():
                     raise Refused(f"{member.name!r} is not a regular file")
                 path = _relative(member.name)
@@ -236,34 +350,38 @@ def _read_archive(stream, where: Path | None) -> list[str]:
                 if path in directories or any(parent in seen for parent in parents):
                     raise Refused(f"file and directory conflict at {path}")
                 directories.update(parents)
-                seen.add(path)
+                seen[path] = member
                 if len(seen) > MAX_FILES:
                     raise Refused(f"more than {MAX_FILES} files")
                 size += member.size
                 if member.size < 0 or member.issparse() or size > MAX_ARCHIVE:
                     raise Refused("invalid or oversized archive entry")
-                written.append(path)
-                if where is None:
-                    continue
-                source = archive.extractfile(member)
-                if source is None:
-                    raise Refused(f"{path} has no content")
-                target = where / path
-                target.parent.mkdir(parents=True, exist_ok=True)
-                left = member.size
-                with source, open(target, "wb") as out:
-                    while left > 0:
-                        piece = source.read(min(CHUNK, left))
-                        if not piece:
-                            raise Refused(f"{path} is shorter than it says it is")
-                        out.write(piece)
-                        left -= len(piece)
-                os.chmod(target, 0o644)
+                if where is not None and not profile_only:
+                    _extract_member(archive, member, where)
+            if assets:
+                for asset_path, (blob_path, asset_size) in assets.items():
+                    rel = _relative(asset_path)
+                    if rel in seen:
+                        raise Refused(f"two files at {rel}")
+                    parents = [rel[:i] for i, char in enumerate(rel) if char == "/"]
+                    if rel in directories or any(parent in seen or parent in assets for parent in parents):
+                        raise Refused(f"file and directory conflict at {rel}")
+                    directories.update(parents)
+                    size += asset_size
+                    if len(seen) + len(assets) > MAX_FILES or size > MAX_ARCHIVE:
+                        raise Refused("invalid or oversized archive entry")
+                    if where is not None and not profile_only:
+                        materialize_blob(blob_path, where / rel, asset_size)
+            if where is not None and profile_only:
+                _extract_profile(archive, seen, where, assets=assets)
+            if index is not None:
+                index.files = {name: (item.offset_data, item.size) for name, item in seen.items()}
+                index.assets = dict(assets) if assets else {}
     except tarfile.TarError as error:
         raise Refused(f"not an archive: {error}") from error
     except OSError as error:
         raise Refused(f"cannot write the project: {error}") from error
-    return written
+    return list(seen)
 
 
 # -- what is deployed, and what ran ---------------------------------------------
@@ -275,17 +393,93 @@ def _controller(manifest: dict) -> dict:
     return manifest
 
 
-def _check_archive(store: ProjectStore, manifest: dict, where: Path | None = None) -> None:
-    entry, = manifest["resources"]
+def _archive_and_assets(store: ControllerStore, manifest: dict) -> tuple[dict, Path, dict[str, tuple[Path, int]]]:
+    resources = manifest["resources"]
+    entry = resources[0]
     path = store.object_path(entry["sha256"])
     if not path.is_file() or path.stat().st_size != entry["size"]:
         raise Refused("controller archive is missing or was not fully uploaded")
+    assets: dict[str, tuple[Path, int]] = {}
+    for asset in resources[1:]:
+        asset_path = _relative(asset["config"]["path"])
+        blob_path = store.object_path(asset["sha256"])
+        if not blob_path.is_file() or blob_path.stat().st_size != asset["size"]:
+            raise Refused(f"controller asset {asset_path!r} is missing or was not fully uploaded")
+        assets[asset_path] = (blob_path, asset["size"])
+    return entry, path, assets
+
+
+def _archive_path(store: ControllerStore, manifest: dict) -> Path:
+    _, path, _ = _archive_and_assets(store, manifest)
+    return path
+
+
+def _check_archive(store: ControllerStore, manifest: dict, where: Path | None = None,
+                   *, target: str = "hil", profile_only=False) -> ArchiveIndex | None:
+    entry, path, assets = _archive_and_assets(store, manifest)
+    index = None if profile_only else ArchiveIndex()
     with path.open("rb") as stream:
-        files = _read_archive(stream, where)
+        files = _read_archive(stream, where, profile_only=profile_only, index=index, assets=assets)
     if len(files) != entry["config"]["files"]:
         raise Refused("controller file count differs from the deployment manifest")
     if not {"main.py", "controller.py"}.issubset(files):
         raise Refused("controller deployment requires main.py and controller.py")
+    if not profile_only and "control-plan.json" in files:
+        _check_plan(path, manifest, target, extra_paths=set(assets))
+    if index is not None:
+        index.targets.add(target)
+    return index
+
+
+def _check_plan(path: Path, deployment: dict, target: str, *, extra_paths: set[str] | None = None) -> None:
+    """Read only text from a previously checked tar. No project imports during admission."""
+    from botlab.control_plan import (
+        PLAN_FILE,
+        BotLabError,
+        ignored_project_path,
+        is_runtime_result_file,
+        validate_control_plan,
+    )
+
+    paths = set(extra_paths) if extra_paths else set()
+    texts = {}
+    total = 0
+    try:
+        with tarfile.open(path, mode="r:") as archive:
+            for item in archive:
+                paths.add(item.name)
+                if item.name.startswith("assets/") or (
+                    item.name != PLAN_FILE and ignored_project_path(Path(item.name))
+                ):
+                    continue
+                total += item.size
+                if total > 32 * 1024 * 1024:
+                    raise Refused("Control Plan and project text exceed 32 MiB")
+                with archive.extractfile(item) as stream:
+                    if item.name == PLAN_FILE:
+                        raw = stream.read()
+                    else:
+                        text = stream.read().decode("utf-8")
+                        if not is_runtime_result_file(item.name, text):
+                            texts[item.name] = text
+        document = validate_control_plan(raw, texts, expected_digest=deployment["project_digest"])
+        resources = document["manifest"]["resources"]
+        robots = {r["id"] for r in resources if r["kind"] == "robot"}
+        for item in resources:
+            source = item["source"]
+            if item["kind"] == "sensor":
+                if source not in robots:
+                    raise Refused(f"Control Plan sensor references unknown robot {source!r}")
+            elif not source.startswith("procedural://") and source not in paths:
+                if not any(path.startswith(source + "/") for path in paths):
+                    raise Refused(f"Control Plan resource missing from archive: {source!r}")
+        runtime = document["manifest"]["runtime"]
+        if (runtime["controlHz"] != deployment["control_hz"]
+                or runtime["physicsHz"] != deployment["physics_hz"]):
+            raise Refused("Control Plan clock differs from the deployment")
+        plan_contract.require_target(document, target)
+    except (BotLabError, ValueError, KeyError, TypeError) as error:
+        raise Refused(f"Invalid Control Plan: {error}") from error
 
 
 def _build(request: dict) -> tuple[str, str]:
@@ -302,10 +496,14 @@ class _Run:
 
     def __init__(self, record: dict, process: subprocess.Popen, log, workspace, idle_marker=None) -> None:
         self.idle_marker = idle_marker
+        self.timing: hil_timing.HilTiming | None = None
+        self.next_timing_at = 0.0
         self.connection = None
         self.workspace = workspace
         self.record = record
         self.process = process
+        self.keyboard = None
+        self.worker = None
         self.log = log
         self.handoff: authority.Authority | None = None
         self.device_lock = None
@@ -319,8 +517,10 @@ class _Run:
         self.forced = False
         self._lock = threading.Lock()
 
-    def feed(self, line: str) -> None:
+    def feed(self, line: str, *, live=False) -> None:
         with self._lock:
+            if live and self.exited.is_set():
+                return
             self.printed += 1
             self.lines.append(line)
             with suppress(OSError):
@@ -342,17 +542,36 @@ def _version() -> str:
 def _runtime_record() -> dict:
     """Identify the running environment, even when two builds share a version."""
     from botlab import __version__ as sdk
+    from botlab.inference import controller_inference_info
 
-    from ._kernel import native
+    from .acceleration.hardware import detect_board_name
+    from .acceleration.runtime import describe_backends, describe_model_backends, selected
 
+    try:
+        inference = controller_inference_info()
+    except ValueError as exc:
+        raise OmoError(str(exc)) from exc
+    inference.setdefault("intra_op_threads", DEFAULT_ORT_THREADS)
     versions = {}
     for name in ("numpy", "mujoco", "onnxruntime", "onnxruntime-gpu"):
         try:
             versions[name] = metadata.version(name)
         except metadata.PackageNotFoundError:
             continue
-    result = {"sdk": sdk, "python": platform.python_version(), "dependencies": versions,
-              "kernel": "cpp" if native is not None else "python"}
+    result = {"sdk": sdk, "sdk_revision": plan_contract.SDK_REVISION,
+              "python": platform.python_version(), "dependencies": versions, "inference": inference,
+              "kernel": "python"}
+    hardware = detect_board_name()
+    if hardware:
+        result["hardware"] = hardware
+    backends = describe_backends()
+    if backends:
+        result["backends"] = backends
+    selections = selected()
+    if selections:
+        model_backends = describe_model_backends(selections)
+        if model_backends:
+            result["model_backends"] = model_backends
     # Read the activated venv once. A later upgrade may change the current link.
     path = Path(sys.prefix).resolve() / "release.json"
     if path.is_file():
@@ -379,6 +598,47 @@ def host_command(folder: Path, seconds: float | None, timeout: float, namespace:
     return [sys.executable, "-u", "-c", _ORPHAN_GUARD, *host]
 
 
+def _gunzip_bytes(member: bytes) -> bytes:
+    """Decompress one whole gzip member within MAX_CHUNK_BYTES."""
+    if len(member) > MAX_CHUNK_BYTES + GZIP_OVERHEAD:
+        raise Refused("Blob chunk exceeds the chunk limit")
+    # The gzip format, alone: the decoder reads one member and checks its trailer.
+    inflater = zlib.decompressobj(zlib.MAX_WBITS | 16)
+    try:
+        chunk = inflater.decompress(member, MAX_CHUNK_BYTES + 1)
+    except zlib.error as error:
+        raise Refused(f"Blob chunk gzip member is corrupt: {error}") from error
+    if len(chunk) > MAX_CHUNK_BYTES:
+        raise Refused("Blob chunk decompresses beyond the chunk limit")
+    if not inflater.eof or inflater.unused_data:
+        raise Refused("Blob chunk must be exactly one whole gzip member")
+    if not chunk:
+        raise Refused("Blob chunk must be nonempty")
+    return chunk
+
+
+def _gunzip(request: dict) -> bytes:
+    """The chunk a ``blob.put`` carries as one gzip member (``encoding`` is
+    ``"gzip"``; ``data`` the member in base64), under the rules the SDK's
+    ``dispatch_upload`` keeps for a chunk that travelled raw — base64 within
+    the chunk limit, decoded to bytes that are nonempty and no longer than
+    the chunk limit — so that the store is given the same thing it would be.
+
+    The member must be whole and alone — a second member, padding or any other
+    byte after its trailer is refused. It is decoded to no more than a chunk,
+    so a member that would expand past it costs the limit and not its content."""
+    if request["encoding"] != "gzip":
+        raise Refused('blob.put encoding must be "gzip"')
+    encoded = request.get("data")
+    if not isinstance(encoded, str) or len(encoded) > ((MAX_CHUNK_BYTES + GZIP_OVERHEAD + 2) // 3) * 4:
+        raise Refused("Blob chunk must be base64 within the chunk limit")
+    try:
+        member = base64.b64decode(encoded, validate=True)
+    except ValueError as error:
+        raise Refused("Invalid blob chunk base64") from error
+    return _gunzip_bytes(member)
+
+
 # -- the keeper -----------------------------------------------------------------
 
 
@@ -396,13 +656,20 @@ def _number(request: dict, key: str, least: float, most: float) -> float:
     return value
 
 
-def _host_environment() -> dict[str, str]:
+def _host_environment(*, ort_threads: int | None = None) -> dict[str, str]:
     """Pass only runtime variables, never gateway credentials or SSH sockets."""
+    from .ros.runtime import restore_device_environment
+
     names = {"HOME", "USER", "LANG", "PATH", "TMPDIR", "PYTHONPATH", "LD_LIBRARY_PATH",
              "DYLD_LIBRARY_PATH", "VIRTUAL_ENV", "AMENT_PREFIX_PATH", "COLCON_PREFIX_PATH",
-             "CMAKE_PREFIX_PATH", "CYCLONEDDS_URI", "FASTRTPS_DEFAULT_PROFILES_FILE"}
+             "CMAKE_PREFIX_PATH", "CYCLONEDDS_URI", "FASTRTPS_DEFAULT_PROFILES_FILE",
+             "OMO_ORT_PROVIDER", "OMO_ORT_THREADS", "OMO_ORT_CPU_OPT", "OMO_ACCELERATORS", "OMO_ROS_VERSION"}
     prefixes = ("ROS_", "RMW_", "MUJOCO_", "OMP_", "OPENBLAS_", "LC_")
     env = {k: v for k, v in os.environ.items() if k in names or k.startswith(prefixes)}
+    restore_device_environment(env)
+    if ort_threads is not None:
+        # A board override wins. Only the controller child sees the project setting.
+        env.setdefault("OMO_ORT_THREADS", str(ort_threads))
     env["PYTHONUNBUFFERED"] = "1"
     return env
 
@@ -435,8 +702,8 @@ def _why(run: _Run, ended: str, code: int) -> str | None:
 
 class Keeper:
     """Answers management on ``bus`` — the adapter's side of the stream — for
-    the device this runs on. Requests are taken one at a time, on a thread of
-    their own: the bus's spin only hands them over. The control host it starts
+    the device this runs on. The management thread serializes requests but
+    services heartbeats while a worker prepares a project. The control host it starts
     is a process of this device, kept in the root and ended by the page's
     word, by its own time running out, or by the service's end."""
 
@@ -448,37 +715,61 @@ class Keeper:
         command: Callable[[Path, float | None, float], list[str]] | None = None,
         simulation=None,
         channel=None,
+        preload=False,
+        cpu_clusters=None,
         device: str | None = None,
         inspection: Callable[[], dict] | None = None,
+        upgrade=None,
         ros: str | None = None,
+        ros_version: int | None = None,
+        ros_topics: Callable[[], dict] | None = None,
         namespace: str = "/omo",
         timeout: float = 5.0,
         grace: float = GRACE_S,
+        terminal_command=None,
+        shell_cmd=None,
     ) -> None:
         self._bus = bus
-        self._store = ProjectStore(root.resolve())
+        self._store = ControllerStore(root.resolve())
+        self._archives: OrderedDict[tuple[str, str], ArchiveIndex] = OrderedDict()
         self._runs = self._store.root / "runs"
         self._command = command or (
             lambda folder, seconds, wait: host_command(folder, seconds, wait, namespace)
         )
         self._simulation = simulation
         self._channel = channel
+        self._preload = preload and channel is not None and standby.SUPPORTED
+        self._warm = standby.Standby()
+        self._cpu_clusters = cpu_clusters
         self._device = device if channel is not None else None
         self._monitor = None
         self._runtime = _runtime_record()
         self._inspection = inspection
+        self._upgrade = upgrade
         self._ros = ros
+        self._ros_version = ros_version
+        self._ros_topics_provider = ros_topics
         self._namespace = namespace
         self._timeout = timeout
         self._grace = grace
         self._queue: queue.Queue = queue.Queue()
+        self._terminal_queue: queue.Queue = queue.Queue()
+        self._deferred = deque()  # only the management thread touches this
         self._thread: threading.Thread | None = None
+        self._terminal_thread: threading.Thread | None = None
+        self._preparation: threading.Thread | None = None
+        self._closing = threading.Event()
         self._lock = threading.Lock()
         self._run: _Run | None = None
         self._last: dict | None = None
         self._connection = None
+        self._terminal_connection = None
         self._approval: PendingApproval | None = None
         self._owner = object()
+        self._terminals = terminal.TerminalManager(
+            self._terminal_event,
+            shell_cmd=shell_cmd if shell_cmd is not None else terminal_command,
+        )
         self._ops = {
             "status": self._status,
             "inspect": self._inspect,
@@ -490,10 +781,20 @@ class Keeper:
             "robot.observe": self._observe,
             "robot.close": self._detach,
             "robot.alive": self._alive,
+            "robot.input": self._input,
+            "ros.topics": self._ros_topics,
             "ownership.approve": self._approve,
             "reset": self._reset,
             "stop": self._stop,
             "log": self._log,
+            "system.stage": self._system,
+            "system.put": self._system,
+            "system.install": self._system,
+            "system.install_plugin": self._system,
+            "terminal.open": self._terminal_open,
+            "terminal.input": self._terminal_input,
+            "terminal.resize": self._terminal_resize,
+            "terminal.close": self._terminal_close,
         }
 
     def start(self) -> None:
@@ -503,20 +804,51 @@ class Keeper:
         self._bus.subscribe(REQUEST, self._asked)
         self._thread = threading.Thread(target=self._work, name="omo-manage", daemon=True)
         self._thread.start()
+        self._terminal_thread = threading.Thread(target=self._work_terminal, name="omo-terminal-ops", daemon=True)
+        self._terminal_thread.start()
+
+    def prepare(self) -> None:
+        """Do the one-time work of the installation and of every deployed project now, in the
+        background, so that starting a controller has none of it left."""
+        def convert():
+            for project in self._store.list():
+                self._accelerate(project["id"], project["current_build_id"])
+
+        def work():
+            print(control_loop.compile_once(self._closing), flush=True)
+            if converts() and not self._closing.is_set():
+                threading.Thread(target=convert, daemon=True).start()
+
+        self._preparation = threading.Thread(target=work, name="omo-prepare", daemon=True)
+        self._preparation.start()
 
     def close(self) -> None:
         """Answer what was asked, end a run that is going, and stop."""
-        thread = self._thread
-        if thread is None:
-            return
-        self._thread = None
-        self._queue.put(None)
-        # Finish any in-flight start step before service exit.
-        thread.join()
-        with self._lock:
-            run = self._run
-        if run is not None:
-            self._end(run, "service")
+        self._closing.set()
+        try:
+            self._archives = OrderedDict()  # An in-flight preparation can finish on the old index.
+            if self._preparation is not None:
+                self._preparation.join()
+            thread = self._thread
+            terminal_thread = self._terminal_thread
+            if thread is None and terminal_thread is None:
+                return
+            self._thread = None
+            self._terminal_thread = None
+            self._queue.put(None)
+            self._terminal_queue.put(None)
+            # Finish any in-flight start step before service exit.
+            if thread is not None:
+                thread.join()
+            if terminal_thread is not None:
+                terminal_thread.join()
+            with self._lock:
+                run = self._run
+            if run is not None:
+                self._end(run, "service")
+        finally:
+            self._warm.close()
+            self._terminals.close_all()
 
     @property
     def running(self) -> bool:
@@ -525,12 +857,22 @@ class Keeper:
 
     # -- what comes over the bus ----------------------------------------------
 
-    def _asked(self, text: str) -> None:
+    def _asked(self, message: str | tuple[dict, bytes]) -> None:
         """A frame on the request topic: a request if it names itself, and
         then queued; what does not is dropped — there is nobody to answer to."""
-        try:
-            request = json.loads(text)
-        except ValueError:
+        if isinstance(message, tuple) and len(message) == 2:
+            meta, raw = message
+            if not isinstance(meta, dict) or not isinstance(raw, (bytes, bytearray)) or "_binary" in meta:
+                return
+            request = {**meta, "_binary": bytes(raw)}
+        elif isinstance(message, str):
+            try:
+                request = json.loads(message)
+            except ValueError:
+                return
+            if isinstance(request, dict) and "_binary" in request:
+                return
+        else:
             return
         if (
             not isinstance(request, dict)
@@ -539,17 +881,67 @@ class Keeper:
             or not isinstance(request.get("op"), str)
         ):
             return
+        if request["op"] in ("terminal.open", "terminal.input", "terminal.resize", "terminal.close"):
+            # Interactive terminal ops run on their own lane so play/deploy/start preparation never blocks them.
+            self._terminal_queue.put((self._bus.connection, request))
+            return
         self._queue.put((self._bus.connection, request, time.monotonic()))
+
+    def _work_terminal(self) -> None:
+        try:
+            while True:
+                try:
+                    if self._closing.is_set():
+                        break
+                    asked = self._terminal_queue.get(timeout=0.5)
+                except queue.Empty:
+                    if (self._terminal_connection is not None
+                            and not self._bus.is_current(self._terminal_connection)):
+                        self._terminals.close_all()
+                        self._terminal_connection = None
+                    continue
+                if asked is None or self._terminal_thread is None:
+                    break
+                connection, request = asked
+                if not self._bus.is_current(connection):
+                    continue
+                if self._terminal_connection != connection:
+                    self._terminals.close_all()
+                    self._terminal_connection = connection
+                try:
+                    op = self._ops[request["op"]]
+                    answer = {"ok": True, **op(request)}
+                except (OmoError, HilError) as error:
+                    answer = {"ok": False, "error": str(error)}
+                except Exception as error:
+                    answer = {"ok": False, "error": f"the service failed: {type(error).__name__}: {error}"}
+                self._bus.publish(REPLY, json.dumps({"id": request["id"], **answer}),
+                                  expected_connection=connection)
+        finally:
+            self._terminals.close_all()
 
     def _work(self) -> None:
         try:
             while True:
+                run = self._run
+                if (run is not None and run.timing is not None and not run.exited.is_set()
+                        and time.monotonic() >= run.next_timing_at):
+                    run.next_timing_at = time.monotonic() + HIL_LOG_INTERVAL
+                    # No formatting, statistics or file writes on the simulation thread.
+                    with suppress(Exception):
+                        snapshot = self._simulation.timing_snapshot()
+                        if snapshot:
+                            details, rows = snapshot
+                            stats = {**details, **hil_timing.summary(rows)}
+                            run.feed("omo-hil: " + json.dumps(stats, allow_nan=False), live=True)
                 try:
-                    asked = self._queue.get(timeout=0.5)
+                    if self._closing.is_set():
+                        break
+                    asked = self._deferred.popleft() if self._deferred else self._queue.get(timeout=0.5)
                 except queue.Empty:
                     if self._connection is not None and not self._bus.is_current(self._connection):
                         self._drop_link()
-                        self._store.cancel_stagings(self._owner)
+                        self._cancel_uploads()
                         self._connection = None
                     continue
                 if asked is None or self._thread is None:
@@ -557,23 +949,83 @@ class Keeper:
                 connection, request, arrived = asked
                 if not self._bus.is_current(connection):
                     continue
-                # Backlogged messages cannot renew a lease or initiate a delayed handoff.
-                if (request["op"] == "robot.alive" or request.get("mode") == "real") and time.monotonic() - arrived >= 1:
-                    self._bus.publish(REPLY, json.dumps({"id": request["id"], "ok": False,
-                                       "error": "Expired real session request"}), expected_connection=connection)
+                if self._expired(connection, request, arrived):
                     continue
                 if self._connection != connection:
                     self._drop_link()
-                    self._store.cancel_stagings(self._owner)
+                    self._cancel_uploads()
                     self._approval = None
                     self._connection, self._owner = connection, object()
                 self._answer(request)
         finally:
             self._close_monitor()
-            self._store.cancel_stagings(self._owner)
+            self._cancel_uploads()
+            self._terminals.close_all()
+
+    def _expired(self, connection, request: dict, arrived: float) -> bool:
+        # Backlogged messages cannot renew a lease or initiate a delayed handoff.
+        if (request["op"] == "robot.alive" or request.get("mode") == "real") and time.monotonic() - arrived >= 1:
+            self._bus.publish(REPLY, json.dumps({"id": request["id"], "ok": False,
+                               "error": "Expired real session request"}), expected_connection=connection)
+            return True
+        return False
+
+    def _prepare(self, work, *, stream=None, cancellable=True, interrupt=None):
+        """Run file work off the management thread without handing over the session.
+
+        Only service the original connection's heartbeats and cancellation here.
+        Even status can take the store lock held by the worker. Replay other
+        requests in order, with their original arrival times, after preparation.
+        The completion marker goes through the same FIFO so a close already in
+        the queue wins. Join before the caller can clean up the workspace.
+        """
+        cancelled = False
+
+        def one_time():
+            # The service stays on the small cores; this one-time file work may use every core it may.
+            with placement(loading_cpus(self._cpu_clusters)):
+                return work()
+
+        with ThreadPoolExecutor(max_workers=1, thread_name_prefix="omo-project") as worker:
+            result = worker.submit(one_time)
+            result.add_done_callback(self._queue.put)
+            while True:
+                asked = self._queue.get()
+                if asked is result:
+                    break
+                if asked is None or self._closing.is_set():
+                    raise Refused("Service closing during project preparation")
+                connection, request, arrived = asked
+                if not self._bus.is_current(connection) or self._expired(*asked):
+                    continue
+                op = request["op"]
+                if op in ("start", "robot.observe"):
+                    # Never replay a queued start after a stop, even on reconnect.
+                    self._bus.publish(REPLY, json.dumps({"id": request["id"], "ok": False,
+                                       "error": "Project preparation in progress"}), expected_connection=connection)
+                    continue
+                urgent = op == "robot.alive" or (cancellable and op in ("robot.close", "stop"))
+                if connection != self._connection or not urgent:
+                    self._deferred.append(asked)
+                    continue
+                if ((op == "robot.close" and stream and request.get("stream") == stream)
+                        or (op == "stop" and request.get("user_stop") is not True)):
+                    cancelled = True
+                    if interrupt is not None:
+                        interrupt.set()
+                self._answer(request)
+        if cancelled or self._closing.is_set() or not self._bus.is_current(self._connection):
+            raise Refused("Request cancelled during project preparation")
+        return result.result()
+
+    def _cancel_uploads(self) -> None:
+        self._store.cancel_stagings(self._owner)
+        if self._upgrade is not None:
+            self._upgrade.cancel()
 
     def _answer(self, request: dict) -> None:
-        if request["op"] not in {"ownership.approve", "status", "log", "projects.list", "inspect", "robot.alive"}:
+        if request["op"] not in {"ownership.approve", "status", "log", "projects.list", "inspect",
+                                 "robot.alive", "robot.input"}:
             self._approval = None
         try:
             op = self._ops.get(request["op"])
@@ -602,7 +1054,43 @@ class Keeper:
         nobody if the link is down: it is all in the record a page reads."""
         self._bus.publish(EVENT, json.dumps({"event": event, **what}))
 
+    def _terminal_event(self, event: dict) -> None:
+        """Terminal output and exit go to the page that owns the session."""
+        connection = self._terminal_connection if self._terminal_connection is not None else self._connection
+        self._bus.publish(EVENT, json.dumps(event), expected_connection=connection)
+
     # -- the requests ----------------------------------------------------------
+
+    def _terminal_open(self, request: dict) -> dict:
+        try:
+            return self._terminals.open(
+                cols=request.get("cols", terminal.DEFAULT_COLS),
+                rows=request.get("rows", terminal.DEFAULT_ROWS),
+            )
+        except (ValueError, OSError) as error:
+            raise Refused(str(error)) from error
+
+    def _terminal_input(self, request: dict) -> dict:
+        try:
+            self._terminals.write(request.get("session"), request.get("data"))
+        except (ValueError, OSError) as error:
+            raise Refused(str(error)) from error
+        return {}
+
+    def _terminal_resize(self, request: dict) -> dict:
+        try:
+            return self._terminals.resize(
+                request.get("session"), request.get("cols"), request.get("rows"),
+            )
+        except (ValueError, OSError) as error:
+            raise Refused(str(error)) from error
+
+    def _terminal_close(self, request: dict) -> dict:
+        try:
+            self._terminals.close(request.get("session"))
+        except (ValueError, OSError) as error:
+            raise Refused(str(error)) from error
+        return {}
 
     def _inspect(self, request: dict) -> dict:
         # Inspection is read-only and cannot select a profile or trigger a handoff.
@@ -610,30 +1098,73 @@ class Keeper:
             raise Refused("no read-only profile configured")
         return {"inspection": self._inspection()}
 
+    def _ros_topics(self, request: dict) -> dict:
+        if self._ros_topics_provider is not None:
+            result = self._ros_topics_provider()
+        else:
+            from .ros.topics import list_topics
+            result = list_topics()
+        if (not isinstance(result, dict) or result.get("ros_version") not in (1, 2)
+                or not isinstance(result.get("topics"), list)):
+            raise Refused("ROS topic query returned an invalid result")
+        ros = result.get("ros")
+        return {"ros_version": result["ros_version"],
+                "ros": self._ros if ros is None else ros,
+                "topics": result["topics"]}
+
     def _status(self, request: dict) -> dict:
         with self._lock:
             run = self._run.record if self._run is not None else self._last
+        paired = bool(self._device and self._bus.paired_browser(self._connection))
         return {
             "service": "omo",
             "capabilities": {
+                "control_plan": plan_contract.capabilities(),
                 "simulation": self._simulation is not None,
                 "pause": self._simulation is not None,
                 "inspect": self._inspection is not None,
                 "hardware_output": False,
-                **({"robot_debug": 1} if self._device else {}),
+                "hal_or_hardware_watchdog": "unknown",
+                **({"robot_debug": 1, "robot_sample": robot_sample.ENCODING} if paired else {}),
+                **({"upgrade": self._upgrade.capability()} if paired and self._upgrade else {}),
+                **({"direct_link": DIRECT_LINK} if self._simulation is not None and self._channel is not None else {}),
+                **({"terminal": 1} if terminal.is_supported() else {}),
+                "ros_topics": True,
                 "projects": 1, "deploymentVersions": 1, "stagedDeploy": 1,
+                "gzipUpload": 1, "binaryUpload": 1, "splitBlobs": 1,
             },
             "simulation": self._simulation.status() if self._simulation is not None else None,
             "version": _version(),
             "runtime": self._runtime,
             "python": platform.python_version(),
             "ros": self._ros,
+            "ros_version": self._ros_version,
             "namespace": self._namespace,
             "root": str(self._store.root),
             "chunk": CHUNK,
             "projects": self._store.list(),
             "run": run,
+            "upgrade": self._upgrade.status() if self._upgrade is not None else None,
         }
+
+    def _system(self, request: dict) -> dict:
+        self._paired()
+        if self._upgrade is None:
+            raise Refused("this OMO was not installed by the board installer and cannot upgrade itself")
+        if request["op"] == "system.put":
+            return self._upgrade.put(request)
+        if request["op"] == "system.stage":
+            return self._upgrade.stage(request)
+        if self.running or self._monitor is not None:
+            raise Refused("Stop the active controller and close robot debugging before upgrading OMO")
+        if request["op"] == "system.install_plugin":
+            return self._upgrade.install_plugin(request)
+        return self._upgrade.install()
+
+    def _not_upgrading(self) -> None:
+        # The upgrade restarts this service. Nothing may be controlling a robot then.
+        if self._upgrade is not None and self._upgrade.active:
+            raise Refused("An OMO upgrade is in progress")
 
     def _upload(self, request: dict) -> dict:
         op = request["op"]
@@ -642,7 +1173,29 @@ class Keeper:
                 _controller(request.get("manifest"))
             elif op == "projects.commit":
                 manifest = self._store.staged_manifest(request.get("staging"), self._owner)
-                _check_archive(self._store, _controller(manifest))
+                index = _check_archive(self._store, _controller(manifest))
+                # Publication verifies even a deduplicated blob's SHA-256.
+                # Never admit the ranges of an unsuccessful staging.
+                reply = dispatch_upload(self._store, self._owner, request)
+                self._remember_archive(manifest, index)
+                return reply
+            elif op == "blob.put" and "_binary" in request:
+                raw = request["_binary"]
+                if "encoding" in request:
+                    if request["encoding"] != "gzip":
+                        raise Refused('blob.put encoding must be "gzip"')
+                    content = _gunzip_bytes(raw)
+                else:
+                    if not 0 < len(raw) <= MAX_CHUNK_BYTES:
+                        raise Refused("Blob chunk must be nonempty and within the chunk limit")
+                    content = raw
+                return self._store.put_blob(request.get("staging"), request.get("sha256"),
+                                            content, self._owner)
+            elif op == "blob.put" and "encoding" in request:
+                # Decoded here, under the rules dispatch_upload keeps for a chunk, and given to the
+                # store as it is: back through base64 and dispatch_upload it would be decoded again.
+                return self._store.put_blob(request.get("staging"), request.get("sha256"),
+                                            _gunzip(request), self._owner)
             return dispatch_upload(self._store, self._owner, request)
 
     def _load(self, request: dict) -> dict:
@@ -650,8 +1203,39 @@ class Keeper:
         with self._store.transaction():
             _controller(self._store.manifest(project, build))
             self._store.select(project, build)
-            return {"loaded": {"project_id": project, "build_id": build},
-                    "project": self._store.summary(project)}
+            loaded = {"loaded": {"project_id": project, "build_id": build},
+                      "project": self._store.summary(project)}
+        if self._preload and not self.running:
+            self._warm.select((project, build), self._preload_project)
+        elif converts():
+            threading.Thread(target=self._accelerate, args=(project, build), daemon=True).start()
+        return loaded
+
+    @contextmanager
+    def _preload_project(self, key):
+        """Prepare computation only. Neither project source nor lifecycle hooks may run here."""
+        workspace = _Workspace(prefix="standby-", dir=self._runs)
+        with workspace as name:
+            folder = Path(name)
+            with placement(loading_cpus(self._cpu_clusters)):
+                self._unpack(*key, workspace, current=True)
+                acceleration = prepare_project(folder)
+                if not (folder / "control-plan.json").is_file() or not control_loop.ready():
+                    yield None
+                    return
+                settings = project_settings(folder / MANIFEST_PATH)
+                env = _host_environment(ort_threads=settings.ort_threads)
+            yield folder, env, settings, self._cpu_clusters, _ORPHAN_GUARD, acceleration
+
+    def _accelerate(self, project: str, build: str) -> None:
+        """Convert a deployed project's models for the NPU ahead of its first run."""
+        workspace = _Workspace(prefix="accelerate-", dir=self._runs)
+        with workspace as folder:
+            try:
+                self._unpack(project, build, workspace)
+            except (OmoError, HilError):
+                return  # Removed or replaced meanwhile. A start checks and reports it itself.
+            prepare_project(Path(folder))
 
     def _remove(self, request: dict) -> dict:
         project, build = _build(request)
@@ -660,27 +1244,35 @@ class Keeper:
                 raise Refused("stop the active run before removing its deployment")
         with self._store.transaction():
             _controller(self._store.manifest(project, build))
-            return self._store.remove(project, build)
+            removed = self._store.remove(project, build)
+            self._archives.pop((project, build), None)
+        self._warm.discard((project, build))
+        return removed
 
     def _approve(self, request: dict) -> dict:
         pending, self._approval = self._approval, None
 
         def check():
-            if self._thread is None or not self._bus.paired_browser(self._connection):
+            if self._closing.is_set() or self._thread is None or not self._bus.paired_browser(self._connection):
                 raise Refused("The paired browser disconnected")
 
         check()
         if pending is None or self.running:
             raise Refused("No pending controller review. Click Run again in BotLab.")
-        return pending.confirm(self._store, request, check)
+        # Review verifies the entire archive too. Keep its transaction atomic:
+        # a close or stop cannot undo an approval already saved on disk.
+        return self._prepare(lambda: pending.confirm(self._store, request, check), cancellable=False)
 
     def _paired(self):
         if not self._device or self._thread is None or not self._bus.paired_browser(self._connection):
-            raise Refused("Real debugging requires a paired browser on the board gateway")
+            raise Refused("This requires a paired browser on the board gateway")
 
     def _stream_event(self, connection, event, **payload):
         self._bus.publish(EVENT, json.dumps({"event": event, **payload}, allow_nan=False),
                           expected_connection=connection)
+
+    def _stream_frame(self, connection, frame):
+        self._bus.publish_frame(frame, expected_connection=connection)
 
     def _close_monitor(self):
         monitor, self._monitor = self._monitor, None
@@ -688,6 +1280,7 @@ class Keeper:
             monitor.close()
 
     def _drop_link(self):
+        self._terminals.close_all()
         self._close_monitor()
         with self._lock:
             run = self._run
@@ -719,12 +1312,54 @@ class Keeper:
             heartbeat(self._monitor.process)
         return {}
 
-    def _unpack(self, project, build, workspace, *, current=False):
+    def _input(self, request):
+        """A snapshot never renews the lease or changes the selected deployment."""
+        self._paired()
+        with self._lock:
+            run = self._run
+            if (not run or run.keyboard is None or run.connection != self._connection
+                    or run.record["mode"] != "real" or run.record.get("calibration") is not None
+                    or run.ended_by or run.exited.is_set() or run.record.get("restoring")
+                    or type(request.get("run_id")) is not int or request["run_id"] != run.record["id"]
+                    or not request.get("stream") or request["stream"] != run.record.get("stream")):
+                raise Refused("No matching live policy for driving input")
+            return {"accepted": run.keyboard.receive(request, time.monotonic())}
+
+    def _remember_archive(self, manifest, index):
+        """Called under the store lock, after both archive and digest checks."""
+        archives = self._archives
+        if index is None or self._closing.is_set():
+            return
+        key = manifest["project"]["id"], manifest["build_id"]
+        archives[key] = index
+        archives.move_to_end(key)
+        if len(archives) > KEPT_ARCHIVES:
+            archives.popitem(last=False)
+
+    def _unpack(self, project, build, workspace, *, current=False, target="hil", profile_only=False, prepared=False):
         with self._store.transaction():
             if current and self._store.summary(project)["current_build_id"] != build:
                 raise Refused("Select the current deployed build before using real hardware")
+            # The build digest covers the project, blob and clocks. Verify it and
+            # the actual bytes under the store lock even on a warm start.
             deployed = _controller(self._store.manifest(project, build, verify_files=True))
-            _check_archive(self._store, deployed, Path(workspace.name))
+            folder = Path(workspace.name)
+            archives, key = self._archives, (project, build)
+            if profile_only or key not in archives:
+                index = _check_archive(self._store, deployed, folder, target=target, profile_only=profile_only)
+                self._remember_archive(deployed, index)
+                return deployed
+
+            index = archives[key]
+            path = _archive_path(self._store, deployed)
+            if target not in index.targets and "control-plan.json" in index.files:
+                _check_plan(path, deployed, target, extra_paths=set(index.assets))
+                index.targets.add(target)
+            try:
+                index.copy_to(path, folder, settings_only=prepared)
+            except OSError as error:
+                raise Refused(f"cannot write the project: {error}") from error
+            archives.move_to_end(key)
             return deployed
 
     def _observe(self, request):
@@ -732,17 +1367,22 @@ class Keeper:
         self._paired()
         if self.running:
             raise Refused("Stop the active controller first")
+        self._not_upgrading()
         selection = _build(request)
         stream = _text(request, "stream", re.compile(r"[A-Za-z0-9_-]{16,64}"), "stream")
+        if not self._bus.takes_frames:
+            raise Refused("Real debugging requires a page that speaks OMOB")
         self._close_monitor()
-        workspace = tempfile.TemporaryDirectory(prefix="observe-", dir=self._runs, ignore_cleanup_errors=True)
+        workspace = _Workspace(prefix="observe-", dir=self._runs)
         try:
-            self._unpack(*selection, workspace, current=True)
+            self._prepare(lambda: self._unpack(*selection, workspace, current=True, profile_only=True),
+                          stream=stream)
             self._paired()
             self._monitor = Monitor(workspace, self._device, selection, stream, self._connection,
-                                    self._stream_event, _host_environment())
+                                    self._stream_event, _host_environment(), self._stream_frame)
             heartbeat(self._monitor.process)
             return {"stream": stream, "blocked": self._monitor.blocked, "motion": self._monitor.motion,
+                    "sender_watchdog": self._monitor.manifest.document["protection"]["sender_watchdog"],
                     "calibration_motion": self._monitor.calibration_motion,
                     "calibration_blocked": self._monitor.calibration_blocked,
                     "calibration_coordinates": self._monitor.calibration_coordinates,
@@ -767,49 +1407,99 @@ class Keeper:
             last, positions = monitor.last_joint or (None, None)
         else:
             last = monitor.last
-        if last is None or time.monotonic() - last > 1:
-            raise Refused("Fresh joint measurements required" if calibrating else "Fresh calibrated measurements required")
+        if last is None:
+            raise Refused("Joint measurements required" if calibrating else "Calibrated measurements required")
         if request.get("confirm_motion") is not True or "checks" in request:
             raise Refused("Motion was not confirmed for this session")
         options = {"confirm_motion": request["confirm_motion"], "stream": monitor.stream,
                    "stop_mode": monitor.stop_mode}
         if calibrating:
-            from .adapter import load_manifest
             from .real.ros_port import require_output
             from .real.sine import Sine
-            manifest = load_manifest(Path(monitor.workspace.name))
             # Refuse an impossible pose while observation is still running, before
             # on_start. The sender rechecks the actual origin after takeover.
-            sine = Sine(require_output(manifest, self._device, calibration=True), request["calibration"])
+            sine = Sine(require_output(monitor.manifest, self._device, calibration=True), request["calibration"])
             sine.check_origin(positions)
             options["calibration"] = request["calibration"]
         return options
 
     def _start(self, request: dict) -> dict:
+        start_at = time.monotonic()
         project, build = _build(request)
         seconds = _number(request, "seconds", 1e-3, MAX_SECONDS) if "seconds" in request else None
         timeout = _number(request, "timeout", 0.1, 60.0) if "timeout" in request else self._timeout
         physical = None
         if request.get("mode") == "real" and self._device:
             physical = self._physical(request, project, build)
+            physical["start_at"] = start_at
         elif (request.get("mode", "simulation") != "simulation"
               or any(k in request for k in ("checks", "confirm_motion", "calibration", "stream"))):
             raise Refused("the web service only starts simulations")
         with self._lock:
             if self._run is not None:
                 raise Refused(f"a run is going (run {self._run.record['id']})")
+        self._not_upgrading()
         if self._simulation is not None and not physical:
             self._simulation.check_ready()
         number = self._next_run_number()
-        workspace = tempfile.TemporaryDirectory(prefix="controller-", dir=self._runs, ignore_cleanup_errors=True)
-        lock = seat = None
+        workspace = _Workspace(prefix="controller-", dir=self._runs)
+        lock = seat = timing = None
         try:
-            # The release remains immutable. A running project never writes
-            # back to the store, including Python's generated bytecode.
-            deployed = self._unpack(project, build, workspace, current=bool(physical))
-            lifecycle = project_lifecycle(Path(workspace.name) / MANIFEST_PATH)
+            calibrating = physical is not None and "calibration" in physical
+            # Capture the verified profile on the management thread. A close
+            # request may detach the monitor while the worker checks the archive.
+            observed = self._monitor.manifest if calibrating else None
+
+            interrupt = threading.Event()
+
+            def cancelled():
+                return (interrupt.is_set() or self._closing.is_set()
+                        or not self._bus.is_current(self._connection))
+
+            def unpack():
+                # Only the private workspace is writable, never the deployed release.
+                worker = None
+                if self._preload and not calibrating:
+                    worker = self._warm.take((project, build), _host_environment,
+                                             deadline=start_at + TIMEOUT, cancelled=cancelled,
+                                             physical=bool(physical))
+                    if cancelled():
+                        raise Refused("Request cancelled during project preparation")
+                deployed = self._unpack(project, build, workspace, current=bool(physical),
+                                        target="real" if physical else "hil", profile_only=calibrating,
+                                        prepared=worker is not None)
+                # Same build and archive digest. Reuse the settings already
+                # validated at observation, including the bound damping plan.
+                settings = observed.settings if calibrating else project_settings(Path(workspace.name) / MANIFEST_PATH)
+                return deployed, settings, worker
+
+            stream = physical["stream"] if physical else None
+            deployed, settings, worker = self._prepare(unpack, stream=stream, interrupt=interrupt)
+            lifecycle = settings.lifecycle
             if lifecycle is not None:
+                # Persisted approval never elevates an unpaired client.
+                if self._device:
+                    self._paired()
                 require_approved(self._store.root, project, lifecycle)
+
+            def finish_preparation():
+                # The page waits 120 s for a start, so both share one limit.
+                if not physical:
+                    control_loop.wait(TIMEOUT + start_at - time.monotonic())
+                control_loop.require()
+                # The built-in sine generator never opens a project policy or model.
+                acceleration = []
+                if worker:
+                    acceleration = worker.acceleration
+                elif not calibrating:
+                    acceleration = prepare_project(Path(workspace.name), wait=not physical,
+                                                   timeout=TIMEOUT + start_at - time.monotonic())
+                # Even the final build check can wait for the deployment lock.
+                if physical and self._store.current(project) != build:
+                    raise Refused("Select the current deployed build before using real hardware")
+                return acceleration
+
+            acceleration = self._prepare(finish_preparation, stream=stream)
             if physical:
                 self._physical(request, project, build)
             self._close_monitor()
@@ -827,14 +1517,26 @@ class Keeper:
                 seat = authority.acquire(lifecycle, authority.run_command, check=self._check_connection)
                 self._check_connection()
             with self._lock:
-                run = self._launch(deployed, workspace, seconds, timeout, number, physical)
+                # Attach before spawning the host so even its first control is recorded.
+                if not physical and hasattr(self._simulation, "set_timing"):
+                    timing = hil_timing.HilTiming()
+                    self._simulation.set_timing(timing)
+                run = self._launch(deployed, workspace, seconds, timeout, number, physical,
+                                   settings=settings, worker=worker)
                 run.connection = self._connection
+                for line in acceleration:
+                    run.feed(line)
+                if timing is not None:
+                    run.timing = timing
+                    run.next_timing_at = time.monotonic() + HIL_LOG_INTERVAL
                 if seat is not None:
                     run.handoff, run.device_lock = seat, lock
                     run.record["lifecycle"] = seat.summary()
                 self._run = run
                 self._keep(run.record)
         except BaseException as exc:
+            if timing is not None:
+                self._simulation.set_timing(None)
             try:
                 if seat is not None:
                     report = authority.release(seat, seat.lifecycle, authority.run_command)
@@ -866,50 +1568,78 @@ class Keeper:
 
     def _launch(
         self, deployed: dict, workspace: tempfile.TemporaryDirectory, seconds: float | None, timeout: float, number: int,
-        physical=None,
+        physical, *, settings: ProjectSettings, worker=None,
     ) -> _Run:
         folder = Path(workspace.name)
         idle_marker = self._simulation.idle_marker() if self._simulation is not None else None
         simulation = self._simulation.status() if self._simulation is not None else None
         namespace = self._namespace
         log = open(self._runs / f"{number}.log", "w", encoding="utf-8")
+        keyboard = None
         try:
-            if physical:
-                from .real.monitor import command as live_command
-                from .real.monitor import heartbeat
-                self._paired()
-                command = live_command(folder, self._device, {**physical, "generation": number})
-            with (self._channel.attach(self._connection) if self._channel and not physical else nullcontext()) as link:
-                env = _host_environment()
-                fd = None
-                if isinstance(link, str):
-                    namespace = link
-                    command = [*host_command(folder, seconds, timeout, namespace), "--managed"]
-                    env["ROS_LOCALHOST_ONLY"] = "1"
-                elif not physical:
-                    command = self._command(folder, seconds, timeout)
-                    if link is not None:
-                        fd = link
-                        command = [*command, "--local-fd", str(fd)]
-                process = subprocess.Popen(
-                    command,
-                    pass_fds=() if fd is None else (fd,),
-                    cwd=str(self._runs),  # Resolve the installed host before importing any project code.
-                    stdin=subprocess.PIPE if physical else subprocess.DEVNULL,
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.STDOUT,
-                    text=True,
-                    encoding="utf-8",
-                    errors="replace",
-                    bufsize=1,
-                    env=env,
-                )
+            if physical and "calibration" in physical:
+                cpus, note = [], None  # the sender's own sine: there is no policy process to place
+            else:
+                cpus, note = controller_cpus(settings.cpu_affinity, self._cpu_clusters)
+            prefer = settings.cpu_affinity == "auto"
+            env = _host_environment(ort_threads=settings.ort_threads)
+            inference = {**self._runtime["inference"], "intra_op_threads": int(env["OMO_ORT_THREADS"])}
+            with ExitStack() as stack:
+                fds = ()
+                if physical:
+                    from .real.keyboard import KeyboardSender
+                    from .real.monitor import command as live_command
+                    from .real.monitor import heartbeat
+                    self._paired()
+                    options = {**physical, "generation": number}
+                    if cpus:
+                        options["policy_cpus"] = cpus
+                        if prefer:
+                            options["policy_prefer"] = True
+                    if "calibration" not in physical:
+                        keyboard = KeyboardSender()
+                        reader = keyboard.reader.fileno()
+                        if worker:
+                            fds = stack.enter_context(worker.policy(reader))
+                            options["warm_policy"] = fds
+                        else:
+                            fds = (reader,)
+                            options["keyboard_fd"] = reader
+                    command = live_command(folder, self._device, options)
+                else:
+                    if self._channel is not None:
+                        fds = stack.enter_context(self._channel.attach(self._connection)) or ()
+                    if worker:
+                        process = worker.hil(*fds, seconds, timeout)
+                    else:
+                        command = self._command(folder, seconds, timeout)
+                        if fds:
+                            page_fd, channel_fd = fds
+                            command = [*command, "--local-fd", str(channel_fd), "--page-fd", str(page_fd)]
+                        command = controller_command(command, cpus, self._cpu_clusters, prefer=prefer)
+                if physical or not worker:
+                    process = subprocess.Popen(
+                        command, pass_fds=fds, cwd=str(self._runs),
+                        stdin=subprocess.PIPE if physical else subprocess.DEVNULL,
+                        stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                        text=True, encoding="utf-8", errors="replace", bufsize=1, env=env,
+                    )
+                if keyboard is not None:
+                    keyboard.reader.close()
                 if physical:
                     heartbeat(process)
         except OSError as error:
+            if worker:
+                worker.stop()
+            if keyboard is not None:
+                keyboard.close()
             log.close()
             raise Refused(f"cannot start the control host: {error}") from error
         except BaseException:
+            if worker:
+                worker.stop()
+            if keyboard is not None:
+                keyboard.close()
             log.close()
             raise
         record = {
@@ -925,13 +1655,25 @@ class Keeper:
                 "stop_mode": physical["stop_mode"]} if physical else {}),
             "namespace": namespace,
             "version": __version__,
-            "runtime": self._runtime,
+            "runtime": {**self._runtime, "inference": inference},
             "ros": self._ros,
             "simulation": simulation,
             "pid": process.pid,
             "started_at": time.time(),
         }
-        return _Run(record, process, log, workspace, idle_marker)
+        run = _Run(record, process, log, workspace, idle_marker)
+        if note:
+            run.feed(note)
+        run.keyboard = keyboard
+        run.worker = worker
+        if worker:
+            run.feed(f"omo-standby: ready compute process {worker.process.pid}")
+            if cpus and hasattr(os, "sched_getaffinity"):
+                with suppress(OSError):
+                    actual = os.sched_getaffinity(worker.process.pid)
+                    if set(cpus) != actual:
+                        run.feed(f"omo-affinity: compute process on CPUs {sorted(actual)}, requested {cpus}")
+        return run
 
     def _next_run_number(self) -> int:
         numbers = [0]
@@ -980,8 +1722,8 @@ class Keeper:
         if not run.exited.is_set():
             run.ended_by = by
         if run.record["mode"] == "real":
-            # Never kill the only sender while waiting for the physical stop receipt.
-            if user_stop and run.record.get("stop_mode") == "damping":
+            # Let the supervised sender finish on_stop under the device lock.
+            if user_stop:
                 from .real.monitor import heartbeat
                 heartbeat(run.process, user_stop=True)
             run.process.stdin.close()
@@ -1063,10 +1805,10 @@ class Keeper:
         physical = run.record["mode"] == "real"
         with suppress(OSError):
             for line in run.process.stdout:
-                if physical and line.startswith("omo-live: "):
+                if physical and line.startswith(robot_sample.PREFIX):
                     with suppress(Exception):
-                        self._stream_event(run.connection, "robot.sample", stream=run.record["stream"],
-                                           sample=json.loads(line[10:]))
+                        self._stream_frame(run.connection, robot_sample.frame(
+                            run.record["stream"], robot_sample.body(line)))
                     continue
                 if physical and line.strip() == "omo-restoring":
                     run.record = {**run.record, "restoring": True}
@@ -1076,14 +1818,31 @@ class Keeper:
                 run.feed(line.rstrip("\n"))
         code = run.process.wait()
         run.exited.set()
+        if physical and run.worker:
+            # The sender has exited. Its sockets are closed. A wedged computation
+            # cannot hold up release or survive into the next generation.
+            job = run.worker.job
+            if not job.done.wait(.5) or job.code:
+                run.worker.stop()
+        if run.keyboard is not None:
+            run.keyboard.close()
         if overdue is not None:
             overdue.cancel()
+        if self._channel is not None and not physical:
+            # The controller is gone: its channel ends here, and the page link is the
+            # service's again — from what the controller handed back — before the
+            # page is asked for the idle marker below. What it recorded of the run's
+            # timings comes back with it.
+            with suppress(OSError):
+                self._channel.disconnect()
+        if run.timing is not None:
+            self._simulation.set_timing(None)
         ended = _how_it_ended(run, code)
         result = {"stop_confirmed": None, "released": None}
         for _, line in reversed(run.tail()):
             if line.startswith("omo-result: "):
                 try:
-                    report = json.loads(line.removeprefix("omo-result: "))
+                    report = json.loads(line[len("omo-result: "):])
                 except (ValueError, RecursionError):
                     continue
                 if isinstance(report, dict):
@@ -1092,6 +1851,14 @@ class Keeper:
                             result[key] = report[key]
                     if physical and isinstance(report.get("lifecycle"), dict):
                         result["lifecycle"] = report["lifecycle"]
+                        lifecycle = result["lifecycle"]
+                        if (code == 0 and run.record.get("stop_mode") == "driver_stop"
+                                and report.get("on_stop_completed") is True
+                                and result["stop_confirmed"] is False and result["released"] is True
+                                and type(lifecycle.get("on_stop")) is int and lifecycle["on_stop"] >= 0
+                                and "failed" in lifecycle and lifecycle["failed"] is None
+                                and not report.get("damping_sent") and not report.get("cancelled_before_control")):
+                            result["on_stop_completed"] = True
                     if physical and result["stop_confirmed"] is False and result["released"] is False:
                         if report.get("damping_sent") is True:
                             if run.record.get("stop_mode") == "damping":
@@ -1120,6 +1887,7 @@ class Keeper:
             reason = "simulation stop unconfirmed"
         elif physical:
             if (not result["released"] or not (result["stop_confirmed"] or result.get("damping_sent")
+                                                or result.get("on_stop_completed")
                                                 or result.get("cancelled_before_control"))):
                 ended = "failed"
                 if result.get("control_output") == "not_attempted":
@@ -1138,9 +1906,16 @@ class Keeper:
             if handoff.failed:
                 ended = "failed"
                 reason = (f"{reason}. " if reason else "") + handoff.failed
-        if self._channel is not None and not physical:
-            with suppress(OSError):
-                self._channel.disconnect()
+        if run.timing is not None and run.timing.count:
+            try:
+                summary = run.timing.save(self._runs / f"{run.record['id']}.timing.csv")
+                line = json.dumps(summary, allow_nan=False)
+            except Exception as error:
+                # Diagnostics must never change a STOP result or block the next run.
+                summary = {"save_error": type(error).__name__}
+                line = json.dumps(summary)
+            result["hil_timing"] = summary
+            run.feed("omo-timing: " + line)
         with suppress(OSError):
             run.log.close()
             run.workspace.cleanup()
@@ -1159,6 +1934,8 @@ class Keeper:
             "wall": round(ended_at - run.record["started_at"], 3),
             "lines": run.tail()[-8:],
         }
+        if run.worker and (ended == "failed" or run.forced):
+            run.worker.stop()
         with self._lock:
             if self._run is run:
                 self._run = None
@@ -1184,7 +1961,7 @@ class Keeper:
             half.write_text(json.dumps(record), encoding="utf-8")
             os.replace(half, path)
             for old in self._runs.glob("*"):
-                number = old.name.removesuffix(".timing.csv") if old.name.endswith(".timing.csv") else old.stem
+                number = old.name[:-len(".timing.csv")] if old.name.endswith(".timing.csv") else old.stem
                 if number.isdigit() and int(number) <= record["id"] - KEPT_RUNS:
                     old.unlink(missing_ok=True)
         except OSError:

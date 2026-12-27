@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import threading
 
+from .. import transport
 from ..bus import COMMAND, INFO, RECEIPT, RESET, STATE, Bus
 
 #: How long a side gets to end after the other one did.
@@ -63,4 +64,17 @@ class Relay:
 
 
 def _carry(to: Bus, topic: str, *, keep: bool = False):
-    return lambda text: to.publish(topic, text, keep=keep)
+    return lambda message: to.publish(topic, _text(topic, message), keep=keep)
+
+
+def _text(topic: str, message) -> str:
+    """A message as the bus it goes to carries it. On the page's wire the
+    data plane arrives decoded, as the contract's own object; the host's ROS
+    bus wants the JSON wire's text of it."""
+    if isinstance(message, str):
+        return message
+    if topic == STATE:
+        return transport.encode_state(message)
+    if topic == INFO:
+        return transport.encode_info(message)
+    return transport.encode_receipt(message)

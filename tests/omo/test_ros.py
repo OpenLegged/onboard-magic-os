@@ -18,6 +18,7 @@ from omo._cli import main
 from omo._errors import OmoError
 from omo.bus import TOPICS
 from omo.ros.bus import POLICY, RosBus, require_ros, topic_name
+from tests.omo.conftest import hide_ros
 
 
 class Stub:
@@ -124,6 +125,7 @@ def stand_in(monkeypatch) -> type[Node]:
     the shapes the bus uses, with names the tests can read back. It makes
     nodes."""
 
+    hide_ros(monkeypatch)
     monkeypatch.setattr(importlib.import_module("omo.ros.native"), "open_node", lambda *args, **kwargs: None)
 
     class Executor:
@@ -199,12 +201,12 @@ def node(monkeypatch):
 def test_the_shell_imports_without_ros_2(monkeypatch):
     for name in ("omo.ros.sim", "omo.ros.bus", "omo.ros"):
         monkeypatch.delitem(sys.modules, name, raising=False)
-    monkeypatch.setitem(sys.modules, "rclpy", None)
+    hide_ros(monkeypatch)
     assert importlib.import_module("omo.ros.sim").run
 
 
 def test_a_missing_ros_2_is_named_with_what_to_do(monkeypatch):
-    monkeypatch.setitem(sys.modules, "rclpy", None)
+    hide_ros(monkeypatch)
     with pytest.raises(OmoError, match="ROS 2 is not available to this interpreter; start it from a ROS 2 shell"):
         require_ros()
 

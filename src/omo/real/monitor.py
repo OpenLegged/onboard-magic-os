@@ -8,13 +8,14 @@ import struct
 import subprocess
 import sys
 import threading
-import time
 from contextlib import suppress
 from pathlib import Path
 
+from .. import _clock as time
 from .._errors import OmoError
 from ..adapter import load_manifest
-from .ros_port import MissingStopInterface, require_output, ros_command
+from ..wire import robot_sample
+from .ros_port import require_output, ros_command
 
 # An atomic pipe write on the board. Both processes use the same monotonic clock.
 PULSE = struct.Struct("!d")
@@ -26,7 +27,7 @@ def command(folder, device, options=None):
     args = [sys.executable, "-u", "-m", "omo.real.live",
             "observe" if options is None else "drive", str(folder), device]
     if options is not None:
-        args.append(json.dumps(options, allow_nan=False))
+        args.append(json.dumps({**options, "launch_at": time.monotonic()}, allow_nan=False))
     return ros_command(args)
 
 
@@ -41,26 +42,29 @@ def _eligibility(manifest, device, *, calibration):
     try:
         require_output(manifest, device, calibration=calibration)
     except (OmoError, KeyError, ValueError, TypeError) as exc:
-        return ("missing_stop_interface" if isinstance(exc, MissingStopInterface) else "unsupported",
-                str(exc) or "Incomplete device profile")
+        return "unsupported", str(exc) or "Incomplete device profile"
     return "ready", None
 
 
 class Monitor:
-    def __init__(self, workspace, device, selection, stream, connection, publish, env):
+    def __init__(self, workspace, device, selection, stream, connection, publish, env, publish_frame):
         self.workspace = workspace
         self.selection, self.stream, self.connection = selection, stream, connection
-        self._publish = publish
+        self._publish, self._publish_frame = publish, publish_frame
         self.last = self.last_joint = None
         self.closed = False
         folder = Path(workspace.name)
-        manifest = load_manifest(folder)
+        # Retain the verified profile for both preflight checks on this exact
+        # build. The observer's temporary directory can disappear on exit.
+        self.manifest = manifest = load_manifest(folder)
+        self.imu_required = "imu" in manifest.input_roles
+        # Existing BotLab clients use driver_stop for the non-damping mode.
         self.stop_mode = "damping" if manifest.lifecycle and manifest.lifecycle.damping else "driver_stop"
         self.motion, self.blocked = _eligibility(manifest, device, calibration=False)
         self.calibration_motion, self.calibration_blocked = _eligibility(manifest, device, calibration=True)
-        calibrated = manifest.calibration and manifest.calibration["device_id"] == device
-        self.calibration_coordinates = "calibrated" if calibrated else "sensor"
-        self.calibration_version = manifest.calibration["version"] if calibrated else None
+        corrections = manifest.corrections_for(device)
+        self.calibration_coordinates = corrections.joint_coordinates
+        self.calibration_version = (corrections.joint_profile or {}).get("version")
         self.process = subprocess.Popen(command(folder, device), cwd=folder.parent,
                                         stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                         stderr=subprocess.STDOUT, text=True, errors="replace", env=env)
@@ -73,24 +77,29 @@ class Monitor:
             for line in self.process.stdout:
                 if self.closed:
                     break
-                if line.startswith("omo-live: "):
-                    sample = json.loads(line[10:])
+                if line.startswith(robot_sample.PREFIX):
+                    # The head carries every field read here; the positions are read off the values.
+                    body = robot_sample.body(line)
+                    sample, at = robot_sample.head(body)
                     # A backed-up stdout pipe cannot turn an old observation into a fresh one.
                     observed = sample.pop("_observed", None)
                     ready = (sample.get("available", True) is True and sample.get("joints")
                              and type(observed) in (float, int) and 0 <= observed <= time.monotonic())
                     calibrated = sample.get("calibrated") is True
-                    same_coordinates = calibrated == (self.calibration_coordinates == "calibrated")
+                    coordinates = sample.get("joint_coordinates", "calibrated" if calibrated else "sensor")
+                    same_coordinates = coordinates == self.calibration_coordinates
                     # Keep the timestamp and positions from the same read-only sample.
                     joints = sample.get("joints")
-                    if ready and same_coordinates and isinstance(joints, dict):
-                        positions = {name: row.get("position") if isinstance(row, dict) else None
-                                     for name, row in joints.items()}
-                        self.last_joint = observed, positions
+                    if ready and same_coordinates:
+                        self.last_joint = observed, robot_sample.positions(body, joints, at)
                     else:
                         self.last_joint = None
-                    self.last = observed if ready and calibrated and sample.get("imu") is not None else None
-                    self._publish(self.connection, "robot.sample", stream=self.stream, sample=sample)
+                    if not self.imu_required:
+                        sample["imu_required"] = False
+                    complete = not self.imu_required or sample.get("imu") is not None
+                    self.last = observed if ready and calibrated and complete else None
+                    self._publish_frame(self.connection, robot_sample.frame(
+                        self.stream, robot_sample.replace_head(body, sample)))
                 elif line.strip():
                     error = line.strip()[:1024]
         finally:

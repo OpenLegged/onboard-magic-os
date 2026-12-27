@@ -20,6 +20,13 @@ COMMAND = "command"  # host -> adapter: one frame
 RECEIPT = "receipt"  # adapter -> host: one per command
 RESET = "reset"  # host -> adapter
 TOPICS = (INFO, STATE, COMMAND, RECEIPT, RESET)
+#: Beside the chain, a page manages the device it is connected to: it asks,
+#: and the device answers and then tells what happened.
+MANAGE_REQUEST = "omo/manage/request"  # page -> device
+MANAGE_REPLY = "omo/manage/reply"  # device -> page: one per request
+MANAGE_EVENT = "omo/manage/event"  # device -> page
+#: The page's robot is gone: its model unloaded, or the OMO switch turned off.
+DETACH = "omo/sim/detach"  # page -> device
 
 
 class Bus(Protocol):
@@ -28,14 +35,16 @@ class Bus(Protocol):
     subscriber that it get the last kept one. Nothing is delivered where it
     is published: a callback runs inside ``spin`` and must not spin itself.
     ``spin`` runs for at most ``seconds``; it may end sooner, once a callback
-    ran."""
+    ran. A message is text — unless the link it came over decodes, as the
+    BotLab page's does (:mod:`omo.wire.omob`): a state and a receipt then
+    arrive as the contract's own objects."""
 
     @property
     def now(self) -> float: ...
 
     def publish(self, topic: str, text: str, *, keep: bool = False) -> None: ...
 
-    def subscribe(self, topic: str, callback: Callable[[str], None], *, keep: bool = False) -> None: ...
+    def subscribe(self, topic: str, callback: Callable[..., None], *, keep: bool = False) -> None: ...
 
     def every(self, period: float, callback: Callable[[], None]) -> None: ...
 

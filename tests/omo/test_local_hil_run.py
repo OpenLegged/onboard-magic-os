@@ -1,5 +1,6 @@
 """Run a deployed controller twice through the paired, local omo serve gateway."""
 
+import csv
 import json
 import os
 import queue
@@ -9,32 +10,29 @@ from collections import defaultdict, deque
 from contextlib import closing
 from dataclasses import replace
 from itertools import count
-from pathlib import Path
 
 import pytest
 import yaml
-
 from botlab.hil.wsstream import WebSocketStream
-from omo import AuthorityError, authority, transport, wire
+
+from omo import AuthorityError, authority, standby, transport, wire
 from omo.adapter.manifest import project_lifecycle
 from omo.bus import COMMAND, INFO, RECEIPT, RESET, STATE
 from omo.contract import ACTIVE, CONTROL, STOP, Receipt
 from omo.manage import EVENT, REPLY, REQUEST
 from omo.ownership_approval import fingerprint, review
 from omo.ros import serve
-from tests.omo.conftest import ARM_CONTROLLER, write_arm_project
-from tests.omo.test_board_gateway import open_pipe
+from tests.omo.conftest import ARM_CONTROLLER, profile_path, write_arm_project
+from tests.omo.deployment_fixture import controller_pythonpath
+from tests.omo.gateway_support import DEVICE, TOKEN, browser_socket, open_pipe, session_socket
+from tests.omo.support import BROWSER, INITIAL
 from tests.omo.test_manage import deploy_as_the_page
-from tests.omo.test_web_sim import BROWSER, INITIAL
 from tests.omo.test_wire import spin_until
-from tests.test_hil_gateway import DEVICE, TOKEN, browser_socket, session_socket
 
 
 @pytest.fixture
 def page(tmp_path, monkeypatch):
     monkeypatch.setenv("BOTLAB_HIL_GATEWAY_TOKEN", TOKEN)
-    # The controller starts in its own working directory.
-    monkeypatch.setenv("PYTHONPATH", str(Path(serve.__file__).resolve().parents[2]))
     started = queue.Queue()
     create = serve._gateway
 
@@ -65,6 +63,45 @@ def page(tmp_path, monkeypatch):
 @pytest.mark.parametrize("handoff", [False, pytest.param(True, marks=pytest.mark.skipif(
     os.name != "posix", reason="board lifecycle requires a POSIX lock"))])
 def test_local_hil_stop_while_paused_and_restart(tmp_path, page, monkeypatch, handoff):
+    check_controller_restart(tmp_path, page, monkeypatch, handoff=handoff)
+
+
+@pytest.mark.skipif(not standby.SUPPORTED, reason="needs local descriptor passing")
+@pytest.mark.parametrize("handoff", [False, True])
+def test_static_control_plan_reuses_one_worker_across_paired_hil_runs(tmp_path, page, monkeypatch, handoff):
+    monkeypatch.setattr("omo.control_loop.ready", lambda: True)
+    check_controller_restart(tmp_path, page, monkeypatch, static=True, handoff=handoff)
+
+
+def test_csv_collision_does_not_change_stop_or_block_the_next_run(tmp_path, page, monkeypatch):
+    check_controller_restart(tmp_path, page, monkeypatch, block_first_save=True)
+
+
+def check_timing(runs, run_id, generation, stats, *, blocked):
+    assert json.loads((runs / f"{run_id}.json").read_text())["hil_timing"] == stats
+    lines = (runs / f"{run_id}.log").read_text().splitlines()
+    assert json.loads(lines[-1].split("omo-timing: ")[1]) == stats
+    if blocked:
+        assert stats == {"save_error": "FileExistsError"}
+        assert (runs / "1.timing.csv").read_text() == "existing"
+        return
+    assert stats["steps"] == stats["saved"] == 3
+    assert (stats["samples"], stats["incomplete"], stats["paused"]) == (1, 2, 2)
+    assert stats["target_hz"] == 50 and stats["actual_hz"] > 0
+    assert stats["file"] == f"{run_id}.timing.csv"
+    rows = list(csv.DictReader((runs / stats["file"]).read_text().splitlines()))
+    assert [r["step"] for r in rows] == ["1", "2", "3"]
+    assert [r["sequence"] for r in rows] == ["1", "2", "1"]
+    assert [int(r["generation"]) for r in rows] == [generation - 1, generation - 1, generation]
+    assert [r["status"] for r in rows] == ["completed", "reset", "stopped"]
+    assert all(float(r["receipt_ms"]) >= 0 and float(r["compute_ms"]) >= 0 for r in rows)
+
+
+def check_controller_restart(tmp_path, page, monkeypatch, *, handoff=False, block_first_save=False, static=False):
+    # The controller starts in its own working directory for either connection.
+    monkeypatch.setenv("PYTHONPATH", controller_pythonpath())
+    monkeypatch.setattr("omo.manage.HIL_LOG_INTERVAL", 0)
+    runs = tmp_path / "store" / "runs"
     messages = defaultdict(deque)
     for topic in (RESET, COMMAND, REPLY, EVENT):
         page.subscribe(topic, messages[topic].append)
@@ -122,9 +159,22 @@ def test_local_hil_stop_while_paused_and_restart(tmp_path, page, monkeypatch, ha
             "on_start": [{"command": [*prefix, down, str(marker)]}],
             "on_stop": [{"command": [*prefix, up, str(marker)]}],
         }
-        config = tmp_path / "sim2real.yaml"
+        config = profile_path(folder)
         config.write_text(yaml.safe_dump({"lifecycle": lifecycle}))
-        files.append(("config/sim2real.yaml", config.read_bytes()))
+        files.append((config.relative_to(folder).as_posix(), config.read_bytes()))
+    if static:
+        from botlab._project import PLAN_FILE, load_project
+        from botlab._release import _compiled_plan
+        from botlab.hil.artifacts import build_digest
+
+        from tests.omo import test_manage
+
+        loaded = load_project(folder)
+        files.append((PLAN_FILE, _compiled_plan(loaded)[1]))
+        manifest = test_manage.controller_manifest(files)
+        manifest["project_digest"] = loaded.project_digest
+        manifest["build_id"] = build_digest(manifest)
+        monkeypatch.setattr(test_manage, "controller_manifest", lambda _: manifest)
     project = deploy_as_the_page(ask, files)
     if handoff:
         assert marker.exists()
@@ -133,7 +183,10 @@ def test_local_hil_stop_while_paused_and_restart(tmp_path, page, monkeypatch, ha
         assert marker.exists()
     state = reset(1)
     sessions = set()
+    pids = set()
     for run_id in (1, 2):
+        if static:
+            ask("projects.load", project_id=project["id"], build_id=project["current_build_id"])
         run = ask("start", project_id=project["id"], build_id=project["current_build_id"])["run"]
         assert (run["id"], run["state"], run["mode"]) == (run_id, "running", "simulation")
         generation, _ = transport.decode_web_reset(take(RESET))
@@ -149,6 +202,12 @@ def test_local_hil_stop_while_paused_and_restart(tmp_path, page, monkeypatch, ha
         acknowledge(state, CONTROL, 2)
         page.publish(STATE, transport.encode_state(replace(state, paused=True)))
         assert ask("status")["simulation"]["ready"]
+        live = [json.loads(line.split("omo-hil: ")[1]) for _, line in ask("log")["lines"]
+                if line.startswith("omo-hil: ")]
+        assert live[-1]["steps"] == 2 and live[-1]["samples"] == 1
+        assert live[-1]["pending"]["paused"] and live[-1]["pending"]["receipt"]
+        assert not live[-1]["pending"]["state"]
+        assert not (runs / f"{run_id}.timing.csv").exists()
         if handoff:
             assert not marker.exists()
 
@@ -156,7 +215,7 @@ def test_local_hil_stop_while_paused_and_restart(tmp_path, page, monkeypatch, ha
         # session starts at the first control of the next scene generation.
         selection = dict(project_id=run["project"], build_id=run["build_id"])
         for stale in ({"run_id": run_id + 1}, {"build_id": "0" * 64}):
-            request("reset", **(selection | {"run_id": run_id} | stale))
+            request("reset", **{**selection, "run_id": run_id, **stale})
             assert not json.loads(take(REPLY))["ok"]
         pending = request("reset", run_id=run_id, **selection)
         assert transport.decode_web_reset(take(RESET))[0] == state.generation
@@ -176,17 +235,25 @@ def test_local_hil_stop_while_paused_and_restart(tmp_path, page, monkeypatch, ha
             with pytest.raises(AuthorityError):
                 authority.device_lock()
 
+        blocked = block_first_save and run_id == 1
+        if blocked:
+            (runs / "1.timing.csv").write_text("existing")
         stop = request("stop")
         acknowledge(state, STOP, 1)
         ended = answer(stop)["run"]
         assert (ended["id"], ended["ended"], ended["by"]) == (run_id, "stopped", "page"), ended
         assert ended["stop_confirmed"]
+        check_timing(runs, run_id, state.generation, ended["hil_timing"], blocked=blocked)
         if handoff:
             assert marker.exists()
             assert json.loads(take(EVENT)) == {"event": "run.restoring", "run": {**run, "restoring": True}}
             assert marker.with_suffix(".active.log").read_text() == "-+" * run_id
             assert ended["lifecycle"] == {"on_start": 1, "on_stop": 1, "failed": None}
         assert json.loads(take(EVENT)) == {"event": "run.ended", "run": ended}
-        if os.name == "posix":
+        if static:
+            pids.add(run["pid"])
+            assert len(pids) == 1
+            assert "omo-standby:" in (runs / f"{run_id}.log").read_text()
+        elif os.name == "posix":
             with pytest.raises(ProcessLookupError):
                 os.kill(run["pid"], 0)

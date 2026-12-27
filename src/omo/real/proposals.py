@@ -5,8 +5,10 @@ from __future__ import annotations
 import math
 from dataclasses import asdict
 
+from botlab.compat import ulp
+
 from .._errors import AdapterError
-from ..contract import Gate, JointLimits, Range
+from ..contract import POSITION_PD, Gate, JointLimits, Range
 from .commands import encode_command
 
 
@@ -26,26 +28,51 @@ def _position_limit(manifest, name, *, calibration):
     control = manifest.control
     if control and not control.explicit_position_limits and (calibration or not control.limit_pd_target_to_joint_range):
         return None
-    return _limit(manifest.document["limits"]["position"], "position", name)
+    values = manifest.document["limits"]["position"]
+    if isinstance(values, dict) and name in values and values[name] is None:
+        return None
+    return _limit(values, "position", name)
+
+
+def _velocity_limit(manifest, name):
+    values = manifest.document["limits"].get("velocity")
+    return None if values is None else _limit(values, "velocity", name)
+
+
+def _gain_limits(manifest):
+    """Check explicitly configured gains, including ones absent from the wire."""
+    gains = manifest.document["limits"].get("gains") or {}
+    fields = manifest.joint_output_fields
+    limits = {}
+    for name, selected in fields.items():
+        required = {"kp", "kd"} & selected
+        limits[name] = {}
+        for key in ("kp", "kd"):
+            if key not in gains:
+                continue
+            values = gains[key]
+            if key in required or not isinstance(values, dict) or name in values:
+                limits[name][key] = _limit(values, f"gains.{key}", name)
+    return limits
 
 
 def output_gate(manifest, state):
     doc = manifest.document
-    modes = doc["capabilities"]["command_modes"]
+    modes = manifest.controller_modes
     if not modes or doc["joints"]["command_space"] != "joint":
-        raise AdapterError("missing command modes or unsupported command space")
+        raise AdapterError("missing command fields or unsupported command space")
     limits = doc["limits"]
-    gains = limits["gains"] or {}
+    gains = _gain_limits(manifest) if POSITION_PD in modes else {}
     joints = {}
     for sample in state.joints:
         joints[sample.name] = JointLimits(
             position=_position_limit(manifest, sample.name, calibration=manifest.live_mode == "calibration"),
-            velocity=_limit(limits["velocity"], "velocity", sample.name),
+            velocity=_velocity_limit(manifest, sample.name),
             effort=_limit(limits["effort"], "effort", sample.name),
-            **{key: _limit(gains.get(key), f"gains.{key}", sample.name)
-               for key in ("kp", "kd") if "position_pd" in modes},
+            **gains.get(sample.name, {}),
         )
-    return Gate(state.target_id, state.generation, tuple(modes), joints)
+    return Gate(state.target_id, state.generation, tuple(modes), joints,
+                feedforward_joints=frozenset(manifest.feedforward_joints) if POSITION_PD in modes else frozenset())
 
 
 def compute_proposals(manifest, states, project, *, recording=None):
@@ -66,7 +93,7 @@ def compute_proposals(manifest, states, project, *, recording=None):
             # A device may sample much faster than the project's trained step.
             # Use the first sample at or after each deadline, never reuse one.
             deadline = states[0].stamp + len(proposals) / hz
-            epsilon = 2 * math.ulp(deadline)
+            epsilon = 2 * ulp(deadline)
             if state.stamp + epsilon < deadline:
                 continue
             if state.stamp + epsilon >= deadline + 1 / hz:

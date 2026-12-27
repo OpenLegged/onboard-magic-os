@@ -19,6 +19,9 @@ tmp/
 MUJOCO_LOG.TXT
 :memory:.ses
 
-# Target-specific Python extension, compiled after wheel installation
-/src/omo/_native*.so
+# Interpreter-specific extensions from editable or manual builds
 /src/omo/_ros_native*.so
+/src/omo/_ros1_native*.so
+
+# macOS Finder metadata
+.DS_Store

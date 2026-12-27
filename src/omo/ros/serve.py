@@ -1,4 +1,4 @@
-"""Run one generic BotLab simulation node, on ROS 2 or local PC streams."""
+"""Run one generic BotLab simulation node on ROS 1, ROS 2 or local PC streams."""
 
 from __future__ import annotations
 
@@ -6,19 +6,25 @@ import json
 import math
 import os
 import re
+import secrets
 import signal
 import sys
 import threading
 from pathlib import Path
 
-from .._errors import OmoError
-from ..bus import INFO, RECEIPT, STATE
-from ..manage import _ORPHAN_GUARD, Keeper, host_duration
-from ..web_sim import WebSimulation
-from ..wire.bus import WireBus
-from .bus import RosBus, require_ros
+from botlab.hil.protocol import MAX_FRAME_BYTES
 
-DEFAULT_ROOT = Path("~/botlab")  # Same project store as the paired HIL Agent.
+from .._errors import OmoError
+from ..affinity import hil_cpus
+from ..manage import _ORPHAN_GUARD, Keeper, host_duration
+from ..upgrade import installed
+from ..web_sim import WebSimulation
+from ..wire import ws
+from ..wire.bus import WireBus
+from .bus import require_ros, simulation_bus
+from .runtime import ros_session, ros_version
+
+DEFAULT_ROOT = Path("~/botlab")
 
 
 def _inspection(path: Path) -> dict:
@@ -39,52 +45,91 @@ def _inspection(path: Path) -> dict:
     return public
 
 
-def _gateway(device, port, root, wire):
-    """Serve the paired page on this process, without dialing another agent."""
-    from botlab.hil.agent import AgentState, serve_stream
-    from botlab.hil.backends import OnnxRuntimeBackend
-    from botlab.hil.gateway import Gateway, make_server
-    from botlab.hil.worker import WorkerBackend
+def _gateway(device, port, root, wire, *, direct_token_file=None):
+    """Both authorized routes lead only to the OMO controller pipe."""
+    from botlab.hil.gateway import Gateway
+
+    from ..gateway import serve_controller
+    from ..hil.gateway import make_server
+    from ..local import PageStream
 
     if not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_-]{0,63}", device):
         raise OmoError("invalid device ID")
+    # The installer's internal credential. A terminal never generates one: LAN and USB
+    # access is the encrypted listener below, with the installer's direct token.
     token = os.environ.pop("BOTLAB_HIL_GATEWAY_TOKEN", None)
     if not token:
         raise OmoError("the board gateway needs BOTLAB_HIL_GATEWAY_TOKEN")
-    backend = WorkerBackend("onnxruntime", metadata=OnnxRuntimeBackend.describe())
-    agent = AgentState(root / "cache" / "models", backend, root=root, pipes={"omo": wire.serve_peer})
+
+    # All interfaces feed one wire, including the HIL handshake before attach.
+    # Lock after authentication and release only once the previous peer is gone.
+    owner = threading.Lock()
 
     def paired(stream):
+        if not owner.acquire(blocking=False):
+            stream.websocket.close(1008, "device busy")
+            return
         try:
-            serve_stream(agent, stream)
+            # Past the pipe, the page is read through the service's page link: the
+            # stream the WireBus keeps while a run's controller takes the socket.
+            serve_controller(stream, wire, wrap=PageStream)
         finally:
-            agent.disconnect(stream)
+            owner.release()
 
+    if direct_token_file is not None:
+        from ..board_channel import private_server, read_token
+        from ..network import MultiServer
+
+        board_token = read_token(direct_token_file)
+        # An earlier installer put the random value behind the omo1. prefix.
+        if (secrets.compare_digest(board_token, token)
+                or (board_token.startswith("omo1.") and secrets.compare_digest(board_token[5:], token))):
+            raise OmoError("Board pairing and SSH credentials must differ")
+
+    host = "127.0.0.1"
+    gateway = Gateway(token, local=(device, paired))
     try:
-        return make_server(Gateway(token, local=(device, paired)), "127.0.0.1", port)
+        # OMO's own WebSocket on the loopback route too: a page on this route is
+        # served the same direct link as one on LAN or USB, socket and all.
+        server = make_server(gateway, host, port,
+                             bind=lambda handler, host, port: ws.serve(handler, host, port, max_size=MAX_FRAME_BYTES))
     except OSError as error:
-        raise OmoError(f"cannot listen on 127.0.0.1:{port}: {error}") from error
+        raise OmoError(f"cannot listen on {host}:{port}: {error}") from error
+    if direct_token_file is not None:
+        actual_port = server.socket.getsockname()[1]
+        return MultiServer(server, lambda ip: private_server(ip, actual_port, board_token, device, paired))
+    return server
 
 
-def _run_service(bus, wire, root, *, namespace, timeout, inspection, device, port, managed_ros=False, **options):
-    if managed_ros:
-        from .managed import RosSimulation
+def _run_service(bus, wire, root, *, namespace, timeout, inspection, device, port,
+                 direct_token_file=None, **options):
+    """The service behind ``omo serve``: the Keeper on the wire, a simulation
+    endpoint beside it, and the gateway for a paired device.
 
-        simulation = RosSimulation(wire, namespace, timeout)
-        options["channel"] = simulation
-    elif bus is None:
+    A paired device — with ROS on the board or without — runs every HIL
+    controller over the direct page link (:mod:`omo.local`): the service hands
+    the page's socket to the controller process for a run, and takes it back
+    when the run ends; no control period travels over ROS topics or a relay.
+    Without a device, ``bus`` is the simulation's ROS node and the Keeper
+    starts ``omo ros host`` on it, as ``omo ros serve`` always did.
+    """
+    if bus is None:
         from ..local import LocalSimulation
 
         simulation = LocalSimulation(wire, timeout=timeout)
         options["channel"] = simulation
+        options["preload"] = True
     else:
         simulation = WebSimulation(bus, wire, timeout=timeout)
     keeper = Keeper(
         wire, root, namespace=namespace, timeout=timeout, simulation=simulation,
         device=device,
-        inspection=(lambda: _inspection(inspection)) if inspection else None, **options,
+        inspection=(lambda: _inspection(inspection)) if inspection else None,
+        upgrade=installed() if device is not None else None, **options,
     )
-    server = _gateway(device, port, root, wire) if device is not None else None
+    server = None
+    if device is not None:
+        server = _gateway(device, port, root, wire, direct_token_file=direct_token_file)
     errors = []
 
     def spin():
@@ -109,6 +154,7 @@ def _run_service(bus, wire, root, *, namespace, timeout, inspection, device, por
 
     try:
         keeper.start()
+        keeper.prepare()
         # systemd sends TERM to the local service. Follow the Ctrl-C path and
         # keep a second TERM from interrupting rollback or restoration. ROS
         # and embedding applications own their own signal handling.
@@ -153,8 +199,13 @@ def run(
     local: bool = False,
     inspection: Path | None = None,
     device: str | None = None,
+    direct_token_file: Path | None = None,
 ) -> int:
-    """Expose a single paired device, or a loopback pipe for an external agent."""
+    """Expose the controller on one authorized device or a local loopback pipe."""
+    if direct_token_file is not None and not device:
+        raise OmoError("--direct-token-file requires --device")
+    # Management listens on loopback only. A LAN or USB address is served by the
+    # encrypted listener that --direct-token-file adds, never by this gateway.
     if address[0] not in ("127.0.0.1", "localhost"):
         raise OmoError("management requires loopback; use the paired gateway or an SSH tunnel")
     if not re.fullmatch(r"/[a-zA-Z_][a-zA-Z0-9_]*(?:/[a-zA-Z_][a-zA-Z0-9_]*)*", namespace):
@@ -163,58 +214,36 @@ def run(
         raise OmoError("timeout must be positive and finite")
     root = Path(root or DEFAULT_ROOT).expanduser().resolve()
     if not local:
-        from .runtime import include_system_packages
-        include_system_packages()
-        rclpy = require_ros()
+        require_ros()
     wire = WireBus()
     if device is None:
         wire.listen("127.0.0.1", address[1])
         print(f"waiting for the adapter on 127.0.0.1:{wire.port}", flush=True)
     try:
         options = dict(namespace=namespace, timeout=timeout, inspection=inspection,
-                       device=device, port=address[1])
+                       device=device, port=address[1], direct_token_file=direct_token_file)
+
+        def command(folder, seconds, wait):
+            # The controller behind the paired service: the same whether the board has
+            # ROS or not, for it speaks to the page directly and to nothing else.
+            return [
+                sys.executable, "-u", "-c", _ORPHAN_GUARD,
+                sys.executable, "-u", "-m", "omo", "wire", "host", str(folder),
+                *host_duration(seconds), "--timeout", repr(wait),
+            ]
+
         if local:
-            from ..local import hil_cpus
-
-            def command(folder, seconds, wait):
-                return [
-                    sys.executable, "-u", "-c", _ORPHAN_GUARD,
-                    sys.executable, "-u", "-m", "omo", "wire", "host", str(folder),
-                    *host_duration(seconds), "--timeout", repr(wait),
-                ]
-
-            with hil_cpus():
-                return _run_service(None, wire, root, command=command, **options)
+            with hil_cpus() as clusters:
+                return _run_service(None, wire, root, command=command, cpu_clusters=clusters, **options)
+        # Only report a backend after require_ros() succeeded. Offline tools default to 2.
+        options.update(ros=os.environ.get("ROS_DISTRO"), ros_version=ros_version())
         if device is not None:
-            from rclpy.signals import SignalHandlerOptions
-
-            from ..local import hil_cpus
-
-            # Restrict the simulation context to this computer. Device ROS
-            # processes retain the board's own network and discovery settings.
-            with hil_cpus():
-                previous = os.environ.get("ROS_LOCALHOST_ONLY")
-                os.environ["ROS_LOCALHOST_ONLY"] = "1"
-                try:
-                    rclpy.init(args=[], signal_handler_options=SignalHandlerOptions.NO)
-                finally:
-                    if previous is None:
-                        os.environ.pop("ROS_LOCALHOST_ONLY")
-                    else:
-                        os.environ["ROS_LOCALHOST_ONLY"] = previous
-                try:
-                    return _run_service(None, wire, root, managed_ros=True, ros=os.environ.get("ROS_DISTRO"), **options)
-                finally:
-                    rclpy.try_shutdown()
-        from rclpy.node import Node
-
-        rclpy.init()
-        node = Node("omo_web_sim")
-        try:
-            bus = RosBus(node, namespace, publish=(INFO, STATE, RECEIPT))
-            return _run_service(bus, wire, root, ros=os.environ.get("ROS_DISTRO"), **options)
-        finally:
-            node.destroy_node()
-            rclpy.try_shutdown()
+            # The service keeps its ROS context — for the board's robot, its
+            # lifecycle and its stop damping — but the HIL controller it starts
+            # needs none: the page link is handed to it directly.
+            with hil_cpus() as clusters, ros_session(managed=True):
+                return _run_service(None, wire, root, command=command, cpu_clusters=clusters, **options)
+        with simulation_bus("omo_web_sim", namespace) as bus:
+            return _run_service(bus, wire, root, **options)
     finally:
         wire.close()

@@ -1,13 +1,15 @@
-"""Prepared web readers consume live, validated state and fresh transform settings."""
+"""The compiled observation program consumes live, validated state and the configuration it
+was built from; what it leaves to the SDK's readers runs in order, and still checks."""
 
 from dataclasses import replace
 from functools import wraps
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
+from botlab._runtime._observe import ObservationRunner
 
 from omo._errors import AdapterError
-from omo._kernel import native
 from omo.contract import IDLE, InputStatus, RobotState
 from omo.observations import Observations
 from tests.omo.conftest import arm_xml
@@ -16,7 +18,7 @@ mujoco = pytest.importorskip("mujoco")
 
 
 def binding(kind, dim, **config):
-    from botlab._runtime._observations import ObservationProcessor
+    from botlab.observations import ObservationProcessor
 
     processor = ObservationProcessor()
     processor.init({"dim": dim})
@@ -37,6 +39,16 @@ def scene():
     return model, state
 
 
+class PlainReaders(ObservationRunner):
+    """No compiled program: every binding goes through fill_observation, as before there was one."""
+
+    def program(self, bindings, skip=()):
+        model = self._model
+        return SimpleNamespace(written=frozenset(), rest=(), skip=frozenset(skip), has_actions=False,
+                               skipped=(), readopt=lambda: None, run=lambda *args: None,
+                               qpos=np.zeros(model.nq), qvel=np.zeros(model.nv))
+
+
 def test_live_values_match_unprepared_sdk_for_scoped_robot(scene):
     model, state = scene
     nodes = [
@@ -46,35 +58,42 @@ def test_live_values_match_unprepared_sdk_for_scoped_robot(scene):
         binding("obs-dof-vel", 2, indices=[0, 1], scale=0.05),
     ]
     reads = Observations(model, None, nodes, web=True)
-    if native is not None:
-        assert all(reads._readers)
     previous = np.array([0.2, -0.0], dtype=np.float32)
     data = reads.fill(state, previous, {}, simulation=True)
     assert not data.qpos.flags.writeable and not data.qvel.flags.writeable
-    first = [node["processor"].output_buffers[0] for node in nodes]
+    assert reads._compiled[0].written == frozenset(range(len(nodes)))  # every node, in one call
+    # Copies: the buffers are the program's, and it writes them again at the next step.
+    first = [node["processor"].output_buffers[0].copy() for node in nodes]
     expected = [a.tobytes() for a in first]
     previous.fill(8)
     reads.fill(replace(state, qpos=(*state.qpos[:-1], 0.8)), previous, {}, simulation=True)
-    assert expected == [a.tobytes() for a in first]
     assert reads.values()["obs-actions"] == [8, 8]
-    reads._readers = ()
+    reads._runner = PlainReaders(model)
+    reads.reset()
     reads.fill(state, np.array([0.2, -0.0], np.float32), {}, simulation=True)
     assert expected == [node["processor"].output_buffers[0].tobytes() for node in nodes]
 
 
-def test_in_place_mapping_changes_and_invalid_samples_are_not_cached(scene):
+def test_in_place_mapping_changes_apply_after_a_reset_and_bad_samples_fail(scene):
     model, state = scene
     node = binding("obs-dof-pos", 2, indices=[0, 1], scale=[0.0, 1.0])
     reads = Observations(model, None, [node], web=True)
     reads.fill(state, None, {}, simulation=True)
     node["data"]["scale"][0] = -0.0
     reads.fill(state, None, {}, simulation=True)
+    # The program was built from the configuration as it was: an edit in place is not seen.
+    assert not np.signbit(reads.values()["obs-dof-pos"][0])
+    reads.reset()
+    reads.fill(state, None, {}, simulation=True)
     assert np.signbit(reads.values()["obs-dof-pos"][0])
     node["data"]["indices"][1] = 9
+    reads.reset()
     with pytest.raises(ValueError, match="source index 9"):
         reads.fill(state, None, {}, simulation=True)
     with pytest.raises(AdapterError, match="non-finite simulation coordinates"):
         reads.fill(replace(state, qvel=(*state.qvel[:-1], float("nan"))), None, {}, simulation=True)
+    with pytest.raises(AdapterError, match=r"qpos\[3:7\] is not a unit quaternion"):
+        reads.fill(replace(state, qpos=(*state.qpos[:3], 2.0, 0.0, 0.0, 0.0, *state.qpos[7:])), None, {}, simulation=True)
 
 
 def test_web_sensor_precedes_root_and_bad_previous_action_still_fails(scene):
@@ -85,49 +104,22 @@ def test_web_sensor_precedes_root_and_bad_previous_action_still_fails(scene):
     state = replace(state, sensors={"obs-base-ang-vel": (raw,)})
     reads.fill(state, None, {}, simulation=True)
     assert reads.values() == {"obs-base-ang-vel": [4, 5, 6], "obs-actions": [0, 0]}
-    with pytest.raises(ValueError, match="obs-actions must contain finite numbers"):
+    with pytest.raises(AdapterError, match=r"obs-actions.*last action value 2 must be finite"):
         reads.fill(state, np.array([1, 2, np.nan], np.float32), {}, simulation=True)
 
 
-@pytest.mark.skipif(native is None, reason="optional extension not built")
-def test_batch_reuses_only_released_outputs_and_matches_sdk(scene, monkeypatch):
+def test_group_actions_are_selected_by_owner_after_a_zero_initial_frame(scene):
     model, state = scene
-    nodes = [
-        binding("obs-base-height", 1), binding("obs-base-ang-vel", 3, rootAngularVelocityFrame="body"),
-        binding("obs-projected-gravity", 3), binding("obs-actions", 2),
-        binding("obs-dof-pos", 2, defaultAngles=[.125, -.125], scale=[1.05, -1.05]),
-        binding("obs-dof-vel", 2, scale=.05),
-    ]
+    nodes = [dict(binding("obs-actions", 2), nodeId=name, owner=name) for name in ("left", "right")]
     reads = Observations(model, None, nodes, web=True)
-    calls = []
-    original = native.fill_observations
+    reads.fill(state, None, {}, simulation=True)
+    assert reads.values() == {"left": [0., 0.], "right": [0., 0.]}
 
-    def track(*args):
-        calls.append(original(*args))
-        return calls[-1]
-
-    monkeypatch.setattr(native, "fill_observations", track)
-    rng = np.random.default_rng(10)
-    for i in range(16):
-        quat = rng.normal(size=4)
-        quat /= np.linalg.norm(quat)
-        current = replace(state, qpos=(*state.qpos[:10], *map(float, quat), *state.qpos[-2:]))
-        previous = None if not i else rng.normal(size=2).astype(np.float32)
-        reads.fill(current, previous, {}, simulation=True)
-        expected = [b["processor"].output_buffers[0].tobytes() for b in nodes]
-        saved, reads._readers = reads._readers, ()
-        reads.fill(current, previous, {}, simulation=True)
-        reads._readers = saved
-        assert expected == [b["processor"].output_buffers[0].tobytes() for b in nodes]
-    assert calls == [True] * 16
-
-    # A trace can keep both generations live. Neither snapshot may be overwritten.
-    held = []
-    for i in range(3):
-        reads.fill(state, np.full(2, i, np.float32), {}, simulation=True)
-        held.append(nodes[3]["processor"].output_buffers[0])
-    assert calls[-3:] == [True, True, False]
-    assert [x.tolist() for x in held] == [[0., 0.], [1., 1.], [2., 2.]]
+    actions = {"right": np.array([3., 4.], np.float32), "left": np.array([1., 2.], np.float32)}
+    reads.fill(state, actions, {}, simulation=True)
+    assert reads.values() == {"left": [1., 2.], "right": [3., 4.]}
+    with pytest.raises(KeyError, match="right"):
+        reads.fill(state, {"left": actions["left"]}, {}, simulation=True)
 
 
 def test_batch_callback_fallback_preserves_order_and_validation(scene):
@@ -146,15 +138,16 @@ def test_batch_callback_fallback_preserves_order_and_validation(scene):
     assert reads.values()["obs-actions"] == [3., 0.]
     assert len(seen) == 1 and seen[0].tobytes() == np.array(state.qpos[-2:], np.float32).tobytes()
     del b["processor"].set_data
-    with pytest.raises(ValueError, match="obs-actions must contain finite numbers"):
+    with pytest.raises(ValueError, match=r"obs-actions.*finite"):
         reads.fill(state, np.array([0., np.inf], np.float32), {}, simulation=True)
-    with np.errstate(over="raise"), pytest.raises(FloatingPointError):
+    # A joint position past float32 overflows the observation: refused, naming the node.
+    with pytest.raises(AdapterError, match=r"obs-dof-pos.*value 1 is not finite"):
         reads.fill(replace(state, qpos=(*state.qpos[:-1], 1e300)), None, {}, simulation=True)
 
 
-@pytest.mark.parametrize("method", ["set_data", "_set_output_data"])
+@pytest.mark.parametrize("method", ["set_data", "set_output_data"])
 def test_class_wrapper_installed_before_preparation_is_not_skipped(scene, monkeypatch, method):
-    from botlab._runtime._observations import ObservationProcessor
+    from botlab.observations import ObservationProcessor
 
     model, state = scene
     original = getattr(ObservationProcessor, method)
@@ -176,19 +169,10 @@ def test_action_dtype_without_buffer_format_uses_sdk_conversion(scene):
     assert reads.values()["obs-actions"] == [1., 1.]
 
 
-@pytest.mark.skipif(native is None, reason="optional extension not built")
-def test_large_batch_keeps_native_dispatch(scene, monkeypatch):
+def test_a_field_required_later_is_missed_at_the_next_state(scene):
     model, state = scene
-    nodes = [dict(binding("obs-actions", 2), nodeId=str(i)) for i in range(97)]
-    reads = Observations(model, None, nodes, web=True)
-    calls = []
-    original = native.fill_observations
-
-    def track(*args):
-        calls.append(original(*args))
-        return calls[-1]
-
-    monkeypatch.setattr(native, "fill_observations", track)
-    reads.fill(state, np.array([2., -3.], np.float32), {}, simulation=True)
-    assert calls == [True]
-    assert reads.values() == {str(i): [2., -3.] for i in range(97)}
+    reads = Observations(model, None, [binding("obs-base-height", 1)], web=True)
+    reads.fill(state, None, {}, simulation=True)
+    reads.sim_fields.add("ctrl")  # the state's own names did not change, what is required did
+    with pytest.raises(AdapterError, match="missing simulation fields: sim_data.ctrl"):
+        reads.fill(state, None, {}, simulation=True)

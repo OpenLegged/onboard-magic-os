@@ -2,8 +2,12 @@
 from __future__ import annotations
 
 import re
+import sys
 from pathlib import Path
 
+import pytest
+
+from omo import control_loop
 from omo.contract import CONTROL, EFFORT, POSITION_PD, STOP, CommandFrame, Effort, PositionPd
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -16,10 +20,42 @@ LIMITS = ("position", "velocity", "effort", "gains", "slew")
 PROTECTION = ("sender_watchdog", "hal_or_hardware_watchdog", "stop_receipt")
 
 
+@pytest.fixture(autouse=True)
+def no_control_loop_compilation(request, monkeypatch):
+    """A service in a test never compiles the loop into the real home: in a fresh CI
+    environment that takes longer than a test waits for a reply. test_control_loop
+    exercises the compilation itself."""
+    if request.module.__name__.rsplit(".", 1)[-1] != "test_control_loop":
+        monkeypatch.setattr(control_loop, "compile_once",
+                            lambda cancelled: "omo: the control loop is left to the test's controller")
+        monkeypatch.setattr(control_loop, "require", lambda: None)
+
+
+def hide_ros(monkeypatch):
+    """Keep ROS-free and stand-in tests independent of the current board shell."""
+    for key in ("OMO_ROS_VERSION", "ROS_VERSION"):
+        monkeypatch.delenv(key, raising=False)
+    for name in ("rclpy", "rospy", "omo._ros1_native"):
+        monkeypatch.setitem(sys.modules, name, None)
+
+
 def profile_path(project: Path) -> Path:
     path = project / "config" / "sim2real.yaml"
     path.parent.mkdir(exist_ok=True)
     return path
+
+
+def direct_document():
+    """Exercise the direct encoder independently of mapped output selectors."""
+    from omo.adapter import load_manifest
+
+    doc = load_manifest(EXAMPLE).document
+    io = doc["io"]
+    spec = io.pop("outputs")["motors"]
+    spec.pop("joints")
+    io["qos"]["joint_command"] = spec.pop("qos")
+    io["joint_command"] = spec
+    return doc
 
 
 def complete_document() -> dict:
@@ -30,7 +66,7 @@ def complete_document() -> dict:
             "hardware_revision": "rev A",
             "model_asset": {"path": "assets/robot.xml", "sha256": "0" * 64},
         },
-        "capabilities": {"command_modes": ["position_pd"], "sensors": ["joint_state", "imu"]},
+        "capabilities": {"sensors": ["joint_state", "imu"]},
         "joints": {
             "canonical_order": ["hip", "knee"],
             "vendor_map": {"hip": "Hip", "knee": "Knee"},
@@ -41,7 +77,13 @@ def complete_document() -> dict:
         },
         "limits": {name: {"hip": [-1.0, 1.0]} for name in LIMITS},
         "behaviors": {name: {"mode": "position_pd"} for name in BEHAVIORS},
-        "io": {name: {"topic": f"/example/{name}"} for name in IO},
+        "io": {
+            **{name: {"topic": f"/example/{name}"} for name in IO},
+            "joint_command": {
+                "topic": "/example/joint_command",
+                "fields": {key: key for key in ("position", "velocity", "effort", "kp", "kd")},
+            },
+        },
         "lifecycle": {
             "command_timeout_s": 2.0,
             "on_start": [{"command": ["down", "mc"]}, {"command": ["down", "policy_runtime"]}],
@@ -216,7 +258,6 @@ def native(project, steps=40):
     """What the native runner produces: state and torque after each step.
     Everything OMO runs the same project through is compared with this."""
     import numpy as np
-
     from botlab import open_headless
 
     records = []
