@@ -1199,3 +1199,23 @@ def test_negative_stop_result_cannot_be_reported_as_finished(tmp_path, duration)
         assert result["stop_confirmed"] is False and result["released"] is False
     finally:
         held.close()
+
+
+def test_split_assets_are_copied_for_each_run_and_cannot_shadow_directories(tmp_path):
+    blob = tmp_path / "blob"
+    blob.write_bytes(b"abc")
+    archive = tmp_path / "project.tar"
+    archive.write_bytes(pack_archive(ARM[:2]))
+    index = manage.ArchiveIndex()
+    assets = {"assets/model": (blob, 3)}
+    with archive.open("rb") as stream:
+        manage._read_archive(stream, None, index=index, assets=assets)
+    folder = tmp_path / "run"
+    folder.mkdir()
+    index.copy_to(archive, folder)
+    assert (folder / "assets/model").read_bytes() == b"abc"
+    (folder / "assets/model").write_bytes(b"changed")
+    assert blob.read_bytes() == b"abc"
+    for names in (("a", "a/b"), ("a/b", "a"), ("main.py/sub",)):
+        with archive.open("rb") as stream, pytest.raises(Refused, match="file and directory conflict"):
+            manage._read_archive(stream, None, assets=dict.fromkeys(names, (blob, 3)))

@@ -11,7 +11,7 @@ from omo import local, transport, web_sim
 from omo.bus import COMMAND, DETACH, INFO, RECEIPT, STATE, MemoryBus
 from omo.contract import ACTIVE, CONTROL, Receipt
 from omo.hil.timing import HilTiming
-from tests.omo.test_web_sim import BROWSER, FRAME, INITIAL, Page
+from tests.omo.support import BROWSER, FRAME, INITIAL, Page
 
 TELEMETRY = dict(calls=2, compute_ms=21, inference_ms=3.5, receipt_ms=777,
                  metrics={"private": 123456}, readback={"secret": 123456})

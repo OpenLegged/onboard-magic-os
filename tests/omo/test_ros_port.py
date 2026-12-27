@@ -14,29 +14,9 @@ from omo.adapter import load_manifest
 from omo.adapter.manifest import _validate_profile
 from omo.real import ros_port
 from omo.real.ros_port import RosPort, require_output, ros_command
-from omo.real.sender import Sender
-from omo.real.supervisor import MotionConsent, Supervisor
-from tests.omo.conftest import EXAMPLE, complete_document, control, direct_document, hide_ros, stop
-from tests.omo.test_authority import BOTH, Board, Clock, take
+from tests.omo.conftest import EXAMPLE, control, direct_document, hide_ros, stop
+from tests.omo.support import Clock, _arm, _profile
 from tests.omo.test_real_graph import Graph, peer
-
-
-def _profile():
-    doc = direct_document()
-    demo = complete_document()
-    for section in ("lifecycle", "protection", "selfcheck", "behaviors"):
-        doc[section] = demo[section]
-    doc["robot"]["model_asset"] = demo["robot"]["model_asset"]
-    doc["limits"]["slew"] = {"joint0": 1, "joint1": 1}
-    doc["io"]["joint_state"]["fields"].update(
-        manual_takeover="manual", stopped="is_stopped", device_ok="healthy",
-    )
-    doc["io"]["services"]["stop"] = {
-        "node": "/bench/driver", "service": "/bench/stop", "type": "std_srvs/srv/Trigger",
-    }
-    doc["protection"]["sender_watchdog"].update(ttl_s=0.3, health_s=0.3)
-    doc["protection"]["stop_receipt"].update(accepted="success", timeout_s=0.1)
-    return _validate_profile(doc)
 
 
 class Bench(Graph):
@@ -127,16 +107,6 @@ def ros(monkeypatch):
     monkeypatch.setitem(sys.modules, "rosidl_runtime_py.set_message",
                         SimpleNamespace(set_message_fields=lambda dst, data: dst.update(data)))
     return graph
-
-
-def _arm(port):
-    guard = Supervisor(port.manifest, "demo", 1, "s1", ttl_s=0.3, health_s=0.3, confirmation_s=0.1)
-    consent = MotionConsent("demo", 1)
-    seat = take(Board(running=BOTH), port.manifest.lifecycle, Clock())
-    inspection, health = port.inspect_health()
-    guard.arm(inspection, seat, health, consent)
-    port.enable(guard)
-    return Sender(guard, send=port.send, stop=port.stop)
 
 
 def test_monitor_uses_latest_calibrated_sample_and_no_writer(ros):

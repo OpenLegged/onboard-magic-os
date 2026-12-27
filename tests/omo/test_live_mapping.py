@@ -9,7 +9,7 @@ from omo._errors import AdapterError
 from omo.real.ros_port import RosPort
 from omo.real.samples import LiveMapping, LiveSample, map_recording
 from omo.real.sender import latest_sample
-from tests.omo.test_ros_port import _arm, _profile
+from tests.omo.support import _arm, _profile
 from tests.omo.test_ros_port import ros as ros
 
 

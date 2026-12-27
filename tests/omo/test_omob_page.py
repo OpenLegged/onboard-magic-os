@@ -30,8 +30,14 @@ from omo.sim import SimAdapter
 from omo.web_sim import WebSimulation
 from omo.wire import WireBus, omob
 from tests.omo.conftest import write_arm_project
-from tests.omo.gateway_support import DEVICE, ORIGIN, TOKEN, browser_socket, session_socket
-from tests.omo.test_board_gateway import open_pipe
+from tests.omo.gateway_support import (
+    DEVICE,
+    ORIGIN,
+    TOKEN,
+    browser_socket,
+    open_pipe,
+    session_socket,
+)
 from tests.omo.test_hil_subscription import CONTROLLER
 from tests.omo.test_manage import deploy_as_the_page
 from tests.omo.test_omob_chain import PERIOD, STEPS, read

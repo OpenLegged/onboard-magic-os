@@ -12,9 +12,9 @@ from omo.hil.timing import HilTiming
 from omo.manage import Refused
 from omo.remote import RemoteAdapter
 from omo.ros.managed import RosSimulation, controller_bus
+from tests.omo.support import BROWSER, FRAME, INITIAL
 from tests.omo.test_local import Browser
 from tests.omo.test_ros import Graph, Node, Publisher, stand_in
-from tests.omo.test_web_sim import BROWSER, FRAME, INITIAL
 from tests.omo.test_wire import soon
 
 

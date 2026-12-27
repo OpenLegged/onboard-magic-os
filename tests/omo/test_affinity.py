@@ -23,13 +23,12 @@ from omo.manage import EVENT, REPLY, REQUEST
 from omo.real.worker import open_policy
 from omo.ros import serve
 from tests.omo.conftest import ARM_CONTROLLER, write_arm_project
-from tests.omo.gateway_support import DEVICE, TOKEN, browser_socket, session_socket
-from tests.omo.test_board_gateway import open_pipe
+from tests.omo.gateway_support import DEVICE, TOKEN, browser_socket, open_pipe, session_socket
+from tests.omo.support import BROWSER, INITIAL
+from tests.omo.test_authority_lifecycle import deploy
 from tests.omo.test_manage import Managed, a_host, deploy_as_the_page
-from tests.omo.test_manage_ownership import deploy
 from tests.omo.test_real_policy import project as project
 from tests.omo.test_real_supervisor import rig as rig
-from tests.omo.test_web_sim import BROWSER, INITIAL
 from tests.omo.test_wire import spin_until
 
 

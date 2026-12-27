@@ -7,7 +7,7 @@ import pytest
 
 from omo._errors import AuthorityError
 from omo.real import live, monitor
-from tests.omo.test_authority import BOTH, Clock
+from tests.omo.support import BOTH, Clock
 from tests.omo.test_real_supervisor import managed as managed
 from tests.omo.test_real_supervisor import rig as rig
 

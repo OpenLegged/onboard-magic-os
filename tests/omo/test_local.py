@@ -30,9 +30,8 @@ from omo.remote import RemoteAdapter
 from omo.wire import ws
 from omo.wire.bus import WireBus, decode, encode
 from omo.wire.page import MAX_RECORD, PageLink
-from tests.omo.gateway_support import CONNECT_OPTIONS, DEVICE
-from tests.omo.test_board_channel import BOARD_TOKEN, Client
-from tests.omo.test_web_sim import BROWSER, FRAME, INITIAL, Page
+from tests.omo.gateway_support import BOARD_TOKEN, CONNECT_OPTIONS, DEVICE, Client
+from tests.omo.support import BROWSER, FRAME, INITIAL, Page
 
 pytest.importorskip("websockets")
 from websockets.sync.client import connect as ws_connect  # noqa: E402

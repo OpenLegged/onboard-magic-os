@@ -12,14 +12,14 @@ from omo._errors import AuthorityError
 from omo.real import live, monitor
 from omo.real.keyboard import INPUT_TTL, DriveKeys, KeyboardSender
 from omo.real.worker import KEYBOARD_STALL_S
+from tests.omo.support import _profile
+from tests.omo.test_authority_lifecycle import deploy
 from tests.omo.test_live import STREAM
 from tests.omo.test_live import local as local
 from tests.omo.test_live_control import _link, _reply, _request, _start
-from tests.omo.test_manage_ownership import deploy
 from tests.omo.test_real_sender import stamp
 from tests.omo.test_real_supervisor import managed as managed
 from tests.omo.test_real_supervisor import rig as rig
-from tests.omo.test_ros_port import _profile
 
 
 def test_only_the_running_paired_stream_can_replace_keys_without_renewing_lease(local, monkeypatch):

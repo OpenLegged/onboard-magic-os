@@ -11,8 +11,8 @@ from botlab.inference import OnnxSessionPool, controller_inference_info, shared_
 from omo import _cli, manage
 from omo._errors import OmoError
 from omo.real.worker import open_policy
+from tests.omo.test_authority_lifecycle import deploy
 from tests.omo.test_manage import Managed, a_host
-from tests.omo.test_manage_ownership import deploy
 from tests.omo.test_real_policy import project as project
 from tests.omo.test_real_supervisor import rig as rig
 from tests.test_static_control_plan import deployed as deployed

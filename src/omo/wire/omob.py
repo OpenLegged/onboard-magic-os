@@ -51,6 +51,8 @@ from ..contract import SIMULATION_INPUTS, CommandFrame, InputStatus, Receipt, Ro
 #: What an OMOB v1 frame begins with: the magic ``0x424F4D4F`` as the little-endian header writes it.
 MAGIC = b"OMOB"
 HEADER_BYTES = 32
+#: Binary upload frame carrying UTF-8 JSON metadata (length in header meta_size) followed by raw/gzip bytes.
+OMO_BLOB_PUT = 0x18
 
 _PROMISED = "a command that announced telemetry was not followed by a telemetry frame"
 _STRAY = "a telemetry frame is not the one its command announced"
@@ -657,7 +659,7 @@ class OmobLink:
         view = None if cut else memoryview(buffer)
         at, size = 0, len(buffer)
         while size - at >= HEADER_BYTES:
-            magic, _, flags, kind, _, seq, payload, _, generation, _ = self._header.unpack_from(buffer, at)
+            magic, _, flags, kind, _, seq, payload, _, generation, meta_size = self._header.unpack_from(buffer, at)
             if magic != self._magic:
                 raise OmoError("[omo] what came from the peer is not an OMOB v1 frame")
             if payload > self._max_payload:
@@ -668,7 +670,9 @@ class OmobLink:
             end = at + HEADER_BYTES + payload
             if end > size:
                 break
-            message = self._take(bytes(buffer[at:end]) if cut else view[at:end], kind, seq, generation, flags)
+            message = self._take(
+                bytes(buffer[at:end]) if cut else view[at:end], kind, seq, generation, flags, meta_size,
+            )
             at = end
             if message is not None:
                 arrived.append(message)
@@ -677,8 +681,21 @@ class OmobLink:
             return b""
         return bytes(view[at:])
 
-    def _take(self, frame, kind: int, seq: int, generation: int, flags: int):
+    def _take(self, frame, kind: int, seq: int, generation: int, flags: int, meta_size: int = 0):
         omob = self._omob
+        if kind == OMO_BLOB_PUT:
+            if frame[4] != 1 or frame[7] != HEADER_BYTES or flags:
+                raise OmoError("[omo] invalid blob put frame header")
+            payload_view = memoryview(frame)[HEADER_BYTES:]
+            if meta_size <= 0 or meta_size > len(payload_view):
+                raise OmoError("[omo] blob put frame carries an invalid metadata length")
+            try:
+                meta = json.loads(bytes(payload_view[:meta_size]).decode("utf-8"))
+            except (UnicodeDecodeError, ValueError) as error:
+                raise OmoError(f"[omo] blob put frame metadata is not UTF-8 JSON: {error}") from error
+            if not isinstance(meta, dict) or meta.get("op") not in ("blob.put", "system.put"):
+                raise OmoError("[omo] blob put frame requires upload metadata")
+            return MANAGE_REQUEST, (meta, bytes(payload_view[meta_size:])), False
         if kind == omob.OMO_SENSOR:
             self._sensor(frame, generation)
             return None

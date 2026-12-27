@@ -381,3 +381,9 @@ def test_online_plugin_install_validates_and_launches_unit(rig, tmp_path, monkey
     assert "--sha256" in rig.calls[-1] and gh_sha in rig.calls[-1]
 
 
+
+
+def test_binary_upgrade_continues_at_the_same_offset_as_base64(rig):
+    rig.upgrade.stage({"size": 4, "sha256": "0" * 64})
+    assert rig.upgrade.put({"offset": 0, "_binary": b"12"}) == {"received": 2}
+    assert rig.upgrade.put({"offset": 2, "data": base64.b64encode(b"34").decode()}) == {"received": 4}

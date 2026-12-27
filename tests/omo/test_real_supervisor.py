@@ -15,7 +15,7 @@ from omo.contract import CONTROL, STOP, Receipt
 from omo.real import describe, inspect_graph
 from omo.real.supervisor import Health, MotionConsent, Supervisor
 from tests.omo.conftest import EXAMPLE, complete_document, control, direct_document, stop
-from tests.omo.test_authority import BOTH, Board, Clock, give_back, take
+from tests.omo.support import BOTH, Board, Clock, give_back, take
 from tests.omo.test_real_graph import Graph
 
 

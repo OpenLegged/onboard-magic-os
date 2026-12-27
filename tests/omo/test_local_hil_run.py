@@ -24,10 +24,9 @@ from omo.ownership_approval import fingerprint, review
 from omo.ros import serve
 from tests.omo.conftest import ARM_CONTROLLER, profile_path, write_arm_project
 from tests.omo.deployment_fixture import controller_pythonpath
-from tests.omo.gateway_support import DEVICE, TOKEN, browser_socket, session_socket
-from tests.omo.test_board_gateway import open_pipe
+from tests.omo.gateway_support import DEVICE, TOKEN, browser_socket, open_pipe, session_socket
+from tests.omo.support import BROWSER, INITIAL
 from tests.omo.test_manage import deploy_as_the_page
-from tests.omo.test_web_sim import BROWSER, INITIAL
 from tests.omo.test_wire import spin_until
 
 

@@ -15,8 +15,8 @@ from omo.real.proposals import output_gate
 from omo.real.ros_port import require_output
 from omo.real.sine import calibration_gains
 from tests.omo.conftest import control, direct_document
+from tests.omo.support import _profile
 from tests.omo.test_mapped_outputs import FRAME, STAMP, STATE, _encode
-from tests.omo.test_ros_port import _profile
 
 VALUES = {"position": [-.25, .2], "velocity": [.5, .5], "kp": [20., 10.],
           "kd": [.8, .5], "effort": [-.2, -.2]}

@@ -760,3 +760,35 @@ def test_omo_reads_the_frames_botlab_wrote():
     )
     ended, _ = transport.decode_web_command(stop)
     assert (ended.kind, ended.mode, ended.sequence, ended.expires_at) == (STOP, "", 2, float("inf"))
+
+
+def test_blob_put_binary_frame_delivers_metadata_and_raw_bytes_without_base64():
+    import struct
+
+    meta = json.dumps({"id": 42, "op": "blob.put", "staging": "s", "sha256": "a" * 64}).encode("utf-8")
+    raw = bytes(range(256))
+    payload = meta + raw
+    header = struct.pack(
+        "<IBBBBIIdII",
+        0x424F4D4F, 1, 0, omob.OMO_BLOB_PUT, 32, 42, len(payload), 0.0, 0, len(meta),
+    )
+    link, arrived = omob.OmobLink(omob.load()), []
+    link.receive(bytearray(header + payload), arrived)
+    assert len(arrived) == 1
+    topic, body, keep = arrived[0]
+    assert topic == MANAGE_REQUEST
+    assert keep is False
+    assert body == ({"id": 42, "op": "blob.put", "staging": "s", "sha256": "a" * 64}, raw)
+
+
+@pytest.mark.parametrize("offset,value", [(4, 2), (5, 1), (7, 0), (28, 0)])
+def test_blob_put_rejects_malformed_headers(offset, value):
+    import struct
+
+    meta = b'{"op":"blob.put","id":12}'
+    frame = bytearray(struct.pack(
+        "<IBBBBIIdII", 0x424F4D4F, 1, 0, omob.OMO_BLOB_PUT, 32, 12, len(meta) + 1, 0.0, 0, len(meta),
+    ) + meta + b"x")
+    frame[offset] = value
+    with pytest.raises(OmoError, match="blob put"):
+        omob.OmobLink(omob.load()).receive(frame, [])

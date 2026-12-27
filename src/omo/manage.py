@@ -68,7 +68,7 @@ from .adapter.manifest import DEFAULT_ORT_THREADS, MANIFEST_PATH, ProjectSetting
 from .affinity import controller_command, controller_cpus, loading_cpus, placement
 from .bus import MANAGE_EVENT, MANAGE_REPLY, MANAGE_REQUEST
 from .hil import timing as hil_timing
-from .hil.archive_index import ArchiveIndex
+from .hil.archive_index import ArchiveIndex, materialize_blob
 from .hil.store import (
     MAX_CONTROLLER_BYTES,
     MAX_CONTROLLER_FILES,
@@ -90,10 +90,9 @@ EVENT = MANAGE_EVENT
 #: refuses an OMO without it instead of running on a forwarding path.
 DIRECT_LINK = {"version": 1}
 
-#: One deployment chunk as it travels: raw bytes in base64 inside a JSON
-#: envelope, a third larger than the bytes — a quarter of the bus's longest
-#: message.
-CHUNK = 256 * 1024
+#: One deployment chunk as it travels (1 MiB). Older clients cap to their own
+#: chunk limit; newer clients transfer 4x fewer chunks and ACKs over LAN/USB.
+CHUNK = 1024 * 1024
 #: A chunk may travel as one gzip member instead (``blob.put`` with ``encoding``
 #: ``"gzip"``, which ``status`` offers as ``gzipUpload``). What the member may
 #: add to a chunk that did not compress — its header and trailer, and the
@@ -273,7 +272,12 @@ def _extract_member(archive: tarfile.TarFile, member: tarfile.TarInfo, where: Pa
     os.chmod(target, 0o644)
 
 
-def _extract_profile(archive: tarfile.TarFile, members: dict, where: Path) -> None:
+def _extract_profile(
+    archive: tarfile.TarFile,
+    members: dict,
+    where: Path,
+    assets: dict[str, tuple[Path, int]] | None = None,
+) -> None:
     """Resolve only the device profile's inputs, independent of archive order."""
     from .adapter.manifest import read_yaml
 
@@ -296,6 +300,9 @@ def _extract_profile(archive: tarfile.TarFile, members: dict, where: Path) -> No
     for name in {model, preset} - {declaration, "config/runtime.yaml", MANIFEST_PATH.as_posix()}:
         if name in members:
             _extract_member(archive, members[name], where)
+        elif assets and name in assets:
+            blob_path, size = assets[name]
+            materialize_blob(blob_path, where / name, size)
 
     if (where / model).is_file() and (where / preset).is_file():
         from botlab._errors import BotLabError
@@ -305,16 +312,27 @@ def _extract_profile(archive: tarfile.TarFile, members: dict, where: Path) -> No
         metadata = robot_metadata(where) if declaration == ROBOT_METADATA else {}
         if isinstance(config, dict) and (needs_model(config) or "resolutions" in metadata):
             def stage(relative):
-                member = members.get(relative.as_posix())
+                rel = relative.as_posix()
+                member = members.get(rel)
                 if member is not None:
                     _extract_member(archive, member, where)
+                elif assets and rel in assets:
+                    blob_path, size = assets[rel]
+                    materialize_blob(blob_path, where / rel, size)
             try:
                 mjcf_dependencies((where / model).resolve(), root=where.resolve(), materialize=stage)
             except BotLabError as exc:
                 raise Refused(str(exc)) from exc
 
 
-def _read_archive(stream, where: Path | None, *, profile_only=False, index: ArchiveIndex | None = None) -> list[str]:
+def _read_archive(
+    stream,
+    where: Path | None,
+    *,
+    profile_only=False,
+    index: ArchiveIndex | None = None,
+    assets: dict[str, tuple[Path, int]] | None = None,
+) -> list[str]:
     """Inspect before publishing a release. Unpack only for one private run."""
     size = 0
     try:
@@ -340,10 +358,25 @@ def _read_archive(stream, where: Path | None, *, profile_only=False, index: Arch
                     raise Refused("invalid or oversized archive entry")
                 if where is not None and not profile_only:
                     _extract_member(archive, member, where)
+            if assets:
+                for asset_path, (blob_path, asset_size) in assets.items():
+                    rel = _relative(asset_path)
+                    if rel in seen:
+                        raise Refused(f"two files at {rel}")
+                    parents = [rel[:i] for i, char in enumerate(rel) if char == "/"]
+                    if rel in directories or any(parent in seen or parent in assets for parent in parents):
+                        raise Refused(f"file and directory conflict at {rel}")
+                    directories.update(parents)
+                    size += asset_size
+                    if len(seen) + len(assets) > MAX_FILES or size > MAX_ARCHIVE:
+                        raise Refused("invalid or oversized archive entry")
+                    if where is not None and not profile_only:
+                        materialize_blob(blob_path, where / rel, asset_size)
             if where is not None and profile_only:
-                _extract_profile(archive, seen, where)
+                _extract_profile(archive, seen, where, assets=assets)
             if index is not None:
                 index.files = {name: (item.offset_data, item.size) for name, item in seen.items()}
+                index.assets = dict(assets) if assets else {}
     except tarfile.TarError as error:
         raise Refused(f"not an archive: {error}") from error
     except OSError as error:
@@ -360,33 +393,45 @@ def _controller(manifest: dict) -> dict:
     return manifest
 
 
-def _archive_path(store: ControllerStore, manifest: dict) -> Path:
-    entry, = manifest["resources"]
+def _archive_and_assets(store: ControllerStore, manifest: dict) -> tuple[dict, Path, dict[str, tuple[Path, int]]]:
+    resources = manifest["resources"]
+    entry = resources[0]
     path = store.object_path(entry["sha256"])
     if not path.is_file() or path.stat().st_size != entry["size"]:
         raise Refused("controller archive is missing or was not fully uploaded")
+    assets: dict[str, tuple[Path, int]] = {}
+    for asset in resources[1:]:
+        asset_path = _relative(asset["config"]["path"])
+        blob_path = store.object_path(asset["sha256"])
+        if not blob_path.is_file() or blob_path.stat().st_size != asset["size"]:
+            raise Refused(f"controller asset {asset_path!r} is missing or was not fully uploaded")
+        assets[asset_path] = (blob_path, asset["size"])
+    return entry, path, assets
+
+
+def _archive_path(store: ControllerStore, manifest: dict) -> Path:
+    _, path, _ = _archive_and_assets(store, manifest)
     return path
 
 
 def _check_archive(store: ControllerStore, manifest: dict, where: Path | None = None,
                    *, target: str = "hil", profile_only=False) -> ArchiveIndex | None:
-    entry, = manifest["resources"]
-    path = _archive_path(store, manifest)
+    entry, path, assets = _archive_and_assets(store, manifest)
     index = None if profile_only else ArchiveIndex()
     with path.open("rb") as stream:
-        files = _read_archive(stream, where, profile_only=profile_only, index=index)
+        files = _read_archive(stream, where, profile_only=profile_only, index=index, assets=assets)
     if len(files) != entry["config"]["files"]:
         raise Refused("controller file count differs from the deployment manifest")
     if not {"main.py", "controller.py"}.issubset(files):
         raise Refused("controller deployment requires main.py and controller.py")
     if not profile_only and "control-plan.json" in files:
-        _check_plan(path, manifest, target)
+        _check_plan(path, manifest, target, extra_paths=set(assets))
     if index is not None:
         index.targets.add(target)
     return index
 
 
-def _check_plan(path: Path, deployment: dict, target: str) -> None:
+def _check_plan(path: Path, deployment: dict, target: str, *, extra_paths: set[str] | None = None) -> None:
     """Read only text from a previously checked tar. No project imports during admission."""
     from botlab.control_plan import (
         PLAN_FILE,
@@ -396,7 +441,7 @@ def _check_plan(path: Path, deployment: dict, target: str) -> None:
         validate_control_plan,
     )
 
-    paths = set()
+    paths = set(extra_paths) if extra_paths else set()
     texts = {}
     total = 0
     try:
@@ -553,6 +598,25 @@ def host_command(folder: Path, seconds: float | None, timeout: float, namespace:
     return [sys.executable, "-u", "-c", _ORPHAN_GUARD, *host]
 
 
+def _gunzip_bytes(member: bytes) -> bytes:
+    """Decompress one whole gzip member within MAX_CHUNK_BYTES."""
+    if len(member) > MAX_CHUNK_BYTES + GZIP_OVERHEAD:
+        raise Refused("Blob chunk exceeds the chunk limit")
+    # The gzip format, alone: the decoder reads one member and checks its trailer.
+    inflater = zlib.decompressobj(zlib.MAX_WBITS | 16)
+    try:
+        chunk = inflater.decompress(member, MAX_CHUNK_BYTES + 1)
+    except zlib.error as error:
+        raise Refused(f"Blob chunk gzip member is corrupt: {error}") from error
+    if len(chunk) > MAX_CHUNK_BYTES:
+        raise Refused("Blob chunk decompresses beyond the chunk limit")
+    if not inflater.eof or inflater.unused_data:
+        raise Refused("Blob chunk must be exactly one whole gzip member")
+    if not chunk:
+        raise Refused("Blob chunk must be nonempty")
+    return chunk
+
+
 def _gunzip(request: dict) -> bytes:
     """The chunk a ``blob.put`` carries as one gzip member (``encoding`` is
     ``"gzip"``; ``data`` the member in base64), under the rules the SDK's
@@ -572,19 +636,7 @@ def _gunzip(request: dict) -> bytes:
         member = base64.b64decode(encoded, validate=True)
     except ValueError as error:
         raise Refused("Invalid blob chunk base64") from error
-    # The gzip format, alone: the decoder reads one member and checks its trailer.
-    inflater = zlib.decompressobj(zlib.MAX_WBITS | 16)
-    try:
-        chunk = inflater.decompress(member, MAX_CHUNK_BYTES + 1)
-    except zlib.error as error:
-        raise Refused(f"Blob chunk gzip member is corrupt: {error}") from error
-    if len(chunk) > MAX_CHUNK_BYTES:
-        raise Refused("Blob chunk decompresses beyond the chunk limit")
-    if not inflater.eof or inflater.unused_data:
-        raise Refused("Blob chunk must be exactly one whole gzip member")
-    if not chunk:
-        raise Refused("Blob chunk must be nonempty")
-    return chunk
+    return _gunzip_bytes(member)
 
 
 # -- the keeper -----------------------------------------------------------------
@@ -805,12 +857,22 @@ class Keeper:
 
     # -- what comes over the bus ----------------------------------------------
 
-    def _asked(self, text: str) -> None:
+    def _asked(self, message: str | tuple[dict, bytes]) -> None:
         """A frame on the request topic: a request if it names itself, and
         then queued; what does not is dropped — there is nobody to answer to."""
-        try:
-            request = json.loads(text)
-        except ValueError:
+        if isinstance(message, tuple) and len(message) == 2:
+            meta, raw = message
+            if not isinstance(meta, dict) or not isinstance(raw, (bytes, bytearray)) or "_binary" in meta:
+                return
+            request = {**meta, "_binary": bytes(raw)}
+        elif isinstance(message, str):
+            try:
+                request = json.loads(message)
+            except ValueError:
+                return
+            if isinstance(request, dict) and "_binary" in request:
+                return
+        else:
             return
         if (
             not isinstance(request, dict)
@@ -1068,7 +1130,8 @@ class Keeper:
                 **({"direct_link": DIRECT_LINK} if self._simulation is not None and self._channel is not None else {}),
                 **({"terminal": 1} if terminal.is_supported() else {}),
                 "ros_topics": True,
-                "projects": 1, "deploymentVersions": 1, "stagedDeploy": 1, "gzipUpload": 1,
+                "projects": 1, "deploymentVersions": 1, "stagedDeploy": 1,
+                "gzipUpload": 1, "binaryUpload": 1, "splitBlobs": 1,
             },
             "simulation": self._simulation.status() if self._simulation is not None else None,
             "version": _version(),
@@ -1116,6 +1179,18 @@ class Keeper:
                 reply = dispatch_upload(self._store, self._owner, request)
                 self._remember_archive(manifest, index)
                 return reply
+            elif op == "blob.put" and "_binary" in request:
+                raw = request["_binary"]
+                if "encoding" in request:
+                    if request["encoding"] != "gzip":
+                        raise Refused('blob.put encoding must be "gzip"')
+                    content = _gunzip_bytes(raw)
+                else:
+                    if not 0 < len(raw) <= MAX_CHUNK_BYTES:
+                        raise Refused("Blob chunk must be nonempty and within the chunk limit")
+                    content = raw
+                return self._store.put_blob(request.get("staging"), request.get("sha256"),
+                                            content, self._owner)
             elif op == "blob.put" and "encoding" in request:
                 # Decoded here, under the rules dispatch_upload keeps for a chunk, and given to the
                 # store as it is: back through base64 and dispatch_upload it would be decoded again.
@@ -1278,7 +1353,7 @@ class Keeper:
             index = archives[key]
             path = _archive_path(self._store, deployed)
             if target not in index.targets and "control-plan.json" in index.files:
-                _check_plan(path, deployed, target)
+                _check_plan(path, deployed, target, extra_paths=set(index.assets))
                 index.targets.add(target)
             try:
                 index.copy_to(path, folder, settings_only=prepared)

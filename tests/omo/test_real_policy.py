@@ -31,7 +31,7 @@ from tests.omo.conftest import (
     write_arm_project,
 )
 from tests.omo.deployment_fixture import sim2real_document
-from tests.omo.test_authority import give_back
+from tests.omo.support import give_back
 from tests.omo.test_host import through_omo
 from tests.omo.test_real_graph import Graph
 from tests.omo.test_real_sender import stamp

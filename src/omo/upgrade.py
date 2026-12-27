@@ -160,11 +160,16 @@ class Upgrade:
     def put(self, request: dict) -> dict:
         if self._expected is None:
             raise Refused("no upgrade upload is open")
-        data = request.get("data")
-        try:
-            content = base64.b64decode(data, validate=True) if isinstance(data, str) else b""
-        except (binascii.Error, ValueError) as error:
-            raise Refused("invalid base64") from error
+        if "_binary" in request:
+            content = request["_binary"]
+            if not isinstance(content, (bytes, bytearray)):
+                raise Refused("invalid binary upgrade chunk")
+        else:
+            data = request.get("data")
+            try:
+                content = base64.b64decode(data, validate=True) if isinstance(data, str) else b""
+            except (binascii.Error, ValueError) as error:
+                raise Refused("invalid base64") from error
         received = self._archive.stat().st_size
         if (not 0 < len(content) <= CHUNK or request.get("offset") != received
                 or received + len(content) > self._expected[0]):

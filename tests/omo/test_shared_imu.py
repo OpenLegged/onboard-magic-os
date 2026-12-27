@@ -14,8 +14,8 @@ from omo.real.mapped_inputs import InputMap, input_endpoints
 from omo.real.ros_port import RosPort
 from omo.real.samples import map_recording
 from tests.omo.conftest import EXAMPLE
+from tests.omo.support import _arm, _profile
 from tests.omo.test_real_graph import peer
-from tests.omo.test_ros_port import _arm, _profile
 from tests.omo.test_ros_port import ros as ros
 
 TOPIC = "/bench/joints"
