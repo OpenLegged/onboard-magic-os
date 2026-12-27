@@ -39,7 +39,22 @@ NPU_FORMAT = 2
 NPU_ARCHIVE = "npu.tar.gz"
 # What the board's service accepts in one upload (omo.manage.MAX_ARCHIVE). Keep in step with it.
 MAX_ARCHIVE = 512 * 1024 * 1024
-ACCELERATORS = {"rknn": "the Rockchip NPU tools (rknn-toolkit2, rknn-toolkit-lite2 and librknnrt.so)"}
+ACCELERATOR_ID = re.compile(r"^[a-z][a-z0-9_-]{0,31}$")
+ACCELERATORS = {
+    "rknn": "the Rockchip NPU tools (rknn-toolkit2, rknn-toolkit-lite2 and librknnrt.so)",
+    "tensorrt": "NVIDIA TensorRT / ONNX Runtime GPU execution provider",
+    "openvino": "Intel OpenVINO ONNX Runtime execution provider",
+    "qnn": "Qualcomm QNN ONNX Runtime execution provider",
+    "cann": "Huawei Ascend CANN plugin wheel (--plugin-wheel required)",
+    "bpu": "D-Robotics RDK BPU plugin wheel (--plugin-wheel required)",
+    "huixi": "Huixi NPU plugin wheel (--plugin-wheel required)",
+}
+_ORT_ACCELERATOR_PACKAGES = {
+    "openvino": "onnxruntime-openvino",
+    "qnn": "onnxruntime-qnn",
+    "tensorrt": "onnxruntime-gpu",
+}
+_WHEEL_ONLY_ACCELERATORS = frozenset({"cann", "bpu", "huixi"})
 UNPACK_NPU = """
 import os, pathlib, shutil, sys, tarfile
 home = pathlib.Path.home() / ".omo"
@@ -224,8 +239,62 @@ def installs_npu(helper: Path) -> bool:
     return f'NPU_ARCHIVE = "{NPU_ARCHIVE}"'.encode() in helper.read_bytes()
 
 
-def pack_npu(folder: Path, archive: Path, version: str) -> dict:
-    """The NPU tools as one compressed file of regular files, and what the board checks them against."""
+def download_accelerator(
+    accelerator: str,
+    folder: Path,
+    tags: list[str],
+    version: str,
+    *,
+    plugin_wheels: tuple[Path, ...] | list[Path] = (),
+) -> None:
+    """Package accelerator runtime tools or plugin wheels into ``folder``."""
+    if not ACCELERATOR_ID.fullmatch(accelerator):
+        raise ValueError(f"Invalid accelerator id: {accelerator!r}")
+    wheels_in = [Path(p) for p in plugin_wheels]
+    if accelerator == "rknn" and not wheels_in:
+        download_npu(folder, tags, version)
+        return
+    if wheels_in:
+        for wheel in wheels_in:
+            if not wheel.is_file() or wheel.suffix != ".whl":
+                raise ValueError(f"Expected an existing .whl file for --plugin-wheel: {wheel}")
+        folder.mkdir()
+        dest = folder / "wheels"
+        dest.mkdir()
+        copied = []
+        for wheel in wheels_in:
+            target = dest / wheel.name
+            shutil.copy2(wheel, target)
+            copied.append({"name": wheel.name, "sha256": sha256(target)})
+        (folder / "plugins.json").write_text(
+            json.dumps({"accelerator": accelerator, "wheels": copied}),
+            encoding="utf-8",
+        )
+        (folder / "version").write_text(version, encoding="ascii")
+        return
+    package = _ORT_ACCELERATOR_PACKAGES.get(accelerator)
+    if package is not None:
+        folder.mkdir()
+        dest = folder / "wheels"
+        dest.mkdir()
+        pip = [sys.executable, "-m", "pip", "--disable-pip-version-check", "--no-input",
+               "download", "--dest", str(dest), "--only-binary=:all:", *tags, package]
+        subprocess.run(pip, check=True)
+        (folder / "version").write_text(version, encoding="ascii")
+        return
+    if accelerator in _WHEEL_ONLY_ACCELERATORS:
+        raise ValueError(
+            f"Accelerator {accelerator!r} requires a vendor or plugin wheel; pass --plugin-wheel <path.whl>"
+        )
+    raise ValueError(
+        f"Unknown accelerator {accelerator!r}; pass --plugin-wheel <path.whl> to package a custom plugin"
+    )
+
+
+def pack_npu(folder: Path, archive: Path, version: str, *, accelerator: str = "rknn") -> dict:
+    """The accelerator tools as one compressed file of regular files, and what the board checks them against."""
+    if not ACCELERATOR_ID.fullmatch(accelerator):
+        raise ValueError(f"Invalid accelerator id: {accelerator!r}")
     files = sorted((path.relative_to(folder).as_posix(), path) for path in folder.rglob("*"))
     if any(path.is_symlink() or not (path.is_dir() or path.is_file()) for _, path in files):
         raise ValueError(f"Expected only regular files and folders in {folder}")
@@ -240,7 +309,12 @@ def pack_npu(folder: Path, archive: Path, version: str) -> dict:
                 entry.mode = 0o755 if path.stat().st_mode & 0o111 else 0o644
                 with path.open("rb") as source:
                     tar.addfile(entry, source)
-    return {"version": version, "sha256": sha256(archive), "tree_sha256": tree_sha256(folder)}
+    return {
+        "accelerator": accelerator,
+        "version": version,
+        "sha256": sha256(archive),
+        "tree_sha256": tree_sha256(folder),
+    }
 
 
 def wheelhouse_sha256(wheels: Path) -> str:
@@ -283,19 +357,37 @@ def platform_spec(value: str) -> dict:
                 patch=int(match[3]), free_threaded=False, libc="glibc " + match[4])
 
 
+def _accelerator_version(accelerator: str, board: dict, plugin_wheels: tuple[Path, ...] | list[Path]) -> str:
+    major, minor = board["python"]
+    if accelerator == "rknn" and not plugin_wheels:
+        return npu_version({**board, "rknpu": True})
+    return f"{accelerator} {board['machine']} python {major}.{minor}"
+
+
 def pack(output: Path, board: dict, revision: str | None = None,
-         accelerator: str | None = None) -> None:
+         accelerator: str | None = None, *, plugin_wheels: tuple[Path, ...] | list[Path] = ()) -> None:
     """Write the package that BotLab uploads to a board already running OMO.
 
-    ``accelerator`` names the board's inference tools the package carries besides OMO."""
+    ``accelerator`` names the board's inference tools or plugin the package carries besides OMO."""
     if revision is not None and not re.fullmatch(GIT_REF, revision):
         raise ValueError("OMO revision must be a complete commit SHA or a tag name")
     tags = wheel_tags(board)
-    # The tools are asked for by name: what npu_version would give a Rockchip board of this platform.
-    version = npu_version({**board, "rknpu": True}) if accelerator is not None else ""
-    if accelerator is not None and not version:
-        raise ValueError(f"The Rockchip NPU tools are built for aarch64 with Python 3.8 to 3.12, "
-                         f"not for {board['machine']} with Python {'.'.join(map(str, board['python']))}")
+    version = ""
+    if accelerator is not None:
+        if not ACCELERATOR_ID.fullmatch(accelerator):
+            raise ValueError(f"Invalid accelerator id: {accelerator!r}")
+        if accelerator not in ACCELERATORS and not plugin_wheels:
+            raise ValueError(
+                f"Unknown accelerator {accelerator!r}; pass --plugin-wheel <path.whl> to package a custom plugin"
+            )
+        if accelerator in _WHEEL_ONLY_ACCELERATORS and not plugin_wheels:
+            raise ValueError(
+                f"Accelerator {accelerator!r} requires a vendor or plugin wheel; pass --plugin-wheel <path.whl>"
+            )
+        version = _accelerator_version(accelerator, board, plugin_wheels)
+        if not version:
+            raise ValueError(f"The Rockchip NPU tools are built for aarch64 with Python 3.8 to 3.12, "
+                             f"not for {board['machine']} with Python {'.'.join(map(str, board['python']))}")
     print(f"Preparing OMO {revision or 'main'} for {board['machine']} {board['python']}…", flush=True)
     with tempfile.TemporaryDirectory(prefix="omo-board-") as tmp:
         folder = Path(tmp) / "package"
@@ -307,10 +399,13 @@ def pack(output: Path, board: dict, revision: str | None = None,
             if not installs_npu(folder / "board_services.py"):
                 raise ValueError(f"OMO {revision or 'main'} cannot install NPU tools from an upgrade "
                                  "package. Name a revision that carries them, or pack without --accelerator.")
-            print("Downloading the Rockchip NPU tools for the package…", flush=True)
+            print(f"Preparing {accelerator} accelerator tools for the package…", flush=True)
             tools = Path(tmp) / "npu"
-            download_npu(tools, tags, version)
-            npu = pack_npu(tools, folder / NPU_ARCHIVE, version)
+            if accelerator == "rknn" and not plugin_wheels:
+                download_npu(tools, tags, version)
+            else:
+                download_accelerator(accelerator, tools, tags, version, plugin_wheels=plugin_wheels)
+            npu = pack_npu(tools, folder / NPU_ARCHIVE, version, accelerator=accelerator)
         write_package(folder, output, board, revision or "main", npu)
     print(f"Saved {output} ({output.stat().st_size / 1e6:.0f} MB). Open the device details in BotLab and choose this file.")
 
@@ -391,6 +486,13 @@ def install(host: str, device: str | None = None, revision: str | None = None,
     print('If omo is not on PATH on the board, run this there first: export PATH="$HOME/.local/bin:$PATH"')
 
 
+def accelerator_spec(value: str) -> str:
+    """Validate an accelerator plugin id matching BotLab's ``^[a-z][a-z0-9_-]{0,31}$``."""
+    if not ACCELERATOR_ID.fullmatch(value):
+        raise argparse.ArgumentTypeError("Use a lowercase id matching ^[a-z][a-z0-9_-]{0,31}$.")
+    return value
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("host", nargs="?", type=destination,
@@ -401,10 +503,13 @@ def main() -> int:
                         help="the board --pack is for, as BotLab shows it")
     parser.add_argument("--device", help="Device ID. Keep the stored ID or generate one if omitted.")
     parser.add_argument("--revision", help="install the OMO tag or commit tested with the browser")
-    parser.add_argument("--accelerator", choices=list(ACCELERATORS), metavar="NAME",
-                        help="with --pack: also put the board's inference tools in the package, as the "
-                             "device details in BotLab name them ("
-                             + "; ".join(f"{name}: {tools}" for name, tools in ACCELERATORS.items()) + ")")
+    parser.add_argument("--accelerator", type=accelerator_spec, metavar="NAME",
+                        help="with --pack: also put the board's inference tools or plugin in the package ("
+                             + "; ".join(f"{name}: {tools}" for name, tools in ACCELERATORS.items())
+                             + "; or any custom id with --plugin-wheel)")
+    parser.add_argument("--plugin-wheel", action="append", default=[], type=Path, metavar="WHEEL",
+                        help="with --pack --accelerator: bundle a local vendor or third-party plugin .whl file "
+                             "(repeatable, required for cann/bpu/huixi and custom plugin ids)")
     parser.add_argument("--ros-setup", help="ROS environment for the board's OMO service: the absolute "
                                             "path of the setup.bash the robot's software loads. Pass it "
                                             "whenever the board has ROS; web HIL works without it. Omit to "
@@ -426,9 +531,12 @@ def main() -> int:
         parser.error("--pack needs --platform and takes no board or --device")
     if args.accelerator is not None and args.pack is None:
         parser.error("--accelerator is an option of --pack; a first installation fetches the tools itself")
+    if args.plugin_wheel and args.accelerator is None:
+        parser.error("--plugin-wheel requires --pack and --accelerator")
     try:
         if args.pack is not None:
-            pack(args.pack, args.platform, args.revision, args.accelerator)
+            pack(args.pack, args.platform, args.revision, args.accelerator,
+                 plugin_wheels=tuple(args.plugin_wheel))
         else:
             install(args.host, args.device, args.revision, args.ros_setup, args.token)
     except (ValueError, OSError, KeyError, zipfile.BadZipFile, subprocess.CalledProcessError) as exc:

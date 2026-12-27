@@ -388,10 +388,12 @@ def test_nonfinite_graph_position_still_stops_live_policy(project, rig, monkeypa
         assert graph.output.clipped_joints == []
 
 
-@pytest.mark.parametrize("mode", ["zero", "feedforward"])
-def test_command_preview_matches_sender_without_rewriting_the_graphs_pd_targets(project, rig, mode):
+@pytest.mark.parametrize(("field", "effort"), [({"constant": 0}, [0, 0]), ("effort", [.25, -.5])])
+def test_command_preview_matches_sender_without_rewriting_the_graphs_pd_targets(project, rig, field, effort):
+    source = project / "controller.py"
+    source.write_text(source.read_text().replace("target=", "tau_ff=constant([.25, .5]), target="))
     doc = yaml.safe_load(profile_path(project).read_text())
-    doc["io"]["outputs"]["motors"]["effort_mode"] = mode
+    doc["io"]["outputs"]["motors"]["fields"]["effort"] = field
     profile_path(project).write_text(yaml.safe_dump(doc))
     profile = _project_profile(project, rig)
     # Variable feedback must not change a constant controller reference.
@@ -412,8 +414,8 @@ def test_command_preview_matches_sender_without_rewriting_the_graphs_pd_targets(
             assert proposal.targets == sent.targets
             preview = replay[i]["command_preview"]["outputs.motors"]
             assert preview["position"] == pytest.approx(expected_positions)
-            # The project supplies no feedforward, even when the PD error is nonzero.
-            assert preview["effort"] == [0, 0]
+            assert dict(sent.targets)["joint1"].tau_ff == .5
+            assert preview["effort"] == effort
             assert send.call_args.args == (sent, replay[i]["command_preview"])
             rig.clock.sleep(policy.period_s)
         assert send.call_count == 2

@@ -1448,3 +1448,43 @@ def test_step_failure_keeps_the_last_line_as_the_reason():
     board.run_step([sys.executable, "-I", "-c", "pass"])
     with pytest.raises(ValueError, match="^why$"):
         board.run_step([sys.executable, "-I", "-c", "import sys; sys.exit('noise\\nwhy')"])
+
+
+def test_install_plugin_switches_atomically_and_rolls_back_on_restart_failure(rig, monkeypatch):
+    failed = installed_tools(rig.home, "rknn 2.4.0 python 3.10")
+    restarts = []
+
+    def fake_download(root, accelerator, staged):
+        assert accelerator == "rknn"
+        (staged / "version").write_text("rknn 2.5.0 python 3.10", encoding="ascii")
+        return "rknn 2.5.0 python 3.10"
+
+    monkeypatch.setattr(board, "_download_online_plugin", fake_download)
+    monkeypatch.setattr(board, "restart_release", lambda root, helper: restarts.append(helper))
+    assert board.main(["install-plugin", "--root", str(rig.root), "--accelerator", "rknn", "--id", "e" * 64]) == 0
+    state = json.loads((rig.root / "upgrade.json").read_text())
+    assert state == {"id": "e" * 64, "revision": "plugin:rknn", "state": "done"}
+    assert (rig.home / ".omo/npu/version").read_text(encoding="ascii") == "rknn 2.5.0 python 3.10"
+    assert not failed.exists() and len(restarts) == 1
+
+    # Rollback when restart fails: previous version stays intact.
+    def fake_download_next(root, accelerator, staged):
+        (staged / "version").write_text("rknn 2.6.0 python 3.10", encoding="ascii")
+        return "rknn 2.6.0 python 3.10"
+
+    calls = {"n": 0}
+
+    def flaky_restart(root, helper):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise ValueError("service did not start")
+
+    monkeypatch.setattr(board, "_download_online_plugin", fake_download_next)
+    monkeypatch.setattr(board, "restart_release", flaky_restart)
+    with pytest.raises(SystemExit):
+        board.main(["install-plugin", "--root", str(rig.root), "--accelerator", "rknn", "--id", "d" * 64])
+    state = json.loads((rig.root / "upgrade.json").read_text())
+    assert state["state"] == "failed" and state["restored"] is True
+    assert "service did not start" in state["error"]
+    assert (rig.home / ".omo/npu/version").read_text(encoding="ascii") == "rknn 2.5.0 python 3.10"
+

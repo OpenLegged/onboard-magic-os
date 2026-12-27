@@ -416,6 +416,7 @@ def _record_pd(patch):
     from botlab import PD_COLUMNS
     from botlab._runtime._processors._pd import PDProcessor
 
+    pd_columns = {**PD_COLUMNS, "tauFf": "tau_ff"}
     nodes = {}
     init, reset, compute = PDProcessor.init, PDProcessor.reset, PDProcessor.compute
 
@@ -433,7 +434,7 @@ def _record_pd(patch):
         nodes[node]["steps"].append({
             "inputs": [v.tolist() if v is not None else None for v in inputs],
             "output": node.output_buffers[0].tolist(),
-            "pd": {key: pd[name].tolist() for key, name in PD_COLUMNS.items() if name in pd} if pd else None,
+            "pd": {key: pd[name].tolist() for key, name in pd_columns.items() if name in pd} if pd else None,
         })
 
     patch.setattr(PDProcessor, "init", start)

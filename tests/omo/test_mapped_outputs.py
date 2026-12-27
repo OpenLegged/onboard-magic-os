@@ -126,7 +126,7 @@ def test_replay_preview_matches_all_physical_packets(doc):
 def test_shared_topic_packs_one_header_and_disjoint_nested_scalars(doc):
     specs = _split(doc, shared=True)
     for spec in specs.values():
-        spec["effort_mode"] = "zero"
+        spec["fields"]["effort"] = {"constant": 0, "field": spec["fields"]["effort"]}
     specs["wrist"]["fields"].pop("sequence")
     specs["root"]["fields"].update(frame_id="header.id", meas_stamp="header.measured")
     doc["io"]["joint_state"]["fields"].update(frame_id="source.id", meas_stamp="source.when")
@@ -147,7 +147,7 @@ def test_shared_topic_packs_one_header_and_disjoint_nested_scalars(doc):
     assert packet["root"]["target"]["position"] == .2
     assert packet["root"]["target"]["effort"] == 0.
 
-    specs["wrist"]["effort_mode"] = "feedforward"
+    specs["wrist"]["fields"]["effort"] = "wrist.target.effort"
     profile = _validate_profile(doc)
     assert profile.feedforward_joints == {"joint1"}
     packet = _encode(profile, state=state)["outputs.wrist"]

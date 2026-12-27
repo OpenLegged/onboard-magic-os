@@ -54,15 +54,15 @@ def encode(arm):
     return encode_command(_validate_profile(arm.doc), arm.frame, **arm.args)
 
 
-@pytest.mark.parametrize("mode", ["pd_error", None, "pd", "", False, 1, [], {}])
-def test_unknown_effort_mode_fails_during_manifest_validation(arm, mode):
+@pytest.mark.parametrize("mode", ["zero", "feedforward", "pd_error", None, False])
+def test_removed_effort_mode_fails_during_manifest_validation(arm, mode):
     arm.spec["effort_mode"] = mode
     with pytest.raises(ManifestError, match=r"io\.joint_command\.effort_mode"):
         _validate_profile(arm.doc)
 
 
 def test_zero_suppresses_nonzero_feedforward_without_needing_sensor_values(arm):
-    arm.spec["effort_mode"] = "zero"
+    arm.spec["fields"]["effort"] = {"constant": 0}
     assert [row["effort"] for row in encode(arm)["joints"]] == [0.0, 0.0]
 
 

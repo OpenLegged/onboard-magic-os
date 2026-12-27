@@ -22,7 +22,15 @@ from ..ros.native import Publisher, open_node
 from ..ros.runtime import include_system_packages, ros_version
 from .commands import CommandEncoder, _check_paths, _command_mapping
 from .freshness import InputTimes
-from .graph import INPUTS, _describe_peer, _node_name, describe, inspect_graph
+from .graph import (
+    INPUTS,
+    _describe_peer,
+    _node_name,
+    describe,
+    inspect_graph,
+    matches_source,
+    require_named_inputs,
+)
 from .mapped_inputs import InputMap
 from .reader import message_types, ros_qos
 from .ros_fields import make_command_builder, make_state_reader
@@ -62,6 +70,7 @@ def _positive(obj, path):
 
 def require_output(manifest: Manifest, device_id: str, *, calibration=False) -> Manifest:
     """Resolve one operation without modifying the project or inventing hardware feedback."""
+    require_named_inputs(manifest.document["io"])
     manifest = manifest.for_live(device_id, calibration=calibration)
     doc = manifest.document
     io = doc["io"]
@@ -145,10 +154,13 @@ def _match(endpoint, peers):
     if len(peers) != 1:
         raise AdapterError(f"{endpoint['name']}: expected exactly one ROS peer, got {len(peers)}")
     peer = _describe_peer(peers[0])
-    for key in ("node", "type"):
-        if endpoint[key] != peer[key]:
-            raise AdapterError(f"{endpoint['name']}: {key} differs from sim2real.yaml "
-                               f"(expected {endpoint[key]}, observed {peer[key]})")
+    if not matches_source(endpoint, peer):
+        raise AdapterError(f"{endpoint['name']}: node differs from sim2real.yaml "
+                           f"(expected {endpoint.get('source') or endpoint['node']}, "
+                           f"observed {peer.get('source') or peer['node']})")
+    if endpoint["type"] != peer["type"]:
+        raise AdapterError(f"{endpoint['name']}: type differs from sim2real.yaml "
+                           f"(expected {endpoint['type']}, observed {peer['type']})")
     if getattr(peers[0], "ros_version", None) == 1:
         # TCPROS has no DDS compatibility negotiation. Only the queue depth
         # is needed for an input with no requested subscription settings.
@@ -209,6 +221,7 @@ class RosPort:
             self._mapped = InputMap(self.endpoints.values(), layout["vendor_map"])
             self._joint_map = InputMap(describe(manifest, joints_only=True)["endpoints"],
                                        layout["vendor_map"])
+        self._shared_imu = self._mapped.imu_source if self._mapped else None
         if (("joint_state" not in self.endpoints and not self._mapped) or not layout["vendor_map"]
                 or not layout["canonical_order"] or layout["state_space"] != "joint"
                 or layout["transmission_plugin"] != "identity"):
@@ -308,7 +321,10 @@ class RosPort:
             from ..ros.ros1_fields import build_message
 
             return command, partial(build_message, command)
-        return command, make_command_builder(command, spec.get("fields"), reuse_rows=True)
+        # Python equality merges +0.0 and -0.0. A checksum can distinguish
+        # those bit patterns, so materialize every row of an encoded packet.
+        encoded = any("encoder" in part for part in spec.get("bindings", {}).values())
+        return command, make_command_builder(command, spec.get("fields"), reuse_rows=not encoded)
 
     def _subscribe(self, get_message):
         deadline = time.monotonic() + self.timeout
@@ -527,8 +543,9 @@ class RosPort:
         joint = (min(e[0] for e in entries), min(e[1] for e in entries),
                  raw["joint_state"], sum(e[3] for e in entries))
         result = {"joint_state": joint}
-        if "imu" in latest:
-            result["imu"] = latest["imu"]
+        imu_source = mapping.imu_source or "imu"
+        if imu_source in latest:
+            result["imu"] = latest[imu_source]
         return result, raw
 
     def _mapped_receipt(self, role, entry, message):
@@ -553,11 +570,17 @@ class RosPort:
 
     def _markers(self, role, message):
         markers = []
-        for spec in self._inputs[role]["bindings"].values():
+        endpoint = self._inputs[role]
+        specs = endpoint["bindings"].values()
+        if role == self._shared_imu:
+            specs = (*specs, endpoint["shared_imu"])
+        for spec in specs:
             fields = spec["fields"]
             path = fields.get("publish_stamp" if self.manifest.receipt_clock else "stamp")
             if path:
                 markers.append(_timestamp(message, {"stamp": path}))
+        if role == self._shared_imu and any(t <= 0 for t in markers):
+            raise AdapterError(f"{role}: unset sensor stamp")
         return markers
 
     def _hardware(self, joint):
@@ -578,7 +601,7 @@ class RosPort:
         receipt = self.io["clocks"] is None
         topics = self._mapped_times if self._mapped else ()
         for role, entry in latest.items():
-            if self._mapped and role == "joint_state":
+            if self._mapped and (role == "joint_state" or self._shared_imu):
                 continue
             rx, _, _, sequence = entry
             stamp = rx if receipt else _timestamp(raw[role], self.io[role]["fields"])
@@ -604,7 +627,7 @@ class RosPort:
             warnings.append("Uncalibrated joints in sensor coordinates")
         elif corrections.joint_coordinates == "partial":
             warnings.append("Partial joint calibration. Only configured directions and zero offsets are applied.")
-        if "imu" in self._inputs and not corrections.complete:
+        if ("imu" in self._inputs or self._shared_imu) and not corrections.complete:
             if corrections.imu is None:
                 warnings.append("Uncalibrated IMU in sensor coordinates")
             elif any(k.startswith("calibration.imu.") for k in self.manifest.pending):
@@ -763,7 +786,7 @@ class RosPort:
                           if entry is not None}
 
     def _receipt(self, role, entry, message):
-        if self._mapped and role == "joint_state":
+        if self._mapped and (role == "joint_state" or self._shared_imu):
             return entry, message  # checked individually before aggregation
         # A publication stamp may prove progress, never measurement time.
         path = self.io[role]["fields"].get("publish_stamp")
@@ -809,7 +832,7 @@ class RosPort:
                 raw["received_s"] = max(raw["received_s"], max(raw["source_received_s"].values()))
         receipts = self._topic_receipts
         if self._mapped:
-            if "imu" in latest:
+            if "imu" in latest and not self._shared_imu:
                 receipts += ((self._inputs["imu"]["name"], latest["imu"][0]),)
         else:
             receipts = tuple((self._inputs[k]["name"], v[0]) for k, v in latest.items())

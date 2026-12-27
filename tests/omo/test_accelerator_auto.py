@@ -103,3 +103,33 @@ def test_failure_is_remembered_but_a_timeout_is_retried(board, monkeypatch):
     assert "retried" in auto._convert_process(
         board[1] / "models" / "a.onnx", failed.with_suffix(""), "rk3588", auto.time.monotonic())
     assert not failed.exists() and os.listdir(failed.parent) == []
+
+
+def test_benchmark_keeps_faster_small_model_on_cpu_and_routes_large_to_npu(board):
+    cache = auto.cache_home() / "rk3588"
+    fast_cpu = cache / runtime.digest(b"a")
+    fast_npu = cache / runtime.digest(b"b")
+    for folder, data, rec, cpu_ms, accel_ms in (
+        (fast_cpu, b"a", "cpu", 0.015, 0.028),
+        (fast_npu, b"b", "accelerator", 1.58, 0.84),
+    ):
+        folder.mkdir(parents=True, exist_ok=True)
+        artifact = folder / "model.rknn"
+        artifact.write_bytes(b"rknn-" + data)
+        manifest_bytes = json.dumps({
+            "version": 1, "backend": "rknn", "quant": "fp16", "format": ".rknn",
+            "onnx_sha256": runtime.digest(data), "artifact_sha256": runtime.digest(artifact.read_bytes()),
+            "inputs": [{"name": "x", "dtype": "float32", "shape": [1, 4]}],
+            "outputs": [{"name": "y", "dtype": "float32", "shape": [1, 2]}],
+        }).encode("utf-8")
+        (folder / "manifest.json").write_bytes(manifest_bytes)
+        (folder / "verified.json").write_text(json.dumps({
+            "passed": True, "manifest_sha256": runtime.digest(manifest_bytes), "options": {},
+            "cpu_median_ms": cpu_ms, "accel_median_ms": accel_ms, "recommended": rec,
+        }), encoding="utf-8")
+    (board[1] / "models" / "b.onnx").write_bytes(b"b")
+    assert auto.cached() == [fast_npu]
+    assert list(runtime.selected().keys()) == [runtime.digest(b"b")]
+    lines = auto.prepare_project(board[1])
+    assert any("models/a.onnx: CPU (faster than NPU: 0.015 ms vs 0.028 ms)" in line for line in lines)
+    assert any("models/b.onnx: NPU" in line for line in lines)

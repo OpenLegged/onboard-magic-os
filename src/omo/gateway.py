@@ -10,7 +10,7 @@ from botlab.inference import controller_inference_info
 from .contract import WEB_PROTOCOL
 
 
-def serve_controller(stream, wire, *, wrap=None) -> None:
+def serve_controller(stream, wire, *, wrap=None, owner=None, sensor_owner=None) -> None:
     """Only discovery and opening the controller pipe belong on the outer wire.
 
     Keep the same stream (including any buffered bytes and the SSH lease)
@@ -29,13 +29,36 @@ def serve_controller(stream, wire, *, wrap=None) -> None:
         "protocol": VERSION,
         "execution_kind": "controller",
         "backend": "omo",
+        # Only advertise `omo` until child-process socket handoff in `local.py` also transfers `omo-sensor`.
         "pipes": ["omo"],
         "capabilities": {"web_hil": WEB_PROTOCOL},
         **controller_inference_info(),
     }})
     message = receive(stream)
-    if message.binary or message.get("op") != "pipe.open" or message.get("name") != "omo":
+    if message.binary or message.get("op") != "pipe.open":
         send(stream, {"ok": False, "error": "Open the omo pipe for controller deployment and execution"})
         return
-    send(stream, {"ok": True, "pipe": "omo"})
-    wire.serve_peer(wrap(stream) if wrap is not None else stream)
+    name = message.get("name")
+    if name == "omo-sensor":
+        if sensor_owner is not None and not sensor_owner.acquire(blocking=False):
+            stream.websocket.close(1008, "sensor pipe busy")
+            return
+        try:
+            send(stream, {"ok": True, "pipe": "omo-sensor"})
+            wire.serve_sensor_peer(stream)
+        finally:
+            if sensor_owner is not None:
+                sensor_owner.release()
+        return
+    if name != "omo":
+        send(stream, {"ok": False, "error": "Open the omo pipe for controller deployment and execution"})
+        return
+    if owner is not None and not owner.acquire(blocking=False):
+        stream.websocket.close(1008, "device busy")
+        return
+    try:
+        send(stream, {"ok": True, "pipe": "omo"})
+        wire.serve_peer(wrap(stream) if wrap is not None else stream)
+    finally:
+        if owner is not None:
+            owner.release()

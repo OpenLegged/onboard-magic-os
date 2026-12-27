@@ -10,15 +10,16 @@ from .._errors import AdapterError
 from .commands import fill_command
 
 _SEQUENCE = re.compile(r"sequence<(\w+)/(?:msg/)?(\w+)(?:,\s*\d+)?>")
+_FIXED = re.compile(r"(\w+)/(?:msg/)?(\w+)\[(\d+)\]")
 
 
 def _row_type(message_type, items):
-    """Only specialize a top-level sequence of generated messages."""
+    """Specialize top-level sequences and fixed arrays of generated messages."""
     if not items or not hasattr(message_type, "get_fields_and_field_types"):
         return None
     try:
         declaration = message_type.get_fields_and_field_types().get(items, "")
-        match = _SEQUENCE.fullmatch(declaration)
+        match = _SEQUENCE.fullmatch(declaration) or _FIXED.fullmatch(declaration)
         if not match:
             return None
         from rosidl_runtime_py.utilities import get_message
@@ -46,10 +47,11 @@ def make_command_builder(message_type, fields, *, reuse_rows=False):
     """
     items = (fields or {}).get("items")
     row = _row_type(message_type, items)
-    columns = ("name", "position", "velocity", "effort", "kp", "kd")
+    columns = ("name", "id", "position", "velocity", "effort", "kp", "kd")
     if row is None or not {fields[key] for key in columns if key in fields} <= row.get_fields_and_field_types().keys():
         return lambda values: fill_command(message_type(), values)
 
+    fixed = _FIXED.fullmatch(message_type.get_fields_and_field_types()[items])
     previous = ()
 
     def build(values):
@@ -58,6 +60,8 @@ def make_command_builder(message_type, fields, *, reuse_rows=False):
             message = message_type()
             _assign(message, {key: value for key, value in values.items() if key != items})
             entries = values[items]
+            if fixed and len(entries) != int(fixed[3]):
+                raise ValueError(f"{items}: expected {fixed[3]} items")
             if reuse_rows and len(previous) == len(entries):
                 rows = [prior if entry == old else row(**entry)
                         for entry, (old, prior) in zip(entries, previous, strict=True)]

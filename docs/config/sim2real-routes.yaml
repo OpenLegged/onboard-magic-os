@@ -1,0 +1,54 @@
+# 可替换 examples/arm 副本的 config/sim2real.yaml 进行离线校验。
+# 消息、节点和标定值均为虚构示例。
+io:
+  inputs:
+    lowstate:
+      node: /bench/driver
+      topic: /bench/state
+      type: example_msgs/msg/LowState
+      fields:
+        stamp: header.stamp
+        joints:
+          items: motor_state
+          name: label
+          position: q
+          velocity: dq
+          effort: tau_est
+        imu:
+          orientation: imu_state.quaternion
+          angular_velocity: imu_state.gyroscope
+          linear_acceleration: imu_state.accelerometer
+  outputs:
+    lowcmd:
+      node: /bench/driver
+      topic: /bench/targets
+      type: example_msgs/msg/LowCmd
+      fields:
+        stamp: header.stamp
+        joints:
+          items: motor_cmd
+          name: label
+          position: q
+          velocity: dq
+          effort: tau
+          kp: kp
+          kd: kd
+  vendor_map:
+    joint0:
+      input: lowstate.joints[3]    # 读取 motor_state[3]，即收到的第 4 个元素
+      output: lowcmd.joints[1]     # 写入 motor_cmd[1]，即发送的第 2 个元素
+    joint1: motor_c                # 反馈按 label 查找，发送时占用剩余的 motor_cmd[0]
+  command_hz: 200
+  clocks: {lowstate: ros}
+lifecycle:
+  on_start: []
+  on_stop: []
+calibration:
+  device_id: demo
+  joints:
+    joint0: {direction: 1, zero_rad: 0.1}
+    joint1: {direction: -1, zero_rad: 0}
+  imu:
+    sensor_to_body_wxyz: [1, 0, 0, 0]
+    gyro_bias_rad_s: [0, 0, 0]
+    accel_bias_m_s2: [0, 0, 0]

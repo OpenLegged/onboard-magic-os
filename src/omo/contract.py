@@ -322,6 +322,8 @@ class Gate:
     session: str | None = None
     last_sequence: int = -1
     dimensions: Mapping[str, int] | None = None
+    # Physical drivers receive feedforward directly, without the simulation clamp.
+    feedforward_joints: frozenset[str] = frozenset()
 
 
 @dataclass(frozen=True)
@@ -424,6 +426,7 @@ _OUTPUT_KEYS = {"ctrl", "substepPd"}
 _PD_COLUMNS = ("target", "kps", "kds", "effortMin", "effortMax")
 _PD_INDICES = {"ctrlIndices": "nu", "qposIndices": "nq", "qvelIndices": "nv"}
 _PD_KEYS = {*_PD_COLUMNS, *_PD_INDICES}
+_PD_KEY_SETS = (_PD_KEYS, _PD_KEYS | {"tauFf"})
 _NUMERIC_TYPES = {int, float}
 _INDEX_TYPES = {int}
 
@@ -480,12 +483,12 @@ def check_output(output, dimensions) -> str | None:
     if "substepPd" not in output:
         return None
     pd = output["substepPd"]
-    if not isinstance(pd, dict) or pd.keys() != _PD_KEYS:
+    if not isinstance(pd, dict) or pd.keys() not in _PD_KEY_SETS:
         return "incomplete substepPd buffers"
     if (not all(isinstance(v, list) for v in pd.values())
             or not pd["target"] or len(set(map(len, pd.values()))) != 1):
         return "incomplete substepPd buffers"
-    for key in _PD_COLUMNS:
+    for key in pd.keys() - _PD_INDICES.keys():
         if not _finite_column(pd[key]):
             return "non-finite substepPd value"
     if any(map(operator.gt, pd["effortMin"], pd["effortMax"])):
@@ -513,6 +516,9 @@ def _check_targets(frame: CommandFrame, gate: Gate) -> str | None:
         problem = _check_target(name, target, limits)
         if problem is not None:
             return problem
+        if (name in gate.feedforward_joints and isinstance(target, PositionPd)
+                and not target.tau_min <= target.tau_ff <= target.tau_max):
+            return f"joint {name!r}: tau_ff {target.tau_ff:g} is outside [{target.tau_min:g}, {target.tau_max:g}]"
     # Every seen name is unique and authorized. Only a short frame needs a scan.
     if len(seen) != len(gate.joints):
         missing = [name for name in gate.joints if name not in seen]

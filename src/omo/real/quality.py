@@ -6,7 +6,7 @@ import math
 
 from .._errors import AdapterError
 from .graph import INPUTS
-from .samples import _field, _quat, _timestamp, _vector
+from .samples import _field, _imu_values, _timestamp
 
 
 def _joint_count(message, fields):
@@ -24,19 +24,6 @@ def _joint_count(message, fields):
     if len(names) != len(set(names)):
         raise AdapterError("duplicate joint names")
     return len(names)
-
-
-def _complete_imu(message, fields):
-    for key in ("orientation", "angular_velocity", "linear_acceleration"):
-        value = _field(message, fields.get(key, key))
-        covariance = message.get(key + "_covariance")
-        if covariance and covariance[0] == -1:
-            return False
-        if key == "orientation":
-            _quat(value)
-        else:
-            _vector(value)
-    return True
 
 
 def quality(report, reception):
@@ -62,9 +49,14 @@ def quality(report, reception):
         else:
             result["complete"] = None
         fields = next((ep["fields"] for ep in report["endpoints"] if ep["role"] == role), None)
+        if role == "imu" and fields is None:
+            fields = next((ep["shared_imu"]["fields"] for ep in report["endpoints"] if "shared_imu" in ep), None)
         fields = fields if isinstance(fields, dict) else {}
         if role == "joint_state" and "vendor_map" in report:
             fields = {"stamp": "stamp"}
+        if role == "imu":
+            keys = ("orientation", "angular_velocity", "linear_acceleration")
+            fields = {**{key: key for key in keys}, **fields}
         previous = None
         for pair in pairs:
             msg = pair[role]
@@ -74,10 +66,10 @@ def quality(report, reception):
                     if result["joint_count"] not in (None, length):
                         issues.append("joint_state: joint count changed")
                     result["joint_count"] = length
-                elif not _complete_imu(msg, fields):
-                    result["complete"] = False
-                elif result["complete"] is None:
-                    result["complete"] = True
+                else:
+                    _imu_values(msg, fields)
+                    if result["complete"] is None:
+                        result["complete"] = True
             except (AdapterError, TypeError, KeyError, AttributeError, IndexError, OverflowError):
                 if role == "imu":
                     result["complete"] = False

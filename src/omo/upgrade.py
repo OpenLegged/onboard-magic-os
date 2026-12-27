@@ -31,6 +31,7 @@ from contextlib import suppress
 from pathlib import Path
 
 from .acceleration.auto import target
+from .acceleration.hardware import ACCELERATOR_ID_RE, detect_accelerators, detect_board_name
 from .manage import CHUNK, MAX_ARCHIVE, Refused, _read_archive
 
 UNIT = "omo-upgrade.service"
@@ -45,9 +46,16 @@ HELPERS = ("install_release.py", "board_services.py")
 _SHA256 = re.compile(r"[0-9a-f]{64}")
 
 
+def _accelerators() -> list[dict]:
+    """All accelerator plugins detected on this board for the current Python/architecture."""
+    return detect_accelerators(machine=platform.machine(), python_version=sys.version_info[:3])
+
+
 def _accelerator() -> str | None:
-    """The inference tools a package can carry for this board: the Rockchip NPU tools, on a
-    board with that NPU and a Python they are built for. What install_board.py installs over SSH."""
+    """The primary inference plugin this board reports (first detected accelerator, if any)."""
+    found = _accelerators()
+    if found:
+        return found[0]["id"]
     board = target() if platform.machine() == "aarch64" and sys.version_info[:2] <= (3, 12) else None
     return "rknn" if board is not None and board[0] == "rknn" else None
 
@@ -90,11 +98,14 @@ class Upgrade:
         self._expected: tuple[int, str] | None = None
 
     def capability(self) -> dict:
-        """What a package has to be built for, and which of its inference tools it may carry."""
-        accelerator = _accelerator()
+        """What a package has to be built for, and which of its inference plugins it may carry."""
+        board = detect_board_name(machine=platform.machine(), python_version=sys.version_info[:3])
+        accelerators = _accelerators()
+        primary = accelerators[0]["id"] if accelerators else None
         return {"version": FORMAT, "machine": platform.machine(),
                 "python": list(sys.version_info[:3]), "libc": _libc(),
-                **({"accelerator": accelerator} if accelerator else {})}
+                **({"board": board} if board else {}),
+                **({"accelerator": primary, "accelerators": accelerators} if accelerators else {})}
 
     def status(self) -> dict | None:
         """The last upgrade: ``installing``, ``restarting``, ``done`` or ``failed``."""
@@ -192,6 +203,54 @@ class Upgrade:
         self._expected = None  # the upgrade unit owns the package now
         return {"upgrade": state}
 
+    def install_plugin(self, request: dict) -> dict:
+        """Download and install an accelerator plugin directly on the board over the network.
+
+        When ``url`` and ``sha256`` are supplied (for example a GitHub Release package), the
+        board fetches that verified upgrade archive directly; otherwise it installs via pip.
+        """
+        accelerator = request.get("accelerator")
+        if not isinstance(accelerator, str) or not ACCELERATOR_ID_RE.fullmatch(accelerator):
+            raise Refused("accelerator must be a valid accelerator id")
+        url = request.get("url")
+        expected_sha256 = request.get("sha256")
+        if url is not None or expected_sha256 is not None:
+            if not isinstance(url, str) or not url.startswith("https://") or any(ch.isspace() for ch in url):
+                raise Refused("plugin package url must be an https:// URL")
+            if not isinstance(expected_sha256, str) or not _SHA256.fullmatch(expected_sha256):
+                raise Refused("plugin package sha256 must be a lower-case SHA-256 digest")
+        detected = {entry["id"]: entry for entry in _accelerators()}
+        entry = detected.get(accelerator)
+        if entry is None:
+            raise Refused(f"this board does not report accelerator {accelerator!r}")
+        if url is None and entry.get("online_install") is False:
+            raise Refused(
+                f"accelerator {accelerator!r} cannot be installed online; use an offline upgrade package"
+            )
+        self._idle()
+        self.cancel()
+        digest = (
+            expected_sha256
+            if expected_sha256 is not None
+            else hashlib.sha256(f"plugin:{accelerator}:{os.urandom(16).hex()}".encode()).hexdigest()
+        )
+        state = {"id": digest, "state": "installing", "revision": f"plugin:{accelerator}"}
+        self._folder.mkdir(mode=0o700, exist_ok=True)
+        self._write(state)
+        command = [
+            "systemd-run", "--user", "--quiet", "--collect", f"--unit={UNIT}",
+            "--description=OMO plugin install", "--property=UMask=0077",
+            str(Path(sys.executable).resolve()), "-I", str(self._root / "board_services.py"),
+            "install-plugin", "--root", str(self._root), "--accelerator", accelerator, "--id", digest,
+        ]
+        if url is not None and expected_sha256 is not None:
+            command.extend(["--url", url, "--sha256", expected_sha256])
+        started = _systemd(command, 30)
+        if started.returncode:
+            self._write({**state, "state": "failed", "error": "systemd refused the plugin install"})
+            raise Refused(f"cannot start the plugin install: {started.stderr.strip()[-500:]}")
+        return {"upgrade": state}
+
     def _write(self, state: dict) -> None:
         staged = self._folder / "state.json"
         staged.write_text(json.dumps(state), encoding="utf-8")
@@ -231,17 +290,23 @@ class Upgrade:
         return manifest
 
     def _check_npu(self, manifest: dict, files: list[str]) -> None:
-        """A package with NPU tools says what they are, can install them, and is for a board
-        that has the NPU."""
+        """A package with accelerator tools says what they are, can install them, and matches a
+        detected accelerator on this board. Older RKNN manifests omit ``npu.accelerator``."""
         npu = manifest.get("npu")
         if (not isinstance(npu, dict) or NPU_ARCHIVE not in files
                 or not isinstance(npu.get("version"), str) or not npu["version"]
-                or not all(isinstance(npu.get(key), str) and _SHA256.fullmatch(npu[key])
+                or not all(isinstance(npu.get(key), str) and _SHA256.fullmatch(npu.get(key, ""))
                            for key in ("sha256", "tree_sha256"))):
             raise Refused("this is not an OMO upgrade package: its NPU tools are not described")
+        accelerator = npu.get("accelerator", "rknn")
+        if not isinstance(accelerator, str) or not ACCELERATOR_ID_RE.fullmatch(accelerator):
+            raise Refused("this is not an OMO upgrade package: its accelerator id is invalid")
         # The package's own board_services.py installs them. One from a release that predates
         # the tools would install OMO, drop them and report success.
         if f'NPU_ARCHIVE = "{NPU_ARCHIVE}"'.encode() not in (self._package / "board_services.py").read_bytes():
             raise Refused("this package carries NPU tools that its own installer cannot install")
-        if _accelerator() != "rknn":
-            raise Refused("this package carries the Rockchip NPU tools, and the board has no Rockchip NPU")
+        detected = {entry["id"] for entry in _accelerators()}
+        if accelerator not in detected:
+            if accelerator == "rknn":
+                raise Refused("this package carries the Rockchip NPU tools, and the board has no Rockchip NPU")
+            raise Refused(f"this package carries {accelerator} accelerator tools, and the board does not report {accelerator}")

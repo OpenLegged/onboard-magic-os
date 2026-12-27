@@ -5,12 +5,15 @@ from __future__ import annotations
 import re
 
 from .._errors import AdapterError, ManifestError
-from ..adapter.manifest import COMMAND_FIELDS, PD_EFFORT_MODES
+from ..adapter.constants import compile_constants
+from ..adapter.manifest import COMMAND_FIELDS, resolve_effort, sends_feedforward
+from ..encoders import resolve
 from .commands import _HEADER, _SI, _check_paths, _header, _mapping, _pack_rows, _put
 
 _ID = re.compile(r"[a-zA-Z_][a-zA-Z0-9_-]*")
 _ENDPOINT = ("node", "topic", "type", "qos")
-_KEYS = {*_ENDPOINT, "joint", "joints", "fields", "units", "effort_mode"}
+_KEYS = {*_ENDPOINT, "joint", "joints", "fields", "units", "selectors",
+         "constants", "encoder", "unused", "padding"}
 
 
 def _require(ok, key, problem):
@@ -59,6 +62,36 @@ def output_endpoints(io):
     return endpoints
 
 
+def _packet_transform(ep):
+    """Compile once per physical topic, after combining all joint bindings."""
+    bindings = tuple(ep["bindings"].values())
+    codec = padding = None
+    for spec in bindings:
+        if "encoder" in spec:
+            if codec is not None:
+                raise ValueError("only one encoder per topic")
+            codec = resolve(spec["encoder"])
+            padding = spec.get("padding")
+            if ep["type"] != codec.message_type:
+                raise ValueError(f"encoder requires type {codec.message_type}")
+    if codec is not None:
+        # The periodic writer refreshes these after staging. A checksum over
+        # such a packet would be invalid on the very first publish.
+        if ep["fields"].keys() & {"stamp", "sequence", "meas_stamp"}:
+            raise ValueError("encoder cannot cover headers refreshed at publish time")
+        codec.validate(bindings)
+    if codec is None and not any("constants" in spec or "unused" in spec for spec in bindings):
+        return None
+    apply = compile_constants(bindings, unused=padding)
+
+    def transform(packet):
+        apply(packet)
+        if codec is not None:
+            codec.encode(packet)
+
+    return transform
+
+
 def normalize_outputs(document):
     """Resolve output selectors and validate every wire layout before ROS discovery."""
     from .graph import _endpoint
@@ -98,8 +131,7 @@ def normalize_outputs(document):
             _require(covered[name].isdisjoint(numeric), alias, f"duplicate joint assignment for {name}")
             covered[name].update(numeric)
         columns.update(fields)
-        effort_mode = spec.get("effort_mode", "feedforward")
-        _require(effort_mode in PD_EFFORT_MODES, alias, "invalid effort_mode")
+        resolve_effort(spec, f"io.outputs.{alias}")
         history = spec.setdefault("qos", qos.get("joint_command"))
         try:
             _endpoint(f"outputs.{alias}", spec, history, [])
@@ -114,7 +146,15 @@ def normalize_outputs(document):
     missing = [n for n in names if not covered[n]]
     _require(not missing, "", f"missing project joints {', '.join(missing)}")
 
+    if columns.intersection(COMMAND_FIELDS) == {"effort"}:
+        for alias, spec in specs.items():
+            _require(sends_feedforward(spec), alias, "direct torque requires a dynamic effort field")
     endpoints = output_endpoints(io)
+    for role, ep in endpoints.items():
+        try:
+            _packet_transform(ep)
+        except ValueError as exc:
+            raise ManifestError(f"io.{role}: {exc}") from exc
     # The supervisor, replay and approval code operate on one logical command.
     # Physical topic names and message schemas come only from output_endpoints.
     units = {k: v for k, v in _SI.items() if k in columns}
@@ -127,6 +167,45 @@ def normalize_outputs(document):
     qos["joint_command"] = histories[0] if all(histories) else None
 
 
+class _Part:
+    """One resolved output binding shared by Python, native control and damping."""
+
+    def __init__(self, spec):
+        fields, self.columns, self.factors = _mapping(spec, mapped=True)
+        self.fields = dict(fields)
+        self.scalar = "joint" in spec
+        self.keys = (spec["joint"],) if self.scalar else tuple(spec["joints"])
+        self.feedforward = sends_feedforward(spec)
+        selectors = spec.get("selectors", ())
+        self.names = {key: sel["name"] for key, sel in zip(self.keys, selectors) if "name" in sel}
+        self.ids = {key: sel["id"] for key, sel in zip(self.keys, selectors) if "id" in sel}
+
+    def native_layout(self, by_joint):
+        rows = []
+        for key in self.keys:
+            name, joint, sign, zero = by_joint[key]
+            rows.append((self.names.get(key, name), joint, sign, zero))
+        layout = self.scalar, tuple(rows), self.fields, self.factors, self.feedforward
+        if self.ids:
+            return (*layout, tuple(self.ids.get(key) for key in self.keys))
+        return layout
+
+    def encode(self, packet, row):
+        rows = []
+        for key in self.keys:
+            values = row(key, self.factors, self.columns, self.feedforward)
+            if key in self.names:
+                values["name"] = self.names[key]
+            if key in self.ids:
+                values["id"] = self.ids[key]
+            rows.append(values)
+        if self.scalar:
+            for key in self.columns:
+                _put(packet, self.fields[key], rows[0][key])
+        else:
+            _pack_rows(self.fields, self.columns, packet, rows)
+
+
 class OutputMap:
     """Resolve selectors and unit factors once for both control and damping."""
 
@@ -134,25 +213,24 @@ class OutputMap:
         io = document["io"]
         self.source = dict(io["joint_state"]["fields"])
         self.packets = {}
+        self.transforms = {}
         for role, ep in output_endpoints(io).items():
-            parts = []
-            for spec in ep["bindings"].values():
-                fields, columns, factors = _mapping(spec, mapped=True)
-                scalar = "joint" in spec
-                keys = (spec["joint"],) if scalar else tuple(spec["joints"])
-                parts.append((scalar, keys, dict(fields), columns, factors, spec.get("effort_mode", "feedforward")))
+            parts = [_Part(spec) for spec in ep["bindings"].values()]
             self.packets[role] = dict(ep["fields"]), parts
+            transform = _packet_transform(ep)
+            if transform is not None:
+                self.transforms[role] = transform
 
     def encode(self, state, stamp, sequence, row):
         result = {}
         for role, (header, parts) in self.packets.items():
             packet = _header(header, self.source, state, stamp, sequence)
-            for scalar, keys, fields, columns, factors, effort_mode in parts:
-                if scalar:
-                    values = row(keys[0], factors, columns, effort_mode)
-                    for key in columns:
-                        _put(packet, fields[key], values[key])
-                else:
-                    _pack_rows(fields, columns, packet, [row(key, factors, columns, effort_mode) for key in keys])
+            for part in parts:
+                part.encode(packet, row)
+            if role in self.transforms:
+                try:
+                    self.transforms[role](packet)
+                except (ValueError, TypeError, OverflowError, KeyError) as exc:
+                    raise AdapterError(f"io.{role}: cannot encode packet: {exc}") from exc
             result[role] = packet
         return result

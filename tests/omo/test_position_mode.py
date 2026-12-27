@@ -64,7 +64,7 @@ def test_effort_source_depends_on_the_selected_fields(position):
         del spec["fields"][key], spec["units"][key]
     profile = _validate_profile(position)
     assert profile.controller_modes == (EFFORT,)
-    assert describe(profile)["effort_mode"] is None
+    assert "effort_mode" not in describe(profile)
     assert _encode(profile, direct) == {
         "header": {"stamp": STAMP}, "name": ["B", "A"], "effort": [1.2, .7],
     }
@@ -80,7 +80,7 @@ def test_mapped_position_binds_scalar_and_array_without_gains(position):
     root = specs["root"]
     root["joints"] = [root.pop("joint")]
     for spec in specs.values():
-        spec["effort_mode"] = "zero"
+        spec["fields"]["effort"] = {"constant": 0}
     profile = _validate_profile(position)
     assert _encode(profile) == {
         "outputs.wrist": {"header": {"stamp": STAMP}, "position": pytest.approx(math.degrees(-.25)),

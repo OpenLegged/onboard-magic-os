@@ -162,7 +162,7 @@ def verify_archive(wheel: Path) -> None:
             "omo/_build_ros.py",
             "omo/_clock.py",
             "omo/native/python_compat.hpp", "omo/native/joint_command.hpp", "omo/native/ros_joint_command.hpp",
-            "omo/native/ros.cpp", "omo/native/ros_fields.hpp", "omo/ros/native.py",
+            "omo/native/ros.cpp", "omo/native/ros_typesupport.hpp", "omo/native/ros_fields.hpp", "omo/ros/native.py",
             "omo/ros/ros1.py", "omo/ros/ros1_graph.py", "omo/ros/ros1_fields.py",
             "omo/_build_ros1.py", "omo/ros/ros1_native.py", "omo/native/ros1.cpp",
             "omo/native/ros1_fields.hpp", "omo/native/ros_mapping.hpp", "omo/native/ros_reader.hpp",

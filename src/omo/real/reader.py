@@ -7,7 +7,7 @@ from .._errors import AdapterError, OmoError
 from ..ros.bus import require_ros
 from ..ros.native import NativeNode, open_node
 from ..ros.runtime import include_system_packages, ros_version
-from .graph import _POLICIES, INPUTS, inspect_graph
+from .graph import _POLICIES, INPUTS, inspect_graph, matches_source
 from .quality import quality
 
 
@@ -89,7 +89,7 @@ def _sample(node, ros, report, count, timeout):
     for ep in inputs:
         peers = ep["observed"]
         if (len(peers) != 1 or not ep["qos"] or peers[0]["type"] != ep["type"]
-                or (ep["node"] is not None and ep["node"] != peers[0]["node"])
+                or not matches_source(ep, peers[0]) or (ros1 and ep.get("source"))
                 or (not ros1 and any(peers[0][k] not in values or ep["qos"].get(k, peers[0][k]) != peers[0][k]
                                      for k, values in _POLICIES.items()))):
             report["differences"].append(f"{ep['role']}: cannot bind reader")
@@ -122,6 +122,8 @@ def _sample(node, ros, report, count, timeout):
     if mapping:
         arrivals = [p["received_by_role_s"]["joint_state"] for p in pairs]
         reception["joint_state"] = [len(pairs), arrivals[0] if pairs else 0., arrivals[-1] if pairs else 0.]
+        if mapping.imu_source is not None:
+            reception["imu"] = reception[mapping.imu_source]
     report["quality"] = quality(report, reception)
     if mapping:
         report["quality"]["sources"] = {

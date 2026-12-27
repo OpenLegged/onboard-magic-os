@@ -233,7 +233,7 @@ struct Joints : Stream {
 
 struct Vector {
     std::vector<Value> components;
-    std::optional<Value> covariance;
+    std::vector<Value> covariance;
     size_t length;
 
     Vector(const Members& layout, PyObject* fields, const char* name, size_t n) : length(n) {
@@ -244,11 +244,14 @@ struct Vector {
             for (size_t i = 0; i < n; ++i) components.emplace_back(layout, path + "." + "xyzw"[i]);
         }
         const auto cov = std::string(name) + "_covariance";
-        if (has_field(layout, cov)) covariance.emplace(layout, cov, true);
+        if (has_field(layout, cov)) covariance.emplace_back(layout, cov, true);
+        const auto dot = path.rfind('.');
+        if (dot != std::string::npos && has_field(Value(layout, path.substr(0, dot)).nested(), cov))
+            covariance.emplace_back(layout, path.substr(0, dot + 1) + cov, true);
     }
     void check(const void* msg) const {
-        if (covariance && covariance->count(msg))
-            require(covariance->number(msg) != -1, "unavailable IMU input");
+        for (const auto& cov : covariance)
+            if (cov.count(msg)) require(cov.number(msg) != -1, "unavailable IMU input");
         const bool array = components.size() == 1;
         if (array) require(components[0].count(msg) == length, "invalid IMU vector length");
         double squared = 0.;
@@ -261,15 +264,20 @@ struct Vector {
 };
 
 struct Imu : Stream {
-    Vector orientation, gyro, accel;
-    Imu(ReaderBuffer& reader, PyObject* fields, bool receipt)
-        : Stream(reader, fields, receipt), orientation(reader.message.fields, fields, "orientation", 4),
-          gyro(reader.message.fields, fields, "angular_velocity", 3),
-          accel(reader.message.fields, fields, "linear_acceleration", 3) {}
+    std::vector<Vector> signals;
+    Imu(ReaderBuffer& reader, PyObject* fields, bool receipt, bool monitor = false)
+        : Stream(reader, fields, receipt) {
+        // Keep timing and the raw frame for read(), which can report a bad
+        // optional IMU without losing the joints in the same message.
+        if (monitor) return;
+        signals.reserve(3);
+        signals.emplace_back(reader.message.fields, fields, "orientation", 4);
+        signals.emplace_back(reader.message.fields, fields, "angular_velocity", 3);
+        signals.emplace_back(reader.message.fields, fields, "linear_acceleration", 3);
+    }
     void check(const void* msg) const {
-        orientation.check(msg);
-        gyro.check(msg);
-        accel.check(msg);
+        require(!signals.empty(), "missing IMU validation");
+        for (const auto& signal : signals) signal.check(msg);
     }
     void check() const { check(reader.message.data); }
 };
@@ -385,7 +393,7 @@ class RosFeedback {
         ros_feedback::InputTimes inputs;
         const bool aligned = mapped->align(imu ? &pending.inertial : nullptr,
                                            pending.joint, pending.measured, inputs);
-        if (!receipt) pending.newest = mapped->latest_stamp;
+        if (!receipt) pending.newest = mapped->newest_measurement();
         commit(aligned, inputs);
         return aligned;
     }
@@ -410,7 +418,8 @@ class RosFeedback {
 
     PyObject* pair(PyObject* joint, const ros_feedback::Timing& accepted) {
         if (!joint) return nullptr;
-        auto* inertial = raw_imu ? raw_imu->latest()
+        auto* inertial = mapped && mapped->imu_source ? mapped->imu_entry()
+                       : raw_imu ? raw_imu->latest()
                        : accepted.sequence ? imu->entry(accepted) : Py_NewRef(Py_None);
         if (!inertial) {
             Py_DECREF(joint);

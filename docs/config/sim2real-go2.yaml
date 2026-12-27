@@ -1,0 +1,36 @@
+# Go2 离线映射示例。节点、话题、频率和项目关节名需要现场核对。
+# 此处未提供设备标定或控制权交接流程。
+io:
+  command_hz: 500
+  inputs:
+    lowstate:
+      node: /bench/go2_driver
+      topic: /lowstate
+      type: unitree_go/msg/LowState
+      fields:
+        joints: {items: motor_state, position: q, velocity: dq, effort: tau_est}
+        imu:
+          orientation: imu_state.quaternion
+          angular_velocity: imu_state.gyroscope
+          linear_acceleration: imu_state.accelerometer
+  outputs:
+    lowcmd:
+      node: /bench/go2_driver
+      topic: /lowcmd
+      type: unitree_go/msg/LowCmd
+      encoder: unitree_go.lowcmd.v1
+  # 收发使用同一个物理下标。编码器提供 lowcmd 的默认关节字段。
+  vendor_map:
+    FR_hip:   joints[0]
+    FR_thigh: joints[1]
+    FR_calf:  joints[2]
+    FL_hip:   joints[3]
+    FL_thigh: joints[4]
+    FL_calf:  joints[5]
+    RR_hip:   joints[6]
+    RR_thigh: joints[7]
+    RR_calf:  joints[8]
+    RL_hip:   joints[9]
+    RL_thigh: joints[10]
+    RL_calf:  joints[11]
+    $unused:  joints[12:20]

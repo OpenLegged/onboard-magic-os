@@ -70,8 +70,16 @@ class NativeNode:
         return self._peers(topic, False)
 
     def _endpoint(self, write, message_type, topic, qos):
+        from rclpy.qos import DurabilityPolicy, ReliabilityPolicy
+
+        # Foxy's short names are aliases. Only these four policies have a native encoding.
+        if qos.reliability not in (ReliabilityPolicy.RELIABLE, ReliabilityPolicy.BEST_EFFORT):
+            raise AdapterError(f"unsupported ROS QoS reliability: {qos.reliability}")
+        if qos.durability not in (DurabilityPolicy.TRANSIENT_LOCAL, DurabilityPolicy.VOLATILE):
+            raise AdapterError(f"unsupported ROS QoS durability: {qos.durability}")
         return self.api.endpoint(self.handle, write, message_type, topic, qos.depth,
-                                 qos.reliability.name == "RELIABLE", qos.durability.name == "TRANSIENT_LOCAL")
+                                 qos.reliability == ReliabilityPolicy.RELIABLE,
+                                 qos.durability == DurabilityPolicy.TRANSIENT_LOCAL)
 
     def check_message(self, kind):
         self.api.check_message(kind)

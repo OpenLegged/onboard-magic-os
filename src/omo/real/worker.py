@@ -12,7 +12,7 @@ import socket
 import subprocess
 import sys
 import threading
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager, suppress
 from dataclasses import asdict, dataclass
 
 from botlab.compat import ulp
@@ -54,31 +54,68 @@ def _layout(manifest):
                 roles=list(manifest.input_roles), measurements=measurements)
 
 
-def _reports(channel, steps):
-    """Only this thread can block on a slow consumer. Each step owns its metric snapshot."""
+@contextmanager
+def _reports(channel):
+    """Do not let a slow display block control or keep one run alive into the next."""
+    steps = queue.Queue(maxsize=2)
+    stopped = threading.Event()
+    failures = []
+
+    def send():
+        try:
+            while not stopped.is_set():
+                item = steps.get()
+                if item is None:
+                    return
+                sequence, result, drive = item
+                report = CompiledProject.step_telemetry(result)
+                if drive is not None:
+                    report["drive_keys"], report["drive_tick"] = drive
+                protocol.send(channel, {"step": sequence, "report": report})
+        except OSError:
+            channel.close()  # The display can disconnect independently of control.
+        except Exception as exc:
+            channel.close()
+            failures.append(exc)
+
+    thread = threading.Thread(target=send, name="omo-policy-reports", daemon=True)
+    thread.start()
     try:
-        while True:
-            sequence, result, drive = steps.get()
-            report = CompiledProject.step_telemetry(result)
-            if drive is not None:
-                report["drive_keys"], report["drive_tick"] = drive
-            protocol.send(channel, {"step": sequence, "report": report})
-    except Exception:
-        # Signal EOF even if the display serializer failed. The control channel is independent.
-        channel.close()
+        yield steps
+    finally:
+        stopped.set()
+        with suppress(queue.Full):
+            steps.put_nowait(None)  # Wake an idle reader.
+        with suppress(OSError):
+            channel.shutdown(socket.SHUT_RDWR)  # Interrupt a blocked send.
+        thread.join(timeout=.5)
+        if thread.is_alive():
+            raise AuthorityError("policy report thread did not exit")
+        if failures:
+            raise AuthorityError("policy report failed") from failures[0]
 
 
-def compute_worker(folder, fd, display_fd, keyboard_fd=None):
-    from botlab.command_input import restore_input_snapshot
+def compute_worker(folder, fd, display_fd, keyboard_fd=None, *, prepared=None):
+    """Own one session's sockets and project. The launcher owns the keyboard pipe."""
+    from botlab.command_input import reset_input_state, restore_input_snapshot, set_input_snapshot
     from botlab.inference import shared_session_pool
 
-    with socket.socket(fileno=fd) as channel, socket.socket(fileno=display_fd) as display, channel.makefile("rb") as src:
+    with ExitStack() as stack:
+        if prepared is not None:
+            stack.callback(reset_input_state)
+            stack.callback(set_input_snapshot, ())
+            stack.callback(prepared.close)
+            set_input_snapshot(())  # A previous run in this process may have used the page.
+        channel = stack.enter_context(socket.socket(fileno=fd))
+        display = stack.enter_context(socket.socket(fileno=display_fd))
+        src = stack.enter_context(channel.makefile("rb"))
+
         def notice(data):
             channel.sendall(json.dumps(data, allow_nan=False).encode() + b"\n")
 
         try:
             session = _Session(**json.loads(src.readline()))
-            with DevicePolicy(folder, live=True) as policy:
+            with DevicePolicy(folder, live=True, prepared=prepared) as policy, _reports(display) as steps:
                 project = policy.controller.project
                 keyboard = None
                 if keyboard_fd is not None:
@@ -87,8 +124,6 @@ def compute_worker(folder, fd, display_fd, keyboard_fd=None):
                         keyboard = keys
                 layout = _layout(policy.controller.manifest)
                 wire = StepWire(mode=project.output.mode, **layout)
-                steps = queue.Queue(maxsize=2)
-                threading.Thread(target=_reports, args=(display, steps), daemon=True).start()
                 gc.collect()  # finish project loading before the first timed step
                 notice({"ready": True, "mode": project.output.mode, "keyboard": keyboard is not None,
                         "inference": shared_session_pool().session_info(), **layout})
@@ -108,7 +143,7 @@ def compute_worker(folder, fd, display_fd, keyboard_fd=None):
                         raise AuthorityError("policy request before its control period")
                     if frame.kind == STOP:
                         notice({"end": policy.reason, **stats})
-                        return
+                        break
                     if (frame.target_id, frame.generation, frame.session) != (
                             session.target, session.generation, session.session):
                         raise AuthorityError("policy session mismatch")
@@ -122,15 +157,25 @@ def compute_worker(folder, fd, display_fd, keyboard_fd=None):
                     except queue.Full:
                         pass
         except Exception as exc:
-            notice({"error": str(exc)})
+            with suppress(OSError):
+                notice({"error": str(exc)})
+            if prepared is not None:
+                raise  # The keeper must discard a failed worker.
+        else:
+            if prepared is not None and policy.reason not in (None, "completed"):
+                # The sender already received the terminal frame and its timings.
+                raise AuthorityError(policy.reason)
 
 
 @contextmanager
-def open_policy(folder, alive, guard, cpus=None, *, keyboard_fd=None, prefer=False):
-    """Bind the immutable session and compare joint order before taking control.
-
-    ``prefer``: ``cpus`` are what ``auto`` found. The worker, which has no stderr of its
-    own, keeps what it inherited where they are not allowed; that is said here instead."""
+def _channels(folder, cpus, keyboard_fd, prefer, warm_policy):
+    if warm_policy is not None:
+        # These inherited endpoints are unique to this run. Closing them signals EOF
+        # to the keeper's worker. Only the keeper can retire that process.
+        control_fd, reports_fd = warm_policy
+        with socket.socket(fileno=control_fd) as local, socket.socket(fileno=reports_fd) as reports:
+            yield local, reports, None
+        return
     local, remote = socket.socketpair()
     with local, remote:
         reports, output = socket.socketpair()
@@ -146,50 +191,60 @@ def open_policy(folder, alive, guard, cpus=None, *, keyboard_fd=None, prefer=Fal
             try:
                 remote.close()
                 output.close()
-                session = _Session(guard.target, guard.generation, guard.session, guard.ttl)
-                local.sendall(json.dumps(asdict(session)).encode() + b"\n")
-                local.settimeout(.05)
-                until = time.monotonic() + 60
-                startup = bytearray()
-                while alive() and time.monotonic() < until:
-                    try:
-                        data = local.recv(65536)
-                    except (TimeoutError, socket.timeout):
-                        continue
-                    if not data:
-                        break
-                    startup.extend(data)
-                    if len(startup) > protocol.MAX_FRAME_BYTES:
-                        raise AuthorityError("oversized policy handshake")
-                    if not startup.endswith(b"\n"):
-                        continue
-                    reply = json.loads(startup)
-                    if reply.get("ready") is not True:
-                        raise AuthorityError(reply.get("error", "policy unavailable"))
-                    layout = _layout(guard.manifest)
-                    if (any(reply[key] != value for key, value in layout.items())
-                            or reply["mode"] not in guard.manifest.controller_modes):
-                        raise AuthorityError("policy and sender layouts differ")
-                    wire = StepWire(mode=reply["mode"], **layout)
-                    # The isolated worker has no stdout or stderr. Record only
-                    # session metadata before takeover, off the timed step path.
-                    if reply.get("inference"):
-                        print("omo-inference:", json.dumps(reply["inference"]), file=sys.stderr)
-                    if prefer and cpus:
-                        where = os.sched_getaffinity(process.pid)
-                        if set(cpus) - where:
-                            print(f"omo-affinity: auto, the policy is on CPUs {sorted(where)}, "
-                                  f"not on all of {sorted(cpus)}", file=sys.stderr)
-                    local.setblocking(False)
-                    reports.settimeout(.05)
-                    link = PolicyLink(local, process, session, wire, reports)
-                    link.keyboard = keyboard_fd is not None and reply.get("keyboard") is True
-                    yield link
-                    return
-                raise AuthorityError("policy startup failed or cancelled")
+                yield local, reports, process
             finally:
                 if process.poll() is None:
                     process.kill()
+
+
+@contextmanager
+def open_policy(folder, alive, guard, cpus=None, *, keyboard_fd=None, prefer=False, warm_policy=None):
+    """Bind the immutable session and compare joint order before taking control.
+
+    ``prefer``: ``cpus`` are what ``auto`` found. The worker, which has no stderr of its
+    own, keeps what it inherited where they are not allowed; that is said here instead."""
+    with _channels(folder, cpus, keyboard_fd, prefer, warm_policy) as (local, reports, process):
+        session = _Session(guard.target, guard.generation, guard.session, guard.ttl)
+        local.sendall(json.dumps(asdict(session)).encode() + b"\n")
+        local.settimeout(.05)
+        until = time.monotonic() + 60
+        startup = bytearray()
+        while alive() and time.monotonic() < until:
+            try:
+                data = local.recv(65536)
+            except (TimeoutError, socket.timeout):
+                continue
+            if not data:
+                break
+            startup.extend(data)
+            if len(startup) > protocol.MAX_FRAME_BYTES:
+                raise AuthorityError("oversized policy handshake")
+            if not startup.endswith(b"\n"):
+                continue
+            reply = json.loads(startup)
+            if reply.get("ready") is not True:
+                raise AuthorityError(reply.get("error", "policy unavailable"))
+            layout = _layout(guard.manifest)
+            if (any(reply[key] != value for key, value in layout.items())
+                    or reply["mode"] not in guard.manifest.controller_modes):
+                raise AuthorityError("policy and sender layouts differ")
+            wire = StepWire(mode=reply["mode"], **layout)
+            # The isolated worker has no stdout or stderr. Record only
+            # session metadata before takeover, off the timed step path.
+            if reply.get("inference"):
+                print("omo-inference:", json.dumps(reply["inference"]), file=sys.stderr)
+            if process is not None and prefer and cpus:
+                where = os.sched_getaffinity(process.pid)
+                if set(cpus) - where:
+                    print(f"omo-affinity: auto, the policy is on CPUs {sorted(where)}, "
+                          f"not on all of {sorted(cpus)}", file=sys.stderr)
+            local.setblocking(False)
+            reports.settimeout(.05)
+            link = PolicyLink(local, process, session, wire, reports)
+            link.keyboard = (keyboard_fd is not None or warm_policy is not None) and reply.get("keyboard") is True
+            yield link
+            return
+        raise AuthorityError("policy startup failed or cancelled")
 
 
 class PolicyLink:
@@ -297,7 +352,7 @@ class PolicyLink:
         try:
             data = self.channel.recv(65536)
         except BlockingIOError:
-            if self.process.poll() is not None:
+            if self.process is not None and self.process.poll() is not None:
                 raise AuthorityError("policy exited") from None
             return None
         if not data:

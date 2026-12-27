@@ -22,7 +22,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from ..control_loop import all_cpus
-from .runtime import file_digest, verified
+from .runtime import file_digest, verification_benchmark, verified
 
 DEVICE_TREE = Path("/proc/device-tree/compatible")
 # The browser waits 120 s for a start. Leave room for unpacking and opening the controller.
@@ -65,11 +65,19 @@ def converts() -> bool:
 
 
 def cached() -> list[Path]:
-    """Verified artifacts for this board."""
+    """Verified artifacts for this board where the accelerator beats CPU."""
     board = target() if enabled() else None
     if board is None:
         return []
-    return [folder for folder in sorted((cache_home() / board[1]).glob("[0-9a-f]*")) if verified(folder)]
+    result = []
+    for folder in sorted((cache_home() / board[1]).glob("[0-9a-f]*")):
+        if not verified(folder):
+            continue
+        recommended, _, _ = verification_benchmark(folder)
+        if recommended == "cpu":
+            continue
+        result.append(folder)
+    return result
 
 
 def _samples(path: Path, inputs) -> None:
@@ -156,11 +164,23 @@ def prepare_project(folder: Path, *, wait: bool = True, timeout: float = TIMEOUT
     finally:
         if held:
             _busy.release()
-    return [
-        f"omo: {path.relative_to(folder)}: "
-        + (f"CPU ({reasons[key]})" if reasons.get(key) else {"rknn": "NPU", "bpu": "BPU"}[backend])
-        for key, path in models.items()
-    ]
+    lines = []
+    accel_label = {"rknn": "NPU", "bpu": "BPU"}[backend]
+    for key, path in models.items():
+        if reasons.get(key):
+            lines.append(f"omo: {path.relative_to(folder)}: CPU ({reasons[key]})")
+            continue
+        rec, cpu_ms, accel_ms = verification_benchmark(cache / key)
+        if rec == "cpu":
+            detail = (
+                f"faster than {accel_label}: {cpu_ms:.3f} ms vs {accel_ms:.3f} ms"
+                if cpu_ms is not None and accel_ms is not None
+                else f"faster than {accel_label}"
+            )
+            lines.append(f"omo: {path.relative_to(folder)}: CPU ({detail})")
+        else:
+            lines.append(f"omo: {path.relative_to(folder)}: {accel_label}")
+    return lines
 
 
 def _convert_missing(models, cache, backend, chip, deadline, convert_now) -> dict:

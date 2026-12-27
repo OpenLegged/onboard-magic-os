@@ -378,6 +378,7 @@ def test_project_profile_has_one_fixed_location(tmp_path, other):
     ("calibration: {device_id: a, device_id: b}\n", "duplicate key 'device_id'"),
     ("io: {inputs: {joints: {topic: a, topic: b}}}\n", "duplicate key 'topic'"),
     ("lifecycle: {on_start: []}\nlifecycle: {}\n", "duplicate key 'lifecycle'"),
+    ("io: {inputs: {state: {fields: {joints: {}, joints: {}}}}}\n", "duplicate key 'joints'"),
     ("io: {inputs: {1: {}}}\n", "keys must be strings"),
 ])
 def test_load_rejects_duplicate_and_non_string_keys(tmp_path, text, message):

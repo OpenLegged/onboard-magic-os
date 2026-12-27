@@ -212,6 +212,8 @@ def rockchip(monkeypatch):
     monkeypatch.setattr(module, "target", lambda: ("rknn", "rk3588"))
     monkeypatch.setattr(module, "platform", SimpleNamespace(machine=lambda: "aarch64"))
     monkeypatch.setattr(module, "sys", SimpleNamespace(version_info=(3, 10, 12), executable=sys.executable))
+    monkeypatch.setattr(module, "_accelerators", lambda: [{"id": "rknn", "label": "Rockchip RKNN (RK3588)"}])
+    monkeypatch.setattr(module, "detect_board_name", lambda **kwargs: None)
     return {"machine": "aarch64", "python": [3, 10]}
 
 
@@ -220,18 +222,32 @@ def test_the_capability_names_the_tools_a_package_may_carry(rig, monkeypatch):
         monkeypatch.setattr(module, "target", lambda: target)
         monkeypatch.setattr(module, "platform", SimpleNamespace(machine=lambda: machine))
         monkeypatch.setattr(module, "sys", SimpleNamespace(version_info=python, executable=sys.executable))
+        monkeypatch.setattr(module, "detect_board_name", lambda **kwargs: None)
+
+        def detect(**kwargs):
+            if target is None or machine != "aarch64" or python[:2] > (3, 12):
+                return []
+            return [{"id": target[0], "label": "test", "installed": False, "online_install": False}]
+
+        monkeypatch.setattr(module, "detect_accelerators", detect)
         return rig.upgrade.capability()
 
-    # The page reads version 1 and the platform as before; only a board that uses the Rockchip
-    # NPU tools is offered them, and only for a Python they are built for.
-    for none in (board(None, "aarch64", (3, 10, 12)), board(("bpu", "bpu"), "aarch64", (3, 10, 12)),
-                 board(("rknn", "rk3588"), "x86_64", (3, 10, 12)), board(("rknn", "rk3588"), "aarch64", (3, 13, 0))):
-        assert "accelerator" not in none
+    # The page reads version 1 and the platform as before; only a board whose detected
+    # accelerator works with this Python is offered it.
+    for none in (board(None, "aarch64", (3, 10, 12)),
+                 board(("rknn", "rk3588"), "x86_64", (3, 10, 12)),
+                 board(("rknn", "rk3588"), "aarch64", (3, 13, 0))):
+        assert "accelerator" not in none and "accelerators" not in none
         assert none["version"] == 1 and none["libc"] == module._libc()
+    rknn_entry = {"id": "rknn", "label": "test", "installed": False, "online_install": False}
     rknn = board(("rknn", "rk3588"), "aarch64", (3, 10, 12))
     assert rknn == {"version": 1, "machine": "aarch64", "python": [3, 10, 12], "libc": module._libc(),
-                    "accelerator": "rknn"}
+                    "accelerator": "rknn", "accelerators": [rknn_entry]}
     assert board(("rknn", "rk3576"), "aarch64", (3, 8, 20))["accelerator"] == "rknn"
+    bpu = board(("bpu", "bpu"), "aarch64", (3, 10, 12))
+    assert bpu["accelerator"] == "bpu"
+    assert bpu["accelerators"] == [{"id": "bpu", "label": "test", "installed": False, "online_install": False}]
+    board(("rknn", "rk3588"), "aarch64", (3, 10, 12))
     # The page shows it to a paired browser only, with the rest of the upgrade capability.
     bus = Mock()
     keeper = Keeper(bus, rig.root / "store", channel=Mock(), device="dev", upgrade=rig.upgrade)
@@ -284,11 +300,16 @@ def test_a_package_with_npu_tools_is_refused_unless_whole_and_for_this_board(rig
     for index, other in enumerate((None, ("bpu", "bpu"))):
         rig.unit.state = "inactive"
         monkeypatch.setattr(module, "target", lambda other=other: other)
+        monkeypatch.setattr(
+            module, "_accelerators",
+            lambda other=other: [] if other is None else [{"id": other[0], "label": "test"}],
+        )
         send(rig.upgrade, package(tmp_path, f"elsewhere{index}", npu=info, blob=blob, **rockchip))
         with pytest.raises(Refused, match="no Rockchip NPU"):
             rig.upgrade.install()
         assert not (rig.root / "upgrade").exists() and rig.upgrade.status() is None
     monkeypatch.setattr(module, "target", lambda: ("rknn", "rk3588"))
+    monkeypatch.setattr(module, "_accelerators", lambda: [{"id": "rknn", "label": "test"}])
     for data, reason in cases:
         rig.unit.state = "inactive"
         send(rig.upgrade, data)
@@ -298,3 +319,65 @@ def test_a_package_with_npu_tools_is_refused_unless_whole_and_for_this_board(rig
         with pytest.raises(Refused, match="no upgrade upload"):
             rig.upgrade.install()
     assert not any(call[0] == "systemd-run" for call in rig.calls)
+
+
+def test_online_plugin_install_validates_and_launches_unit(rig, tmp_path, monkeypatch):
+    monkeypatch.setattr(
+        module,
+        "_accelerators",
+        lambda: [
+            {"id": "rknn", "label": "Rockchip RKNN", "installed": False, "online_install": True},
+            {"id": "bpu", "label": "RDK BPU", "installed": False, "online_install": False},
+        ],
+    )
+    for bad in (None, "", "RKNN", "rknn;rm"):
+        with pytest.raises(Refused, match="valid accelerator id"):
+            rig.upgrade.install_plugin({"accelerator": bad})
+    with pytest.raises(Refused, match="does not report"):
+        rig.upgrade.install_plugin({"accelerator": "tensorrt"})
+    with pytest.raises(Refused, match="cannot be installed online"):
+        rig.upgrade.install_plugin({"accelerator": "bpu"})
+
+    bus = Mock()
+    bus.paired_browser.return_value = True
+    keeper = Keeper(bus, tmp_path / "store", channel=Mock(), device="dev", upgrade=rig.upgrade)
+    keeper._thread = Mock()
+    keeper._run = Mock()
+    with pytest.raises(Refused, match="Stop the active controller"):
+        keeper._system({"op": "system.install_plugin", "accelerator": "rknn"})
+    keeper._run = None
+
+    reply = keeper._system({"op": "system.install_plugin", "accelerator": "rknn"})
+    state = reply["upgrade"]
+    assert state["state"] == "installing"
+    assert state["revision"] == "plugin:rknn"
+    assert module._SHA256.fullmatch(state["id"])
+    assert rig.upgrade.status() == state
+    run_calls = [call for call in rig.calls if call[0] == "systemd-run"]
+    assert len(run_calls) == 1
+    assert "install-plugin" in run_calls[0]
+    assert "--accelerator" in run_calls[0] and "rknn" in run_calls[0]
+    assert "--id" in run_calls[0] and state["id"] in run_calls[0]
+
+    # GitHub Release URL + sha256 passes through to board_services install-plugin.
+    rig.unit.state = "inactive"
+    gh_url = "https://github.com/OpenLegged/onboard-magic-os/releases/download/v1/omo-rknn.tar"
+    gh_sha = "b" * 64
+    for bad_req in (
+        {"accelerator": "rknn", "url": "http://insecure.example/a.tar", "sha256": gh_sha},
+        {"accelerator": "rknn", "url": gh_url, "sha256": "not-a-sha"},
+        {"accelerator": "rknn", "url": gh_url},
+    ):
+        with pytest.raises(Refused):
+            rig.upgrade.install_plugin(bad_req)
+    gh_reply = keeper._system({
+        "op": "system.install_plugin",
+        "accelerator": "rknn",
+        "url": gh_url,
+        "sha256": gh_sha,
+    })
+    assert gh_reply["upgrade"]["id"] == gh_sha
+    assert "--url" in rig.calls[-1] and gh_url in rig.calls[-1]
+    assert "--sha256" in rig.calls[-1] and gh_sha in rig.calls[-1]
+
+

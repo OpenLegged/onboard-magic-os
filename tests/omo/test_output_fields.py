@@ -76,8 +76,7 @@ def test_split_columns_and_gain_limits_by_joint(doc):
     io["outputs"] = {
         "angles": dict(base, fields={"position": "position"}),
         "left": dict(base, topic="/left", joint="joint0", fields={"kp": "P", "effort": "torque"}),
-        "right": dict(base, topic="/right", joint="joint1", fields={"kd": "D", "effort": "torque"},
-                      effort_mode="zero"),
+        "right": dict(base, topic="/right", joint="joint1", fields={"kd": "D", "effort": {"field": "torque", "constant": 0}}),
     }
     gains = doc["limits"]["gains"] = dict(kp={"joint0": [0, 15]}, kd={"joint1": [0, 1]})
     profile = _validate_profile(doc)

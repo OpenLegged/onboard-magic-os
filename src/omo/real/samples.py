@@ -118,10 +118,15 @@ def _mount(calibration):
 
 def _imu_values(msg, fields):
     def read(name):
-        covariance = msg.get(f"{name}_covariance")
-        if covariance and covariance[0] == -1:
-            raise AdapterError(f"IMU {name} is unavailable")
-        return _field(msg, fields[name])
+        path = fields[name]
+        value = _field(msg, path)
+        parent = path.rpartition(".")[0]
+        packets = (msg, _field(msg, parent)) if parent else (msg,)
+        for packet in packets:
+            covariance = packet.get(f"{name}_covariance")
+            if covariance and covariance[0] == -1:
+                raise AdapterError(f"IMU {name} is unavailable")
+        return value
 
     return (_quat(read("orientation")), _vector(read("angular_velocity")), _vector(read("linear_acceleration")))
 
@@ -239,6 +244,8 @@ def sample_times(manifest, sample):
 
 def _check_capture(recording, io, roles, physical=None):
     """An inspect snapshot retains its input source and clock-field identity."""
+    from .graph import matches_source
+
     if "action" not in recording:
         return  # bare offline fixture with raw data
     if (recording["action"] != "inspect" or recording.get("output_enabled") is not False
@@ -252,10 +259,11 @@ def _check_capture(recording, io, roles, physical=None):
         endpoint = matches[0]
         observed = endpoint["observed"][0]
         if (endpoint["name"] != expected["topic"] or observed["type"] != expected["type"]
-                or observed["node"] != expected["node"] or endpoint["direction"] != "read"):
+                or not matches_source(expected, observed) or endpoint["direction"] != "read"):
             raise AdapterError(f"{role}: recorded ROS source differs from the profile")
         if "bindings" in expected:
-            if endpoint.get("bindings") != expected["bindings"]:
+            if (endpoint.get("bindings") != expected["bindings"]
+                    or endpoint.get("shared_imu") != expected.get("shared_imu")):
                 raise AdapterError(f"{role}: recorded input bindings differ from the profile")
             continue
         for key in ("fields", "units"):
@@ -322,9 +330,9 @@ def _map(manifest, device_id, recording):
         from .mapped_inputs import InputMap, input_endpoints
 
         physical = input_endpoints(io, manifest.live_mode == "calibration")
-        captured = (*physical, *roles[1:])
         mapping = InputMap([dict(role=k, direction="read", **v) for k, v in physical.items()],
                            layout["vendor_map"])
+        captured = tuple(physical) if mapping.imu_source is not None else (*physical, *roles[1:])
     if "action" in recording:
         if mapping and recording.get("vendor_map") != layout["vendor_map"]:
             raise AdapterError("recorded vendor_map differs from the profile")
@@ -348,6 +356,11 @@ def _map(manifest, device_id, recording):
             if (joint != sample["joint_state"] or max(received_at.values()) > sample["received_s"]
                     or min(received_at.values()) != sample["received_by_role_s"]["joint_state"]):
                 raise AdapterError("inconsistent mapped input snapshot")
+            if mapping.imu_source is not None:
+                source = mapping.imu_source
+                if (sample["imu"] != sample["sources"][source]
+                        or sample["received_by_role_s"]["imu"] != received_at[source]):
+                    raise AdapterError("inconsistent shared IMU snapshot")
         received = _number(sample["received_s"])
         stamps = sample_times(manifest, sample)
         publications = []

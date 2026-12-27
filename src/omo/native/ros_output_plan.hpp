@@ -11,16 +11,16 @@ using ros_live::get;
 using ros_feedback::require;
 
 struct Part {
-    Ref rows;
-    std::optional<Column> items, names;
+    Ref rows, ids;
+    std::optional<Column> items, names, id;
     std::vector<Column> values;
     omo_joint::Columns columns;
     bool feedforward;
 
     Part(const Members& layout, PyObject* part, int available, PyObject* seen) {
-        PyObject *scalar, *joints, *fields, *factors, *forward;
-        require(PyArg_UnpackTuple(part, "mapped command part", 5, 5,
-                                  &scalar, &joints, &fields, &factors, &forward),
+        PyObject *scalar, *joints, *fields, *factors, *forward, *identifiers = nullptr;
+        require(PyArg_UnpackTuple(part, "mapped command part", 5, 6,
+                                  &scalar, &joints, &fields, &factors, &forward, &identifiers),
                 "invalid mapped command part");
         require(PyBool_Check(forward), "invalid command feedforward flag");
         feedforward = forward == Py_True;
@@ -32,6 +32,11 @@ struct Part {
         const auto& entity = items ? items->nested() : layout;
         const bool array = scalar == Py_False && !items;
         if (auto* path = get(fields, "name", true)) names.emplace(entity, text(path), array);
+        if (auto* path = get(fields, "id", true)) {
+            require(omo_joint::tuple(identifiers, PyTuple_GET_SIZE(joints)), "invalid command joint ids");
+            id.emplace(entity, text(path), array);
+            ids.reset(Py_NewRef(identifiers));
+        } else require(!identifiers, "missing command id field");
         for (int j = 0; j < available; ++j) {
             const auto key = omo_joint::keys[j];
             auto* path = get(fields, key, true);
@@ -43,6 +48,12 @@ struct Part {
         }
         require(!values.empty(), "missing numeric command fields");
         for (Py_ssize_t i = 0; i < PyTuple_GET_SIZE(joints); ++i) {
+            if (ids) {
+                auto* value = PyTuple_GET_ITEM(ids.get(), i);
+                require((items && value == Py_None) ||
+                            (PyLong_CheckExact(value) && PyLong_AsLongLong(value) >= 0 && !PyErr_Occurred()),
+                        "invalid command joint id");
+            }
             auto* mapping = PyTuple_GET_ITEM(joints, i);
             double sign;
             require(omo_joint::tuple(mapping, 4) && PyUnicode_CheckExact(PyTuple_GET_ITEM(mapping, 0))
@@ -59,6 +70,7 @@ struct Part {
         if (items) items->resize(msg, n, budget);
         else {
             if (names) names->resize(msg, n, budget);
+            if (id) id->resize(msg, n, budget);
             for (const auto& column : values) column.resize(msg, n, budget);
         }
         for (Py_ssize_t i = 0; i < n; ++i) {
@@ -71,6 +83,11 @@ struct Part {
                     "missing or invalid mapped command target");
             void* data = items ? items->at(msg, i) : msg;
             if (names) names->name(data, i, row.name);
+            if (ids) {
+                auto* value = PyTuple_GET_ITEM(ids.get(), i);
+                // A non-ID item keeps its freshly initialized message default.
+                if (value != Py_None) id->joint_id(data, i, value);
+            }
             for (size_t j = 0; j < values.size(); ++j)
                 values[j].number(data, i, row.values[columns.order[j]]);
         }

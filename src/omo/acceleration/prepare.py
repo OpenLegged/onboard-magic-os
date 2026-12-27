@@ -5,7 +5,9 @@ from __future__ import annotations
 import json
 import math
 import re
+import statistics
 import tempfile
+import time
 from contextlib import closing
 from pathlib import Path
 
@@ -104,6 +106,17 @@ def _record(folder, data):
     Path(tmp.name).replace(folder / "verified.json")
 
 
+def _benchmark_median_ms(fn, *, warmup: int = 3, runs: int = 9) -> float:
+    for _ in range(warmup):
+        fn()
+    samples = []
+    for _ in range(runs):
+        t0 = time.perf_counter()
+        fn()
+        samples.append((time.perf_counter() - t0) * 1000.0)
+    return float(statistics.median(samples))
+
+
 def verify(model, folder, *, samples, options=None, min_cosine=0.99, max_relative_error=0.10):
     """Verify each sample/output on this board. A failed recheck invalidates the old result."""
     import onnxruntime as ort
@@ -117,13 +130,17 @@ def verify(model, folder, *, samples, options=None, min_cosine=0.99, max_relativ
     if inspect_onnx_ports(model) != (spec["inputs"], spec["outputs"]):
         raise ValueError("Accelerator metadata differs from the ONNX ports")
     feeds = _samples(samples, spec["inputs"])
-    reference = ort.InferenceSession(content, providers=["CPUExecutionProvider"])
+    sess_options = ort.SessionOptions()
+    sess_options.intra_op_num_threads = 1
+    reference = ort.InferenceSession(content, sess_options=sess_options, providers=["CPUExecutionProvider"])
     _record(folder, {"passed": False})
     worst_cosine, worst_error = 1.0, 0.0
+    cpu_median_ms = None
+    accel_median_ms = None
     with closing(AcceleratorSession(spec, path, options or {})) as session:
+        bound = session.bind({name: tuple(port.shape) for name, port in session._inputs.items()})
         for inputs in feeds:
             expected = reference.run(None, inputs)
-            bound = session.bind({name: tuple(port.shape) for name, port in session._inputs.items()})
             for name, buffer in bound.inputs.items():
                 buffer[...] = inputs[name].reshape(buffer.shape)
             bound.run()
@@ -136,10 +153,23 @@ def verify(model, folder, *, samples, options=None, min_cosine=0.99, max_relativ
                 cosine, error = _compare(ref, result)
                 worst_cosine = min(worst_cosine, cosine)
                 worst_error = max(worst_error, error)
+        if feeds:
+            sample_feed = feeds[0]
+            for name, buffer in bound.inputs.items():
+                buffer[...] = sample_feed[name].reshape(buffer.shape)
+            cpu_median_ms = _benchmark_median_ms(lambda: reference.run(None, sample_feed))
+            accel_median_ms = _benchmark_median_ms(bound.run)
     passed = worst_cosine >= min_cosine and worst_error <= max_relative_error
+    recommended = (
+        "cpu"
+        if (cpu_median_ms is not None and accel_median_ms is not None and cpu_median_ms <= accel_median_ms)
+        else "accelerator"
+    )
     report = {"passed": passed, "manifest_sha256": fingerprint, "options": options or {},
               "samples": len(feeds), "min_cosine": min_cosine, "max_relative_error": max_relative_error,
-              "worst_cosine": worst_cosine, "worst_relative_error": worst_error}
+              "worst_cosine": worst_cosine, "worst_relative_error": worst_error,
+              "cpu_median_ms": cpu_median_ms, "accel_median_ms": accel_median_ms,
+              "recommended": recommended}
     _record(folder, report)
     if not passed:
         raise ValueError(f"Accelerator verification failed. Minimum cosine {worst_cosine:.6g}, "

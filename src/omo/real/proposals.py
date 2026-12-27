@@ -71,7 +71,8 @@ def output_gate(manifest, state):
             effort=_limit(limits["effort"], "effort", sample.name),
             **gains.get(sample.name, {}),
         )
-    return Gate(state.target_id, state.generation, tuple(modes), joints)
+    return Gate(state.target_id, state.generation, tuple(modes), joints,
+                feedforward_joints=frozenset(manifest.feedforward_joints) if POSITION_PD in modes else frozenset())
 
 
 def compute_proposals(manifest, states, project, *, recording=None):

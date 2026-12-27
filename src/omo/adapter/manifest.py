@@ -26,7 +26,6 @@ from ..torque_speed import TorqueSpeed
 
 ADAPTER_INTERFACE_VERSION = 1
 COMMAND_FIELDS = ("effort", "position", "velocity", "kp", "kd")
-PD_EFFORT_MODES = ("zero", "feedforward")
 MANIFEST_PATH = Path("config/sim2real.yaml")
 DEFAULT_ORT_THREADS = 1
 CALIBRATION_SCHEMA = "omo.calibration.v1"
@@ -284,18 +283,12 @@ class Manifest:
         io = self.document["io"]
         if "outputs" not in io:
             # Standalone conditioning has no ROS layout and uses the full target.
-            fields = (io.get("joint_command") or {}).get("fields")
-            if self.effort_mode == "zero" or (fields is not None and "effort" not in fields):
+            spec = io.get("joint_command") or {}
+            if "fields" in spec and not sends_feedforward(spec):
                 return set()
             return set(self.document["joints"]["canonical_order"])
-        return {key for spec in io["outputs"].values()
-                if "effort" in spec["fields"] and spec.get("effort_mode", "feedforward") == "feedforward"
+        return {key for spec in io["outputs"].values() if sends_feedforward(spec)
                 for key in (spec["joints"] if "joints" in spec else [spec["joint"]])}
-
-    @property
-    def effort_mode(self) -> str:
-        """How a position target populates the device's effort field."""
-        return _effort_mode(self.document)
 
     @property
     def calibration(self) -> dict[str, Any] | None:
@@ -718,12 +711,21 @@ def _collect_nulls(value: Any, path: str, pending: list[str]) -> None:
         pending.append(path)
 
 
-def _effort_mode(document: dict[str, Any]) -> str:
-    spec = document["io"].get("joint_command") or {}
-    mode = spec.get("effort_mode", "feedforward")
-    _require(mode in PD_EFFORT_MODES, "io.joint_command.effort_mode",
-             "expected one of " + ", ".join(PD_EFFORT_MODES))
-    return mode
+def resolve_effort(spec, path):
+    """Keep a fixed zero in the wire layout for native output and stop damping."""
+    fields = spec.get("fields")
+    value = fields.get("effort") if isinstance(fields, dict) else None
+    if not isinstance(value, dict):
+        return
+    _require(value.keys() <= {"constant", "field"} and _finite(value.get("constant"))
+             and value["constant"] == 0, f"{path}.fields.effort",
+             "expected a ROS field path or {constant: 0} with an optional field path")
+    fields["effort"] = value.get("field", "effort")
+    spec["fixed_fields"] = {"effort": 0.0}
+
+
+def sends_feedforward(spec):
+    return "effort" in spec["fields"] and "effort" not in spec.get("fixed_fields", {})
 
 
 def _cross_check(document: dict[str, Any]) -> None:
@@ -737,14 +739,18 @@ def _cross_check(document: dict[str, Any]) -> None:
         raise _fail("adapter.interface_version",
                     f"{version} is not supported by this runtime ({ADAPTER_INTERFACE_VERSION})")
 
-    _effort_mode(document)
     io = document["io"]
     command = io.get("joint_command") or {}
     if "outputs" not in io and command.get("fields") is not None:
         from ..real.commands import _mapping
 
+        _require("effort_mode" not in command, "io.joint_command.effort_mode",
+                 "use fields.effort instead")
+        resolve_effort(command, "io.joint_command")
         try:
             _mapping(command)
+            _require("fixed_fields" not in command or command["fields"].keys() & set(COMMAND_FIELDS) != {"effort"},
+                     "io.joint_command.fields.effort", "direct torque requires a dynamic effort field")
         except AdapterError as exc:
             raise ManifestError(str(exc)) from exc
     rates = document["io"]["rates"] or {}

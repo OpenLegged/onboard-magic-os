@@ -3,6 +3,16 @@
 namespace ros_live {
 using Field = omo_ros::field_detail::Field;
 
+inline bool integer_type(const Field& field) {
+    using namespace rosidl_typesupport_introspection_cpp;
+    switch (field.type_id_) {
+        case ROS_TYPE_INT8: case ROS_TYPE_INT16: case ROS_TYPE_INT32: case ROS_TYPE_INT64:
+        case ROS_TYPE_UINT8: case ROS_TYPE_UINT16: case ROS_TYPE_UINT32: case ROS_TYPE_UINT64:
+            return true;
+        default: return false;
+    }
+}
+
 inline const Members& nested(const Field& member) {
     if (member.type_id_ != rosidl_typesupport_introspection_cpp::ROS_TYPE_MESSAGE ||
         !member.members_ || !member.members_->data)
@@ -120,13 +130,25 @@ struct Value : ros_live::Path {
         require(std::isfinite(value), "non-finite ROS feedback");
         return value;
     }
-    bool integer() const {
+    bool integer() const { return ros_live::integer_type(*field); }
+    int64_t joint_id(const void* msg, size_t i) const {
+        // Integer identifiers above 2**53 cannot pass through number().
+        using omo_ros::field_detail::as;
+        const void* p = at(msg, i);
+        uint64_t n;
         switch (field->type_id_) {
-            case ROS_TYPE_INT8: case ROS_TYPE_INT16: case ROS_TYPE_INT32: case ROS_TYPE_INT64:
-            case ROS_TYPE_UINT8: case ROS_TYPE_UINT16: case ROS_TYPE_UINT32: case ROS_TYPE_UINT64:
-                return true;
-            default: return false;
+            case ROS_TYPE_INT8: n = as<int8_t>(p); break;
+            case ROS_TYPE_INT16: n = as<int16_t>(p); break;
+            case ROS_TYPE_INT32: n = as<int32_t>(p); break;
+            case ROS_TYPE_INT64: n = as<int64_t>(p); break;
+            case ROS_TYPE_UINT8: n = as<uint8_t>(p); break;
+            case ROS_TYPE_UINT16: n = as<uint16_t>(p); break;
+            case ROS_TYPE_UINT32: n = as<uint32_t>(p); break;
+            case ROS_TYPE_UINT64: n = as<uint64_t>(p); break;
+            default: throw std::runtime_error("expected integer ROS joint id");
         }
+        require(n <= INT64_MAX, "ROS joint id out of range");
+        return static_cast<int64_t>(n);
     }
     bool compound() const { return field->type_id_ == ROS_TYPE_MESSAGE; }
     const Members& nested() const { return ros_live::nested(*field); }
@@ -169,6 +191,11 @@ struct Column : ros_live::Path {
         if (field->type_id_ != rosidl_typesupport_introspection_cpp::ROS_TYPE_STRING ||
             !omo_ros::field_detail::write_one(*field, at(data, i), value))
             throw std::runtime_error("expected ROS command string");
+    }
+    void joint_id(void* data, size_t i, PyObject* value) const {
+        if (!ros_live::integer_type(*field) ||
+            !omo_ros::field_detail::write_one(*field, at(data, i), value))
+            throw std::runtime_error("invalid ROS command joint id");
     }
     void number(void* data, size_t i, double value) const {
         using namespace rosidl_typesupport_introspection_cpp;
