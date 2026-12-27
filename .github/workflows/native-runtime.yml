@@ -35,6 +35,11 @@ jobs:
           enable-cache: true
       - name: Install reference runner and CPU inference library
         run: uv sync --locked --extra dev
+      - name: Cache the pinned ORT header (SHA-256 checked by CMake)
+        uses: actions/cache@v5
+        with:
+          path: build/onnx/omo-ort/include/onnxruntime_c_api.h
+          key: ort-header-${{ hashFiles('runtime/cmake/OnnxRuntime.cmake') }}
       - name: Build with the pinned ORT C header and the wheel's shared library
         run: |
           ort="$(find .venv/lib -name 'libonnxruntime.so.*' -type f -print -quit)"

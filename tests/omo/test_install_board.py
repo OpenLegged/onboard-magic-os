@@ -80,14 +80,17 @@ def test_botlab_source_reads_the_pinned_tag(tmp_path):
 
 
 @pytest.mark.parametrize("device", [None, "lab-3"])
-@pytest.mark.parametrize("revision", [None, "a" * 40, "dev-20261222"])
+@pytest.mark.parametrize(("revision", "archive_ref"), [
+    (None, "main"), ("a" * 40, "a" * 40), ("dev-20261222", "dev-20261222"),
+    ("v0.5.0", "0.5.0"), ("v0.5.0", "v0.5.0"),
+])
 @pytest.mark.parametrize("ros_setup", [None, "/opt/vendor_ws/install/setup.bash"])
 @pytest.mark.parametrize("token", [None, "lab-robot.1"])
-def test_download_and_stage_same_revision(monkeypatch, tmp_path, device, revision, ros_setup, token, capsys):
+def test_download_and_stage_same_revision(monkeypatch, tmp_path, device, revision, archive_ref, ros_setup, token, capsys):
     source = tmp_path / "source.zip"
     with zipfile.ZipFile(source, "w") as archive:
         for name in ("install_release.py", "board_services.py"):
-            archive.writestr(f"onboard-magic-os-{revision or 'main'}/scripts/{name}", name)
+            archive.writestr(f"onboard-magic-os-{archive_ref}/scripts/{name}", name)
     botlab = tmp_path / "botlab.zip"
     botlab.write_bytes(b"botlab source")
     calls = []
@@ -165,6 +168,22 @@ def test_download_and_stage_same_revision(monkeypatch, tmp_path, device, revisio
     assert all(part in output for part in ("lingering", "omo status", "omo token", ".local/bin"))
     assert "board_services.py" not in output and "--show-token" not in output
     assert [c[0] for c in calls] == [sys.executable, sys.executable, sys.executable, "scp", "ssh"]
+
+
+@pytest.mark.parametrize("roots", [("0.4.1",), ("v0.5.0", "0.5.0")])
+def test_prepare_rejects_wrong_or_ambiguous_snapshot(monkeypatch, tmp_path, roots):
+    source = tmp_path / "source.zip"
+    with zipfile.ZipFile(source, "w") as archive:
+        for root in roots:
+            for name in ("install_release.py", "board_services.py"):
+                archive.writestr(f"onboard-magic-os-{root}/scripts/{name}", name)
+    monkeypatch.setattr(board, "urlopen", lambda url, timeout: source.open("rb"))
+    monkeypatch.setattr(subprocess, "run", lambda *a, **kw: pytest.fail("unexpected build"))
+    folder = tmp_path / "package"
+    folder.mkdir()
+    with pytest.raises(ValueError, match="archive root.*v0.5.0"):
+        board.prepare(folder, [], "v0.5.0")
+    assert not list(folder.iterdir())
 
 
 @pytest.mark.skipif(os.name == "nt", reason="Linux board shell")
