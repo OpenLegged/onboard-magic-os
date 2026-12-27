@@ -1,6 +1,6 @@
 """Compile botlab-python's control plan loop when the service starts, never for a controller.
 
-Numba compiles it once per installation, which takes up to 45 s on a small core. No controller
+Numba compiles it once per installation, which can take minutes on a small core. No controller
 starts before that has succeeded (``require``): there is no slower path to run in its place.
 """
 
@@ -55,7 +55,10 @@ def compile_once(cancelled: threading.Event) -> str:
     """Compile the loop unless this installation has done so. Returns a line for the log."""
     global _failure
     with _busy:
-        _failure = _compile(cancelled)
+        try:
+            _failure = _compile(cancelled)
+        except (OSError, subprocess.SubprocessError) as exc:
+            _failure = str(exc)
         return "omo: the control loop is compiled" if _failure is None else (
             f"omo: the control loop is not compiled: {_failure}")
 
@@ -87,7 +90,7 @@ def require() -> None:
     if ready():
         return
     if _busy.locked():
-        raise OmoError("the control loop is still being compiled, which takes under a minute; start again shortly")
+        raise OmoError("the control loop is still being compiled, which can take several minutes; try again later")
     raise OmoError(f"the control loop is not compiled: {_failure or 'restart the OMO service to compile it'}")
 
 

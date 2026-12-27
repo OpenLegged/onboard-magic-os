@@ -8,13 +8,16 @@ import platform
 import subprocess
 import sys
 import tarfile
+import threading
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
 
+from omo import control_loop, manage
 from omo import upgrade as module
+from omo._errors import OmoError
 from omo.manage import CHUNK, Keeper, Refused
 from omo.upgrade import Upgrade
 from scripts import board_services, install_board
@@ -94,6 +97,58 @@ def send(upgrade, data, *, digest=None, chunk=CHUNK):
     upgrade.stage({"size": len(data), "sha256": digest or hashlib.sha256(data).hexdigest()})
     for offset in range(0, len(data), chunk):
         upgrade.put({"offset": offset, "data": base64.b64encode(data[offset:offset + chunk]).decode()})
+
+
+@pytest.mark.parametrize("failure", [None, "compile", "status"])
+def test_restart_needs_compilation_and_a_responsive_management_thread(rig, tmp_path, monkeypatch, failure):
+    rig.unit.state = "active"
+    progress = {"id": "f" * 64, "revision": "dev", "state": "restarting", "phase": "initializing"}
+    (rig.root / "upgrade.json").write_text(json.dumps(progress))
+    monkeypatch.setenv("INVOCATION_ID", "new-service")
+    monkeypatch.setattr(manage, "converts", lambda: False)
+    compiling, release, reported = threading.Event(), threading.Event(), threading.Event()
+    bus = Mock()
+    keeper = Keeper(bus, tmp_path / "store", upgrade=rig.upgrade)
+    report = rig.upgrade.report_initialization
+
+    def notify(error):
+        assert threading.current_thread() is keeper._thread
+        report(error)
+        reported.set()
+
+    def compile_loop(cancelled):
+        compiling.set()
+        assert release.wait(10)
+        return "finished"
+
+    def require():
+        if failure == "compile":
+            raise OmoError("compiler failed")
+
+    monkeypatch.setattr(control_loop, "compile_once", compile_loop)
+    monkeypatch.setattr(control_loop, "require", require)
+    monkeypatch.setattr(rig.upgrade, "report_initialization", notify)
+    keeper.start()
+    try:
+        keeper.prepare()
+        assert compiling.wait(5)
+        assert keeper._status({})["upgrade"] == progress
+        assert rig.upgrade.active and not (rig.root / "initialization.json").exists()
+        if failure == "status":
+            monkeypatch.setattr(keeper, "_status", Mock(side_effect=ValueError("status failed")))
+        release.set()
+        assert reported.wait(5)
+        result = json.loads((rig.root / "initialization.json").read_text())
+        assert result["invocation"] == "new-service" and result["ready"] == (failure is None)
+        if failure:
+            assert failure in result["error"]
+        # The unit owns the final transition and any rollback, not the management thread.
+        assert rig.upgrade.status() == progress
+        rig.unit.state = "inactive"
+        assert rig.upgrade.status()["state"] == "failed" and "phase" not in rig.upgrade.status()
+    finally:
+        release.set()
+        keeper.close()
 
 
 def test_a_package_is_checked_then_installed_outside_this_service(rig, tmp_path):
