@@ -161,6 +161,11 @@ class Ros1Graph:
         return sorted({_split_node(n) for table in self._registrations()
                        for names in table.values() for n in names})
 
+    def topic_names(self):
+        """Include subscriber-only command topics absent from getPublishedTopics."""
+        publishers, subscribers, _ = self._registrations()
+        return publishers.keys() | subscribers.keys()
+
     def _peer_proxy(self, node):
         if node not in self._graph_nodes:
             uri = _call(self._graph_master, "lookupNode", self._graph_caller, node)

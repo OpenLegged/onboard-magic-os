@@ -300,6 +300,15 @@ lifecycle:
 
 ### 2.2 只读发现、采样与回放
 
+**从已配对的 BotLab 项目助手开始**　设备空闲时可通过 [`robot.probe`](hil.md#项目助手的只读接口检查) 先查接口、再核对内存中的 I/O 草稿，无需先部署项目。
+
+- `graph` 分页返回节点和话题，每页各最多 24 项。可用 `filter` 筛选话题，下一页将返回的 `next_offset` 作为 `offset`，保留同一筛选条件。只有订阅者的指令话题也会列出。ROS 1 未提供的 DDS QoS 值为 `null`。ROS 2 的裸 DDS 输入会标明 `source: bare_dds`，没有节点名。可查定义和核对草稿，不能用 `sample` 采样或授权输出。
+- `schema` 要求现场已有的 `topic`、`type`。读取板上安装的消息定义，最多展开 24 种类型。若 `truncated` 为真，嵌套定义可能不完整。
+- `sample` 还要求唯一发布方的 `node`。仅支持标准 `sensor_msgs/msg/JointState` 和 `sensor_msgs/msg/Imu`。最多等 2 秒、收 5 帧，返回最后一帧选定字段及完整性问题。短时接收频率不能用作 `io.command_hz`，反馈数组下标不能代替下发映射。
+- `check` 接收解析后的 `profile`、关节和限制等 `preset` 字段及 `control_hz`，复用适配器编译规则，无需 ROS。`inspect` 还检查 ROS 端点、可用的 QoS、显式字段路径和已有的命令写入者。缺少厂商消息定义时应先核对 ROS 工作空间。现场定义只能证明字段存在，具体语义、单位和电机顺序需要驱动资料。
+
+检查范围为 `draft_io_without_model`。`ready` 只反映当前草稿的 `pending` 是否为空，还需逐项查看 `differences`。这些查询不加载机器人模型、不创建指令发布者、不调用驱动服务，也不能替代完整的项目检查、标定和运行授权。网页会把选定的反馈数据与诊断提供给本轮配置的 AI 模型。
+
 在仓库根目录对[双关节示例工程](https://github.com/OpenLegged/onboard-magic-os/tree/main/examples/arm)执行以下命令。前两条检查项目和列出接口，不访问 ROS。回放使用示例原配的录制文件和映射。`--compute` 会执行项目代码，只对可信项目使用。
 
 ```sh
