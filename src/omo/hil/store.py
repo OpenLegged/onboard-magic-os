@@ -49,7 +49,6 @@ from botlab.hil.protocol import SHA256, HilError
 
 #: What a controller deployment may hold: one archive of the project, optionally
 #: accompanied by content-addressed split asset blobs.
-MAX_CONTROLLER_BYTES = 512 * 1024 * 1024
 MAX_CONTROLLER_FILES = 4096
 MAX_ASSET_PATH = 255
 CONTROLLER = "controller"
@@ -58,7 +57,6 @@ CONTROLLER = "controller"
 
 __all__ = [
     "CONTROLLER",
-    "MAX_CONTROLLER_BYTES",
     "MAX_CONTROLLER_FILES",
     "UPLOAD_OPS",
     "ControllerStore",
@@ -88,7 +86,7 @@ def validate_manifest(value):
     botlab-python's, applied to the same document read as a model service.
     What differs is checked first: the backend, whole-number frequencies,
     one ``archive`` resource named ``project`` with its file count, optional
-    content-addressed ``asset`` resources, and the total file/size caps.
+    content-addressed ``asset`` resources, and the total file count.
     ``omo`` is reserved for controllers: a model-service manifest may not name
     it as its backend.
     """
@@ -113,7 +111,6 @@ def validate_manifest(value):
             or type(config["files"]) is not int or not 1 <= config["files"] <= MAX_CONTROLLER_FILES):
         raise HilError(f"Controller archive must declare 1–{MAX_CONTROLLER_FILES} files")
     total_files = config["files"]
-    total_bytes = entry["size"] if type(entry.get("size")) is int else 0
     asset_paths: set[str] = set()
     for asset in resources[1:]:
         if not isinstance(asset, dict) or asset.get("kind") != "asset":
@@ -127,12 +124,8 @@ def validate_manifest(value):
             raise HilError(f"Duplicate split asset path {asset_config['path']!r}")
         asset_paths.add(asset_config["path"])
         total_files += 1
-        if type(asset.get("size")) is int:
-            total_bytes += asset["size"]
     if total_files > MAX_CONTROLLER_FILES:
         raise HilError(f"Controller deployment exceeds {MAX_CONTROLLER_FILES} files")
-    if total_bytes > MAX_CONTROLLER_BYTES:
-        raise HilError("Controller archive exceeds the 512 MiB limit")
     model = {**value, "execution_kind": "model-service", "backend": "onnxruntime"}
     botlab_validate_manifest({**model, "build_id": build_digest(model)})
     if value.get("build_id") != build_digest(value):

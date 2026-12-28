@@ -866,7 +866,7 @@ def bundle_file() -> dict:
             continue
         raise AssertionError(f"{name!r} was not refused")
     return {"cases": cases, "refused": refused, "chunk": manage.CHUNK, "limits": {
-        "archive": manage.MAX_ARCHIVE, "files": manage.MAX_FILES, "path": manage.MAX_PATH,
+        "files": manage.MAX_FILES, "path": manage.MAX_PATH,
     }}
 
 

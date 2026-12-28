@@ -70,7 +70,6 @@ from .bus import MANAGE_EVENT, MANAGE_REPLY, MANAGE_REQUEST
 from .hil import timing as hil_timing
 from .hil.archive_index import ArchiveIndex, materialize_blob
 from .hil.store import (
-    MAX_CONTROLLER_BYTES,
     MAX_CONTROLLER_FILES,
     UPLOAD_OPS,
     ControllerStore,
@@ -100,8 +99,8 @@ CHUNK = 1024 * 1024
 #: refused for its encoding that its raw form takes. What it holds is bounded
 #: by the chunk limit itself, never by what the member says.
 GZIP_OVERHEAD = 1024
-#: What one deployment may hold. The device's disk is the limit beyond this.
-MAX_ARCHIVE = MAX_CONTROLLER_BYTES
+#: Upload limit for OMO system upgrades only.
+MAX_ARCHIVE = 512 * 1024 * 1024
 MAX_FILES = MAX_CONTROLLER_FILES
 MAX_PATH = 255
 #: The run's last lines, kept in memory for a page that asks; the whole of it
@@ -331,7 +330,6 @@ def _read_archive(
     assets: dict[str, tuple[Path, int]] | None = None,
 ) -> list[str]:
     """Inspect before publishing a release. Unpack only for one private run."""
-    size = 0
     try:
         with tarfile.open(fileobj=stream, mode="r:") as archive:
             seen: dict[str, tarfile.TarInfo] = {}
@@ -350,9 +348,8 @@ def _read_archive(
                 seen[path] = member
                 if len(seen) > MAX_FILES:
                     raise Refused(f"more than {MAX_FILES} files")
-                size += member.size
-                if member.size < 0 or member.issparse() or size > MAX_ARCHIVE:
-                    raise Refused("invalid or oversized archive entry")
+                if member.size < 0 or member.issparse():
+                    raise Refused("invalid archive entry")
                 if where is not None and not profile_only:
                     _extract_member(archive, member, where)
             if assets:
@@ -364,9 +361,8 @@ def _read_archive(
                     if rel in directories or any(parent in seen or parent in assets for parent in parents):
                         raise Refused(f"file and directory conflict at {rel}")
                     directories.update(parents)
-                    size += asset_size
-                    if len(seen) + len(assets) > MAX_FILES or size > MAX_ARCHIVE:
-                        raise Refused("invalid or oversized archive entry")
+                    if len(seen) + len(assets) > MAX_FILES:
+                        raise Refused(f"more than {MAX_FILES} files")
                     if where is not None and not profile_only:
                         materialize_blob(blob_path, where / rel, asset_size)
             if where is not None and profile_only:

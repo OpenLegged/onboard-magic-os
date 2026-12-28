@@ -543,7 +543,7 @@ def test_controller_manifest_is_checked_before_accepting_any_upload(managed):
         {"control_hz": 50.5}, {"physics_hz": False}, {"resources": []}, {"resources": [entry, entry]},
         *({"resources": [{**entry, **invalid}]} for invalid in [
             {"sha256": "zz"}, {"path": "../out"}, {"kind": "model"}, {"id": "not-project"},
-            {"size": 0}, {"size": 512 * 1024 * 1024 + 1}, {"config": {"files": True}},
+            {"size": 0}, {"config": {"files": True}},
             {"config": {"files": 0}}, {"config": {"files": 4097}},
         ]),
     ]:
