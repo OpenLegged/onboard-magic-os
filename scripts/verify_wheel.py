@@ -152,6 +152,7 @@ def verify_archive(wheel: Path) -> None:
         required = {f"omo/docs/{name}" for name in DOCS}
         required.update({
             "omo/acceleration/__init__.py", "omo/acceleration/cli.py", "omo/acceleration/runtime.py",
+            "omo/acceleration/gpu.py", "omo/acceleration/hardware.py", "omo/acceleration/ort_ep.py",
             "omo/acceleration/auto.py", "omo/acceleration/prepare.py", "omo/acceleration/compilers.py", "omo/acceleration/bpu.py",
             "omo/acceleration/rknn.py", "omo/gateway.py", "omo/board_channel.py", "omo/network.py",
             "omo/__init__.py", "omo/_cli.py", "omo/__main__.py",
@@ -341,7 +342,8 @@ def main(argv: list[str] | None = None) -> int:
         if dependency is not None:
             # Reproduce the offline install. CHECK_INSTALL still checks metadata,
             # the selected SDK version and the digest of its installed sources.
-            run("install-botlab", [*install, f"botlab-python[runtime] @ {dependency.as_uri()}"])
+            # The --no-deps install below skips OMO's runtime dependency on Numba.
+            run("install-botlab", [*install, f"botlab-python[runtime,fast] @ {dependency.as_uri()}"])
             run("install", [*install, "--no-deps", str(wheel)])
         else:
             run("install", [*install, f"{wheel}[runtime]"])

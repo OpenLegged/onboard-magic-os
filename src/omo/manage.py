@@ -63,7 +63,7 @@ from botlab.hil.protocol import MAX_CHUNK_BYTES, HilError
 from . import __version__, authority, control_loop, plan_contract, standby, terminal
 from . import _clock as time
 from ._errors import AuthorityError, OmoError
-from .acceleration.auto import TIMEOUT, converts, prepare_project
+from .acceleration.auto import TIMEOUT, converts, gpu_enabled, prepare_project
 from .adapter.manifest import DEFAULT_ORT_THREADS, MANIFEST_PATH, ProjectSettings, project_settings
 from .affinity import controller_command, controller_cpus, loading_cpus, placement
 from .bus import MANAGE_EVENT, MANAGE_REPLY, MANAGE_REQUEST
@@ -656,6 +656,7 @@ def _host_environment(*, ort_threads: int | None = None) -> dict[str, str]:
     names = {"HOME", "USER", "LANG", "PATH", "TMPDIR", "PYTHONPATH", "LD_LIBRARY_PATH",
              "DYLD_LIBRARY_PATH", "VIRTUAL_ENV", "AMENT_PREFIX_PATH", "COLCON_PREFIX_PATH",
              "CMAKE_PREFIX_PATH", "CYCLONEDDS_URI", "FASTRTPS_DEFAULT_PROFILES_FILE",
+             "CUDA_VISIBLE_DEVICES", "NVIDIA_VISIBLE_DEVICES", "CUDA_DEVICE_ORDER",
              "OMO_ORT_PROVIDER", "OMO_ORT_THREADS", "OMO_ORT_CPU_OPT", "OMO_ACCELERATORS", "OMO_ROS_VERSION"}
     prefixes = ("ROS_", "RMW_", "MUJOCO_", "OMP_", "OPENBLAS_", "LC_")
     env = {k: v for k, v in os.environ.items() if k in names or k.startswith(prefixes)}
@@ -1212,7 +1213,7 @@ class Keeper:
             folder = Path(name)
             with placement(loading_cpus(self._cpu_clusters)):
                 self._unpack(*key, workspace, current=True)
-                acceleration = prepare_project(folder)
+                acceleration = self._prepare_models(folder)
                 if not (folder / "control-plan.json").is_file() or not control_loop.ready():
                     yield None
                     return
@@ -1221,14 +1222,34 @@ class Keeper:
             yield folder, env, settings, self._cpu_clusters, _ORPHAN_GUARD, acceleration
 
     def _accelerate(self, project: str, build: str) -> None:
-        """Convert a deployed project's models for the NPU ahead of its first run."""
+        """Prepare a project's models for the board ahead of its first run."""
         workspace = _Workspace(prefix="accelerate-", dir=self._runs)
         with workspace as folder:
             try:
                 self._unpack(project, build, workspace)
+                self._prepare_models(Path(folder))
             except (OmoError, HilError):
                 return  # Removed or replaced meanwhile. A start checks and reports it itself.
-            prepare_project(Path(folder))
+
+    def _prepare_models(self, folder: Path) -> list[str]:
+        """Refresh the service snapshot after either kind of background preparation."""
+        if not gpu_enabled():
+            return prepare_project(folder)
+        threads = project_settings(folder / MANIFEST_PATH).ort_threads
+        lines = prepare_project(folder, ort_threads=threads)
+        self._runtime = self._gpu_runtime(threads)
+        return lines
+
+    def _gpu_runtime(self, ort_threads: int) -> dict:
+        """Snapshot the current GPU choices without loading a driver in the service."""
+        from .acceleration.runtime import describe_model_backends, selected
+
+        runtime = dict(self._runtime)
+        runtime.pop("model_backends", None)
+        models = describe_model_backends(selected(ort_threads=ort_threads))
+        if models:
+            runtime["model_backends"] = models
+        return runtime
 
     def _remove(self, request: dict) -> dict:
         project, build = _build(request)
@@ -1492,13 +1513,15 @@ class Keeper:
                     acceleration = worker.acceleration
                 elif not calibrating:
                     acceleration = prepare_project(Path(workspace.name), wait=not physical,
+                                                   ort_threads=settings.ort_threads,
                                                    timeout=TIMEOUT + start_at - time.monotonic())
                 # Even the final build check can wait for the deployment lock.
                 if physical and self._store.current(project) != build:
                     raise Refused("Select the current deployed build before using real hardware")
-                return acceleration
+                runtime = self._gpu_runtime(settings.ort_threads) if not calibrating and gpu_enabled() else self._runtime
+                return acceleration, runtime
 
-            acceleration = self._prepare(finish_preparation, stream=stream)
+            acceleration, runtime = self._prepare(finish_preparation, stream=stream)
             if physical:
                 self._physical(request, project, build)
             self._close_monitor()
@@ -1521,7 +1544,7 @@ class Keeper:
                     timing = hil_timing.HilTiming()
                     self._simulation.set_timing(timing)
                 run = self._launch(deployed, workspace, seconds, timeout, number, physical,
-                                   settings=settings, worker=worker)
+                                   settings=settings, runtime=runtime, worker=worker)
                 run.connection = self._connection
                 for line in acceleration:
                     run.feed(line)
@@ -1567,7 +1590,7 @@ class Keeper:
 
     def _launch(
         self, deployed: dict, workspace: tempfile.TemporaryDirectory, seconds: float | None, timeout: float, number: int,
-        physical, *, settings: ProjectSettings, worker=None,
+        physical, *, settings: ProjectSettings, runtime: dict, worker=None,
     ) -> _Run:
         folder = Path(workspace.name)
         idle_marker = self._simulation.idle_marker() if self._simulation is not None else None
@@ -1582,7 +1605,7 @@ class Keeper:
                 cpus, note = controller_cpus(settings.cpu_affinity, self._cpu_clusters)
             prefer = settings.cpu_affinity == "auto"
             env = _host_environment(ort_threads=settings.ort_threads)
-            inference = {**self._runtime["inference"], "intra_op_threads": int(env["OMO_ORT_THREADS"])}
+            inference = {**runtime["inference"], "intra_op_threads": int(env["OMO_ORT_THREADS"])}
             with ExitStack() as stack:
                 fds = ()
                 if physical:
@@ -1654,7 +1677,7 @@ class Keeper:
                 "stop_mode": physical["stop_mode"]} if physical else {}),
             "namespace": namespace,
             "version": __version__,
-            "runtime": {**self._runtime, "inference": inference},
+            "runtime": {**runtime, "inference": inference},
             "ros": self._ros,
             "simulation": simulation,
             "pid": process.pid,

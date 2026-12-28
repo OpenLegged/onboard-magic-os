@@ -17,6 +17,9 @@ from botlab.compat import zip
 from .compilers import create_compiler, inspect_onnx_ports
 from .runtime import AcceleratorSession, digest, file_digest, load_artifact
 
+MIN_COSINE = 0.99
+MAX_RELATIVE_ERROR = 0.10
+
 
 def _samples(path, inputs):
     """Each named array adds one sample axis before the complete model shape."""
@@ -117,7 +120,7 @@ def _benchmark_median_ms(fn, *, warmup: int = 3, runs: int = 9) -> float:
     return float(statistics.median(samples))
 
 
-def verify(model, folder, *, samples, options=None, min_cosine=0.99, max_relative_error=0.10):
+def verify(model, folder, *, samples, options=None, min_cosine=MIN_COSINE, max_relative_error=MAX_RELATIVE_ERROR):
     """Verify each sample/output on this board. A failed recheck invalidates the old result."""
     import onnxruntime as ort
 

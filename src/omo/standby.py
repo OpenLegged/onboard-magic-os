@@ -34,13 +34,18 @@ def _stamp(path):
     return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
 
 
-def _identity(folder):
+def _identity(folder, threads):
     # A newly available, revoked or replaced accelerator changes the session,
     # even for an unchanged ONNX and build id. The SDK checks its digest at open.
     files = {p: _stamp(p) for p in folder.rglob("*")}
-    for choice in selected().values():
-        for name in ("manifest.json", "verified.json", "model" + choice.spec["format"]):
-            path = choice.folder / name
+    for choice in selected(ort_threads=threads).values():
+        paths = [choice.folder / "verified.json"]
+        if choice.original_onnx:
+            # The ONNX already belongs to the project. Only TensorRT adds binaries.
+            paths.extend(choice.folder / "engines" / name for name in choice.spec.get("engines", ()))
+        else:
+            paths.extend((choice.folder / "manifest.json", choice.folder / ("model" + choice.spec["format"])))
+        for path in paths:
             files[path] = _stamp(path)
     return files
 
@@ -114,7 +119,7 @@ class _Worker:
                     return
                 self.folder, self.env, settings, clusters, guard, self.acceleration = spec
                 self.threads = settings.ort_threads
-                self.identity = _identity(self.folder)
+                self.identity = _identity(self.folder, self.threads)
                 channel, child = socket.socketpair()
                 with channel, child:
                     self.channel = channel
@@ -163,7 +168,7 @@ class _Worker:
         if self.env != env(ort_threads=self.threads):
             return False
         try:
-            return self.process.poll() is None and self.identity == _identity(self.folder)
+            return self.process.poll() is None and self.identity == _identity(self.folder, self.threads)
         except (OSError, ValueError):
             return False
 

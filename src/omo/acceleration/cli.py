@@ -1,4 +1,4 @@
-"""Explicit controller acceleration choices. No device probing during CLI startup."""
+"""Controller acceleration options and preparation for standalone runs."""
 
 import json
 import os
@@ -57,10 +57,12 @@ def add_selection(parser):
 
 
 @contextmanager
-def selection(folders, *, host_project=None):
+def selection(folders, *, host_project=None, sim_project=None):
     """Carry host settings through ROS re-exec and isolated controller launches."""
     overrides = {}
     cpus = None
+    project = host_project if host_project is not None else sim_project
+    prepare_gpu = False
     if folders is not None:
         paths = [str(folder.expanduser().resolve()) for folder in folders]
         if any(os.pathsep in path for path in paths):
@@ -68,20 +70,28 @@ def selection(folders, *, host_project=None):
         overrides["OMO_ACCELERATORS"] = os.pathsep.join(paths)
         if not paths:
             overrides.update(OMO_ORT_PROVIDER="CPUExecutionProvider", OMO_ORT_CPU_OPT="0")
-    if host_project is not None:
+    elif project is not None:
+        from . import auto
+
+        prepare_gpu = auto.gpu_enabled()
+    if host_project is not None or prepare_gpu:
         from ..adapter.manifest import MANIFEST_PATH, project_settings
 
-        settings = project_settings(Path(host_project) / MANIFEST_PATH)
-        cpus, note = controller_cpus(settings.cpu_affinity)
-        # The console is no run log: the default is said where it had something to place.
-        if note and (cpus or settings.cpu_affinity != "auto"):
-            print(note, file=sys.stderr)
+        settings = project_settings(Path(project) / MANIFEST_PATH)
+        if host_project is not None:
+            cpus, note = controller_cpus(settings.cpu_affinity)
+            # The console is no run log: the default is said where it had something to place.
+            if note and (cpus or settings.cpu_affinity != "auto"):
+                print(note, file=sys.stderr)
         if "OMO_ORT_THREADS" not in os.environ:
             overrides["OMO_ORT_THREADS"] = str(settings.ort_threads)
     old = {name: os.environ.get(name) for name in overrides}
     try:
         os.environ.update(overrides)
         with placement(cpus):
+            if prepare_gpu:
+                for line in auto.prepare_project(Path(project), ort_threads=settings.ort_threads):
+                    print(line, file=sys.stderr)
             yield
     finally:
         for name, value in old.items():

@@ -4,7 +4,7 @@ import sys
 
 import pytest
 
-from omo.acceleration import auto, runtime
+from omo.acceleration import auto, hardware, runtime
 
 RK3588 = b"rockchip,rk3588-orangepi-5-plus\0rockchip,rk3588\0"
 
@@ -16,6 +16,8 @@ def board(monkeypatch, tmp_path):
     tree = tmp_path / "compatible"
     tree.write_bytes(RK3588)
     monkeypatch.setattr(auto, "DEVICE_TREE", tree)
+    monkeypatch.setattr(hardware, "NV_TEGRA_RELEASE", tmp_path / "nv_tegra_release")
+    monkeypatch.setattr(hardware, "NVIDIA_DEVICE", tmp_path / "nvidia0")
     monkeypatch.setattr(auto, "npu_home", lambda: tmp_path / "npu")
     monkeypatch.setattr(auto, "cache_home", lambda: tmp_path / "cache")
     (tmp_path / "npu" / "compiler").mkdir(parents=True)

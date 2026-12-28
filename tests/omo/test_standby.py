@@ -52,8 +52,8 @@ def test_a_stale_or_removed_worker_is_discarded(service, plan_archive, monkeypat
     if change == "remove":
         service._remove(request)
     elif change == "accelerator":
-        monkeypatch.setattr(standby, "selected", lambda: {"model": SimpleNamespace(
-            folder=worker.folder / "new-accelerator", spec={"format": ".rknn"})})
+        monkeypatch.setattr(standby, "selected", lambda **kw: {"model": SimpleNamespace(
+            folder=worker.folder / "new-accelerator", spec={"format": ".rknn"}, original_onnx=False)})
     elif change == "project":
         (worker.folder / "controller.py").write_bytes(b"edited")
     elif change == "runtime":

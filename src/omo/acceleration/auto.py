@@ -1,9 +1,9 @@
-"""Put a project's models on the board's NPU or BPU without any setting.
+"""Prepare a project's models for the board's NPU, BPU or NVIDIA GPU.
 
 A Rockchip board converts each new ONNX model once, compares it with the CPU result and
 keeps it by content digest. D-Robotics tools only run on a computer, so a BPU board uses
-the artifacts already placed in the cache. A model that cannot be accelerated runs on the
-CPU, and the run's log says why.
+the artifacts already placed in the cache. NVIDIA boards compare installed ORT providers
+on the original ONNX. A model that cannot be accelerated runs on the CPU, and the log says why.
 """
 
 from __future__ import annotations
@@ -22,6 +22,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from ..control_loop import all_cpus
+from .hardware import has_nvidia
 from .runtime import file_digest, verification_benchmark, verified
 
 DEVICE_TREE = Path("/proc/device-tree/compatible")
@@ -40,16 +41,18 @@ def cache_home() -> Path:
 
 
 def target() -> tuple[str, str] | None:
-    """The accelerator this board has, from its device tree."""
+    """Identify candidate hardware. Only an isolated preparation worker tries GPU drivers."""
     try:
         names = DEVICE_TREE.read_bytes().decode("ascii", "replace")
     except OSError:
-        return None
+        names = ""  # Discrete GPUs usually have no device tree.
     chip = re.search(r"rockchip,(rk3588|rk3576|rk3568|rk3566|rk3562)", names)
     if chip:
         return "rknn", chip[1]
     if re.search(r"(?:d-robotics|horizon|hobot),", names, re.IGNORECASE):
         return "bpu", "bpu"
+    if has_nvidia(names):
+        return "gpu", "nvidia"
     return None
 
 
@@ -58,16 +61,21 @@ def enabled() -> bool:
     return "OMO_ACCELERATORS" not in os.environ and os.environ.get("OMO_ORT_PROVIDER", "auto") == "auto"
 
 
+def gpu_enabled() -> bool:
+    return enabled() and target() == ("gpu", "nvidia")
+
+
 def converts() -> bool:
-    """Whether this board makes its own artifacts."""
+    """Whether to prepare models in the background on deployment and service start."""
     board = target() if enabled() else None
-    return board is not None and board[0] == "rknn"
+    return board is not None and board[0] in ("rknn", "gpu")
 
 
-def cached() -> list[Path]:
-    """Verified artifacts for this board where the accelerator beats CPU."""
-    board = target() if enabled() else None
+def cached(board=None) -> list[Path]:
+    """Verified compiled artifacts. GPU decisions use the project's original ONNX."""
     if board is None:
+        board = target() if enabled() else None
+    if board is None or board[0] == "gpu":
         return []
     result = []
     for folder in sorted((cache_home() / board[1]).glob("[0-9a-f]*")):
@@ -140,8 +148,9 @@ def _convert_process(model: Path, out: Path, chip: str, deadline: float) -> str 
     return reason
 
 
-def prepare_project(folder: Path, *, wait: bool = True, timeout: float = TIMEOUT) -> list[str]:
-    """Convert the project's new models. Returns one line per model for the run's log.
+def prepare_project(folder: Path, *, wait: bool = True, timeout: float = TIMEOUT,
+                    ort_threads: int | None = None) -> list[str]:
+    """Prepare the project's new models. Returns one line per model for the run's log.
 
     ``wait=False`` only reports. A real robot's start must keep its heartbeat and never waits.
     """
@@ -151,11 +160,30 @@ def prepare_project(folder: Path, *, wait: bool = True, timeout: float = TIMEOUT
     if board is None:
         return []
     backend, chip = board
-    models = {}
-    for path in sorted(folder.rglob("*.onnx")):
-        models.setdefault(file_digest(path), path)
-    cache = cache_home() / chip
     deadline = time.monotonic() + timeout
+    models = {}
+    pinned = set()
+    if backend == "gpu":
+        from . import gpu
+
+        pinned = gpu.pinned_sources(folder)
+    overrides = set()
+    for path in sorted(folder.rglob("*.onnx")):
+        key = file_digest(path)
+        if path in pinned:
+            overrides.add(key)
+        models.setdefault(key, path)
+    for key in overrides:
+        del models[key]
+    if not models:
+        return []
+    cache = cache_home() / chip
+    if backend == "gpu":
+        if ort_threads is None:
+            from ..adapter.manifest import MANIFEST_PATH, project_settings
+
+            ort_threads = project_settings(folder / MANIFEST_PATH).ort_threads
+        return gpu.prepare_project(folder, models, cache, ort_threads, wait=wait, deadline=deadline, lock=_busy)
     # The service may be converting another project. That does not concern a project that is ready.
     missing = any(not verified(cache / key) for key in models)
     held = wait and missing and _busy.acquire(timeout=max(0.0, timeout))

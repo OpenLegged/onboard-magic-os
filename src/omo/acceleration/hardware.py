@@ -66,6 +66,11 @@ def _read_compatible(path: Path | None = None) -> str:
         return ""
 
 
+def has_nvidia(compatible: str) -> bool:
+    """Jetson or a discrete card, without importing ORT in the gateway."""
+    return bool(_NVIDIA_RE.search(compatible) or NV_TEGRA_RELEASE.is_file() or NVIDIA_DEVICE.exists())
+
+
 def _has_module(name: str) -> bool:
     try:
         return importlib.util.find_spec(name) is not None
@@ -186,7 +191,7 @@ def detect_accelerators(
         ))
 
     # 3. NVIDIA TensorRT (Jetson or discrete NVIDIA GPU)
-    if _NVIDIA_RE.search(compat) or NV_TEGRA_RELEASE.is_file() or NVIDIA_DEVICE.exists():
+    if has_nvidia(compat):
         installed = (
             "TensorrtExecutionProvider" in providers()
             or _has_module("tensorrt")
