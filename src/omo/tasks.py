@@ -17,6 +17,8 @@ from botlab.hil.protocol import HilError
 
 from . import _clock as time
 from ._errors import OmoError
+from .acceleration.auto import bpu_enabled, prepare_project
+from .acceleration.runtime import selection_paths
 from .adapter.manifest import MANIFEST_PATH, project_settings
 from .affinity import controller_cpus
 from .hil.store import ControllerStore
@@ -203,9 +205,15 @@ class BoardTask:
                 options["policy_cpus"] = cpus
                 if settings.cpu_affinity == "auto":
                     options["policy_prefer"] = True
+            env = _host_environment(ort_threads=settings.ort_threads)
+            if bpu_enabled():
+                bindings = {}
+                for line in prepare_project(folder, wait=False, bindings=bindings):
+                    print(line, file=log, flush=True)
+                env["OMO_ACCELERATORS"] = selection_paths(bindings)
             process = subprocess.Popen(command(folder, self.device, options), cwd=self.directory,
                                        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                                       text=True, errors="replace", env=_host_environment(ort_threads=settings.ort_threads))
+                                       text=True, errors="replace", env=env)
             reader = threading.Thread(target=read_output, daemon=True)
             try:
                 reader.start()

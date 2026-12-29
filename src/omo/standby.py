@@ -20,7 +20,7 @@ from contextlib import ExitStack, contextmanager, suppress
 from pathlib import Path
 
 from . import _clock as time
-from .acceleration.runtime import selected
+from .acceleration.runtime import selected, selection_paths
 from .affinity import controller_command, controller_cpus
 
 SUPPORTED = hasattr(socket, "SCM_RIGHTS") and hasattr(socket.socket, "sendmsg")
@@ -34,11 +34,11 @@ def _stamp(path):
     return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
 
 
-def _identity(folder):
+def _identity(folder, bindings):
     # A newly available, revoked or replaced accelerator changes the session,
     # even for an unchanged ONNX and build id. The SDK checks its digest at open.
     files = {p: _stamp(p) for p in folder.rglob("*")}
-    for choice in selected().values():
+    for choice in (*selected().values(), *(bindings or {}).values()):
         for name in ("manifest.json", "verified.json", "model" + choice.spec["format"]):
             path = choice.folder / name
             files[path] = _stamp(path)
@@ -112,9 +112,12 @@ class _Worker:
             with prepare(self.key) as spec:
                 if spec is None or self.stopped.is_set():
                     return
-                self.folder, self.env, settings, clusters, guard, self.acceleration = spec
+                self.folder, self.env, settings, clusters, guard, self.acceleration, self.bindings = spec
                 self.threads = settings.ort_threads
-                self.identity = _identity(self.folder)
+                self.identity = _identity(self.folder, self.bindings)
+                child_env = self.env.copy()
+                if self.bindings is not None:
+                    child_env["OMO_ACCELERATORS"] = selection_paths(self.bindings)
                 channel, child = socket.socketpair()
                 with channel, child:
                     self.channel = channel
@@ -123,7 +126,7 @@ class _Worker:
                                "omo.standby", str(self.folder), str(child.fileno())]
                     self.process = subprocess.Popen(
                         controller_command(command, cpus, clusters, prefer=settings.cpu_affinity == "auto"),
-                        cwd=self.folder.parent, env=self.env, pass_fds=(child.fileno(),),
+                        cwd=self.folder.parent, env=child_env, pass_fds=(child.fileno(),),
                         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                     )
                     child.close()
@@ -163,7 +166,7 @@ class _Worker:
         if self.env != env(ort_threads=self.threads):
             return False
         try:
-            return self.process.poll() is None and self.identity == _identity(self.folder)
+            return self.process.poll() is None and self.identity == _identity(self.folder, self.bindings)
         except (OSError, ValueError):
             return False
 

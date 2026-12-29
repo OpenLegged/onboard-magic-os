@@ -20,6 +20,8 @@ BACKEND_ENTRY_POINT_GROUP = "botlab.inference.backends"
 
 DEVICE_TREE_COMPATIBLE = Path("/proc/device-tree/compatible")
 DEVICE_TREE_MODEL = Path("/proc/device-tree/model")
+BOARD_INFO = Path("/sys/class/boardinfo")
+SOC_INFO_NAME = Path("/sys/class/socinfo/soc_name")
 DMI_PRODUCT_NAME = Path("/sys/devices/virtual/dmi/id/product_name")
 NV_TEGRA_RELEASE = Path("/etc/nv_tegra_release")
 NVIDIA_DEVICE = Path("/dev/nvidia0")
@@ -64,6 +66,28 @@ def _read_compatible(path: Path | None = None) -> str:
         return target.read_bytes().decode("ascii", "replace")
     except OSError:
         return ""
+
+
+def rdk_target(compatible: str) -> str | None:
+    """Match the board, never the available project files. S100P also reports SoC S100."""
+    # RDK Model Zoo target aliases: D-Robotics/rdk_model_zoo docs/release/platforms.json.
+    soc = _read_text(BOARD_INFO / "soc_name").lower()
+    variant = _read_text(BOARD_INFO / "board_type").lower()
+    model = _read_text(DEVICE_TREE_MODEL).lower()
+    tags = compatible.lower()
+    if re.search(r"(?<![a-z0-9])(?:s100p|s600)(?![a-z0-9])", " ".join((variant, model, tags))):
+        return None
+    if soc and soc != "(null)":
+        return {"x5": "rdk-x5", "s100": "rdk-s100"}.get(soc)
+    legacy = _read_text(SOC_INFO_NAME).lower()
+    if legacy and legacy != "(null)":
+        return "rdk-x5" if legacy in ("x5u", "x5h", "x5m") else None
+    # Accept exact board tags in older device trees, never prefix-match a different chip.
+    names = set(re.findall(r"(?:^|\x00)(?:d-robotics|horizon|hobot),(?:rdk[-_])?(x5|s100)(?=\x00|$)", tags))
+    match = re.fullmatch(r"(?:d-robotics )?rdk (x5|s100)(?: v[0-9.p]+)?", model)
+    if match:
+        names.add(match[1])
+    return "rdk-" + names.pop() if len(names) == 1 else None
 
 
 def _has_module(name: str) -> bool:
@@ -175,7 +199,7 @@ def detect_accelerators(
         ))
 
     # 2. D-Robotics / Horizon RDK BPU
-    if _BPU_RE.search(compat):
+    if _BPU_RE.search(compat) or (compatible_path is None and rdk_target(compat)):
         installed = _has_module("hbm_runtime") or _has_entry_point("bpu")
         found.append(_entry(
             "bpu",
