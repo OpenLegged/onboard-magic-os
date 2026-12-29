@@ -25,6 +25,12 @@ ROS 1 和 ROS 2 均通过 [`RosEndpoints`](https://github.com/OpenLegged/onboard
 
 板端[管理服务](https://github.com/OpenLegged/onboard-magic-os/blob/main/src/omo/manage.py)收到 `robot.observe` 后校验当前部署版本和文件，启动[只读采集](https://github.com/OpenLegged/onboard-magic-os/blob/main/src/omo/real/monitor.py)，不运行项目控制器。网页用 `robot.alive` 为当前采集或真机输出续期。板端按单调时钟计算，保活间隔达到 1.5 秒或收到管道关闭信号时，[会话](https://github.com/OpenLegged/onboard-magic-os/blob/main/src/omo/real/live.py)取消。`robot.close` 关闭匹配的采集流，若已切换为输出则请求结束该次运行。
 
+**读取真机画布模型**　如果 `robot.observe` 回执含 `robot_model: 1`，已配对客户端可在只读采集期间请求当前项目的原始模型。旧客户端可忽略该字段。旧板端没有这个字段，客户端应跳过下载。此功能无需在部署时转换模型，已有完整项目可直接使用。
+
+- `robot.model` 传入当前 `project_id`、`build_id` 和 `stream`。板端从已校验的项目归档和按文件独立存储的资源（`splitBlobs`）中解析项目声明的机器人入口，返回 `entry`、`chunk`（分块字节数，当前为 256 KiB）和 `files`。每项有相对路径 `path`、字节数 `size` 和小写十六进制 `sha256`。只读取 MJCF 或本地 URDF 和依赖文件，最多 1024 个文件、96 MiB，其中文本模型合计最多 16 MiB。
+- `robot.model.read` 携带上述三个标识及从零起算的文件序号 `index` 和字节偏移 `offset`，回执为相同的 `index`、`offset` 和标准 Base64 编码的 `data`。每次读到一个分块或文件末尾。客户端不能指定文件路径。按清单校验大小和摘要后，可按设备、项目、构建缓存。
+- 读取模型不续租，也不会启动控制器。下载期间继续发 `robot.alive`，准备清单期间可发 `robot.close` 取消。客户端应在启动前结束下载。观测关闭、切换到输出或连接断开后，原观测流不能再下载文件。
+
 **开始输出**　`start` 请求须指定 `mode=real`、`confirm_motion: true`，并匹配同一连接、采集流、设备、项目和当前构建。服务要求最近一次合格的采集样本距今不超过 1 秒，按板端采集进程读出样本的时刻计算。这项启动检查和网页续租独立生效。运行中记录的观测年龄不设门限。
 
 **从采集切换到控制**　服务先检查所选操作的配置、采集样本、标定动作参数及启停授权。预检失败时保留采集。通过后关闭采集进程。发送进程为项目运行准备策略子进程，关节标定则直接生成正弦目标。发送进程准备输入订阅和消息类型，在设备锁内执行 `on_start`，随后检查现场 ROS 图、指令接收方、独占写入权和新反馈。切换后失败不会自动恢复采集。具体顺序和失败处理见[板端控制权交接](sim2real.md#板端控制权交接)。

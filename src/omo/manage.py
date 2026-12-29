@@ -17,6 +17,7 @@ says unasked is a notice: an event, such as a run that ended.
     projects.remove         remove one inactive controller build
     robot.probe             bounded, read-only ROS discovery and draft I/O checks
     robot.observe/close     attach/detach a read-only ROS monitor on a paired device
+    robot.model[.read]      model inventory and file chunks for that observation
     robot.alive             renew this browser's live session
     robot.input             replace the running policy's driving-key snapshot
     ros.topics              list the active ROS graph's topics without writing to it
@@ -737,6 +738,7 @@ class Keeper:
         self._cpu_clusters = cpu_clusters
         self._device = device if channel is not None else None
         self._monitor = None
+        self._model = None
         self._runtime = _runtime_record()
         self._inspection = inspection
         self._upgrade = upgrade
@@ -774,6 +776,8 @@ class Keeper:
             "projects.remove": self._remove,
             "start": self._start,
             "robot.observe": self._observe,
+            "robot.model": self._robot_model,
+            "robot.model.read": self._robot_model,
             "robot.close": self._detach,
             "robot.alive": self._alive,
             "robot.input": self._input,
@@ -965,7 +969,7 @@ class Keeper:
             return True
         return False
 
-    def _prepare(self, work, *, stream=None, cancellable=True, interrupt=None):
+    def _prepare(self, work, *, stream=None, cancellable=True, interrupt=None, model_download=False):
         """Run file work off the management thread without handing over the session.
 
         Only service the original connection's heartbeats and cancellation here.
@@ -994,6 +998,11 @@ class Keeper:
                 if not self._bus.is_current(connection) or self._expired(*asked):
                     continue
                 op = request["op"]
+                if model_download and cancelled and op == "robot.observe":
+                    # A close already acknowledged may be followed immediately
+                    # by selection of another project. Never defer a start.
+                    self._deferred.append(asked)
+                    continue
                 if op in ("start", "robot.observe", "robot.probe"):
                     # Never replay a queued start after a stop, even on reconnect.
                     self._bus.publish(REPLY, json.dumps({"id": request["id"], "ok": False,
@@ -1020,7 +1029,7 @@ class Keeper:
 
     def _answer(self, request: dict) -> None:
         if request["op"] not in {"ownership.approve", "status", "log", "projects.list", "inspect",
-                                 "robot.alive", "robot.input", "robot.probe"}:
+                                 "robot.alive", "robot.input", "robot.probe", "robot.model", "robot.model.read"}:
             self._approval = None
         try:
             op = self._ops.get(request["op"])
@@ -1283,6 +1292,9 @@ class Keeper:
         self._bus.publish_frame(frame, expected_connection=connection)
 
     def _close_monitor(self):
+        if self._model is not None:
+            self._model.source.close()
+            self._model = None
         monitor, self._monitor = self._monitor, None
         if monitor:
             monitor.close()
@@ -1395,7 +1407,8 @@ class Keeper:
             self._monitor = Monitor(workspace, self._device, selection, stream, self._connection,
                                     self._stream_event, _host_environment(), self._stream_frame)
             heartbeat(self._monitor.process)
-            return {"stream": stream, "blocked": self._monitor.blocked, "motion": self._monitor.motion,
+            return {"stream": stream, "robot_model": 1,
+                    "blocked": self._monitor.blocked, "motion": self._monitor.motion,
                     "sender_watchdog": self._monitor.manifest.document["protection"]["sender_watchdog"],
                     "calibration_motion": self._monitor.calibration_motion,
                     "calibration_blocked": self._monitor.calibration_blocked,
@@ -1405,6 +1418,48 @@ class Keeper:
         except BaseException:
             workspace.cleanup()
             raise
+
+    def _robot_model(self, request):
+        from .real import model
+
+        read = request["op"] == "robot.model.read"
+        fields = {"op", "id", "project_id", "build_id", "stream"}
+        if read:
+            fields.update(("index", "offset"))
+        if request.keys() != fields:
+            raise Refused("Expected only the robot model request fields")
+        selection = _build(request)
+        monitor = self._monitor
+
+        def check():
+            self._paired()
+            if (not monitor or monitor is not self._monitor or monitor.connection != self._connection
+                    or monitor.selection != selection or monitor.stream != request["stream"]
+                    or self.running or monitor.process.poll() is not None):
+                raise Refused("No matching live observation for the robot model")
+
+        check()
+        if read:
+            if self._model is None:
+                raise Refused("Request the robot model inventory first")
+            return self._model.read(request["index"], request["offset"], model.CHUNK)
+        if self._model is None:
+            # The monitor workspace may omit dependencies and is removed by
+            # its reader on exit. Use the verified build, never a client path.
+            asset = monitor.manifest.document["robot"]["model_asset"]
+            with ExitStack() as handles:
+                def prepare():
+                    with self._store.transaction():
+                        deployed = _controller(self._store.manifest(*selection, verify_files=True))
+                        _, path, assets = _archive_and_assets(self._store, deployed)
+                        source = handles.enter_context(path.open("rb"))
+                        return model.index(source, asset, assets=assets)
+
+                indexed = self._prepare(prepare, stream=monitor.stream, model_download=True)
+                check()
+                self._model = indexed
+                handles.pop_all()  # _close_monitor now owns this handle.
+        return self._model.manifest(model.CHUNK)
 
     def _physical(self, request, project, build):
         self._paired()
