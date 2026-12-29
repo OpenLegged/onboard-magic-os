@@ -55,15 +55,15 @@ def _publish(folder, out, recipe, fmt, inputs, outputs):
 
 
 def bundle(model: Path, out: Path, *, artifact: Path, samples: Path):
-    """Package an existing INT8 binary. Only the board can establish that it matches the ONNX."""
-    from .bpu_bundle import FORMATS, check_sample_size
+    """Package a compiled model. Only the board can establish that it matches the ONNX."""
+    from .bundled import TARGETS, check_sample_size
 
-    fmt = artifact.suffix.lower()
-    if fmt not in FORMATS.values():
-        raise ValueError("BPU artifact must be an RDK X5 .bin or RDK S100 .hbm file")
-    targets = [part for part in out.resolve().parts[-2:] if part in FORMATS]
-    if len(targets) != 1 or FORMATS[targets[0]] != fmt:
-        raise ValueError("--out must be rdk-x5 for .bin or rdk-s100 for .hbm, optionally followed by a model name")
+    targets = [part for part in out.resolve().parts[-2:] if part in TARGETS]
+    if len(targets) != 1 or TARGETS[targets[0]].format != artifact.suffix.lower():
+        pairs = ", ".join(f"{name} for {kind.format}" for name, kind in TARGETS.items())
+        raise ValueError(f"--out must match the artifact ({pairs}), optionally followed by a model name")
+    target = targets[0]
+    backend, fmt, quant = TARGETS[target]
     if out.is_symlink() or (out.exists() and (not out.is_dir() or any(out.iterdir()))):
         raise ValueError("Specify a new or empty --out directory")
     for path in (model, artifact, samples):
@@ -83,8 +83,8 @@ def bundle(model: Path, out: Path, *, artifact: Path, samples: Path):
         shutil.copyfile(artifact, result / ("model" + fmt))
         if file_digest(model) != onnx_sha256:
             raise ValueError("ONNX model changed during packaging")
-        recipe = {"version": 1, "onnx_sha256": onnx_sha256, "backend": "bpu", "quant": "int8",
-                  "target": targets[0], "validation_sha256": file_digest(validation)}
+        recipe = {"version": 1, "onnx_sha256": onnx_sha256, "backend": backend, "quant": quant,
+                  "target": target, "validation_sha256": file_digest(validation)}
         return _publish(result, out, recipe, fmt, inputs, outputs)
 
 
@@ -150,7 +150,7 @@ def _record(folder, data):
     Path(tmp.name).replace(folder / "verified.json")
 
 
-def _benchmark_median_ms(fn, *, warmup: int = 3, runs: int = 9) -> float:
+def _benchmark_ms(fn, *, warmup: int = 3, runs: int = 9) -> tuple[float, float]:
     for _ in range(warmup):
         fn()
     samples = []
@@ -158,7 +158,7 @@ def _benchmark_median_ms(fn, *, warmup: int = 3, runs: int = 9) -> float:
         t0 = time.perf_counter()
         fn()
         samples.append((time.perf_counter() - t0) * 1000.0)
-    return float(statistics.median(samples))
+    return float(statistics.median(samples)), float(np.percentile(samples, 95))
 
 
 def verify(model, folder, *, samples, options=None, min_cosine=0.99, max_relative_error=0.10):
@@ -178,9 +178,7 @@ def verify(model, folder, *, samples, options=None, min_cosine=0.99, max_relativ
     sess_options.intra_op_num_threads = 1
     reference = ort.InferenceSession(content, sess_options=sess_options, providers=["CPUExecutionProvider"])
     _record(folder, {"passed": False})
-    worst_cosine, worst_error = 1.0, 0.0
-    cpu_median_ms = None
-    accel_median_ms = None
+    worst_cosine, worst_error, max_abs = 1.0, 0.0, 0.0
     with closing(AcceleratorSession(spec, path, options or {})) as session:
         bound = session.bind({name: tuple(port.shape) for name, port in session._inputs.items()})
         for inputs in _sample_rows(feeds):
@@ -197,24 +195,22 @@ def verify(model, folder, *, samples, options=None, min_cosine=0.99, max_relativ
                 cosine, error = _compare(ref, result)
                 worst_cosine = min(worst_cosine, cosine)
                 worst_error = max(worst_error, error)
-        if feeds:
-            sample_feed = next(_sample_rows(feeds))
-            for name, buffer in bound.inputs.items():
-                buffer[...] = sample_feed[name].reshape(buffer.shape)
-            cpu_median_ms = _benchmark_median_ms(lambda: reference.run(None, sample_feed))
-            accel_median_ms = _benchmark_median_ms(bound.run)
+                max_abs = max(max_abs, float(np.max(np.abs(ref.astype(np.float64) - result))))
+        # Sample arrays are non-empty. Time the same feed through both complete bound paths.
+        sample_feed = next(_sample_rows(feeds))
+        for name, buffer in bound.inputs.items():
+            buffer[...] = sample_feed[name].reshape(buffer.shape)
+        cpu_median_ms, cpu_p95_ms = _benchmark_ms(lambda: reference.run(None, sample_feed))
+        accel_median_ms, accel_p95_ms = _benchmark_ms(bound.run)
     passed = worst_cosine >= min_cosine and worst_error <= max_relative_error
-    recommended = (
-        "cpu"
-        if (cpu_median_ms is not None and accel_median_ms is not None and cpu_median_ms <= accel_median_ms)
-        else "accelerator"
-    )
+    recommended = "cpu" if cpu_median_ms <= accel_median_ms else "accelerator"
     report = {"passed": passed, "manifest_sha256": fingerprint, "options": options or {},
               "samples": len(next(iter(feeds.values()))),
               "min_cosine": min_cosine, "max_relative_error": max_relative_error,
               "worst_cosine": worst_cosine, "worst_relative_error": worst_error,
               "cpu_median_ms": cpu_median_ms, "accel_median_ms": accel_median_ms,
-              "recommended": recommended}
+              "cpu_p95_ms": cpu_p95_ms, "accel_p95_ms": accel_p95_ms,
+              "max_absolute_error": max_abs, "recommended": recommended}
     _record(folder, report)
     if not passed:
         raise ValueError(f"Accelerator verification failed. Minimum cosine {worst_cosine:.6g}, "

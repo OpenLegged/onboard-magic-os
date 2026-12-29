@@ -39,10 +39,11 @@ def register(commands):
     build.add_argument("--out", type=Path, required=True, help="directory for the portable artifact")
     build.add_argument("--quant", help="precision (default: fp16 for RKNN, int8 for BPU)")
     build.add_argument("--calibration", type=Path, help="NPZ with named float32 inputs for INT8")
-    pack = actions.add_parser("bundle", help="package a compiled INT8 BPU model for verification on the board")
-    pack.add_argument("--artifact", type=Path, required=True, help="compiled RDK X5 .bin or RDK S100 .hbm file")
+    pack = actions.add_parser("bundle", help="package a compiled BPU or RPU model for board verification")
+    pack.add_argument("--artifact", type=Path, required=True,
+                      help="compiled RDK X5 .bin, RDK S100 .hbm or Huixi R1 .ref file")
     pack.add_argument("--out", type=Path, required=True,
-                      help="empty rdk-x5 or rdk-s100 directory, or a model subdirectory inside it")
+                      help="empty rdk-x5, rdk-s100 or huixi-r1 directory, or a model subdirectory inside it")
     check = actions.add_parser("verify", help="compare one artifact against CPU ONNX on the board")
     check.add_argument("--artifact", type=Path, required=True, help="prepared model directory")
     check.add_argument("--min-cosine", type=float, default=0.99)
@@ -70,7 +71,7 @@ def selection(folders, *, host_project=None, sim_project=None):
     overrides = {}
     cpus = None
     project = host_project if host_project is not None else sim_project
-    prepare_bpu = False
+    prepare_bundles = False
     if folders is not None:
         paths = [str(folder.expanduser().resolve()) for folder in folders]
         if any(os.pathsep in path for path in paths):
@@ -81,8 +82,8 @@ def selection(folders, *, host_project=None, sim_project=None):
     elif project is not None:
         from . import auto
 
-        prepare_bpu = auto.bpu_enabled()
-    if host_project is not None or prepare_bpu:
+        prepare_bundles = auto.bundles_enabled()
+    if host_project is not None or prepare_bundles:
         from ..adapter.manifest import MANIFEST_PATH, project_settings
 
         settings = project_settings(Path(project) / MANIFEST_PATH)
@@ -97,7 +98,7 @@ def selection(folders, *, host_project=None, sim_project=None):
     try:
         os.environ.update(overrides)
         with placement(cpus):
-            if prepare_bpu:
+            if prepare_bundles:
                 from .runtime import selection_paths
 
                 bindings = {}

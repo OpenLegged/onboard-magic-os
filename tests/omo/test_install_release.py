@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import argparse
+import base64
+import hashlib
 import json
 import subprocess
 import sys
@@ -87,7 +89,8 @@ def test_offline_build_keeps_ros_optional_and_builds_no_kernel(tmp_path):
     assert result.stdout.splitlines() == ["Built omo._build_ros", "Built omo._build_ros1"]
 
 
-def test_pinned_release_uses_the_controller_gateway_alongside_the_sdk_agent(tmp_path):
+@pytest.mark.parametrize("r1", [False, True])
+def test_pinned_release_uses_the_controller_gateway_alongside_the_sdk_agent(tmp_path, r1):
     # Exercise the complete isolated check without loading ROS or running a service.
     package, sdk = tmp_path / "omo", tmp_path / "botlab"
     package.mkdir()
@@ -120,6 +123,18 @@ def test_pinned_release_uses_the_controller_gateway_alongside_the_sdk_agent(tmp_
         "botlab-hil-gateway = botlab.hil.gateway:main\n"
     )
 
+    if r1:
+        plugin = tmp_path / "omo_huixi_r1-0.1.0.dist-info"
+        plugin.mkdir()
+        (plugin / "METADATA").write_text("Name: omo-huixi-r1\nVersion: 0.1.0\n")
+        (plugin / "entry_points.txt").write_text("[botlab.inference.backends]\nhuixi = omo_huixi_r1:create_backend\n")
+        engine = tmp_path / "omo_huixi_r1/omo-r1-engine"
+        engine.parent.mkdir()
+        engine.write_bytes(b"native executable")
+        engine.chmod(0o755)
+        digest = base64.urlsafe_b64encode(hashlib.sha256(engine.read_bytes()).digest()).decode().rstrip("=")
+        (plugin / "RECORD").write_text(f"omo_huixi_r1/omo-r1-engine,sha256={digest},{engine.stat().st_size}\n")
+
     def check():
         return subprocess.run([
             sys.executable, "-I", "-B", "-S", "-c",
@@ -130,6 +145,12 @@ def test_pinned_release_uses_the_controller_gateway_alongside_the_sdk_agent(tmp_
     result = check()
     assert result.returncode == 0, result.stderr
     assert json.loads(result.stdout)["controller_gateway"] == 2
+    assert ("omo-huixi-r1" in json.loads(result.stdout)["packages"]) == r1
+    if r1:
+        engine.write_bytes(b"damaged")
+        result = check()
+        assert result.returncode and "Installed file differs from RECORD" in result.stderr
+        return
     protocol.write_text("VERSION = 1")
     result = check()
     assert result.returncode and "Expected an OMO controller gateway with HIL v2" in result.stderr
@@ -192,6 +213,32 @@ def test_rollback_rechecks_environment_before_switching(offline):
     assert installer.target(root, "current") == Path(second["current"])
 
 
+def test_optional_r1_wheel_changes_release_identity_and_rolls_back_with_it(offline, monkeypatch):
+    root, args = offline
+    first = installer.install(root, args)
+    plugin = args.wheelhouse / "omo_huixi_r1-0.1.0-py3-none-linux_aarch64.whl"
+    plugin.write_bytes(b"plugin")
+    calls = []
+
+    def populate(release, candidate, links, args):
+        calls.append(release)
+        (release / "content").write_bytes((links / plugin.name).read_bytes())
+
+    monkeypatch.setattr(installer, "populate", populate)
+    second = installer.install(root, args)
+    assert second["changed"] and first["sha256"] == second["sha256"]
+    assert plugin.name in (root / "current/dependencies.sha256").read_text()
+    assert not installer.install(root, args)["changed"] and len(calls) == 1
+    args.wheelhouse_sha256 = json.loads((root / "current/release.json").read_text())["wheelhouse_sha256"]
+    plugin.write_bytes(b"tampered")
+    with pytest.raises(ValueError, match="SHA-256 mismatch"):
+        installer.install(root, args)
+    assert (root / "current/content").read_bytes() == b"plugin"
+    installer.activate(root, Path(first["current"]))
+    assert (root / "current/content").read_bytes() == b"first"
+    assert plugin.name not in (root / "current/dependencies.sha256").read_text()
+
+
 def test_wheelhouse_digest_includes_botlab_and_excludes_omo_releases(offline):
     _, args = offline
     manifest = installer.manifest(installer.dependencies(args.wheelhouse))
@@ -210,9 +257,9 @@ def _omo_stub_wheel(path: Path, requires: str | None) -> None:
         )
 
 
-@pytest.mark.parametrize("direct", [False, True])
+@pytest.mark.parametrize("direct, r1", [(False, False), (True, False), (True, True)])
 def test_populate_installs_botlab_with_runtime_extras_then_omo_without_deps(
-    tmp_path, monkeypatch, direct
+    tmp_path, monkeypatch, direct, r1
 ):
     release = tmp_path / "release"
     release.mkdir()
@@ -224,6 +271,9 @@ def test_populate_installs_botlab_with_runtime_extras_then_omo_without_deps(
     _omo_stub_wheel(wheel, REQUIREMENT + own)
     botlab = links / "botlab_python-0.4.1-py3-none-any.whl"
     botlab.write_bytes(b"botlab")
+    plugin = links / "omo_huixi_r1-0.1.0-py3-none-linux_aarch64.whl"
+    if r1:
+        plugin.write_bytes(b"plugin")
     args = argparse.Namespace(uv=None, pip=None)
     calls = []
 
@@ -250,6 +300,7 @@ def test_populate_installs_botlab_with_runtime_extras_then_omo_without_deps(
     assert f"botlab-python[runtime] @ {botlab.resolve().as_uri()}" in botlab_install
     assert "--no-deps" in omo_install
     assert f"onboard-magic-os @ {wheel.resolve().as_uri()}" in omo_install
+    assert (f"omo-huixi-r1 @ {plugin.resolve().as_uri()}" in omo_install) == r1
     # Requirement arguments only: paths may contain the repository name.
     assert not any(str(arg).startswith("onboard-magic-os") for arg in botlab_install)
     assert not any(str(arg).startswith("botlab-python") for arg in omo_install)

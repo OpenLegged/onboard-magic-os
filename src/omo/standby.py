@@ -20,7 +20,7 @@ from contextlib import ExitStack, contextmanager, suppress
 from pathlib import Path
 
 from . import _clock as time
-from .acceleration.runtime import selected, selection_paths
+from .acceleration.runtime import check_runtime_identity, selected, selection_paths
 from .affinity import controller_command, controller_cpus
 
 SUPPORTED = hasattr(socket, "SCM_RIGHTS") and hasattr(socket.socket, "sendmsg")
@@ -39,6 +39,7 @@ def _identity(folder, bindings):
     # even for an unchanged ONNX and build id. The SDK checks its digest at open.
     files = {p: _stamp(p) for p in folder.rglob("*")}
     for choice in (*selected().values(), *(bindings or {}).values()):
+        check_runtime_identity(choice.spec)
         for name in ("manifest.json", "verified.json", "model" + choice.spec["format"]):
             path = choice.folder / name
             files[path] = _stamp(path)

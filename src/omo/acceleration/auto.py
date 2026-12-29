@@ -1,7 +1,7 @@
-"""Put a project's models on the board's NPU or BPU without any setting.
+"""Put a project's models on the board's NPU, BPU or RPU without any setting.
 
 A Rockchip board converts each new ONNX model once, compares it with the CPU result and
-keeps it by content digest. D-Robotics tools only run on a computer, so a BPU board uses
+keeps it by content digest. D-Robotics and Huixi boards use precompiled,
 verified artifacts from the board cache or a project bundle. A model that cannot be
 accelerated runs on the CPU, and the run's log says why.
 """
@@ -22,10 +22,11 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from ..control_loop import all_cpus
-from .hardware import rdk_target
+from . import hardware
 from .runtime import Selection, file_digest, verification_benchmark, verified
 
 DEVICE_TREE = Path("/proc/device-tree/compatible")
+_BUNDLE_LABELS = {"bpu": "BPU", "huixi": "RPU"}
 # The browser waits 120 s for a start. Leave room for unpacking and opening the controller.
 TIMEOUT = 80.0
 #: One batch at a time: a start waits for the conversion its deployment began.
@@ -40,16 +41,21 @@ def cache_home() -> Path:
     return Path.home() / ".omo" / "accelerators"
 
 
+def _cache_root(board: tuple[str, str]) -> Path:
+    backend, chip = board
+    return cache_home() / (backend if backend in _BUNDLE_LABELS else chip)
+
+
 def target() -> tuple[str, str] | None:
     """The accelerator this board has, from its device tree."""
-    try:
-        names = DEVICE_TREE.read_bytes().decode("ascii", "replace")
-    except OSError:
-        names = ""
+    names = hardware._read_compatible(DEVICE_TREE)
     chip = re.search(r"rockchip,(rk3588|rk3576|rk3568|rk3566|rk3562)", names)
     if chip:
         return "rknn", chip[1]
-    if re.search(r"(?:d-robotics|horizon|hobot),", names, re.IGNORECASE) or rdk_target(names):
+    huixi = hardware.huixi_target(names)
+    if huixi:
+        return "huixi", huixi
+    if re.search(r"(?:d-robotics|horizon|hobot),", names, re.IGNORECASE) or hardware.rdk_target(names):
         return "bpu", "bpu"
     return None
 
@@ -59,9 +65,10 @@ def enabled() -> bool:
     return "OMO_ACCELERATORS" not in os.environ and os.environ.get("OMO_ORT_PROVIDER", "auto") == "auto"
 
 
-def bpu_enabled() -> bool:
-    """Only automatic BPU selection needs per-project bindings."""
-    return enabled() and target() == ("bpu", "bpu")
+def bundles_enabled() -> bool:
+    """Automatic selection of project bundles needs per-run bindings."""
+    board = target() if enabled() else None
+    return board is not None and board[0] in _BUNDLE_LABELS
 
 
 def converts() -> bool:
@@ -75,7 +82,7 @@ def cached() -> list[Path]:
     if board is None:
         return []
     result = []
-    for folder in sorted((cache_home() / board[1]).glob("[0-9a-f]*")):
+    for folder in sorted(_cache_root(board).glob("[0-9a-f]*")):
         if not verified(folder):
             continue
         recommended, _, _ = verification_benchmark(folder)
@@ -147,7 +154,7 @@ def _convert_process(model: Path, out: Path, chip: str, deadline: float) -> str 
 
 def prepare_project(folder: Path, *, wait: bool = True, timeout: float = TIMEOUT,
                     bindings: dict[str, Selection] | None = None) -> list[str]:
-    """Convert the project's new models. Returns one line per model for the run's log.
+    """Prepare the project's new models. Returns one line per model for the run's log.
 
     ``wait=False`` only reports. A real robot's start must keep its heartbeat and never waits.
     """
@@ -160,13 +167,16 @@ def prepare_project(folder: Path, *, wait: bool = True, timeout: float = TIMEOUT
     models = {}
     for path in sorted(folder.rglob("*.onnx")):
         models.setdefault(file_digest(path), path)
-    cache = cache_home() / chip
+    cache = _cache_root(board)
     deadline = time.monotonic() + timeout
-    if backend == "bpu":
-        from . import bpu_bundle
+    if backend in _BUNDLE_LABELS:
+        from . import bundled
 
-        lines, choices = bpu_bundle.prepare_project(folder, models, cache, DEVICE_TREE,
-                                                    wait=wait, deadline=deadline, lock=_busy)
+        # RDK boards share the legacy administrator cache but need chip-specific bundles.
+        model_target = hardware.rdk_target(hardware._read_compatible(DEVICE_TREE)) if backend == "bpu" else chip
+        lines, choices = bundled.prepare_project(
+            folder, models, cache, model_target, label=_BUNDLE_LABELS[backend], wait=wait, deadline=deadline, lock=_busy,
+        )
         if bindings is not None:
             bindings.update(choices)
         return lines

@@ -64,7 +64,7 @@ from botlab.hil.protocol import MAX_CHUNK_BYTES, HilError
 from . import __version__, authority, control_loop, plan_contract, standby, terminal
 from . import _clock as time
 from ._errors import AuthorityError, OmoError
-from .acceleration.auto import TIMEOUT, bpu_enabled, converts, prepare_project
+from .acceleration.auto import TIMEOUT, bundles_enabled, converts, prepare_project
 from .acceleration.runtime import selection_paths
 from .adapter.manifest import DEFAULT_ORT_THREADS, MANIFEST_PATH, ProjectSettings, project_settings
 from .affinity import controller_command, controller_cpus, loading_cpus, placement
@@ -1247,7 +1247,7 @@ class Keeper:
             self._prepare_models(Path(folder))
 
     def _prepare_models(self, folder, **options):
-        bindings = {} if bpu_enabled() else None
+        bindings = {} if bundles_enabled() else None
         lines = prepare_project(folder, bindings=bindings, **options)
         if bindings is not None:
             self._runtime = self._model_runtime(bindings)

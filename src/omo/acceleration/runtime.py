@@ -105,7 +105,7 @@ def verification_benchmark(folder: Path) -> tuple[str, float | None, float | Non
 
 
 def selected() -> dict[str, Selection]:
-    """The operator's explicit artifacts, otherwise the ones made for this board's NPU or BPU."""
+    """The operator's explicit artifacts, otherwise the ones made for this board's NPU, BPU or RPU."""
     value = os.environ.get("OMO_ACCELERATORS")
     if value is None:
         from .auto import cached
@@ -410,6 +410,8 @@ def describe_model_backends(
             "artifact": "model" + spec["format"],
         }
         provider = spec.get("provider") or _KNOWN_PROVIDERS.get(backend_name)
+        if backend_name == "huixi" and spec["format"] == ".ref":
+            provider = "HuixiRhinoRT"
         if provider:
             info["provider"] = provider
         result[key] = info
@@ -452,6 +454,14 @@ def _session_ports(kind: str, expected: list[dict], ports: Sequence[Any]) -> dic
     return _ports(kind, expected, actual)
 
 
+def check_runtime_identity(spec: dict) -> None:
+    if spec.get("backend") == "huixi" and "runtime_identity" in spec:
+        from .huixi_ref import cache_identity
+
+        if spec["runtime_identity"] != cache_identity():
+            raise ValueError("Huixi runtime changed, verify the REF again")
+
+
 class AcceleratorSession:
     """The small session interface shared by graph nodes and Model.predict: bound buffers only.
 
@@ -461,6 +471,7 @@ class AcceleratorSession:
     """
 
     def __init__(self, spec, path, options, *, onnx_bytes: bytes | None = None):
+        check_runtime_identity(spec)
         self._backend = create_backend(spec["backend"], options)
         meta = self._backend.describe()
         if (meta.get("backend") != spec["backend"]

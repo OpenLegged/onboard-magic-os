@@ -17,7 +17,7 @@ from botlab.hil.protocol import HilError
 
 from . import _clock as time
 from ._errors import OmoError
-from .acceleration.auto import bpu_enabled, prepare_project
+from .acceleration.auto import bundles_enabled, prepare_project
 from .acceleration.runtime import selection_paths
 from .adapter.manifest import MANIFEST_PATH, project_settings
 from .affinity import controller_cpus
@@ -206,7 +206,7 @@ class BoardTask:
                 if settings.cpu_affinity == "auto":
                     options["policy_prefer"] = True
             env = _host_environment(ort_threads=settings.ort_threads)
-            if bpu_enabled():
+            if bundles_enabled():
                 bindings = {}
                 for line in prepare_project(folder, wait=False, bindings=bindings):
                     print(line, file=log, flush=True)
