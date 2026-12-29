@@ -1,0 +1,136 @@
+{
+  "graph": {
+    "action": "graph",
+    "output_enabled": false,
+    "captured_at": 1700000000,
+    "nodes": [
+      "/bench/driver"
+    ],
+    "node_count": 1,
+    "topics": [
+      {
+        "topic": "/bench/imu",
+        "publishers": [
+          {
+            "node": "/bench/driver",
+            "type": "sensor_msgs/msg/Imu",
+            "reliability": "best_effort",
+            "durability": "volatile",
+            "depth": 0
+          }
+        ],
+        "subscribers": []
+      },
+      {
+        "topic": "/bench/joints",
+        "publishers": [
+          {
+            "node": "/bench/driver",
+            "type": "sensor_msgs/msg/JointState",
+            "reliability": "best_effort",
+            "durability": "volatile",
+            "depth": 0
+          }
+        ],
+        "subscribers": []
+      },
+      {
+        "topic": "/bench/targets",
+        "publishers": [],
+        "subscribers": [
+          {
+            "node": "/bench/driver",
+            "type": "example_msgs/msg/JointCommand",
+            "reliability": "reliable",
+            "durability": "volatile",
+            "depth": 0
+          }
+        ]
+      }
+    ],
+    "topic_count": 3,
+    "offset": 0
+  },
+  "sample": {
+    "action": "sample",
+    "output_enabled": false,
+    "captured_at": 1700000000,
+    "topic": "/bench/joints",
+    "publisher": {
+      "node": "/bench/driver",
+      "type": "sensor_msgs/msg/JointState",
+      "reliability": "best_effort",
+      "durability": "volatile",
+      "depth": 0
+    },
+    "count": 5,
+    "received_hz": 4.0,
+    "latest": {
+      "name": [
+        "B",
+        "A"
+      ],
+      "position": [
+        2.0,
+        1.0
+      ],
+      "velocity": [
+        0.0,
+        0.0
+      ],
+      "effort": [
+        1.0,
+        2.0
+      ]
+    },
+    "issues": []
+  },
+  "schema": {
+    "action": "schema",
+    "output_enabled": false,
+    "captured_at": 1700000000,
+    "topic": "/bench/targets",
+    "type": "example_msgs/msg/JointCommand",
+    "layouts": {
+      "example_msgs/msg/JointCommand": {
+        "motors": "sequence<vendor/Motor>"
+      },
+      "vendor/msg/Motor": {
+        "q": "double",
+        "dq": "double"
+      }
+    },
+    "truncated": false
+  },
+  "inspect": {
+    "action": "inspect",
+    "output_enabled": false,
+    "captured_at": 1700000000,
+    "ready": false,
+    "pending": [
+      "io.outputs",
+      "calibration"
+    ],
+    "graph_checked": true,
+    "differences": [],
+    "scope": "draft_io_without_model",
+    "endpoints": [
+      {
+        "role": "inputs.feedback",
+        "direction": "read",
+        "node": "/bench/driver",
+        "name": "/bench/joints",
+        "type": "sensor_msgs/msg/JointState",
+        "observed": [
+          {
+            "node": "/bench/driver",
+            "type": "sensor_msgs/msg/JointState",
+            "reliability": "best_effort",
+            "durability": "volatile",
+            "depth": 0
+          }
+        ]
+      }
+    ]
+  }
+}

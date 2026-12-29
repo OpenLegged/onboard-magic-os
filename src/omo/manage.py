@@ -15,6 +15,7 @@ says unasked is a notice: an event, such as a run that ended.
     projects.list/load      HIL project inventory and explicit build selection
     projects.stage/commit/cancel, blob.put   the shared HIL artifact protocol
     projects.remove         remove one inactive controller build
+    robot.probe             bounded, read-only ROS discovery and draft I/O checks
     robot.observe/close     attach/detach a read-only ROS monitor on a paired device
     robot.alive             renew this browser's live session
     robot.input             replace the running policy's driving-key snapshot
@@ -766,6 +767,7 @@ class Keeper:
         self._ops = {
             "status": self._status,
             "inspect": self._inspect,
+            "robot.probe": self._probe,
             **dict.fromkeys(UPLOAD_OPS, self._upload),
             "projects.list": lambda _: {"projects": self._store.list()},
             "projects.load": self._load,
@@ -992,7 +994,7 @@ class Keeper:
                 if not self._bus.is_current(connection) or self._expired(*asked):
                     continue
                 op = request["op"]
-                if op in ("start", "robot.observe"):
+                if op in ("start", "robot.observe", "robot.probe"):
                     # Never replay a queued start after a stop, even on reconnect.
                     self._bus.publish(REPLY, json.dumps({"id": request["id"], "ok": False,
                                        "error": "Project preparation in progress"}), expected_connection=connection)
@@ -1018,7 +1020,7 @@ class Keeper:
 
     def _answer(self, request: dict) -> None:
         if request["op"] not in {"ownership.approve", "status", "log", "projects.list", "inspect",
-                                 "robot.alive", "robot.input"}:
+                                 "robot.alive", "robot.input", "robot.probe"}:
             self._approval = None
         try:
             op = self._ops.get(request["op"])
@@ -1105,6 +1107,19 @@ class Keeper:
                 "ros": self._ros if ros is None else ros,
                 "topics": result["topics"]}
 
+    def _probe(self, request: dict) -> dict:
+        from .real.probe import run_probe
+
+        self._paired()
+        self._not_upgrading()
+        if self.running or self._monitor is not None:
+            raise Refused("Read-only discovery requires an idle device, without active capture")
+        if request.keys() != {"id", "op", "query"}:
+            raise Refused("Expected only a read-only probe query")
+        return {"probe": self._prepare(lambda: run_probe(
+            request["query"], env=_host_environment(), device=self._device, version=self._ros_version,
+        ))}
+
     def _status(self, request: dict) -> dict:
         with self._lock:
             run = self._run.record if self._run is not None else self._last
@@ -1118,7 +1133,7 @@ class Keeper:
                 "inspect": self._inspection is not None,
                 "hardware_output": False,
                 "hal_or_hardware_watchdog": "unknown",
-                **({"robot_debug": 1, "robot_sample": robot_sample.ENCODING} if paired else {}),
+                **({"robot_debug": 1, "robot_sample": robot_sample.ENCODING, "robot_probe": 1} if paired else {}),
                 **({"upgrade": self._upgrade.capability()} if paired and self._upgrade else {}),
                 **({"direct_link": DIRECT_LINK} if self._simulation is not None and self._channel is not None else {}),
                 **({"terminal": 1} if terminal.is_supported() else {}),

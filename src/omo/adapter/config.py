@@ -254,15 +254,48 @@ def _packed(io, raw):
     io["joint_state"] = spec
 
 
-def compile_manifest(source, path):
-    """Derive identities, controls and the device contract from verified project files."""
+def _source(source):
     doc = deepcopy(source)
     expand_groups(doc)
     check_keys(doc)
+    _require(doc.get("io"), "io", "expected device inputs")
+    return doc
+
+
+def compile_manifest(source, path):
+    """Derive identities, controls and the device contract from verified project files."""
+    doc = _source(source)
     path = Path(path) if path is not None else None
-    raw = doc.get("io")
-    _require(raw, "io", "expected device inputs")
-    asset, ref, preset, hz = resources(path)
+    return _compile(source, doc, path, *resources(path))
+
+
+def draft_report(source, preset, control_hz):
+    """Check the browser's in-memory I/O draft without loading a model or creating a deployment.
+
+    Only return findings. A draft has no verified model identity and must never be
+    passed to a live session or used to generate an approval or a recording.
+    """
+    from botlab._preset_resolution import resolve_preset
+
+    from ..real.graph import describe
+
+    doc = _source(source)
+    _require(type(control_hz) is int and control_hz > 0, "control_hz", "expected a positive integer")
+    _require(isinstance(preset, dict) and preset.get("jointNames"), "robot.preset",
+             "expected an explicit or resolved jointNames list")
+    try:
+        resolved = resolve_preset(preset, strict=False).effective
+    except ValueError as exc:
+        raise ManifestError(f"robot.preset: {exc}") from exc
+    asset = {"path": "<draft>", "sha256": _digest(["draft", resolved])}
+    profile = _compile(source, doc, None, asset, "robot.preset", resolved, control_hz)
+    report = describe(profile)
+    report["ready"] = profile.ready
+    return report
+
+
+def _compile(source, doc, path, asset, ref, preset, hz):
+    raw = doc["io"]
     names = preset["jointNames"]
     rates = {"control_hz": hz}
     if "command_hz" in raw:
@@ -273,7 +306,7 @@ def compile_manifest(source, path):
         _endpoints(raw)
         vendor = compile_routes(raw, names, source["io"])
         limits = resolve_limits(preset)
-        curves, check_range = load_simulation_limits(path.parent.parent, {"": preset})
+        curves, check_range = load_simulation_limits(path.parent.parent if path else None, {"": preset})
     except ValueError as exc:
         raise ManifestError(f"{ref}: {exc}") from exc
     except AdapterError as exc:
