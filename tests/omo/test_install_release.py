@@ -31,7 +31,10 @@ def test_verify_controller_release_and_pre_upgrade_rollback(tmp_path, monkeypatc
         }[command[0]]
 
     monkeypatch.setattr(installer.subprocess, "check_output", output)
+    checks = []
+    monkeypatch.setattr(installer, "check_ort", checks.append)
     assert installer.verify(tmp_path) == metadata
+    assert checks == [tmp_path]
     assert (["omo", "serve", "--help"] in commands) == (not legacy)
 
 
@@ -315,3 +318,23 @@ def test_failed_current_link_switch_preserves_both_releases(offline, monkeypatch
     with pytest.raises(OSError, match="simulated switch failure"):
         installer.install(root, args)
     assert {name: installer.target(root, name) for name in before} == before
+
+
+@pytest.mark.parametrize("timeout", [False, True])
+def test_ort_probe_fails_closed(tmp_path, monkeypatch, timeout):
+    def run(command, **kwargs):
+        assert command == [tmp_path / "bin/python", "-I", "-c", installer.ORT_CHECK]
+        assert kwargs["check"] and kwargs["timeout"] == 30
+        assert "PYTHONPATH" not in kwargs["env"]
+        if timeout:
+            raise subprocess.TimeoutExpired(command, 30)
+        raise subprocess.CalledProcessError(-6, command)
+
+    monkeypatch.setattr(installer.subprocess, "run", run)
+    with pytest.raises(ValueError, match="timed out" if timeout else "exit -6"):
+        installer.check_ort(tmp_path)
+
+
+def test_ort_model_runs_in_isolated_python():
+    pytest.importorskip("onnxruntime")
+    subprocess.run([sys.executable, "-I", "-c", installer.ORT_CHECK], timeout=30, check=True)

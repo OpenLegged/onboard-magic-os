@@ -21,9 +21,15 @@ import tarfile
 import tempfile
 import zipfile
 from pathlib import Path
+from urllib.parse import quote
 from urllib.request import urlopen
 
 ARCHIVE = "https://github.com/OpenLegged/onboard-magic-os/archive/refs/heads/main.zip"
+ORT_WHEEL = ("onnxruntime-1.19.2+omo.1-cp38-cp38-"
+             "manylinux_2_27_aarch64.manylinux_2_28_aarch64.whl")
+ORT_URL = ("https://github.com/OpenLegged/onboard-magic-os/releases/download/"
+           f"ort-1.19.2-omo.1/{quote(ORT_WHEEL)}")
+ORT_SHA256 = "71d411b4146b06f3a25e546ac734b41c7040d51dd83c523f23ca3569e6328f87"
 # A pinned revision is a tag name or a complete commit SHA.
 GIT_REF = r"(?:[0-9a-f]{40}|[0-9A-Za-z][0-9A-Za-z._-]*)"
 BOTLAB_REQUIREMENT = re.compile(rf"botlab-python\s*@\s*git\+(https?://[^\s@]+)@({GIT_REF})")
@@ -192,6 +198,36 @@ def prepare(folder: Path, tags: list[str], revision: str | None = None) -> None:
     (wheels / wheel.name).unlink(missing_ok=True)
     single(wheels, "pip-*.whl")
     single(wheels, "botlab_python-*.whl")
+
+
+def stage_cpu_runtime(folder: Path, tags: list[str]) -> None:
+    """Replace only the resolved CPU wheel, before hashing the offline bundle."""
+    if "cp38" not in tags or "manylinux_2_27_aarch64" not in tags:
+        return
+    wheels = folder / "wheels"
+    resolved = list(wheels.glob("onnxruntime-*.whl"))
+    if len(resolved) != 1 or not resolved[0].match("onnxruntime-1.19.2-cp38-cp38-*_aarch64.whl"):
+        return
+    # Keep the digest independent of the download location, including mirrors.
+    source = os.environ.get("OMO_ORT_WHEEL") or ORT_URL
+    target = wheels / ORT_WHEEL
+    if source.startswith("https://"):
+        print(f"Downloading {ORT_WHEEL}…", flush=True)
+        try:
+            with urlopen(source, timeout=90) as response, target.open("wb") as output:
+                shutil.copyfileobj(response, output)
+        except OSError as exc:
+            raise ValueError(f"Cannot download {ORT_WHEEL}. Set OMO_ORT_WHEEL to a local copy. {exc}") from exc
+    else:
+        local = Path(source).expanduser()
+        if not local.is_file():
+            raise ValueError(f"Missing {ORT_WHEEL}. Set OMO_ORT_WHEEL to the verified wheel path.")
+        shutil.copyfile(local, target)
+    if sha256(target) != ORT_SHA256:
+        target.unlink()
+        raise ValueError(f"SHA-256 mismatch for {ORT_WHEEL}")
+    resolved[0].unlink()
+    print(f"Selected {ORT_WHEEL}", flush=True)
 
 
 def npu_version(board: dict) -> str:
@@ -402,6 +438,8 @@ def pack(output: Path, board: dict, revision: str | None = None,
         folder = Path(tmp) / "package"
         folder.mkdir()
         prepare(folder, tags, revision)
+        if accelerator is None:
+            stage_cpu_runtime(folder, tags)
         npu = None
         if accelerator is not None:
             # The package's own board_services.py installs the tools, from the same revision as OMO.
@@ -473,6 +511,8 @@ def install(host: str, device: str | None = None, revision: str | None = None,
         folder = Path(tmp) / (".omo-upload-" + secrets.token_hex(12))
         folder.mkdir(mode=0o700)
         prepare(folder, tags, revision)
+        if not npu_version(board):
+            stage_cpu_runtime(folder, tags)
         command = apply_command(folder, device, ros_setup, token)
         print("Transferring the offline installation bundle…", flush=True)
         subprocess.run(["scp", "-r", folder.name, f"{host}:."], cwd=tmp, check=True)
