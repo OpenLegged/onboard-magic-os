@@ -52,7 +52,7 @@ flowchart TB
 ### 配对与部署
 
 1. [安装器](https://github.com/OpenLegged/onboard-magic-os/blob/main/scripts/board_services.py)配置一个用户服务 `omo-hil-controller.service`。SSH 脚本的 `connect` 和板卡上的 `omo start` 都按需启动同一个进程。AI 安装流程使用 `omo start --autostart`，在服务就绪后启用 `omo-hil.target` 和账号的 linger，使服务退出登录后继续运行、开机时自动启动。`omo status` 只读服务状态、自启设置、设备 ID 和地址。`omo token` 显示已有的直连令牌。网关在 `127.0.0.1:50060` 接受 SSH 转发，自动跟踪局域网和 USB 网卡，在私网 IPv4 地址上使用同一端口。SSH 按网页来源临时授权，私网通过独立令牌建立[应用层加密连接](board-channel.md)。
-2. [控制器网关](https://github.com/OpenLegged/onboard-magic-os/blob/main/src/omo/ros/serve.py)为两个入口共用一个设备 ID、独占锁和 `~/botlab` 目录。认证后，两种连接可使用相同的部署、仿真和真机功能。网页完成 HIL v2 的 `hello` 和 `pipe.open`（`omo`）后，部署管理与网页 HIL v3 消息复用该连接。运行期间这条连接的 socket 交给控制子进程直接读写，网关只中转管理帧；见[页面链路与控制器进程](page-link.md)。
+2. [控制器网关](https://github.com/OpenLegged/onboard-magic-os/blob/main/src/omo/ros/serve.py)为两个入口共用一个设备 ID、运行控制权和 `~/botlab` 目录。最多两个客户端可以分别观测，同一时刻仅启动方能控制运行。认证后，两种连接可使用相同的部署、仿真和真机功能。网页完成 HIL v2 的 `hello` 和 `pipe.open`（`omo`）后，部署管理与网页 HIL v3 消息复用该连接。运行期间这条连接的 socket 交给控制子进程直接读写，网关只中转管理帧；见[页面链路与控制器进程](page-link.md)。
 3. [管理器](https://github.com/OpenLegged/onboard-magic-os/blob/main/src/omo/manage.py)按 `project_id` 和 `build_id` 管理部署，每个项目只有一个当前版本。选中构建后，配对服务可以在独立进程预热静态控制计划。运行时仍逐次核对归档和授权，保存实际构建、日志和结果。详见[启动与复用](hil.md#启动与复用)。
 4. 项目 Python 在板端服务账号下运行。子进程和环境过滤用于管理运行状态，项目仍拥有该账号的系统权限。请只运行可信项目。网页连接授权、项目启停授权和本次真机动作确认各自独立。
 

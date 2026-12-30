@@ -111,7 +111,7 @@ The tunnel forwards a local port to the board. The terminal command authorizes t
 
 ## 3. After connecting
 
-Both connections share one device ID, the projects and run history in `~/botlab`, project approvals and an exclusive device lock. Before switching, stop the task, wait for confirmation and disconnect the active client.
+Both connections share one device ID, the projects and run history in `~/botlab`, project approvals and an exclusive device lock. A phone and a computer can connect directly at the same time if at least one supports dual connections. Connect the computer first when using an SSH tunnel. Either can start a run when idle. Only the starter can control or stop it. The other can keep observing. If the starter disconnects, wait for shutdown and restoration to finish before explicitly starting a new run.
 
 **HIL can move a physical robot.** The board runs the project's `lifecycle.on_start` and `on_stop` steps in the listed order. A damping step requires physical output checks, even in HIL. After normal completion or an explicit stop, the board sends damping commands to the robot only once simulation stop is confirmed.
 

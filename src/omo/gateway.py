@@ -10,7 +10,7 @@ from botlab.inference import controller_inference_info
 from .contract import WEB_PROTOCOL
 
 
-def serve_controller(stream, wire, *, wrap=None, owner=None, sensor_owner=None) -> None:
+def serve_controller(stream, wire, *, wrap=None, owner=None, sensor_owner=None, admit=None, allow_sensor=True) -> None:
     """Only discovery and opening the controller pipe belong on the outer wire.
 
     Keep the same stream (including any buffered bytes and the SSH lease)
@@ -22,6 +22,10 @@ def serve_controller(stream, wire, *, wrap=None, owner=None, sensor_owner=None) 
     message = receive(stream)
     if message.binary or message.get("op") != "hello":
         send(stream, {"ok": False, "error": "Expected HIL hello before opening the OMO pipe"})
+        return
+    multi = message.get("multi_client")
+    if admit is not None and not admit(type(multi) is int and multi == 1):
+        stream.websocket.close(1008, "device busy")
         return
     send(stream, {"ok": True, "device": {
         "hostname": platform.node(),
@@ -39,7 +43,7 @@ def serve_controller(stream, wire, *, wrap=None, owner=None, sensor_owner=None) 
         send(stream, {"ok": False, "error": "Open the omo pipe for controller deployment and execution"})
         return
     name = message.get("name")
-    if name == "omo-sensor":
+    if name == "omo-sensor" and allow_sensor:
         if sensor_owner is not None and not sensor_owner.acquire(blocking=False):
             stream.websocket.close(1008, "sensor pipe busy")
             return
