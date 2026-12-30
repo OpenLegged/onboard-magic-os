@@ -695,6 +695,70 @@ def _why(run: _Run, ended: str, code: int) -> str | None:
     return f"exit code {code}"
 
 
+class ControlBusy(Refused):
+    """A different authenticated connection is using the controller."""
+
+    def __init__(self):
+        super().__init__("Another client controls this device")
+
+
+class DeviceControl:
+    """Serialize launches and mutations across the device's independent page links.
+
+    A connection number is local to a wire. Include the keeper as well, so neither
+    a matching stream ID on the other wire nor a reconnect can inherit a lease.
+    Never hold the mutex over file work, subprocess I/O or a keeper lock.
+    """
+
+    _LOCAL = frozenset({
+        "status", "inspect", "projects.list", "ros.topics", "robot.observe",
+        "robot.model", "robot.model.read", "robot.alive", "robot.close", "terminal.close",
+    })
+
+    def __init__(self, upgrade=None):
+        self.upgrade = upgrade
+        self._lock = threading.Lock()
+        self._owner = None
+        self._writer = None
+        self._writes = 0
+
+    def capabilities(self, keeper, connection):
+        with self._lock:
+            busy = self._owner is not None and self._owner != (keeper, connection)
+        return {"multi_client": 1, **({"control_busy": True} if busy else {})}
+
+    def release(self, keeper, connection):
+        with self._lock:
+            if self._owner == (keeper, connection):
+                self._owner = None
+
+    @contextmanager
+    def request(self, keeper, connection, op):
+        if op in self._LOCAL:
+            yield
+            return
+        peer = keeper, connection
+        with self._lock:
+            if self._owner not in (None, peer) or self._writer not in (None, peer):
+                raise ControlBusy()
+            # Reserve before project preparation. Concurrent terminal requests
+            # and a nested cancellation may belong to the same page.
+            claim = op == "start" and self._owner is None
+            if claim:
+                self._owner = peer
+            self._writer = peer
+            self._writes += 1
+        try:
+            yield
+        finally:
+            if claim and not keeper.running:
+                self.release(*peer)  # failed, cancelled or awaiting approval
+            with self._lock:
+                self._writes -= 1
+                if not self._writes:
+                    self._writer = None
+
+
 class Keeper:
     """Answers management on ``bus`` — the adapter's side of the stream — for
     the device this runs on. The management thread serializes requests but
@@ -715,6 +779,7 @@ class Keeper:
         device: str | None = None,
         inspection: Callable[[], dict] | None = None,
         upgrade=None,
+        control: DeviceControl | None = None,
         ros: str | None = None,
         ros_version: int | None = None,
         ros_topics: Callable[[], dict] | None = None,
@@ -742,6 +807,7 @@ class Keeper:
         self._runtime = _runtime_record()
         self._inspection = inspection
         self._upgrade = upgrade
+        self._control = control
         self._ros = ros
         self._ros_version = ros_version
         self._ros_topics_provider = ros_topics
@@ -796,10 +862,11 @@ class Keeper:
             "terminal.close": self._terminal_close,
         }
 
-    def start(self) -> None:
+    def start(self, *, secondary=False) -> None:
         self._runs.mkdir(parents=True, exist_ok=True)
-        self._sweep()
-        self._recall()
+        if not secondary:
+            self._sweep()
+            self._recall()
         self._bus.subscribe(REQUEST, self._asked)
         self._thread = threading.Thread(target=self._work, name="omo-manage", daemon=True)
         self._thread.start()
@@ -908,8 +975,7 @@ class Keeper:
                     self._terminals.close_all()
                     self._terminal_connection = connection
                 try:
-                    op = self._ops[request["op"]]
-                    answer = {"ok": True, **op(request)}
+                    answer = self._dispatch(connection, request)
                 except (OmoError, HilError) as error:
                     answer = {"ok": False, "error": str(error)}
                 except Exception as error:
@@ -1027,15 +1093,24 @@ class Keeper:
         if self._upgrade is not None:
             self._upgrade.cancel()
 
+    def _dispatch(self, connection, request):
+        op = self._ops.get(request["op"])
+        if op is None:
+            raise Refused(f"no such request: {request['op']}")
+        if self._control is None:
+            return {"ok": True, **op(request)}
+        try:
+            with self._control.request(self, connection, request["op"]):
+                return {"ok": True, **op(request)}
+        except ControlBusy as error:
+            return {"ok": False, "code": "control_busy", "error": str(error)}
+
     def _answer(self, request: dict) -> None:
         if request["op"] not in {"ownership.approve", "status", "log", "projects.list", "inspect",
                                  "robot.alive", "robot.input", "robot.probe", "robot.model", "robot.model.read"}:
             self._approval = None
         try:
-            op = self._ops.get(request["op"])
-            if op is None:
-                raise Refused(f"no such request: {request['op']}")
-            answer = {"ok": True, **op(request)}
+            answer = self._dispatch(self._connection, request)
         except ApprovalRequired as error:
             if self._bus.paired_browser(self._connection):
                 self._approval = PendingApproval.issue(error, request["build_id"])
@@ -1053,10 +1128,11 @@ class Keeper:
         self._bus.publish(REPLY, json.dumps({"id": request["id"], **answer}),
                           expected_connection=self._connection)
 
-    def _notice(self, event: str, **what) -> None:
-        """What the device says unasked — to whoever is listening, and to
-        nobody if the link is down: it is all in the record a page reads."""
-        self._bus.publish(EVENT, json.dumps({"event": event, **what}))
+    def _run_event(self, run, event):
+        # A standalone simulation can outlive a link. Paired pages on a
+        # multi-client board must never receive a predecessor's live events.
+        connection = run.connection if self._control else None
+        self._stream_event(connection, event, run=run.record)
 
     def _terminal_event(self, event: dict) -> None:
         """Terminal output and exit go to the page that owns the session."""
@@ -1129,13 +1205,20 @@ class Keeper:
             request["query"], env=_host_environment(), device=self._device, version=self._ros_version,
         ))}
 
+    def _control_status(self):
+        return self._control.capabilities(self, self._connection) if self._control else {}
+
     def _status(self, request: dict) -> dict:
         with self._lock:
+            control = self._control_status()
             run = self._run.record if self._run is not None else self._last
+            if control.get("control_busy"):
+                run = None
         paired = bool(self._device and self._bus.paired_browser(self._connection))
         return {
             "service": "omo",
             "capabilities": {
+                **control,
                 "control_plan": plan_contract.capabilities(),
                 "simulation": self._simulation is not None,
                 "pause": self._simulation is not None,
@@ -1180,7 +1263,8 @@ class Keeper:
 
     def _not_upgrading(self) -> None:
         # The upgrade restarts this service. Nothing may be controlling a robot then.
-        if self._upgrade is not None and self._upgrade.active:
+        upgrade = self._control.upgrade if self._control else self._upgrade
+        if upgrade is not None and upgrade.active:
             raise Refused("An OMO upgrade is in progress")
 
     def _upload(self, request: dict) -> dict:
@@ -1330,7 +1414,7 @@ class Keeper:
             heartbeat(run.process)
         elif self._monitor and self._monitor.stream == stream:
             heartbeat(self._monitor.process)
-        return {}
+        return self._control_status()
 
     def _input(self, request):
         """A snapshot never renews the lease or changes the selected deployment."""
@@ -1842,7 +1926,7 @@ class Keeper:
                 with self._lock:
                     run.record = {**run.record, "restoring": True}
                 with suppress(Exception):
-                    self._notice("run.restoring", run=run.record)
+                    self._run_event(run, "run.restoring")
 
             def damping(step):
                 from .real.damping import run_hil_damping
@@ -1882,7 +1966,7 @@ class Keeper:
                 if physical and line.strip() == "omo-restoring":
                     run.record = {**run.record, "restoring": True}
                     with suppress(Exception):
-                        self._notice("run.restoring", run=run.record)
+                        self._run_event(run, "run.restoring")
                     continue
                 run.feed(line.rstrip("\n"))
         code = run.process.wait()
@@ -2011,8 +2095,10 @@ class Keeper:
             self._last = record
             run.record = record
             self._keep(record)
+        if self._control:
+            self._control.release(self, run.connection)
         run.done.set()
-        self._notice("run.ended", run=record)
+        self._run_event(run, "run.ended")
 
     def _overdue(self, run: _Run) -> None:
         """Still going past its time and the grace: its own end is not
