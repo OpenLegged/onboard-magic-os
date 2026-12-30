@@ -1462,9 +1462,16 @@ class Keeper:
             heartbeat(self._monitor.process)
         return self._control_status()
 
+    @staticmethod
+    def _reject_motion_override(request):
+        # A confirmation for a selected motion cannot authorize the deployed default.
+        if "parameters" in request or "motion_id" in request:
+            raise Refused("This device does not support real motion selection or switching")
+
     def _input(self, request):
         """A snapshot never renews the lease or changes the selected deployment."""
         self._paired()
+        self._reject_motion_override(request)
         with self._lock:
             run = self._run
             if (not run or run.keyboard is None or run.connection != self._connection
@@ -1593,6 +1600,7 @@ class Keeper:
 
     def _physical(self, request, project, build):
         self._paired()
+        self._reject_motion_override(request)
         monitor = self._monitor
         if (not monitor or monitor.connection != self._connection or monitor.selection != (project, build)
                 or request.get("stream") != monitor.stream or request.get("device") != self._device

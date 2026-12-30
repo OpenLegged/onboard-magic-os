@@ -186,6 +186,27 @@ def observed(board):
     return pages, dict(mode="real", device=DEVICE, confirm_motion=True, **selection)
 
 
+def test_unsupported_motion_selection_never_runs_the_default(observed):
+    pages, start = observed
+    owner = pages[0]
+    overrides = [{"parameters": {"motion_id": 1}}, {"motion_id": 0}]
+    for fields in overrides:
+        reply = owner.ask("start", **start, **fields)
+        assert not reply["ok"] and "motion selection" in reply["error"]
+        assert owner.keeper._run is None
+
+    reply = owner.ask("start", **start)
+    assert reply["ok"], reply
+    target = dict(run_id=reply["run"]["id"], stream=STREAM)
+    for fields in overrides:
+        reply = owner.ask("robot.input", **target, seq=1, tick=monotonic(),
+                          reset=False, pressed=["KeyW"], **fields)
+        assert not reply["ok"] and "motion selection" in reply["error"]
+    # Rejected inputs did not consume a sequence number or change the lease.
+    assert owner.ask("robot.input", **target, seq=1, tick=monotonic(), reset=False, pressed=[])["accepted"]
+    assert owner.ask("stop", user_stop=True, **target)["ok"]
+
+
 def busy(reply):
     assert not reply["ok"] and reply["code"] == "control_busy", reply
     assert reply["error"] == "Another client controls this device"
