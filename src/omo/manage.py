@@ -822,6 +822,7 @@ class Keeper:
         self._thread: threading.Thread | None = None
         self._terminal_thread: threading.Thread | None = None
         self._preparation: threading.Thread | None = None
+        self._compilation_finished = threading.Event()
         self._closing = threading.Event()
         self._lock = threading.Lock()
         self._run: _Run | None = None
@@ -883,7 +884,10 @@ class Keeper:
                 self._accelerate(project["id"], project["current_build_id"])
 
         def work():
-            print(control_loop.compile_once(self._closing), flush=True)
+            try:
+                print(control_loop.compile_once(self._closing), flush=True)
+            finally:
+                self._compilation_finished.set()
             if converts() and not self._closing.is_set():
                 threading.Thread(target=convert, daemon=True).start()
 
@@ -987,9 +991,26 @@ class Keeper:
         finally:
             self._terminals.close_all()
 
+    def _report_initialization(self) -> None:
+        """A listening gateway alone cannot confirm the management loop is usable."""
+        error = None
+        try:
+            control_loop.require()
+            self._status({})
+        except Exception as exc:
+            error = str(exc) or type(exc).__name__
+        try:
+            self._upgrade.report_initialization(error)
+        except OSError as exc:
+            # The installer has its own deadline. Keep serving status and logs.
+            print(f"omo: cannot report initialization: {exc}", file=sys.stderr, flush=True)
+
     def _work(self) -> None:
         try:
             while True:
+                if self._upgrade is not None and self._compilation_finished.is_set() and not self._closing.is_set():
+                    self._compilation_finished.clear()
+                    self._report_initialization()
                 run = self._run
                 if (run is not None and run.timing is not None and not run.exited.is_set()
                         and time.monotonic() >= run.next_timing_at):

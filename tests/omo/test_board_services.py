@@ -1210,7 +1210,41 @@ def test_ros_usable_sources_the_script_for_the_release_interpreter(rig, monkeypa
 
     monkeypatch.setattr(board.subprocess, "run", slow)
     assert "timed out" in rig.usable(rig.release, setup)
-@pytest.mark.parametrize("fails", [None, "install_release", "start"])
+
+
+def test_initialization_waits_for_this_service_even_when_reinstalling(rig, monkeypatch):
+    from omo.upgrade import Upgrade
+
+    board.main(INSTALL)
+    board.ensure_services(rig.root, "omo-lab")
+    service = rig.services[board.CONTROLLER]
+    service["InvocationID"] = "second"
+    rig.proc_sockets()
+    monkeypatch.setattr(board, "ready", rig.ready)
+    assert not board.ready(invocation="first")
+    monkeypatch.setattr(sys, "prefix", str(rig.release))
+    upgrade = Upgrade(rig.root)
+    monkeypatch.setenv("INVOCATION_ID", "first")
+    upgrade.report_initialization(None)
+    with pytest.raises(ValueError, match="Timed out"):
+        board.wait_for_initialization(rig.root, timeout=0)
+
+    monkeypatch.setenv("INVOCATION_ID", "second")
+    monkeypatch.setattr(board.time, "sleep", lambda _: upgrade.report_initialization(None))
+    board.wait_for_initialization(rig.root, timeout=1)
+    upgrade.report_initialization("no space left")
+    with pytest.raises(ValueError, match="no space left"):
+        board.wait_for_initialization(rig.root)
+    upgrade.report_initialization(None)
+    rig.proc_sockets(port=8766)
+    with pytest.raises(ValueError, match="listener"):
+        board.wait_for_initialization(rig.root)
+    service["ActiveState"] = "failed"
+    with pytest.raises(ValueError, match="stopped"):
+        board.wait_for_initialization(rig.root)
+
+
+@pytest.mark.parametrize("fails", [None, "install_release", "start", "compile"])
 def test_upgrade_restarts_on_the_new_release_or_restores_the_old_one(rig, monkeypatch, fails):
     package = rig.root / "upgrade/package"
     (package / "wheels").mkdir(parents=True)
@@ -1244,6 +1278,16 @@ def test_upgrade_restarts_on_the_new_release_or_restores_the_old_one(rig, monkey
                 raise ValueError("not ready")
 
     stops = []
+
+    def initialize(root):
+        state = json.loads((root / "upgrade.json").read_text())
+        assert state["state"] == "restarting" and state["phase"] == "initializing"
+        assert board.installed_release(root) == new
+        states.append(state["phase"])
+        if fails == "compile":
+            raise ValueError("compilation failed")
+
+    monkeypatch.setattr(board, "wait_for_initialization", initialize)
     monkeypatch.setattr(board, "run_step", run_step)
     monkeypatch.setattr(board, "systemctl", lambda *args, **kw: stops.append(args))
     code = None
@@ -1258,7 +1302,8 @@ def test_upgrade_restarts_on_the_new_release_or_restores_the_old_one(rig, monkey
         assert code == 0 and state["state"] == "done" and board.installed_release(rig.root) == new
         assert steps == [("install_release.py", "install"), ("board_services.py", "install"),
                          ("board_services.py", "start")]
-        assert states == ["installing", "restarting", "restarting"] and len(stops) == 1
+        assert states == ["installing", "restarting", "restarting", "initializing"] and len(stops) == 1
+        assert "phase" not in state
         return
     assert code and state["state"] == "failed" and state["restored"]
     assert board.installed_release(rig.root) == rig.release
@@ -1269,7 +1314,8 @@ def test_upgrade_restarts_on_the_new_release_or_restores_the_old_one(rig, monkey
     else:
         assert steps[3:] == [("install_release.py", "rollback"), ("previous_services.py", "install"),
                              ("board_services.py", "start")]
-        assert state["error"] == "not ready" and len(stops) == 2
+        assert state["error"] == ("compilation failed" if fails == "compile" else "not ready")
+        assert "phase" not in state and len(stops) == 2
 
 
 VERSION = "rknn 2.5.0 python 3.10"
@@ -1300,6 +1346,7 @@ def installed_tools(home, version=None):
 
 def upgrade_with_tools(rig, monkeypatch, *, fails=None, npu=None, blob=None):
     """The package the service leaves for the unit, and a recording stand-in for the release switch."""
+    monkeypatch.setattr(board, "wait_for_initialization", lambda root: None)
     package = rig.root / "upgrade/package"
     (package / "wheels").mkdir(parents=True)
     (package / "wheels/pip-25-py3-none-any.whl").touch()
@@ -1459,13 +1506,19 @@ def test_install_plugin_switches_atomically_and_rolls_back_on_restart_failure(ri
         (staged / "version").write_text("rknn 2.5.0 python 3.10", encoding="ascii")
         return "rknn 2.5.0 python 3.10"
 
+    def initialize(root):
+        state = json.loads((root / "upgrade.json").read_text())
+        assert state["state"] == "restarting" and state["phase"] == "initializing"
+        restarts.append("initialized")
+
+    monkeypatch.setattr(board, "wait_for_initialization", initialize)
     monkeypatch.setattr(board, "_download_online_plugin", fake_download)
     monkeypatch.setattr(board, "restart_release", lambda root, helper: restarts.append(helper))
     assert board.main(["install-plugin", "--root", str(rig.root), "--accelerator", "rknn", "--id", "e" * 64]) == 0
     state = json.loads((rig.root / "upgrade.json").read_text())
     assert state == {"id": "e" * 64, "revision": "plugin:rknn", "state": "done"}
     assert (rig.home / ".omo/npu/version").read_text(encoding="ascii") == "rknn 2.5.0 python 3.10"
-    assert not failed.exists() and len(restarts) == 1
+    assert not failed.exists() and restarts == [rig.root / "board_services.py", "initialized"]
 
     # Rollback when restart fails: previous version stays intact.
     def fake_download_next(root, accelerator, staged):
