@@ -201,7 +201,10 @@ def test_failed_ref_does_not_publish_even_with_a_packaged_success_record(r1, tmp
     (b"huixi,r1\0", ("huixi", "huixi-r1")),
     (b"hx,r10\0huixi,r1-pro\0vendor-hx,r1\0", None),
 ])
-def test_board_requires_a_complete_device_tree_tag(r1, tags, expected):
+def test_board_requires_a_complete_device_tree_tag(r1, tags, expected, monkeypatch):
+    # Isolate the device-tree fixture from a discrete GPU on the test machine.
+    monkeypatch.setattr(auto.hardware, "has_nvidia", lambda names: False)
+    monkeypatch.setattr(auto.hardware, "rdk_target", lambda names: None)
     auto.DEVICE_TREE.write_bytes(tags)
     assert auto.target() == expected
 
