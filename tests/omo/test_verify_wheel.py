@@ -19,6 +19,8 @@ def _wheel(tmp_path: Path, *, missing_doc: bool = False, missing_omo: bool = Fal
     wheel = tmp_path / "candidate-1-py3-none-any.whl"
     names = [
         "omo/acceleration/__init__.py", "omo/acceleration/cli.py", "omo/acceleration/runtime.py",
+        "omo/acceleration/gpu.py", "omo/acceleration/hardware.py", "omo/acceleration/ort_ep.py",
+        "omo/acceleration/bundled.py", "omo/acceleration/huixi_ref.py", "omo/acceleration/huixi.py",
         "omo/acceleration/auto.py", "omo/acceleration/prepare.py", "omo/acceleration/compilers.py", "omo/acceleration/bpu.py",
         "omo/acceleration/rknn.py", "omo/gateway.py", "omo/board_channel.py", "omo/network.py",
         "omo/__init__.py", "omo/_cli.py", "omo/__main__.py",
@@ -77,6 +79,8 @@ def test_gate_requires_omo_runtime_as_well_as_the_dependency(tmp_path):
 @pytest.mark.parametrize("name", [
     "omo/gateway.py", "omo/board_channel.py", "omo/network.py", "omo/acceleration/__init__.py", "omo/acceleration/cli.py",
     "omo/acceleration/runtime.py", "omo/acceleration/auto.py", "omo/acceleration/prepare.py", "omo/acceleration/compilers.py",
+    "omo/acceleration/gpu.py", "omo/acceleration/hardware.py", "omo/acceleration/ort_ep.py",
+    "omo/acceleration/bundled.py", "omo/acceleration/huixi_ref.py", "omo/acceleration/huixi.py",
     "omo/acceleration/bpu.py", "omo/acceleration/rknn.py",
 ])
 def test_gate_requires_the_omo_controller_gateway(tmp_path, name):
@@ -218,3 +222,16 @@ def test_lock_holds_the_commit_the_tag_named():
     lock = (ROOT / "uv.lock").read_text(encoding="utf-8")
     source = re.search(r"botlab-python\?rev=([^#\"]+)#([0-9a-f]{40})", lock)
     assert source and source.groups() == (BOTLAB_TAG, BOTLAB_COMMIT), source
+
+
+@pytest.mark.parametrize("asset", [
+    "omo_huixi_r1/__init__.py", "omo/acceleration/omo-r1-engine", "omo/driver/model.ref",
+    "omo/lib/librhinort.so.1", "omo/lib/libHxil.so.2", "omo/sdk/rhino_api.h",
+    "omo/omo_huixi_r1-0.1.0-py3-none-linux_aarch64.whl",
+])
+def test_huixi_plugin_and_system_assets_stay_out_of_omo(tmp_path, asset):
+    wheel = _wheel(tmp_path)
+    with zipfile.ZipFile(wheel, "a") as archive:
+        archive.writestr(asset, b"fixture")
+    with pytest.raises(ValueError, match="Huixi"):
+        VERIFY["verify_archive"](wheel)

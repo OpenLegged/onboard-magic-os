@@ -40,6 +40,12 @@
 
 Python 3.8 和 3.9 解析到 `websockets` 13.1 和 MuJoCo 3.2 或 3.3 系列。离线安装还要求目标架构、解释器 ABI 和 glibc 版本对应的二进制包齐全。OMO 本身是纯 Python；板端只在可选的 ROS 收发扩展可用时按目标 Python 的头文件重新编译，不能直接复制其他 Python 版本的扩展。
 
+**ARM64 的 ONNX Runtime 修复包。** SSH 首装和 `--pack` 以目标板平台为准。Linux ARM64 标准 CPython 3.8、glibc ≥ 2.27、默认 CPU 依赖解析为 ONNX Runtime 1.19.2 时，打包电脑用已验证的 `1.19.2+omo.1` 替换官方 wheel，再计算整包摘要。无需检测当前在线核心数。指定 `--accelerator` 的升级包和自动安装 RKNN 工具的 SSH 目标保留原解析。其他架构、Python 版本和依赖版本也保留原解析。
+
+默认由打包电脑从 [GitHub Releases](https://github.com/OpenLegged/onboard-magic-os/releases/tag/ort-1.19.2-omo.1) 下载修复包。无法直接访问 GitHub Releases 时，可将环境变量 `OMO_ORT_WHEEL` 指向已下载的 wheel 完整路径或 HTTPS 镜像地址。下载失败、文件缺失或与安装器内固定的 SHA-256 不符时停止打包。重新构建的归档可能因时间戳而摘要不同，更新摘要前需[重新验收](../tools/ort-cp38/validation.md)。板卡无需联网。
+
+板端安装脚本在切换环境前用独立进程执行 CPU 加法模型。进程崩溃、超时（30 秒）或结果错误时保留现有环境。此检查同样适用于复用和回滚。以 `current/release.json` 中的 `runtime.packages.onnxruntime` 确认发行版本，原生库仍报告 `1.19.2`。打包器从指定 OMO 修订版提取板端脚本，旧修订版不包含此推理检查。
+
 | 入口 | 用途 | 板内通信 |
 | --- | --- | --- |
 | `omo serve --device ID --direct-token-file 文件路径` | 安装器自动配置，同时支持回环 SSH 和私网直连，端口 `50060` | 支持 ROS 1 和 ROS 2，未安装 ROS 时使用本地进程通道 |
@@ -259,7 +265,9 @@ python3 -I board_services.py install
 python3 install_board.py --pack omo.tar --platform aarch64-3.10.12-2.35 --revision 版本标识
 ```
 
-只有已配对的加密连接能上传。板端核对 SHA-256、架构和 Python 版本后，由独立的 `omo-upgrade.service` 在原版本旁安装，再更新服务绑定的版本并重启。安装或启动失败时恢复原版本。结果写入 `~/.omo/runtime/upgrade.json`，日志用 `journalctl --user -u omo-upgrade` 查看。设备 ID、令牌和 `~/botlab` 保持不变。以下为首次安装或旧版 OMO 使用的 SSH 流程。
+只有已配对的加密连接能上传。板端核对 SHA-256、架构和 Python 版本后，由独立的 `omo-upgrade.service` 在原版本旁安装，再更新服务绑定的版本并重启。设备 ID、令牌和 `~/botlab` 保持不变。
+
+服务恢复连接后，首次编译控制循环可能还需几分钟。此时 `status.upgrade` 的 `state` 保持为 `restarting`，`phase` 为 `initializing`，旧版客户端仍会显示正在重启。新服务编译成功并能处理状态查询后，升级服务才写入 `done`。安装、启动或初始化失败（包括初始化超过 10 分钟）时，升级服务会尝试恢复原版本并记录 `failed`。可从 `~/.omo/runtime/upgrade.json` 查看结果，运行 `journalctl --user -u omo-upgrade -u omo-hil-controller` 查看日志。
 
 **带上板卡的推理库。** 板卡不联网时，网页上传的升级包可以把该板卡的推理库一起装上或更新。板端 `status` 的升级能力 `capabilities.upgrade` 如实声明板卡能用的推理库：设备树里有 Rockchip NPU、架构为 aarch64 且 Python 为 3.8–3.12 的板卡带 `accelerator: "rknn"`（与 SSH 安装器会装推理库的条件相同），网页据此在打包命令里加 `--accelerator rknn`。D-Robotics BPU 用板卡子系统自带的 `hbm_runtime`，其他板卡不用推理库，都不声明，命令与原先相同。
 
@@ -288,7 +296,7 @@ python3 install_board.py --pack omo.tar --platform aarch64-3.10.12-2.35 --accele
 
 1. 打包前在板上记录现状：`cat ~/.omo/npu/version`、`du -sh ~/.omo/npu`、`df -h ~`，并确认 `~/.omo/runtime/current/bin/python -c 'from omo.upgrade import _accelerator; print(_accelerator())'` 输出 `rknn`。
 2. 在联网电脑上运行网页「升级 OMO → 制作升级包」里的两条命令，确认带 `--accelerator rknn`；包应约 409 MB，`tar -xOf omo.tar omo-upgrade.json` 里 `format` 为 2 且有 `npu`。
-3. 网页选择该文件上传，等连接断开后重新连接。设备详情应显示「上次升级已完成」；板上 `cat ~/.omo/runtime/upgrade.json` 为 `done`，`journalctl --user -u omo-upgrade -n 50` 有 `installed` 一行。
+3. 网页选择该文件上传，等待 BotLab 自动重连（旧版页面可能需要手动重连）。初始化期间可查询状态。确认控制循环编译成功后，设备详情才显示「上次升级已完成」，板上 `cat ~/.omo/runtime/upgrade.json` 的 `state` 为 `done`。
 4. 板上核对：`cat ~/.omo/npu/version` 为 `rknn 2.5.0 python 3.10`（按板卡 Python 版本），`ls ~/.omo` 只有 `npu` 而没有 `npu.new`、`npu.old`，`find ~/.omo/npu -type f | wc -l` 约 25000，`~/.omo/runtime/upgrade` 已删除。部署带 ONNX 的项目（如 `examples/floating-arm`）并启动一次，运行日志里每个模型标 `NPU` 而不是 `CPU (…)`。
 5. 同版本跳过：再次上传同一个包，结果仍是「已完成」，日志为 `are already installed`，`~/.omo/npu` 的内容与修改时间不变。
 6. 损坏的推理库被拒绝：板上已是同版本时推理库根本不解包（见第 5 步），所以先把 `~/.omo/npu/version` 改成 `rknn 2.4.0 python 3.10` 模拟旧版本，再按第 2 步打一个包，解开后改动 `npu.tar.gz` 的任意一个字节，按原文件名重新打成 tar 上传。设备详情应显示失败，原因为 `The NPU tools in the package are damaged`；板上 `~/.omo/npu/version` 仍是改过的值，目录内容不变，服务仍在运行，`omo status` 为 `running`。最后把 `version` 改回 `rknn 2.5.0 python 3.10`。新版本启动失败并回滚到上一版推理库的路径由自动化测试覆盖（`tests/omo/test_board_services.py`），上板不复现。

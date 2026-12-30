@@ -1,9 +1,8 @@
-"""Put a project's models on the board's NPU or BPU without any setting.
+"""Prepare models for the board's NPU, BPU, RPU or NVIDIA GPU.
 
-A Rockchip board converts each new ONNX model once, compares it with the CPU result and
-keeps it by content digest. D-Robotics tools only run on a computer, so a BPU board uses
-the artifacts already placed in the cache. A model that cannot be accelerated runs on the
-CPU, and the run's log says why.
+Rockchip boards convert ONNX locally. D-Robotics and Huixi boards verify precompiled
+artifacts. NVIDIA boards compare ORT providers on the original ONNX. If a model
+stays on the CPU, the run log says why.
 """
 
 from __future__ import annotations
@@ -22,9 +21,11 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from ..control_loop import all_cpus
-from .runtime import file_digest, verification_benchmark, verified
+from . import hardware
+from .runtime import Selection, file_digest, verification_benchmark, verified
 
 DEVICE_TREE = Path("/proc/device-tree/compatible")
+_BUNDLE_LABELS = {"bpu": "BPU", "huixi": "RPU"}
 # The browser waits 120 s for a start. Leave room for unpacking and opening the controller.
 TIMEOUT = 80.0
 #: One batch at a time: a start waits for the conversion its deployment began.
@@ -39,17 +40,24 @@ def cache_home() -> Path:
     return Path.home() / ".omo" / "accelerators"
 
 
+def _cache_root(board: tuple[str, str]) -> Path:
+    backend, chip = board
+    return cache_home() / (backend if backend in _BUNDLE_LABELS else chip)
+
+
 def target() -> tuple[str, str] | None:
-    """The accelerator this board has, from its device tree."""
-    try:
-        names = DEVICE_TREE.read_bytes().decode("ascii", "replace")
-    except OSError:
-        return None
+    """Prefer board-specific accelerators. Only an isolated worker tries GPU drivers."""
+    names = hardware._read_compatible(DEVICE_TREE)
     chip = re.search(r"rockchip,(rk3588|rk3576|rk3568|rk3566|rk3562)", names)
     if chip:
         return "rknn", chip[1]
-    if re.search(r"(?:d-robotics|horizon|hobot),", names, re.IGNORECASE):
+    huixi = hardware.huixi_target(names)
+    if huixi:
+        return "huixi", huixi
+    if re.search(r"(?:d-robotics|horizon|hobot),", names, re.IGNORECASE) or hardware.rdk_target(names):
         return "bpu", "bpu"
+    if hardware.has_nvidia(names):
+        return "gpu", "nvidia"
     return None
 
 
@@ -58,19 +66,32 @@ def enabled() -> bool:
     return "OMO_ACCELERATORS" not in os.environ and os.environ.get("OMO_ORT_PROVIDER", "auto") == "auto"
 
 
+def project_backend() -> str | None:
+    """Backends that need project settings or a run-specific set of artifacts."""
+    board = target() if enabled() else None
+    if board and (board[0] == "gpu" or board[0] in _BUNDLE_LABELS):
+        return board[0]
+    return None
+
+
+def bundle_bindings(backend: str | None) -> dict[str, Selection] | None:
+    """An empty binding disables unverified bundles. GPU sessions use the original ONNX."""
+    return {} if backend in _BUNDLE_LABELS else None
+
+
 def converts() -> bool:
-    """Whether this board makes its own artifacts."""
-    board = target() if enabled() else None
-    return board is not None and board[0] == "rknn"
+    """Whether to prepare models in the background on deployment and service start."""
+    return enabled() and target() is not None
 
 
-def cached() -> list[Path]:
-    """Verified artifacts for this board where the accelerator beats CPU."""
-    board = target() if enabled() else None
+def cached(board=None) -> list[Path]:
+    """Verified compiled artifacts. GPU decisions use the project's original ONNX."""
     if board is None:
+        board = target() if enabled() else None
+    if board is None or board[0] == "gpu":
         return []
     result = []
-    for folder in sorted((cache_home() / board[1]).glob("[0-9a-f]*")):
+    for folder in sorted(_cache_root(board).glob("[0-9a-f]*")):
         if not verified(folder):
             continue
         recommended, _, _ = verification_benchmark(folder)
@@ -140,8 +161,9 @@ def _convert_process(model: Path, out: Path, chip: str, deadline: float) -> str 
     return reason
 
 
-def prepare_project(folder: Path, *, wait: bool = True, timeout: float = TIMEOUT) -> list[str]:
-    """Convert the project's new models. Returns one line per model for the run's log.
+def prepare_project(folder: Path, *, wait: bool = True, timeout: float = TIMEOUT,
+                    ort_threads: int | None = None, bindings: dict[str, Selection] | None = None) -> list[str]:
+    """Prepare the project's new models. Returns one line per model for the run's log.
 
     ``wait=False`` only reports. A real robot's start must keep its heartbeat and never waits.
     """
@@ -151,44 +173,75 @@ def prepare_project(folder: Path, *, wait: bool = True, timeout: float = TIMEOUT
     if board is None:
         return []
     backend, chip = board
-    models = {}
-    for path in sorted(folder.rglob("*.onnx")):
-        models.setdefault(file_digest(path), path)
-    cache = cache_home() / chip
     deadline = time.monotonic() + timeout
+    models = {}
+    pinned = set()
+    if backend == "gpu":
+        from . import gpu
+
+        pinned = gpu.pinned_sources(folder)
+    overrides = set()
+    for path in sorted(folder.rglob("*.onnx")):
+        key = file_digest(path)
+        if path in pinned:
+            overrides.add(key)
+        models.setdefault(key, path)
+    for key in overrides:
+        del models[key]
+    if not models:
+        return []
+    cache = _cache_root(board)
+    if backend == "gpu":
+        if ort_threads is None:
+            from ..adapter.manifest import MANIFEST_PATH, project_settings
+
+            ort_threads = project_settings(folder / MANIFEST_PATH).ort_threads
+        return gpu.prepare_project(
+            folder, models, cache, ort_threads, wait=wait, deadline=deadline, lock=_busy, bindings=bindings,
+        )
+    if backend in _BUNDLE_LABELS:
+        from . import bundled
+
+        # RDK boards share the legacy administrator cache but need chip-specific bundles.
+        model_target = hardware.rdk_target(hardware._read_compatible(DEVICE_TREE)) if backend == "bpu" else chip
+        lines, choices = bundled.prepare_project(
+            folder, models, cache, model_target, label=_BUNDLE_LABELS[backend], wait=wait, deadline=deadline, lock=_busy,
+        )
+        if bindings is not None:
+            bindings.update(choices)
+        return lines
     # The service may be converting another project. That does not concern a project that is ready.
     missing = any(not verified(cache / key) for key in models)
     held = wait and missing and _busy.acquire(timeout=max(0.0, timeout))
     try:
-        reasons = _convert_missing(models, cache, backend, chip, deadline, held)
+        reasons = _convert_missing(models, cache, chip, deadline, held)
     finally:
         if held:
             _busy.release()
     lines = []
-    accel_label = {"rknn": "NPU", "bpu": "BPU"}[backend]
     for key, path in models.items():
         if reasons.get(key):
             lines.append(f"omo: {path.relative_to(folder)}: CPU ({reasons[key]})")
             continue
-        rec, cpu_ms, accel_ms = verification_benchmark(cache / key)
-        if rec == "cpu":
-            detail = (
-                f"faster than {accel_label}: {cpu_ms:.3f} ms vs {accel_ms:.3f} ms"
-                if cpu_ms is not None and accel_ms is not None
-                else f"faster than {accel_label}"
-            )
-            lines.append(f"omo: {path.relative_to(folder)}: CPU ({detail})")
-        else:
-            lines.append(f"omo: {path.relative_to(folder)}: {accel_label}")
+        reason = cpu_reason(cache / key, "NPU")
+        status = f"CPU ({reason})" if reason else "NPU"
+        lines.append(f"omo: {path.relative_to(folder)}: {status}")
     return lines
 
 
-def _convert_missing(models, cache, backend, chip, deadline, convert_now) -> dict:
+def cpu_reason(folder: Path, label: str) -> str | None:
+    rec, cpu_ms, accel_ms = verification_benchmark(folder)
+    if rec != "cpu":
+        return None
+    if cpu_ms is None or accel_ms is None:
+        return f"faster than {label}"
+    return f"faster than {label}: {cpu_ms:.3f} ms vs {accel_ms:.3f} ms"
+
+
+def _convert_missing(models, cache, chip, deadline, convert_now) -> dict:
     missing = {key: path for key, path in models.items() if not verified(cache / key)}
     reasons = {}
-    if missing and backend != "rknn":
-        reasons = dict.fromkeys(missing, f"no verified artifact in {cache}, see docs/acceleration.md")
-    elif missing and not (npu_home() / "compiler").is_dir():
+    if missing and not (npu_home() / "compiler").is_dir():
         reasons = dict.fromkeys(missing, f"NPU tools are missing from {npu_home()}, install OMO again")
     elif missing and not convert_now:
         reasons = dict.fromkeys(missing, "not converted yet, run the project in simulation once")

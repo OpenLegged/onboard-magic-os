@@ -125,7 +125,8 @@ def pid_exists(pid: int) -> bool:
         return False
     except PermissionError:
         return True
-    return os.path.exists(f"/proc/{pid}")
+    # macOS has no procfs. A successful signal 0 already established liveness.
+    return sys.platform != "linux" or os.path.exists(f"/proc/{pid}")
 
 
 def wait_pid_file(path, timeout: float = 10.0) -> int:

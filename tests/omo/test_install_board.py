@@ -398,6 +398,50 @@ def prepared(helper: str):
     return prepare
 
 
+R1_PLUGIN = "omo_huixi_r1-0.1.0-py3-none-linux_aarch64.whl"
+
+
+def test_pack_huixi_puts_only_the_plugin_in_the_release_wheelhouse(monkeypatch, tmp_path):
+    def prepare(folder, tags, revision):
+        prepared(HELPER)(folder, tags, revision)
+        (folder / "install_release.py").write_bytes(Path(install_release.__file__).read_bytes())
+
+    monkeypatch.setattr(board, "prepare", prepare)
+    monkeypatch.setattr(board, "download_accelerator", lambda *a, **kw: pytest.fail("unexpected download"))
+    wheel = tmp_path / R1_PLUGIN
+    wheel.write_bytes(b"local plugin")
+    out = tmp_path / "r1.tar"
+    monkeypatch.setattr(sys, "argv", ["install_board.py", "--pack", str(out), "--platform",
+                                      "aarch64-3.10.12-2.35", "--accelerator", "huixi", "--plugin-wheel", str(wheel)])
+    assert board.main() == 0
+    with tarfile.open(out) as archive:
+        info = json.load(archive.extractfile("omo-upgrade.json"))
+        assert info["format"] == 1 and "npu" not in info and board.NPU_ARCHIVE not in archive.getnames()
+        assert [name for name in archive.getnames() if "huixi" in name] == [f"wheels/{wheel.name}"]
+        links = tmp_path / "wheels"
+        links.mkdir()
+        for name in archive.getnames():
+            if name.startswith("wheels/"):
+                (tmp_path / name).write_bytes(archive.extractfile(name).read())
+    assert (links / wheel.name).read_bytes() == wheel.read_bytes()
+    checks = install_release.manifest(install_release.dependencies(links))
+    assert info["wheelhouse_sha256"] == hashlib.sha256(checks.encode()).hexdigest()
+
+
+def test_pack_huixi_refuses_an_incompatible_installer_and_ambiguous_wheels(monkeypatch, tmp_path):
+    wheel = tmp_path / R1_PLUGIN
+    wheel.write_bytes(b"local plugin")
+    out = tmp_path / "r1.tar"
+    monkeypatch.setattr(board, "prepare", prepared(HELPER))
+    with pytest.raises(ValueError, match="cannot install the Huixi R1"):
+        board.pack(out, LINUX, accelerator="huixi", plugin_wheels=[wheel])
+    monkeypatch.setattr(board, "prepare", lambda *a: pytest.fail("unexpected download"))
+    for machine, wheels in (("x86_64", [wheel]), ("aarch64", [wheel, wheel]), ("aarch64", [tmp_path / "other.whl"])):
+        with pytest.raises(ValueError, match="one local omo_huixi_r1 wheel"):
+            board.pack(out, dict(LINUX, machine=machine), accelerator="huixi", plugin_wheels=wheels)
+    assert not out.exists()
+
+
 def test_pack_carries_the_npu_tools_as_one_checked_file(monkeypatch, tmp_path):
     monkeypatch.setattr(board, "prepare", prepared(HELPER))
     monkeypatch.setattr(board, "download_npu", fake_tools())
@@ -482,3 +526,86 @@ def test_pack_and_first_install_are_separate(monkeypatch, args):
     with pytest.raises(SystemExit) as stopped:
         board.main()
     assert stopped.value.code == 2
+
+
+@pytest.mark.parametrize("spec,version,replace", [
+    ("aarch64-3.8.10-2.31", "1.19.2", True),
+    ("aarch64-3.8.10-2.27", "1.19.2", True),
+    ("aarch64-3.8.10-2.26", "1.19.2", False),
+    ("aarch64-3.10.12-2.35", "1.19.2", False),
+    ("x86_64-3.8.10-2.31", "1.19.2", False),
+    ("aarch64-3.8.10-2.31", "1.18.1", False),
+])
+def test_cpu_wheel_selection(tmp_path, monkeypatch, spec, version, replace):
+    wheels = tmp_path / "wheels"
+    wheels.mkdir()
+    original = wheels / f"onnxruntime-{version}-cp38-cp38-manylinux_2_27_aarch64.whl"
+    original.write_bytes(b"official")
+    local = tmp_path / board.ORT_WHEEL
+    local.write_bytes(b"patched")
+    monkeypatch.setenv("OMO_ORT_WHEEL", str(local))
+    monkeypatch.setattr(board, "ORT_SHA256", board.sha256(local))
+    board.stage_cpu_runtime(tmp_path, board.wheel_tags(board.platform_spec(spec)))
+    assert original.exists() is not replace
+    assert (wheels / board.ORT_WHEEL).exists() is replace
+    assert len(list(wheels.glob("*.whl"))) == 1
+
+
+def test_cpu_wheel_integrity_before_replace(tmp_path, monkeypatch):
+    wheels = tmp_path / "wheels"
+    wheels.mkdir()
+    original = wheels / "onnxruntime-1.19.2-cp38-cp38-manylinux_2_27_aarch64.whl"
+    original.write_bytes(b"official")
+    tags = board.wheel_tags(board.platform_spec("aarch64-3.8.10-2.31"))
+    monkeypatch.setenv("OMO_ORT_WHEEL", str(tmp_path / "missing"))
+    with pytest.raises(ValueError, match="Missing"):
+        board.stage_cpu_runtime(tmp_path, tags)
+    monkeypatch.setenv("OMO_ORT_WHEEL", "https://example.invalid/ort.whl")
+    monkeypatch.setattr(board, "urlopen", lambda url, timeout: io.BytesIO(b"bad"))
+    with pytest.raises(ValueError, match="SHA-256 mismatch"):
+        board.stage_cpu_runtime(tmp_path, tags)
+    assert list(wheels.iterdir()) == [original]
+
+
+@pytest.mark.parametrize("ssh,accelerated", [(True, False), (False, False), (True, True), (False, True)])
+def test_ort_wheel_in_ssh_and_pack(tmp_path, monkeypatch, ssh, accelerated):
+    info = dict(LINUX, python=[3, 8], rknpu=accelerated, npu_tools="rknn 2.5.0 python 3.8")
+    original = "onnxruntime-1.19.2-cp38-cp38-manylinux_2_27_aarch64.whl"
+    expected = original if accelerated else board.ORT_WHEEL
+    monkeypatch.delenv("OMO_ORT_WHEEL", raising=False)
+    monkeypatch.setattr(board, "ORT_SHA256", hashlib.sha256(b"patched").hexdigest())
+
+    def download(url, timeout):
+        assert not accelerated
+        assert url == ("https://github.com/OpenLegged/onboard-magic-os/releases/download/"
+                       "ort-1.19.2-omo.1/" + board.ORT_WHEEL.replace("+", "%2B"))
+        return io.BytesIO(b"patched")
+
+    monkeypatch.setattr(board, "urlopen", download)
+
+    def prepare(folder, tags, revision):
+        prepared(HELPER)(folder, tags, revision)
+        (folder / "wheels" / original).write_bytes(b"official")
+
+    monkeypatch.setattr(board, "prepare", prepare)
+    if ssh:
+        staged = []
+
+        def run(args, **kw):
+            if args[0] == "scp":
+                wheels = Path(kw["cwd"]) / args[-2] / "wheels"
+                assert [p.name for p in wheels.glob("onnxruntime-*.whl")] == [expected]
+                staged.append(board.wheelhouse_sha256(wheels))
+            else:
+                assert staged[0] in args[-1]
+
+        monkeypatch.setattr(subprocess, "check_output", lambda *a, **kw: json.dumps(info))
+        monkeypatch.setattr(subprocess, "run", run)
+        board.install("user@host")
+        assert staged
+    else:
+        monkeypatch.setattr(board, "download_npu", fake_tools())
+        out = tmp_path / "bundle.tar"
+        board.pack(out, info, accelerator="rknn" if accelerated else None)
+        with tarfile.open(out) as archive:
+            assert [n for n in archive.getnames() if n.startswith("wheels/onnxruntime-")] == ["wheels/" + expected]

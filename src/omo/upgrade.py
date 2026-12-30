@@ -27,6 +27,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 from contextlib import suppress
 from pathlib import Path
 
@@ -107,6 +108,18 @@ class Upgrade:
                 **({"board": board} if board else {}),
                 **({"accelerator": primary, "accelerators": accelerators} if accelerators else {})}
 
+    def report_initialization(self, error: str | None) -> None:
+        """Acknowledge startup to the installer. Only the installer writes the upgrade outcome."""
+        result = {"invocation": os.environ["INVOCATION_ID"], "release": Path(sys.prefix).resolve().name,
+                  "ready": error is None}
+        if error is not None:
+            result["error"] = error
+        with tempfile.TemporaryDirectory(dir=self._root) as staging:
+            path = Path(staging) / "initialization.json"
+            path.write_text(json.dumps(result), encoding="utf-8")
+            path.chmod(0o600)
+            os.replace(path, self._root / path.name)
+
     def status(self) -> dict | None:
         """The last upgrade: ``installing``, ``restarting``, ``done`` or ``failed``."""
         try:
@@ -117,6 +130,7 @@ class Upgrade:
             # The unit may have written its outcome just before it ended.
             state = json.loads(self._state.read_text(encoding="utf-8"))
             if state["state"] in ("installing", "restarting"):
+                state.pop("phase", None)
                 state.update(state="failed", error="The upgrade was interrupted. Upgrade again.")
         return state
 

@@ -59,7 +59,7 @@ def test_prepared_policy_starts_with_fresh_session_and_keyboard(project, rig):
     @contextmanager
     def prepare(selected):
         assert selected == key
-        yield project, env, ProjectSettings(), {}, manage._ORPHAN_GUARD, []
+        yield project, env, ProjectSettings(), {}, manage._ORPHAN_GUARD, standby.PreparedModels([], None, {})
 
     with closing(standby.Standby()) as pool:
         pool.select(key, prepare)

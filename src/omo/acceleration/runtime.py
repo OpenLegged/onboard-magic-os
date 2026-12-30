@@ -33,7 +33,7 @@ def file_digest(path: Path) -> str:
     return hasher.hexdigest()
 
 
-def _manifest(folder: Path) -> tuple[dict, str]:
+def read_manifest(folder: Path) -> tuple[dict, str]:
     raw = (folder / "manifest.json").read_bytes()
     spec = json.loads(raw)
     if (not isinstance(spec, dict) or spec.get("version") != 1
@@ -54,7 +54,7 @@ def _checked_path(folder, spec):
 
 
 def load_artifact(folder: Path) -> tuple[dict, str, Path]:
-    spec, fingerprint = _manifest(folder)
+    spec, fingerprint = read_manifest(folder)
     return spec, fingerprint, _checked_path(folder, spec)
 
 
@@ -63,10 +63,12 @@ class Selection:
     folder: Path
     spec: dict
     options: dict
+    # Only set by the built-in GPU selector, never by an artifact manifest.
+    original_onnx: bool = False
 
 
-def _selection(folder: Path) -> Selection:
-    spec, fingerprint = _manifest(folder)
+def load_selection(folder: Path) -> Selection:
+    spec, fingerprint = read_manifest(folder)
     record = json.loads((folder / "verified.json").read_bytes())
     if (not isinstance(record, dict) or record.get("passed") is not True
             or record.get("manifest_sha256") != fingerprint
@@ -77,7 +79,7 @@ def _selection(folder: Path) -> Selection:
 
 def verified(folder: Path) -> bool:
     try:
-        _selection(folder)
+        load_selection(folder)
     except (OSError, ValueError):
         return False
     return True
@@ -104,13 +106,20 @@ def verification_benchmark(folder: Path) -> tuple[str, float | None, float | Non
     )
 
 
-def selected() -> dict[str, Selection]:
-    """The operator's explicit artifacts, otherwise the ones made for this board's NPU or BPU."""
+def selected(*, ort_threads: int | None = None) -> dict[str, Selection]:
+    """The operator's explicit artifacts, otherwise verified choices for this board."""
     value = os.environ.get("OMO_ACCELERATORS")
     if value is None:
-        from .auto import cached
+        from . import auto
 
-        folders = cached()
+        board = auto.target() if auto.enabled() else None
+        if board is None:
+            return {}
+        if board[0] == "gpu":
+            from . import gpu
+
+            return gpu.selections(auto.cache_home() / board[1], ort_threads)
+        folders = auto.cached(board)
     else:
         folders = [Path(item) for item in value.split(os.pathsep)] if value else []
     result = {}
@@ -118,7 +127,7 @@ def selected() -> dict[str, Selection]:
         if not folder.is_absolute():
             raise ValueError("OMO_ACCELERATORS requires absolute artifact directories")
         try:
-            choice = _selection(folder)
+            choice = load_selection(folder)
         except (OSError, ValueError) as exc:
             raise ValueError(f"Cannot use accelerator {folder}: {exc}") from exc
         key = choice.spec["onnx_sha256"]
@@ -126,6 +135,14 @@ def selected() -> dict[str, Selection]:
             raise ValueError(f"Multiple accelerators selected for the same ONNX model: {key}")
         result[key] = choice
     return result
+
+
+def selection_paths(bindings: Mapping[str, Selection]) -> str:
+    """An OMO_ACCELERATORS value for one controller, never persisted in the service."""
+    paths = [str(choice.folder) for choice in bindings.values()]
+    if any(os.pathsep in path for path in paths):
+        raise ValueError(f"Accelerator paths cannot contain {os.pathsep!r}")
+    return os.pathsep.join(paths)
 
 
 def _entry_points(group: str, name: str | None = None) -> list[Any]:
@@ -144,6 +161,7 @@ def _entry_points(group: str, name: str | None = None) -> list[Any]:
 _BUILTIN_BACKENDS = {
     "rknn": ("omo.acceleration.rknn", "create_backend"),
     "bpu": ("omo.acceleration.bpu", "create_backend"),
+    "cuda": ("omo.acceleration.ort_ep", "create_cuda_backend"),
     "tensorrt": ("omo.acceleration.ort_ep", "create_tensorrt_backend"),
     "openvino": ("omo.acceleration.ort_ep", "create_openvino_backend"),
     "qnn": ("omo.acceleration.ort_ep", "create_qnn_backend"),
@@ -399,9 +417,12 @@ def describe_model_backends(
         info: dict[str, Any] = {
             "backend": backend_name,
             "precision": spec["quant"],
-            "artifact": "model" + spec["format"],
         }
+        if not sel.original_onnx:
+            info["artifact"] = "model" + spec["format"]
         provider = spec.get("provider") or _KNOWN_PROVIDERS.get(backend_name)
+        if backend_name == "huixi" and spec["format"] == ".ref":
+            provider = "HuixiRhinoRT"
         if provider:
             info["provider"] = provider
         result[key] = info
@@ -415,20 +436,22 @@ class _Port:
     type: str = "tensor(float)"
 
 
-def _ports(kind, expected, actual):
-    def mapping(ports):
-        result = {}
-        for port in ports:
-            name = port["name"]
-            shape = tuple(port["shape"])
-            if (not isinstance(name, str) or not name or name in result or port["dtype"] != "float32"
-                    or not shape or any(type(d) is not int or d <= 0 for d in shape)):
-                raise ValueError(f"Invalid {kind} port: {port}")
-            result[name] = _Port(name, shape)
-        return result
+def port_map(kind, ports):
+    """Check the static float32 contract before using any cached model metadata."""
+    result = {}
+    for port in ports:
+        name = port["name"]
+        shape = tuple(port["shape"])
+        if (not isinstance(name, str) or not name or name in result or port["dtype"] != "float32"
+                or not shape or any(type(d) is not int or d <= 0 for d in shape)):
+            raise ValueError(f"Invalid {kind} port: {port}")
+        result[name] = _Port(name, shape)
+    return result
 
-    original = mapping(expected)
-    if not original or mapping(actual) != original:
+
+def _ports(kind, expected, actual):
+    original = port_map(kind, expected)
+    if not original or port_map(kind, actual) != original:
         raise ValueError(f"Accelerator {kind} names or shapes differ from the ONNX model")
     return original
 
@@ -444,6 +467,14 @@ def _session_ports(kind: str, expected: list[dict], ports: Sequence[Any]) -> dic
     return _ports(kind, expected, actual)
 
 
+def check_runtime_identity(spec: dict) -> None:
+    if spec.get("backend") == "huixi" and "runtime_identity" in spec:
+        from .huixi_ref import cache_identity
+
+        if spec["runtime_identity"] != cache_identity():
+            raise ValueError("Huixi runtime changed, verify the REF again")
+
+
 class AcceleratorSession:
     """The small session interface shared by graph nodes and Model.predict: bound buffers only.
 
@@ -453,6 +484,7 @@ class AcceleratorSession:
     """
 
     def __init__(self, spec, path, options, *, onnx_bytes: bytes | None = None):
+        check_runtime_identity(spec)
         self._backend = create_backend(spec["backend"], options)
         meta = self._backend.describe()
         if (meta.get("backend") != spec["backend"]
@@ -469,7 +501,7 @@ class AcceleratorSession:
                 resource_id=spec.get("onnx_sha256", ""),
                 onnx_bytes=onnx_bytes if onnx_bytes is not None else b"",
                 onnx_sha256=spec["onnx_sha256"],
-                artifact_path=Path(path),
+                artifact_path=Path(path) if path is not None else None,
             )
             session = self._backend.open(source, options)
             try:
@@ -485,6 +517,8 @@ class AcceleratorSession:
                         self.info[k] = v
                 if isinstance(session_info.get("provider"), str):
                     self.info["providers"] = [session_info["provider"]]
+                if path is None and session_info.get("providers"):
+                    self.info["providers"] = list(session_info["providers"])
             self._delegate = session
             return
         self._handle, ins, outs = self._backend.load(path)
@@ -534,6 +568,10 @@ def open_selected(model: bytes, selections: dict[str, Selection]) -> Accelerator
     choice = selections.get(key)
     if choice is None:
         return None
+    if choice.original_onnx:
+        from .gpu import open_session, project_pins
+
+        return None if project_pins(key) else open_session(model, choice)
     path = _checked_path(choice.folder, choice.spec)
     session = AcceleratorSession(choice.spec, path, choice.options, onnx_bytes=model)
     session.info["onnx_sha256"] = key

@@ -1,22 +1,57 @@
 import base64
+import subprocess
+import sys
 from types import SimpleNamespace
 
 import pytest
 from botlab import open_headless
 from botlab._project import PLAN_FILE, load_project
 from botlab._release import _compiled_plan
+from botlab.control_plan import build_registry
 from botlab.hil.artifacts import build_digest
 from botlab.hil.protocol import HilError
 
 from omo._errors import AdapterError
 from omo._pin import BOTLAB_COMMIT
 from omo.manage import Keeper, Refused, pack_archive
-from omo.plan_contract import capabilities, require_target
+from omo.plan_contract import _static_nodes, capabilities, require_target
 
 
 def document(kind):
     return {"compiledController": {"version": 1, "runtime": {"abi": 1, "requiredNodeTypes": []},
                                    "plan": {"nodes": [{"type": kind}]}}}
+
+
+def test_status_matches_the_pinned_runtime_registry():
+    assert capabilities()["hil"]["nodes"] == sorted(set(build_registry()) - {"proc-python"})
+
+
+def test_first_status_does_not_load_the_controller_runtime(tmp_path):
+    # Use a fresh interpreter so imports in earlier tests cannot hide a cold-start regression.
+    probe = """
+import sys
+from pathlib import Path
+from omo.manage import Keeper
+
+status = Keeper(None, Path(sys.argv[1]))._status({})
+assert "obs-camera" in status["capabilities"]["control_plan"]["hil"]["nodes"]
+assert not {"mujoco", "numba", "botlab._runtime._processors._output",
+            "botlab._runtime._tape_kernel"}.intersection(sys.modules)
+"""
+    subprocess.run([sys.executable, "-c", probe, str(tmp_path)], check=True, timeout=30)
+
+
+@pytest.mark.parametrize("missing", ["numpy", "mujoco"])
+def test_gateway_without_runtime_extras_advertises_no_nodes(monkeypatch, missing):
+    monkeypatch.setitem(sys.modules, missing, None)
+    _static_nodes.cache_clear()
+    try:
+        caps = capabilities()
+        assert caps["hil"]["nodes"] == caps["real"]["nodes"] == []
+        with pytest.raises(AdapterError, match="obs-dof-pos"):
+            require_target(document("obs-dof-pos"), "real")
+    finally:
+        _static_nodes.cache_clear()
 
 
 def test_targets_check_actual_nodes_before_running():

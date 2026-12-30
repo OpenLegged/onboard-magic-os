@@ -29,6 +29,7 @@ class CompiledArtifact:
     cosine_sim: float | None = None
     reason: str = ""
     sidecar_ports: Path | None = None
+    target: str | None = None
 
 
 @runtime_checkable
@@ -59,7 +60,11 @@ def inspect_onnx_ports(onnx_path: Path) -> tuple[Ports, Ports]:
         session = ort.InferenceSession(content, providers=["CPUExecutionProvider"])
     except Exception as exc:
         raise ValueError(f"Cannot load ONNX model {onnx_path}: {exc}") from exc
+    return session_ports(session)
 
+
+def session_ports(session) -> tuple[Ports, Ports]:
+    """Static float32 contract shared by the compilers and on-board GPU validation."""
     def ports(nodes, kind):
         if not nodes:
             raise ValueError(f"ONNX model has no {kind} ports")
@@ -250,7 +255,10 @@ class BpuCompiler:
                 raise RuntimeError(f"Expected a single {fmt} artifact from OpenExplorer")
             path = _publish(produced[0], output_dir)
         return CompiledArtifact(path, fmt, self.name, "int8", inputs, outputs,
-                                reason=f"compiled for RDK {march} (int8)")
+                                reason=f"compiled for RDK {march} (int8)",
+                                # Keep other chip identifiers explicit so their output cannot
+                                # be mistaken for a legacy manifest without a target.
+                                target={"bayes-e": "rdk-x5", "nash-e": "rdk-s100"}.get(march, march))
 
 
 def discover_compilers() -> dict[str, Any]:

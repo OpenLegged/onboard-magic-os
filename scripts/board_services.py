@@ -268,7 +268,7 @@ def systemctl(*args: str, timeout: int = 25) -> str:
 
 def unit_states(*names: str, timeout: int = 25) -> list[dict]:
     """systemctl show separates the requested units with a blank line."""
-    properties = "LoadState,ActiveState,FragmentPath,DropInPaths,UnitFileState,MainPID,Wants"
+    properties = "LoadState,ActiveState,FragmentPath,DropInPaths,UnitFileState,MainPID,InvocationID,Wants"
     text = systemctl("show", *names, "--property=" + properties, timeout=timeout)
     return [dict(line.split("=", 1) for line in block.splitlines() if "=" in line)
             for block in text.strip().split("\n\n")]
@@ -423,9 +423,11 @@ def inspect_units(folder: Path, files: dict[str, str], env: Path) -> tuple[bool,
     return changed, states, retired
 
 
-def ready() -> bool:
+def ready(*, invocation: str | None = None) -> bool:
     # Check the controller's listener without opening a browser lease.
     service = status(CONTROLLER)
+    if invocation is not None and service.get("InvocationID") != invocation:
+        return False
     pid = int(service.get("MainPID", "0"))
     if not pid or service["ActiveState"] != "active":
         return False
@@ -624,6 +626,36 @@ def restart_release(root: Path, manager: Path) -> None:
               "start", "--root", root])
 
 
+def wait_for_initialization(root: Path, *, timeout: float = 600) -> None:
+    """Wait for the new management thread, without taking the browser's lease."""
+    # A cold control loop can take minutes. Keep the short listener check in
+    # ensure_services separate, including when restoring an older release.
+    deadline = time.monotonic() + timeout
+    release = installed_release(root).name
+    while True:
+        try:
+            result = json.loads((root / "initialization.json").read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            result = {}
+        if not isinstance(result, dict):
+            raise ValueError("Invalid OMO initialization record")
+        service = status(CONTROLLER)
+        if service["ActiveState"] != "active" or not service.get("InvocationID"):
+            raise ValueError("OMO stopped during initialization")
+        # Even reinstalling the same package starts a new systemd invocation.
+        if result.get("invocation") == service["InvocationID"]:
+            if result.get("release") != release:
+                raise ValueError("OMO started a different release")
+            if result.get("ready") is not True:
+                raise ValueError(result.get("error") or "OMO initialization failed")
+            if not ready(invocation=service["InvocationID"]):
+                raise ValueError("OMO lost its listener during initialization")
+            return
+        if time.monotonic() >= deadline:
+            raise ValueError("Timed out waiting for OMO control loop initialization")
+        time.sleep(1)
+
+
 def sha256(path: Path) -> str:
     digest = hashlib.sha256()
     with path.open("rb") as source:
@@ -780,6 +812,8 @@ def upgrade(root: Path, package: Path, identifier: str) -> None:
             if npu is not None:
                 npu.switch()
             restart_release(root, package / "board_services.py")
+            report("restarting", phase="initializing")
+            wait_for_initialization(root)
         except (ValueError, OSError, subprocess.SubprocessError) as exc:
             if installed_release(root) != before:
                 run_step([*install, "rollback"])
@@ -950,6 +984,8 @@ def install_plugin(
             raise
         replaced = True
         restart_release(root, root / "board_services.py")
+        report("restarting", phase="initializing")
+        wait_for_initialization(root)
         shutil.rmtree(kept, ignore_errors=True)
         if accelerator == "rknn":
             for old in (home / "accelerators").glob("*/*.failed"):

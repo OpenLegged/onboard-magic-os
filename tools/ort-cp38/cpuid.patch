@@ -1,0 +1,12 @@
+--- a/onnxruntime/core/common/cpuid_info.cc
++++ b/onnxruntime/core/common/cpuid_info.cc
+@@ -171,6 +171,9 @@
+         continue;
+       }
+       auto coreid = proc->linux_id;
++      if (coreid < 0 || static_cast<size_t>(coreid) >= core_uarchs_.size()) {
++        continue;
++      }
+       auto uarch = corep->uarch;
+       core_uarchs_[coreid] = uarch;
+       if (uarch == cpuinfo_uarch_cortex_a53 || uarch == cpuinfo_uarch_cortex_a55r0 ||

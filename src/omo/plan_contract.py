@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 from functools import lru_cache
+from importlib.util import find_spec
 
+from botlab._contract import SUPPORTED_NODE_TYPES
 from botlab.control_plan import POLICY_CONTROLLER_PLAN_VERSION, SIMULATION_ENGINE_ABI_VERSION
 
 from ._errors import AdapterError
@@ -16,13 +18,12 @@ SDK_REVISION = BOTLAB_COMMIT
 
 @lru_cache(maxsize=1)
 def _static_nodes():
-    # The gateway can also run without the simulation extras. Never advertise
-    # graph support in that configuration. Model and device checks still apply.
-    try:
-        from botlab.control_plan import build_registry
-        return tuple(sorted(set(build_registry()) - {"proc-python"}))
-    except ImportError:
+    # Loading the processor registry would compile Numba kernels on the management
+    # thread. Use the pinned SDK's node list, checked against the registry in tests.
+    # A gateway without simulation extras still has no graph support.
+    if find_spec("numpy") is None or find_spec("mujoco") is None:
         return ()
+    return tuple(sorted(SUPPORTED_NODE_TYPES - {"proc-python"}))
 
 
 def capabilities():

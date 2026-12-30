@@ -17,6 +17,7 @@ says unasked is a notice: an event, such as a run that ended.
     projects.remove         remove one inactive controller build
     robot.probe             bounded, read-only ROS discovery and draft I/O checks
     robot.observe/close     attach/detach a read-only ROS monitor on a paired device
+    robot.model[.read]      model inventory and file chunks for that observation
     robot.alive             renew this browser's live session
     robot.input             replace the running policy's driving-key snapshot
     ros.topics              list the active ROS graph's topics without writing to it
@@ -64,7 +65,8 @@ from botlab.hil.protocol import MAX_CHUNK_BYTES, HilError
 from . import __version__, authority, control_loop, plan_contract, standby, terminal
 from . import _clock as time
 from ._errors import AuthorityError, OmoError
-from .acceleration.auto import TIMEOUT, converts, prepare_project
+from .acceleration.auto import TIMEOUT, bundle_bindings, converts, prepare_project, project_backend
+from .acceleration.runtime import selection_paths
 from .adapter.manifest import DEFAULT_ORT_THREADS, MANIFEST_PATH, ProjectSettings, project_settings
 from .affinity import controller_command, controller_cpus, loading_cpus, placement
 from .bus import MANAGE_EVENT, MANAGE_REPLY, MANAGE_REQUEST
@@ -657,6 +659,7 @@ def _host_environment(*, ort_threads: int | None = None) -> dict[str, str]:
     names = {"HOME", "USER", "LANG", "PATH", "TMPDIR", "PYTHONPATH", "LD_LIBRARY_PATH",
              "DYLD_LIBRARY_PATH", "VIRTUAL_ENV", "AMENT_PREFIX_PATH", "COLCON_PREFIX_PATH",
              "CMAKE_PREFIX_PATH", "CYCLONEDDS_URI", "FASTRTPS_DEFAULT_PROFILES_FILE",
+             "CUDA_VISIBLE_DEVICES", "NVIDIA_VISIBLE_DEVICES", "CUDA_DEVICE_ORDER",
              "OMO_ORT_PROVIDER", "OMO_ORT_THREADS", "OMO_ORT_CPU_OPT", "OMO_ACCELERATORS", "OMO_ROS_VERSION"}
     prefixes = ("ROS_", "RMW_", "MUJOCO_", "OMP_", "OPENBLAS_", "LC_")
     env = {k: v for k, v in os.environ.items() if k in names or k.startswith(prefixes)}
@@ -694,6 +697,70 @@ def _why(run: _Run, ended: str, code: int) -> str | None:
     return f"exit code {code}"
 
 
+class ControlBusy(Refused):
+    """A different authenticated connection is using the controller."""
+
+    def __init__(self):
+        super().__init__("Another client controls this device")
+
+
+class DeviceControl:
+    """Serialize launches and mutations across the device's independent page links.
+
+    A connection number is local to a wire. Include the keeper as well, so neither
+    a matching stream ID on the other wire nor a reconnect can inherit a lease.
+    Never hold the mutex over file work, subprocess I/O or a keeper lock.
+    """
+
+    _LOCAL = frozenset({
+        "status", "inspect", "projects.list", "ros.topics", "robot.observe",
+        "robot.model", "robot.model.read", "robot.alive", "robot.close", "terminal.close",
+    })
+
+    def __init__(self, upgrade=None):
+        self.upgrade = upgrade
+        self._lock = threading.Lock()
+        self._owner = None
+        self._writer = None
+        self._writes = 0
+
+    def capabilities(self, keeper, connection):
+        with self._lock:
+            busy = self._owner is not None and self._owner != (keeper, connection)
+        return {"multi_client": 1, **({"control_busy": True} if busy else {})}
+
+    def release(self, keeper, connection):
+        with self._lock:
+            if self._owner == (keeper, connection):
+                self._owner = None
+
+    @contextmanager
+    def request(self, keeper, connection, op):
+        if op in self._LOCAL:
+            yield
+            return
+        peer = keeper, connection
+        with self._lock:
+            if self._owner not in (None, peer) or self._writer not in (None, peer):
+                raise ControlBusy()
+            # Reserve before project preparation. Concurrent terminal requests
+            # and a nested cancellation may belong to the same page.
+            claim = op == "start" and self._owner is None
+            if claim:
+                self._owner = peer
+            self._writer = peer
+            self._writes += 1
+        try:
+            yield
+        finally:
+            if claim and not keeper.running:
+                self.release(*peer)  # failed, cancelled or awaiting approval
+            with self._lock:
+                self._writes -= 1
+                if not self._writes:
+                    self._writer = None
+
+
 class Keeper:
     """Answers management on ``bus`` — the adapter's side of the stream — for
     the device this runs on. The management thread serializes requests but
@@ -714,6 +781,7 @@ class Keeper:
         device: str | None = None,
         inspection: Callable[[], dict] | None = None,
         upgrade=None,
+        control: DeviceControl | None = None,
         ros: str | None = None,
         ros_version: int | None = None,
         ros_topics: Callable[[], dict] | None = None,
@@ -737,9 +805,11 @@ class Keeper:
         self._cpu_clusters = cpu_clusters
         self._device = device if channel is not None else None
         self._monitor = None
+        self._model = None
         self._runtime = _runtime_record()
         self._inspection = inspection
         self._upgrade = upgrade
+        self._control = control
         self._ros = ros
         self._ros_version = ros_version
         self._ros_topics_provider = ros_topics
@@ -752,6 +822,7 @@ class Keeper:
         self._thread: threading.Thread | None = None
         self._terminal_thread: threading.Thread | None = None
         self._preparation: threading.Thread | None = None
+        self._compilation_finished = threading.Event()
         self._closing = threading.Event()
         self._lock = threading.Lock()
         self._run: _Run | None = None
@@ -774,6 +845,8 @@ class Keeper:
             "projects.remove": self._remove,
             "start": self._start,
             "robot.observe": self._observe,
+            "robot.model": self._robot_model,
+            "robot.model.read": self._robot_model,
             "robot.close": self._detach,
             "robot.alive": self._alive,
             "robot.input": self._input,
@@ -792,10 +865,11 @@ class Keeper:
             "terminal.close": self._terminal_close,
         }
 
-    def start(self) -> None:
+    def start(self, *, secondary=False) -> None:
         self._runs.mkdir(parents=True, exist_ok=True)
-        self._sweep()
-        self._recall()
+        if not secondary:
+            self._sweep()
+            self._recall()
         self._bus.subscribe(REQUEST, self._asked)
         self._thread = threading.Thread(target=self._work, name="omo-manage", daemon=True)
         self._thread.start()
@@ -810,7 +884,10 @@ class Keeper:
                 self._accelerate(project["id"], project["current_build_id"])
 
         def work():
-            print(control_loop.compile_once(self._closing), flush=True)
+            try:
+                print(control_loop.compile_once(self._closing), flush=True)
+            finally:
+                self._compilation_finished.set()
             if converts() and not self._closing.is_set():
                 threading.Thread(target=convert, daemon=True).start()
 
@@ -904,8 +981,7 @@ class Keeper:
                     self._terminals.close_all()
                     self._terminal_connection = connection
                 try:
-                    op = self._ops[request["op"]]
-                    answer = {"ok": True, **op(request)}
+                    answer = self._dispatch(connection, request)
                 except (OmoError, HilError) as error:
                     answer = {"ok": False, "error": str(error)}
                 except Exception as error:
@@ -915,9 +991,26 @@ class Keeper:
         finally:
             self._terminals.close_all()
 
+    def _report_initialization(self) -> None:
+        """A listening gateway alone cannot confirm the management loop is usable."""
+        error = None
+        try:
+            control_loop.require()
+            self._status({})
+        except Exception as exc:
+            error = str(exc) or type(exc).__name__
+        try:
+            self._upgrade.report_initialization(error)
+        except OSError as exc:
+            # The installer has its own deadline. Keep serving status and logs.
+            print(f"omo: cannot report initialization: {exc}", file=sys.stderr, flush=True)
+
     def _work(self) -> None:
         try:
             while True:
+                if self._upgrade is not None and self._compilation_finished.is_set() and not self._closing.is_set():
+                    self._compilation_finished.clear()
+                    self._report_initialization()
                 run = self._run
                 if (run is not None and run.timing is not None and not run.exited.is_set()
                         and time.monotonic() >= run.next_timing_at):
@@ -965,7 +1058,7 @@ class Keeper:
             return True
         return False
 
-    def _prepare(self, work, *, stream=None, cancellable=True, interrupt=None):
+    def _prepare(self, work, *, stream=None, cancellable=True, interrupt=None, model_download=False):
         """Run file work off the management thread without handing over the session.
 
         Only service the original connection's heartbeats and cancellation here.
@@ -994,6 +1087,11 @@ class Keeper:
                 if not self._bus.is_current(connection) or self._expired(*asked):
                     continue
                 op = request["op"]
+                if model_download and cancelled and op == "robot.observe":
+                    # A close already acknowledged may be followed immediately
+                    # by selection of another project. Never defer a start.
+                    self._deferred.append(asked)
+                    continue
                 if op in ("start", "robot.observe", "robot.probe"):
                     # Never replay a queued start after a stop, even on reconnect.
                     self._bus.publish(REPLY, json.dumps({"id": request["id"], "ok": False,
@@ -1018,15 +1116,24 @@ class Keeper:
         if self._upgrade is not None:
             self._upgrade.cancel()
 
+    def _dispatch(self, connection, request):
+        op = self._ops.get(request["op"])
+        if op is None:
+            raise Refused(f"no such request: {request['op']}")
+        if self._control is None:
+            return {"ok": True, **op(request)}
+        try:
+            with self._control.request(self, connection, request["op"]):
+                return {"ok": True, **op(request)}
+        except ControlBusy as error:
+            return {"ok": False, "code": "control_busy", "error": str(error)}
+
     def _answer(self, request: dict) -> None:
         if request["op"] not in {"ownership.approve", "status", "log", "projects.list", "inspect",
-                                 "robot.alive", "robot.input", "robot.probe"}:
+                                 "robot.alive", "robot.input", "robot.probe", "robot.model", "robot.model.read"}:
             self._approval = None
         try:
-            op = self._ops.get(request["op"])
-            if op is None:
-                raise Refused(f"no such request: {request['op']}")
-            answer = {"ok": True, **op(request)}
+            answer = self._dispatch(self._connection, request)
         except ApprovalRequired as error:
             if self._bus.paired_browser(self._connection):
                 self._approval = PendingApproval.issue(error, request["build_id"])
@@ -1044,10 +1151,11 @@ class Keeper:
         self._bus.publish(REPLY, json.dumps({"id": request["id"], **answer}),
                           expected_connection=self._connection)
 
-    def _notice(self, event: str, **what) -> None:
-        """What the device says unasked — to whoever is listening, and to
-        nobody if the link is down: it is all in the record a page reads."""
-        self._bus.publish(EVENT, json.dumps({"event": event, **what}))
+    def _run_event(self, run, event):
+        # A standalone simulation can outlive a link. Paired pages on a
+        # multi-client board must never receive a predecessor's live events.
+        connection = run.connection if self._control else None
+        self._stream_event(connection, event, run=run.record)
 
     def _terminal_event(self, event: dict) -> None:
         """Terminal output and exit go to the page that owns the session."""
@@ -1120,13 +1228,20 @@ class Keeper:
             request["query"], env=_host_environment(), device=self._device, version=self._ros_version,
         ))}
 
+    def _control_status(self):
+        return self._control.capabilities(self, self._connection) if self._control else {}
+
     def _status(self, request: dict) -> dict:
         with self._lock:
+            control = self._control_status()
             run = self._run.record if self._run is not None else self._last
+            if control.get("control_busy"):
+                run = None
         paired = bool(self._device and self._bus.paired_browser(self._connection))
         return {
             "service": "omo",
             "capabilities": {
+                **control,
                 "control_plan": plan_contract.capabilities(),
                 "simulation": self._simulation is not None,
                 "pause": self._simulation is not None,
@@ -1171,7 +1286,8 @@ class Keeper:
 
     def _not_upgrading(self) -> None:
         # The upgrade restarts this service. Nothing may be controlling a robot then.
-        if self._upgrade is not None and self._upgrade.active:
+        upgrade = self._control.upgrade if self._control else self._upgrade
+        if upgrade is not None and upgrade.active:
             raise Refused("An OMO upgrade is in progress")
 
     def _upload(self, request: dict) -> dict:
@@ -1227,23 +1343,46 @@ class Keeper:
             folder = Path(name)
             with placement(loading_cpus(self._cpu_clusters)):
                 self._unpack(*key, workspace, current=True)
-                acceleration = prepare_project(folder)
+                settings = project_settings(folder / MANIFEST_PATH)
+                prepared = self._prepare_models(folder, settings.ort_threads)
+                self._runtime = prepared.runtime
                 if not (folder / "control-plan.json").is_file() or not control_loop.ready():
                     yield None
                     return
-                settings = project_settings(folder / MANIFEST_PATH)
                 env = _host_environment(ort_threads=settings.ort_threads)
-            yield folder, env, settings, self._cpu_clusters, _ORPHAN_GUARD, acceleration
+            yield folder, env, settings, self._cpu_clusters, _ORPHAN_GUARD, prepared
 
     def _accelerate(self, project: str, build: str) -> None:
-        """Convert a deployed project's models for the NPU ahead of its first run."""
+        """Prepare a project's models for the board ahead of its first run."""
         workspace = _Workspace(prefix="accelerate-", dir=self._runs)
         with workspace as folder:
             try:
                 self._unpack(project, build, workspace)
+                threads = project_settings(Path(folder) / MANIFEST_PATH).ort_threads
+                self._runtime = self._prepare_models(Path(folder), threads).runtime
             except (OmoError, HilError):
                 return  # Removed or replaced meanwhile. A start checks and reports it itself.
-            prepare_project(Path(folder))
+
+    def _prepare_models(self, folder: Path, ort_threads: int, **options):
+        backend = project_backend()
+        bindings = bundle_bindings(backend)
+        # GPU choices are recorded per project but never exported as artifact directories.
+        choices = {} if backend == "gpu" else bindings
+        lines = prepare_project(folder, ort_threads=ort_threads, bindings=choices, **options)
+        return standby.PreparedModels(lines, bindings, self._model_runtime(choices))
+
+    def _model_runtime(self, choices):
+        """Report this controller's choices even when another deployment is preparing."""
+        from .acceleration.runtime import describe_model_backends
+
+        if choices is None:
+            return self._runtime
+        runtime = dict(self._runtime)
+        runtime.pop("model_backends", None)
+        models = describe_model_backends(choices)
+        if models:
+            runtime["model_backends"] = models
+        return runtime
 
     def _remove(self, request: dict) -> dict:
         project, build = _build(request)
@@ -1283,6 +1422,9 @@ class Keeper:
         self._bus.publish_frame(frame, expected_connection=connection)
 
     def _close_monitor(self):
+        if self._model is not None:
+            self._model.source.close()
+            self._model = None
         monitor, self._monitor = self._monitor, None
         if monitor:
             monitor.close()
@@ -1318,7 +1460,7 @@ class Keeper:
             heartbeat(run.process)
         elif self._monitor and self._monitor.stream == stream:
             heartbeat(self._monitor.process)
-        return {}
+        return self._control_status()
 
     def _input(self, request):
         """A snapshot never renews the lease or changes the selected deployment."""
@@ -1395,7 +1537,8 @@ class Keeper:
             self._monitor = Monitor(workspace, self._device, selection, stream, self._connection,
                                     self._stream_event, _host_environment(), self._stream_frame)
             heartbeat(self._monitor.process)
-            return {"stream": stream, "blocked": self._monitor.blocked, "motion": self._monitor.motion,
+            return {"stream": stream, "robot_model": 1,
+                    "blocked": self._monitor.blocked, "motion": self._monitor.motion,
                     "sender_watchdog": self._monitor.manifest.document["protection"]["sender_watchdog"],
                     "calibration_motion": self._monitor.calibration_motion,
                     "calibration_blocked": self._monitor.calibration_blocked,
@@ -1405,6 +1548,48 @@ class Keeper:
         except BaseException:
             workspace.cleanup()
             raise
+
+    def _robot_model(self, request):
+        from .real import model
+
+        read = request["op"] == "robot.model.read"
+        fields = {"op", "id", "project_id", "build_id", "stream"}
+        if read:
+            fields.update(("index", "offset"))
+        if request.keys() != fields:
+            raise Refused("Expected only the robot model request fields")
+        selection = _build(request)
+        monitor = self._monitor
+
+        def check():
+            self._paired()
+            if (not monitor or monitor is not self._monitor or monitor.connection != self._connection
+                    or monitor.selection != selection or monitor.stream != request["stream"]
+                    or self.running or monitor.process.poll() is not None):
+                raise Refused("No matching live observation for the robot model")
+
+        check()
+        if read:
+            if self._model is None:
+                raise Refused("Request the robot model inventory first")
+            return self._model.read(request["index"], request["offset"], model.CHUNK)
+        if self._model is None:
+            # The monitor workspace may omit dependencies and is removed by
+            # its reader on exit. Use the verified build, never a client path.
+            asset = monitor.manifest.document["robot"]["model_asset"]
+            with ExitStack() as handles:
+                def prepare():
+                    with self._store.transaction():
+                        deployed = _controller(self._store.manifest(*selection, verify_files=True))
+                        _, path, assets = _archive_and_assets(self._store, deployed)
+                        source = handles.enter_context(path.open("rb"))
+                        return model.index(source, asset, assets=assets)
+
+                indexed = self._prepare(prepare, stream=monitor.stream, model_download=True)
+                check()
+                self._model = indexed
+                handles.pop_all()  # _close_monitor now owns this handle.
+        return self._model.manifest(model.CHUNK)
 
     def _physical(self, request, project, build):
         self._paired()
@@ -1502,18 +1687,21 @@ class Keeper:
                     control_loop.wait(TIMEOUT + start_at - time.monotonic())
                 control_loop.require()
                 # The built-in sine generator never opens a project policy or model.
-                acceleration = []
                 if worker:
-                    acceleration = worker.acceleration
-                elif not calibrating:
-                    acceleration = prepare_project(Path(workspace.name), wait=not physical,
-                                                   timeout=TIMEOUT + start_at - time.monotonic())
+                    prepared = worker.prepared
+                elif calibrating:
+                    prepared = standby.PreparedModels([], None, self._runtime)
+                else:
+                    prepared = self._prepare_models(
+                        Path(workspace.name), settings.ort_threads, wait=not physical,
+                        timeout=TIMEOUT + start_at - time.monotonic(),
+                    )
                 # Even the final build check can wait for the deployment lock.
                 if physical and self._store.current(project) != build:
                     raise Refused("Select the current deployed build before using real hardware")
-                return acceleration
+                return prepared
 
-            acceleration = self._prepare(finish_preparation, stream=stream)
+            prepared = self._prepare(finish_preparation, stream=stream)
             if physical:
                 self._physical(request, project, build)
             self._close_monitor()
@@ -1536,9 +1724,9 @@ class Keeper:
                     timing = hil_timing.HilTiming()
                     self._simulation.set_timing(timing)
                 run = self._launch(deployed, workspace, seconds, timeout, number, physical,
-                                   settings=settings, worker=worker)
+                                   settings=settings, worker=worker, prepared=prepared)
                 run.connection = self._connection
-                for line in acceleration:
+                for line in prepared.lines:
                     run.feed(line)
                 if timing is not None:
                     run.timing = timing
@@ -1582,7 +1770,7 @@ class Keeper:
 
     def _launch(
         self, deployed: dict, workspace: tempfile.TemporaryDirectory, seconds: float | None, timeout: float, number: int,
-        physical, *, settings: ProjectSettings, worker=None,
+        physical, *, settings: ProjectSettings, prepared: standby.PreparedModels, worker=None,
     ) -> _Run:
         folder = Path(workspace.name)
         idle_marker = self._simulation.idle_marker() if self._simulation is not None else None
@@ -1597,7 +1785,10 @@ class Keeper:
                 cpus, note = controller_cpus(settings.cpu_affinity, self._cpu_clusters)
             prefer = settings.cpu_affinity == "auto"
             env = _host_environment(ort_threads=settings.ort_threads)
-            inference = {**self._runtime["inference"], "intra_op_threads": int(env["OMO_ORT_THREADS"])}
+            if prepared.bindings is not None:
+                env["OMO_ACCELERATORS"] = selection_paths(prepared.bindings)
+            runtime = prepared.runtime
+            inference = {**runtime["inference"], "intra_op_threads": int(env["OMO_ORT_THREADS"])}
             with ExitStack() as stack:
                 fds = ()
                 if physical:
@@ -1669,7 +1860,7 @@ class Keeper:
                 "stop_mode": physical["stop_mode"]} if physical else {}),
             "namespace": namespace,
             "version": __version__,
-            "runtime": {**self._runtime, "inference": inference},
+            "runtime": {**runtime, "inference": inference},
             "ros": self._ros,
             "simulation": simulation,
             "pid": process.pid,
@@ -1787,7 +1978,7 @@ class Keeper:
                 with self._lock:
                     run.record = {**run.record, "restoring": True}
                 with suppress(Exception):
-                    self._notice("run.restoring", run=run.record)
+                    self._run_event(run, "run.restoring")
 
             def damping(step):
                 from .real.damping import run_hil_damping
@@ -1827,7 +2018,7 @@ class Keeper:
                 if physical and line.strip() == "omo-restoring":
                     run.record = {**run.record, "restoring": True}
                     with suppress(Exception):
-                        self._notice("run.restoring", run=run.record)
+                        self._run_event(run, "run.restoring")
                     continue
                 run.feed(line.rstrip("\n"))
         code = run.process.wait()
@@ -1956,8 +2147,10 @@ class Keeper:
             self._last = record
             run.record = record
             self._keep(record)
+        if self._control:
+            self._control.release(self, run.connection)
         run.done.set()
-        self._notice("run.ended", run=record)
+        self._run_event(run, "run.ended")
 
     def _overdue(self, run: _Run) -> None:
         """Still going past its time and the grace: its own end is not

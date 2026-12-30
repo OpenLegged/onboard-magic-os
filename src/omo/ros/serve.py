@@ -16,7 +16,7 @@ from botlab.hil.protocol import MAX_FRAME_BYTES
 
 from .._errors import OmoError
 from ..affinity import hil_cpus
-from ..manage import _ORPHAN_GUARD, Keeper, host_duration
+from ..manage import _ORPHAN_GUARD, DeviceControl, Keeper, host_duration
 from ..upgrade import installed
 from ..web_sim import WebSimulation
 from ..wire import ws
@@ -45,7 +45,7 @@ def _inspection(path: Path) -> dict:
     return public
 
 
-def _gateway(device, port, root, wire, *, direct_token_file=None):
+def _gateway(device, port, root, wire, *, direct_token_file=None, second_wire=None):
     """Both authorized routes lead only to the OMO controller pipe."""
     from botlab.hil.gateway import Gateway
 
@@ -61,20 +61,34 @@ def _gateway(device, port, root, wire, *, direct_token_file=None):
     if not token:
         raise OmoError("the board gateway needs BOTLAB_HIL_GATEWAY_TOKEN")
 
-    # All interfaces feed one wire, including the HIL handshake before attach.
-    # Lock after authentication and release only once the previous peer is gone.
-    owner = threading.Lock()
+    # Reserve a separate wire for each authenticated page, including the
+    # handshake and any handoff to a controller. SSH keeps its single route.
+    primary, secondary = threading.Lock(), threading.Lock()
+    legacy = threading.Lock()
 
-    def paired(stream):
-        if not owner.acquire(blocking=False):
+    def paired(stream, *, direct=False):
+        second = not primary.acquire(blocking=False)
+        if second and (not direct or second_wire is None or not secondary.acquire(blocking=False)):
             stream.websocket.close(1008, "device busy")
             return
+        # An updated phone can join an older desktop or vice versa. Two
+        # clients unaware of control_busy retain the old exclusive behaviour.
+        old = False
+
+        def admit(multi):
+            nonlocal old
+            if multi:
+                return True
+            old = legacy.acquire(blocking=False)
+            return old
+
         try:
-            # Past the pipe, the page is read through the service's page link: the
-            # stream the WireBus keeps while a run's controller takes the socket.
-            serve_controller(stream, wire, wrap=PageStream)
+            serve_controller(stream, second_wire if second else wire, wrap=PageStream,
+                             admit=admit, allow_sensor=not second)
         finally:
-            owner.release()
+            if old:
+                legacy.release()
+            (secondary if second else primary).release()
 
     if direct_token_file is not None:
         from ..board_channel import private_server, read_token
@@ -97,7 +111,11 @@ def _gateway(device, port, root, wire, *, direct_token_file=None):
         raise OmoError(f"cannot listen on {host}:{port}: {error}") from error
     if direct_token_file is not None:
         actual_port = server.socket.getsockname()[1]
-        return MultiServer(server, lambda ip: private_server(ip, actual_port, board_token, device, paired))
+
+        def listen(ip):
+            return private_server(ip, actual_port, board_token, device, lambda stream: paired(stream, direct=True))
+
+        return MultiServer(server, listen)
     return server
 
 
@@ -113,23 +131,29 @@ def _run_service(bus, wire, root, *, namespace, timeout, inspection, device, por
     Without a device, ``bus`` is the simulation's ROS node and the Keeper
     starts ``omo ros host`` on it, as ``omo ros serve`` always did.
     """
-    if bus is None:
-        from ..local import LocalSimulation
+    from ..local import LocalSimulation
 
+    if bus is None:
         simulation = LocalSimulation(wire, timeout=timeout)
         options["channel"] = simulation
         options["preload"] = True
     else:
         simulation = WebSimulation(bus, wire, timeout=timeout)
-    keeper = Keeper(
-        wire, root, namespace=namespace, timeout=timeout, simulation=simulation,
-        device=device,
-        inspection=(lambda: _inspection(inspection)) if inspection else None,
-        upgrade=installed() if device is not None else None, **options,
-    )
+    upgrade = installed() if device is not None else None
+    control = DeviceControl(upgrade) if bus is None and device and direct_token_file else None
+    common = dict(namespace=namespace, timeout=timeout, device=device, control=control,
+                  inspection=(lambda: _inspection(inspection)) if inspection else None)
+    keeper = Keeper(wire, root, simulation=simulation, upgrade=upgrade, **common, **options)
+    # Only the first slot owns software upgrade staging and service preparation.
+    second_wire = second_keeper = None
+    if control is not None:
+        second_wire = WireBus()
+        other = LocalSimulation(second_wire, timeout=timeout)
+        second_keeper = Keeper(second_wire, root, simulation=other, **common, **dict(options, channel=other))
     server = None
     if device is not None:
-        server = _gateway(device, port, root, wire, direct_token_file=direct_token_file)
+        server = _gateway(device, port, root, wire, direct_token_file=direct_token_file,
+                          second_wire=second_wire)
     errors = []
 
     def spin():
@@ -154,6 +178,8 @@ def _run_service(bus, wire, root, *, namespace, timeout, inspection, device, por
 
     try:
         keeper.start()
+        if second_keeper is not None:
+            second_keeper.start(secondary=True)
         keeper.prepare()
         # systemd sends TERM to the local service. Follow the Ctrl-C path and
         # keep a second TERM from interrupting rollback or restoration. ROS
@@ -175,6 +201,9 @@ def _run_service(bus, wire, root, *, namespace, timeout, inspection, device, por
     finally:
         closing = True
         try:
+            if second_keeper is not None:
+                second_keeper.close()
+                second_wire.close()
             keeper.close()
             if bus is not None:
                 bus.close()

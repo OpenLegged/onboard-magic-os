@@ -19,6 +19,23 @@ import zipfile
 from email.parser import Parser
 from pathlib import Path
 
+# A two-element float32 Add(x, x), IR 7 / opset 13. No onnx package,
+# project files, accelerator or network needed. Keep native aborts isolated.
+ORT_CHECK = """
+import base64, resource
+resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+import numpy as np
+import onnxruntime as ort
+model = base64.b64decode("CAc6NwoOCgF4CgF4EgF5IgNBZGQSA29tb1oPCgF4EgoKCAgBEgQKAggCYg8KAXkSCgoICAESBAoCCAJCBAoAEA0=")
+options = ort.SessionOptions()
+options.intra_op_num_threads = options.inter_op_num_threads = 1
+session = ort.InferenceSession(model, options, providers=["CPUExecutionProvider"])
+x = np.array([1.5, -2.0], dtype=np.float32)
+y, = session.run(None, {"x": x})
+if not np.array_equal(y, x + x):
+    raise RuntimeError("Incorrect ONNX Runtime CPU result")
+"""
+
 BUILD = """
 from importlib import util
 
@@ -36,13 +53,28 @@ if util.find_spec("omo._build_ros1") is not None:
 
 CHECK = """
 from importlib import machinery, metadata, util
-import base64, hashlib, json, pathlib, sys
+import base64, hashlib, json, os, pathlib, sys
 d = metadata.distribution("onboard-magic-os")
-for file in d.files or ():
-    if file.hash and file.hash.mode == "sha256":
-        digest = hashlib.sha256(file.locate().read_bytes()).digest()
-        if base64.urlsafe_b64encode(digest).rstrip(b"=").decode() != file.hash.value:
-            raise RuntimeError(f"Installed file differs from RECORD: {file}")
+distributions = [d]
+try:
+    r1 = metadata.distribution("omo-huixi-r1")
+except metadata.PackageNotFoundError:
+    pass
+else:
+    # Validate the release's plugin on activation and rollback without claiming the RPU.
+    engine = pathlib.Path(r1.locate_file("omo_huixi_r1/omo-r1-engine"))
+    if not engine.is_file() or engine.is_symlink() or not os.access(engine, os.X_OK):
+        raise RuntimeError("Missing executable Huixi R1 engine")
+    entries = [e.value for e in r1.entry_points if e.group == "botlab.inference.backends" and e.name == "huixi"]
+    if entries != ["omo_huixi_r1:create_backend"]:
+        raise RuntimeError("Invalid Huixi R1 entry point")
+    distributions.append(r1)
+for dist in distributions:
+    for file in dist.files or ():
+        if file.hash and file.hash.mode == "sha256":
+            digest = hashlib.sha256(file.locate().read_bytes()).digest()
+            if base64.urlsafe_b64encode(digest).rstrip(b"=").decode() != file.hash.value:
+                raise RuntimeError(f"Installed file differs from RECORD: {file}")
 # The target-specific extensions are built after pip, outside the wheel's RECORD.
 # Check all of them without loading any: ROS is loaded only in its own environment.
 extra = {}
@@ -228,11 +260,23 @@ def clean_env() -> dict[str, str]:
     return env
 
 
+def check_ort(release: Path) -> None:
+    try:
+        subprocess.run([release / "bin/python", "-I", "-c", ORT_CHECK], check=True,
+                       cwd=release, env=clean_env(), timeout=30, stdout=sys.stderr)
+    except subprocess.TimeoutExpired as exc:
+        raise ValueError("ONNX Runtime CPU inference timed out after 30 seconds") from exc
+    except subprocess.CalledProcessError as exc:
+        raise ValueError(f"ONNX Runtime CPU inference failed (exit {exc.returncode}). "
+                         "Check CPU topology and the offline wheel versions.") from exc
+
+
 def verify(release: Path, *, rollback: bool = False) -> dict:
     def output(command):
         return subprocess.check_output(command, env=clean_env(), cwd=release, text=True)
 
     binaries = release / "bin"
+    check_ort(release)
     options = ["--rollback"] if rollback else []
     result = json.loads(output([binaries / "python", "-I", "-c", CHECK, *options]))
     if output([binaries / "omo", "--version"]).strip() != "omo " + result["version"]:
@@ -282,8 +326,14 @@ def populate(release: Path, wheel: Path, links: Path, args: argparse.Namespace) 
             [*offline, "--only-binary=:all:", *own, f"botlab-python[runtime] @ {botlab.as_uri()}"],
             env=env, cwd=release, check=True, stdout=sys.stderr,
         )
+        # Only this named, optional wheel is installed alongside OMO. Its NumPy
+        # dependency is already in the runtime. The board supplies its system libraries.
+        plugins = sorted(links.glob("omo_huixi_r1-*.whl"))
+        if len(plugins) > 1:
+            raise ValueError("Expected at most one omo_huixi_r1 wheel")
         subprocess.run(
-            [*offline, "--no-deps", f"onboard-magic-os @ {wheel.resolve().as_uri()}"],
+            [*offline, "--no-deps", f"onboard-magic-os @ {wheel.resolve().as_uri()}",
+             *(f"omo-huixi-r1 @ {p.resolve().as_uri()}" for p in plugins)],
             env=env, cwd=release, check=True, stdout=sys.stderr,
         )
     else:
