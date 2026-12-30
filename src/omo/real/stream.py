@@ -54,6 +54,8 @@ class CommandStream:
         self.fields = port.io["joint_command"]["fields"]
         self.mode = mode
         config = _feedback_config(port)
+        if port.dds_peers:
+            config["dds_peers"] = port.dds_peers
         config.update(health_s=guard.health_s, repeat=repeat)
         if duration_s is not None:
             config["duration_s"] = duration_s

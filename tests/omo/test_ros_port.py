@@ -83,7 +83,7 @@ class Bench(Graph):
 @pytest.fixture
 def ros(monkeypatch):
     hide_ros(monkeypatch)
-    monkeypatch.setattr(ros_port, "open_node", lambda *_: None)
+    monkeypatch.setattr(ros_port, "open_node", lambda *args, **kwargs: None)
     graph = Bench()
     middleware = SimpleNamespace(
         init=lambda **kw: None, create_node=graph.create_node, ok=lambda: True,

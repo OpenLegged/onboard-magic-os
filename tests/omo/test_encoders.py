@@ -16,7 +16,7 @@ from omo.adapter.manifest import read_yaml
 from omo.real import damping, describe
 from omo.real.commands import CommandEncoder
 from omo.real.mapped_inputs import InputMap
-from omo.real.ros_port import _Publishers
+from omo.real.ros_port import _Publishers, require_output
 from omo.real.stream import CommandStream
 from tests.omo.conftest import EXAMPLE, TEMPLATE, control, pd
 
@@ -66,6 +66,7 @@ def test_go2_example_routes_both_directions_and_encodes_damping(go2):
     # The example on its own must load without inventing device calibration.
     assert validate_manifest(read_yaml(GO2), path=go2).lifecycle is None
     profile = load_manifest(go2)
+    assert require_output(profile, "demo").live_mode == "policy"
     state = _sample(profile)
     names = [name for name in read_yaml(GO2)["io"]["vendor_map"] if name != "$unused"]
     assert list(profile.document["joints"]["vendor_map"]) == names[::-1]
@@ -113,12 +114,15 @@ def test_stream_stages_complete_native_batch_before_submitting(go2):
     inputs = {ep["role"]: ep for ep in report["endpoints"] if ep["direction"] == "read"}
     output = next(ep for ep in report["endpoints"] if ep["direction"] == "write")
     assert output["bindings"]["lowcmd"]["encoder"] == "unitree_go.lowcmd.v1"
-    port = SimpleNamespace(io=profile.document["io"], manifest=profile, device_id="demo",
+    assert inputs["inputs.lowstate"]["source"] == output["source"] == "bare_dds"
+    peers = {"/lowstate": {"gid": bytes(range(16)).hex()}, "/lowcmd": {"gid": bytes(range(16, 32)).hex()}}
+    port = SimpleNamespace(io=profile.document["io"], manifest=profile, device_id="demo", dds_peers=peers,
                            _node=SimpleNamespace(handle="node", api=api), _subscriptions={"inputs.lowstate": 0},
                            _source=state, _stamp=None, _mapped=mapped, _inputs=inputs, _physical=None,
                            _publisher=writers, _encode_command=CommandEncoder(profile))
     guard = SimpleNamespace(health_s=.02, target_timeout=.05, clock=lambda: .1, pending_after=None)
     stream = CommandStream(port, guard, SimpleNamespace(deadline=.8), None, mode=frame.mode)
+    assert api.stream_start.call_args.args[2]["dds_peers"] == peers
     token = stream.prepare_outputs(frame)
     assert build.call_args.args[0]["crc"] == 0x90D4C714
     api.bind_outputs.assert_not_called()

@@ -11,7 +11,7 @@ from ..encoders import resolve
 from .commands import _HEADER, _SI, _check_paths, _header, _mapping, _pack_rows, _put
 
 _ID = re.compile(r"[a-zA-Z_][a-zA-Z0-9_-]*")
-_ENDPOINT = ("node", "topic", "type", "qos")
+_ENDPOINT = ("node", "source", "topic", "type", "qos")
 _KEYS = {*_ENDPOINT, "joint", "joints", "fields", "units", "selectors",
          "constants", "encoder", "unused", "padding"}
 
@@ -50,9 +50,9 @@ def output_endpoints(io):
     endpoints, by_topic = {}, {}
     for alias, spec in io["outputs"].items():
         role = by_topic.setdefault(spec["topic"], f"outputs.{alias}")
-        source = {k: spec.get(k) for k in _ENDPOINT}
+        source = {k: spec[k] for k in _ENDPOINT if k in spec}
         ep = endpoints.setdefault(role, {**source, "bindings": {}})
-        _require(all(ep[k] == v for k, v in source.items()), alias, "conflicting shared topic")
+        _require(all(ep.get(k) == source.get(k) for k in _ENDPOINT), alias, "conflicting shared topic")
         ep["bindings"][alias] = spec
     for ep in endpoints.values():
         bindings = ep["bindings"]
@@ -114,8 +114,8 @@ def normalize_outputs(document):
         _require(isinstance(alias, str) and _ID.fullmatch(alias) and isinstance(spec, dict),
                  alias, "expected a named ROS binding")
         _require(not spec.keys() - _KEYS, alias, f"unknown keys {list(spec.keys() - _KEYS)}")
-        _require({"node", "topic", "type", "fields"} <= spec.keys(),
-                 alias, "missing node, topic, type or fields")
+        _require({"topic", "type", "fields"} <= spec.keys() and ("node" in spec or "source" in spec),
+                 alias, "missing node or source, topic, type or fields")
         fields = spec["fields"]
         _require(isinstance(fields, dict), alias, "expected fields mapping")
         if "joint" in spec:

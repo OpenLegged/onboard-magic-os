@@ -91,7 +91,7 @@ io:
 
 [多话题示例](config/sim2real-mapped.yaml)可替换 [`examples/arm`](https://github.com/OpenLegged/onboard-magic-os/tree/main/examples/arm) **副本**中的 `config/sim2real.yaml`。`q1` 和 `q2` 分别订阅 `/q1` 和 `/q2`。`pressure` 从 `/q1` 的同一条消息读取 `foot.pressure`，控制器可用 `robot.sensor_data("pressure", size=1)` 访问。`motor0` 向 `/target0` 发送五个数值字段，`motor1` 向 `/target1` 只发送目标角。该示例用于离线校验。
 
-#### 只读采集原生 DDS 发布者
+#### 使用原生 DDS 收发话题
 
 在 ROS 2 上查看 `ros2 topic info -v /joint_states`。如果唯一发布者的 `node_name` 和 `node_namespace` 都精确显示为 `_CREATED_BY_BARE_DDS_APP_`，可在 `io.inputs` 下用 `source: bare_dds` 替代 `node`。以下示例假设发布标准关节消息，使用自定义消息时仍要按实际类型填写字段映射。
 
@@ -105,9 +105,14 @@ io:
       qos: {reliability: reliable, durability: volatile}
 ```
 
-仅在节点列表里找不到发布方、只有一个占位符、名称未知或存在多个发布者，都不能匹配。标准节点仍填完整名称，例如 `node: /device_manager_node`。同时填写 `node` 和 `source`（包括 `node: null`）、使用 `source: auto`，或在输出、服务上填写 `source` 都会被拒绝。
+仅在节点列表里找不到发布方、只有一个占位符、名称未知或存在多个发布者，都不能匹配。标准节点仍填完整名称，例如 `node: /device_manager_node`。同时填写 `node` 和 `source`（包括 `node: null`）、使用 `source: auto`，或在服务上填写 `source` 都会被拒绝。
 
-占位符只能说明端点的发现特征，无法证明设备身份。话题、类型、唯一发布者和 QoS 校验仍然生效。含此来源的配置仅供只读采集与监控，不能用于真机控制、标定输出或停机阻尼。
+指令接收端也显示这两个占位符时，在 `io.outputs` 的对应话题下用 `source: bare_dds` 替代 `node`。每个话题独立选择一种写法。ROS 服务仍须声明节点名。见 [Go2 收发示例](config/sim2real-go2.yaml)。
+
+- **输入**要求同一话题只有一个发布者。**输出**要求同一话题只有一个接收者，包括记录器在内的额外订阅者也会阻止裸 DDS 输出。OMO 创建指令发布者前，原厂指令发布者必须退出。两侧均检查消息类型、可靠性与持久性。
+- **真机运行、主动标定及停止阻尼**优先使用原生 ROS 2 C++ 扩展。扩展未安装或缺少裸 DDS 支持时，回退到 `rclpy`，需要安装对应消息的 Python 类型支持。两条路径都通过 ROS 图检查裸 DDS 端点的 GID，检测到端点变化时中止输出。C++ 还会逐条检查反馈消息的发布者 GID，Python 回退路径不做逐条检查。请在板端验证所需的收发频率。
+- **检查时机**　采集只订阅反馈，不要求指令接收端在线。真机发送进程独立识别反馈来源，执行完 `on_start` 后再检查并绑定指令接收端。GID 由板端自动读取，无需写入工程。
+- **升级提醒**　`source: bare_dds` 只描述通信方式。仅采集的工程请省略输出和硬件启停动作。已有输出的工程需重新核对标定、控制权和退出计划。占位符和 GID 都不能证明机身身份，首次使用前需现场确认网络只连接目标设备。
 
 #### 按字段定义发送内容
 
@@ -180,7 +185,7 @@ io:
 
 同一个输入的 `fields.imu` 可从消息根路径读取姿态、角速度和线加速度，和关节共用一次订阅、同一帧消息和外层时间戳。仅需关节反馈时可以省略 IMU。
 
-在支持原生 DDS 只读输入的版本中，使用 `source: bare_dds` 时只需在输入别名下声明一次，与 `topic` 同级。关节和 IMU 继承同一来源，不填写 `node`。这一配置可用于采集和监控，不能用于真机控制、标定输出或停机阻尼。
+使用 `source: bare_dds` 时只需在输入别名下声明一次，与 `topic` 同级。关节和 IMU 继承同一来源，不填写 `node`。
 
 - 反馈允许有未用槽位。下标越界、找不到指定名称或 ID、重复命中、两个关节选中同一个槽位都会拒绝该帧。同一数组的路径集中写在一个别名下。多组数组无法唯一确定归属时，请显式写出路径。
 - 发送时先保留指定下标，其余元素按预设顺序填入空位。显式 `joints` 顺序必须与下标一致。重复地址、冲突顺序和没有明确定义占位值的空槽会在加载时被拒绝。标定、策略和停机阻尼使用相同的发送映射。
@@ -196,7 +201,7 @@ io:
 io:
   outputs:
     lowcmd:
-      node: /bench/go2_driver
+      source: bare_dds
       topic: /lowcmd
       type: unitree_go/msg/LowCmd
       encoder: unitree_go.lowcmd.v1
@@ -210,7 +215,7 @@ io:
 
 - 反馈在查找名称或 ID 前跳过空槽，保留原始下标。显式空槽超出实际消息长度时拒绝该帧。使用输入端 `$unused` 前须更新板端原生 ROS 扩展。
 - 输出先排除空槽，再按指定下标和顺序放入关节。显式 `joints` 列表只列活动关节。空槽只可用于 `items` 数组，必须由编码器提供完整的单行占位值。指令中有未声明的空缺或协议没有定义占位值时，加载失败。
-- Go2 的 `unitree_go.lowcmd.v1` 要求按 SI 单位写入前 12 项，显式保留 12 到 19 号发送槽。OMO 将协议规定的停止值写入这 8 项，最后按[宇树的原始结构布局](https://github.com/unitreerobotics/unitree_ros2/blob/668d1ec5a05d1c38d3306bdca7d59f2ba3581a88/example/src/src/common/motor_crc.cpp)计算 CRC。示例未声明设备标定或控制权交接流程，节点名只作示范。现场仍须通过 ROS 端点身份和独占发送检查。
+- Go2 的 `unitree_go.lowcmd.v1` 要求按 SI 单位写入前 12 项，显式保留 12 到 19 号发送槽。OMO 将协议规定的停止值写入这 8 项，最后按[宇树的原始结构布局](https://github.com/unitreerobotics/unitree_ros2/blob/668d1ec5a05d1c38d3306bdca7d59f2ba3581a88/example/src/src/common/motor_crc.cpp)计算 CRC。示例未声明设备标定或控制权交接流程。现场仍须通过 ROS 端点身份和独占发送检查。
 
 **常量写在对应字段下。** `fields` 中的常量从消息根赋值，`fields.joints` 中的常量写入每个活动元素。常量键使用实际 ROS 字段路径，值可为标量或标量数组。常量可独立使用，不能覆盖动态目标、重复赋值或用下标指定位置。下例展示了 Go2 编码器提供的完整默认字段，项目可以省略这段。若显式填写，协议会核对全部字段和常量。
 
