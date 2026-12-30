@@ -17,7 +17,7 @@ from botlab.hil.protocol import HilError
 
 from . import _clock as time
 from ._errors import OmoError
-from .acceleration.auto import bundles_enabled, prepare_project
+from .acceleration.auto import bundle_bindings, prepare_project, project_backend
 from .acceleration.runtime import selection_paths
 from .adapter.manifest import MANIFEST_PATH, project_settings
 from .affinity import controller_cpus
@@ -206,11 +206,13 @@ class BoardTask:
                 if settings.cpu_affinity == "auto":
                     options["policy_prefer"] = True
             env = _host_environment(ort_threads=settings.ort_threads)
-            if bundles_enabled():
-                bindings = {}
-                for line in prepare_project(folder, wait=False, bindings=bindings):
+            backend = project_backend()
+            if backend:
+                bindings = bundle_bindings(backend)
+                for line in prepare_project(folder, wait=False, ort_threads=settings.ort_threads, bindings=bindings):
                     print(line, file=log, flush=True)
-                env["OMO_ACCELERATORS"] = selection_paths(bindings)
+                if bindings is not None:
+                    env["OMO_ACCELERATORS"] = selection_paths(bindings)
             process = subprocess.Popen(command(folder, self.device, options), cwd=self.directory,
                                        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                                        text=True, errors="replace", env=env)

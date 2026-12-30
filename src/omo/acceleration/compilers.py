@@ -60,7 +60,11 @@ def inspect_onnx_ports(onnx_path: Path) -> tuple[Ports, Ports]:
         session = ort.InferenceSession(content, providers=["CPUExecutionProvider"])
     except Exception as exc:
         raise ValueError(f"Cannot load ONNX model {onnx_path}: {exc}") from exc
+    return session_ports(session)
 
+
+def session_ports(session) -> tuple[Ports, Ports]:
+    """Static float32 contract shared by the compilers and on-board GPU validation."""
     def ports(nodes, kind):
         if not nodes:
             raise ValueError(f"ONNX model has no {kind} ports")

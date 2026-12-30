@@ -71,7 +71,7 @@ def selection(folders, *, host_project=None, sim_project=None):
     overrides = {}
     cpus = None
     project = host_project if host_project is not None else sim_project
-    prepare_bundles = False
+    backend = None
     if folders is not None:
         paths = [str(folder.expanduser().resolve()) for folder in folders]
         if any(os.pathsep in path for path in paths):
@@ -82,8 +82,8 @@ def selection(folders, *, host_project=None, sim_project=None):
     elif project is not None:
         from . import auto
 
-        prepare_bundles = auto.bundles_enabled()
-    if host_project is not None or prepare_bundles:
+        backend = auto.project_backend()
+    if host_project is not None or backend:
         from ..adapter.manifest import MANIFEST_PATH, project_settings
 
         settings = project_settings(Path(project) / MANIFEST_PATH)
@@ -98,14 +98,15 @@ def selection(folders, *, host_project=None, sim_project=None):
     try:
         os.environ.update(overrides)
         with placement(cpus):
-            if prepare_bundles:
-                from .runtime import selection_paths
-
-                bindings = {}
-                for line in auto.prepare_project(Path(project), bindings=bindings):
+            if backend:
+                bindings = auto.bundle_bindings(backend)
+                for line in auto.prepare_project(Path(project), ort_threads=settings.ort_threads, bindings=bindings):
                     print(line, file=sys.stderr)
-                old["OMO_ACCELERATORS"] = os.environ.get("OMO_ACCELERATORS")
-                os.environ["OMO_ACCELERATORS"] = selection_paths(bindings)
+                if bindings is not None:
+                    from .runtime import selection_paths
+
+                    old["OMO_ACCELERATORS"] = os.environ.get("OMO_ACCELERATORS")
+                    os.environ["OMO_ACCELERATORS"] = selection_paths(bindings)
             yield
     finally:
         for name, value in old.items():

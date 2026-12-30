@@ -68,6 +68,11 @@ def _read_compatible(path: Path | None = None) -> str:
         return ""
 
 
+def has_nvidia(compatible: str) -> bool:
+    """Jetson or a discrete card, without importing ORT in the gateway."""
+    return bool(_NVIDIA_RE.search(compatible) or NV_TEGRA_RELEASE.is_file() or NVIDIA_DEVICE.exists())
+
+
 def huixi_target(compatible: str) -> str | None:
     """Only a complete R1 device-tree identifier can select a project REF."""
     if any(tag.lower() in ("hx,r1", "huixi,r1") for tag in compatible.split("\0")):
@@ -217,7 +222,7 @@ def detect_accelerators(
         ))
 
     # 3. NVIDIA TensorRT (Jetson or discrete NVIDIA GPU)
-    if _NVIDIA_RE.search(compat) or NV_TEGRA_RELEASE.is_file() or NVIDIA_DEVICE.exists():
+    if has_nvidia(compat):
         installed = (
             "TensorrtExecutionProvider" in providers()
             or _has_module("tensorrt")

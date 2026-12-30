@@ -93,6 +93,10 @@ def _create(
     return OrtEpBackend(name=name, **opts)
 
 
+def create_cuda_backend(**options: Any) -> OrtEpBackend:
+    return _create("cuda", "CUDAExecutionProvider", options, ("CPUExecutionProvider",))
+
+
 def create_tensorrt_backend(**options: Any) -> OrtEpBackend:
     return _create(
         "tensorrt",
@@ -133,6 +137,7 @@ def create_cann_backend(**options: Any) -> OrtEpBackend:
 __all__ = [
     "OrtEpBackend",
     "create_cann_backend",
+    "create_cuda_backend",
     "create_openvino_backend",
     "create_qnn_backend",
     "create_tensorrt_backend",

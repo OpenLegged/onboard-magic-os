@@ -1,9 +1,8 @@
-"""Put a project's models on the board's NPU, BPU or RPU without any setting.
+"""Prepare models for the board's NPU, BPU, RPU or NVIDIA GPU.
 
-A Rockchip board converts each new ONNX model once, compares it with the CPU result and
-keeps it by content digest. D-Robotics and Huixi boards use precompiled,
-verified artifacts from the board cache or a project bundle. A model that cannot be
-accelerated runs on the CPU, and the run's log says why.
+Rockchip boards convert ONNX locally. D-Robotics and Huixi boards verify precompiled
+artifacts. NVIDIA boards compare ORT providers on the original ONNX. If a model
+stays on the CPU, the run log says why.
 """
 
 from __future__ import annotations
@@ -47,7 +46,7 @@ def _cache_root(board: tuple[str, str]) -> Path:
 
 
 def target() -> tuple[str, str] | None:
-    """The accelerator this board has, from its device tree."""
+    """Prefer board-specific accelerators. Only an isolated worker tries GPU drivers."""
     names = hardware._read_compatible(DEVICE_TREE)
     chip = re.search(r"rockchip,(rk3588|rk3576|rk3568|rk3566|rk3562)", names)
     if chip:
@@ -57,6 +56,8 @@ def target() -> tuple[str, str] | None:
         return "huixi", huixi
     if re.search(r"(?:d-robotics|horizon|hobot),", names, re.IGNORECASE) or hardware.rdk_target(names):
         return "bpu", "bpu"
+    if hardware.has_nvidia(names):
+        return "gpu", "nvidia"
     return None
 
 
@@ -65,10 +66,17 @@ def enabled() -> bool:
     return "OMO_ACCELERATORS" not in os.environ and os.environ.get("OMO_ORT_PROVIDER", "auto") == "auto"
 
 
-def bundles_enabled() -> bool:
-    """Automatic selection of project bundles needs per-run bindings."""
+def project_backend() -> str | None:
+    """Backends that need project settings or a run-specific set of artifacts."""
     board = target() if enabled() else None
-    return board is not None and board[0] in _BUNDLE_LABELS
+    if board and (board[0] == "gpu" or board[0] in _BUNDLE_LABELS):
+        return board[0]
+    return None
+
+
+def bundle_bindings(backend: str | None) -> dict[str, Selection] | None:
+    """An empty binding disables unverified bundles. GPU sessions use the original ONNX."""
+    return {} if backend in _BUNDLE_LABELS else None
 
 
 def converts() -> bool:
@@ -76,10 +84,11 @@ def converts() -> bool:
     return enabled() and target() is not None
 
 
-def cached() -> list[Path]:
-    """Verified artifacts for this board where the accelerator beats CPU."""
-    board = target() if enabled() else None
+def cached(board=None) -> list[Path]:
+    """Verified compiled artifacts. GPU decisions use the project's original ONNX."""
     if board is None:
+        board = target() if enabled() else None
+    if board is None or board[0] == "gpu":
         return []
     result = []
     for folder in sorted(_cache_root(board).glob("[0-9a-f]*")):
@@ -153,7 +162,7 @@ def _convert_process(model: Path, out: Path, chip: str, deadline: float) -> str 
 
 
 def prepare_project(folder: Path, *, wait: bool = True, timeout: float = TIMEOUT,
-                    bindings: dict[str, Selection] | None = None) -> list[str]:
+                    ort_threads: int | None = None, bindings: dict[str, Selection] | None = None) -> list[str]:
     """Prepare the project's new models. Returns one line per model for the run's log.
 
     ``wait=False`` only reports. A real robot's start must keep its heartbeat and never waits.
@@ -164,11 +173,32 @@ def prepare_project(folder: Path, *, wait: bool = True, timeout: float = TIMEOUT
     if board is None:
         return []
     backend, chip = board
-    models = {}
-    for path in sorted(folder.rglob("*.onnx")):
-        models.setdefault(file_digest(path), path)
-    cache = _cache_root(board)
     deadline = time.monotonic() + timeout
+    models = {}
+    pinned = set()
+    if backend == "gpu":
+        from . import gpu
+
+        pinned = gpu.pinned_sources(folder)
+    overrides = set()
+    for path in sorted(folder.rglob("*.onnx")):
+        key = file_digest(path)
+        if path in pinned:
+            overrides.add(key)
+        models.setdefault(key, path)
+    for key in overrides:
+        del models[key]
+    if not models:
+        return []
+    cache = _cache_root(board)
+    if backend == "gpu":
+        if ort_threads is None:
+            from ..adapter.manifest import MANIFEST_PATH, project_settings
+
+            ort_threads = project_settings(folder / MANIFEST_PATH).ort_threads
+        return gpu.prepare_project(
+            folder, models, cache, ort_threads, wait=wait, deadline=deadline, lock=_busy, bindings=bindings,
+        )
     if backend in _BUNDLE_LABELS:
         from . import bundled
 

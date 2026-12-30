@@ -95,11 +95,13 @@ SSH 临时授权或直连令牌让网页连接设备。带启停动作的项目�
 
 无 ROS 时，OMO 通过本地进程通道接收网页观测。有 ROS 1 或 ROS 2 时，OMO 通过 ROS 话题交换同样的观测与动作。两种情况下，项目、控制图、模型推理和动作计算都在控制器中执行。网页只需启动一次 HIL。
 
-模型[默认在 NPU 或 BPU 上运行](acceleration.md)，服务默认绑在小核上，控制器默认优先大核，运行日志以一行 `omo-affinity` 写明实际放置，见[板端控制器选核](sim2real.md#板端控制器选核)。要为单个项目的控制器固定选核，可在 `config/sim2real.yaml` 中设置 [`inference.cpu_affinity`](sim2real.md#板端控制器选核)。无法加速的模型使用 ONNX Runtime CPU，运行日志会写明原因。可在启动服务前设置以下环境变量。
+OMO 优先识别 Rockchip NPU、RDK BPU 和辉羲 R1 RPU，未匹配时再检测 NVIDIA Jetson 或独显。准备阶段[逐个模型对照 CPU 输出并比较推理耗时](acceleration.md)。NVIDIA 设备会分别测试可用的 CUDA 和 TensorRT。没有通过验证且快于 CPU 的后端时，模型使用 ONNX Runtime CPU。
+
+服务默认绑在小核上，控制器默认优先大核，运行日志以一行 `omo-affinity` 写明实际放置，见[板端控制器选核](sim2real.md#板端控制器选核)。要为单个项目的控制器固定选核，可在 `config/sim2real.yaml` 中设置 [`inference.cpu_affinity`](sim2real.md#板端控制器选核)。可在启动服务前设置以下环境变量。
 
 | 变量 | 含义 |
 | --- | --- |
-| `OMO_ORT_PROVIDER` | 默认 `auto`，遵循项目的 CPU/CUDA 选择。也可指定本机 ONNX Runtime 已安装的执行提供程序名，如 `CPUExecutionProvider`。显式指定的提供程序不可用或初始化失败时会报错。 |
+| `OMO_ORT_PROVIDER` | 默认 `auto`，使用已验证的加速选择。也可指定本机 ONNX Runtime 已安装的提供程序名（如 `CPUExecutionProvider`）关闭自动选择。显式指定的提供程序不可用或初始化失败时会报错。 |
 | `OMO_ORT_THREADS` | 单算子并行线程数，整数 1 到 64。板端 HIL 和真机策略优先采用此值，其次读取项目的 [`inference.ort_threads`](sim2real.md#板端推理线程数)，两者均未设置时使用 1。 |
 
 OMO 每次启动控制器时重新确定线程数，切换项目不会沿用上一个项目的设置。查看 `~/botlab/runs/<编号>.json` 中的 `runtime.inference.intra_op_threads` 可核对本次配置。模型加载时，同编号日志中的 `omo-inference` 记录会话实际注册的提供程序及线程设置。提供程序列表不能说明每个算子都在同一硬件上执行。模型调用次数和推理耗时沿用控制器遥测。

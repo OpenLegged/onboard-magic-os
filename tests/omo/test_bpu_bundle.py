@@ -311,10 +311,10 @@ def test_preload_uses_split_bundle_and_discards_replaced_artifact(board, deploye
         worker = keeper._warm.worker
         soon(lambda: worker.ready.is_set() or worker.stopped.is_set())
         assert keeper._warm.take(key, manage._host_environment) is worker
-        assert worker.bindings[KEY].spec["target"] == "rdk-x5"
+        assert worker.prepared.bindings[KEY].spec["target"] == "rdk-x5"
         # The verifier and the controller each opened the BPU driver.
         assert (tmp_path / "opened").read_bytes().splitlines() == [b"identity"] * 2
-        (worker.bindings[KEY].folder / "model.bin").write_bytes(b"replaced")
+        (worker.prepared.bindings[KEY].folder / "model.bin").write_bytes(b"replaced")
         assert keeper._warm.take(key, manage._host_environment) is None
 
 

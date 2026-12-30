@@ -65,7 +65,7 @@ from botlab.hil.protocol import MAX_CHUNK_BYTES, HilError
 from . import __version__, authority, control_loop, plan_contract, standby, terminal
 from . import _clock as time
 from ._errors import AuthorityError, OmoError
-from .acceleration.auto import TIMEOUT, bundles_enabled, converts, prepare_project
+from .acceleration.auto import TIMEOUT, bundle_bindings, converts, prepare_project, project_backend
 from .acceleration.runtime import selection_paths
 from .adapter.manifest import DEFAULT_ORT_THREADS, MANIFEST_PATH, ProjectSettings, project_settings
 from .affinity import controller_command, controller_cpus, loading_cpus, placement
@@ -659,6 +659,7 @@ def _host_environment(*, ort_threads: int | None = None) -> dict[str, str]:
     names = {"HOME", "USER", "LANG", "PATH", "TMPDIR", "PYTHONPATH", "LD_LIBRARY_PATH",
              "DYLD_LIBRARY_PATH", "VIRTUAL_ENV", "AMENT_PREFIX_PATH", "COLCON_PREFIX_PATH",
              "CMAKE_PREFIX_PATH", "CYCLONEDDS_URI", "FASTRTPS_DEFAULT_PROFILES_FILE",
+             "CUDA_VISIBLE_DEVICES", "NVIDIA_VISIBLE_DEVICES", "CUDA_DEVICE_ORDER",
              "OMO_ORT_PROVIDER", "OMO_ORT_THREADS", "OMO_ORT_CPU_OPT", "OMO_ACCELERATORS", "OMO_ROS_VERSION"}
     prefixes = ("ROS_", "RMW_", "MUJOCO_", "OMP_", "OPENBLAS_", "LC_")
     env = {k: v for k, v in os.environ.items() if k in names or k.startswith(prefixes)}
@@ -1321,13 +1322,14 @@ class Keeper:
             folder = Path(name)
             with placement(loading_cpus(self._cpu_clusters)):
                 self._unpack(*key, workspace, current=True)
-                acceleration, bindings = self._prepare_models(folder)
+                settings = project_settings(folder / MANIFEST_PATH)
+                prepared = self._prepare_models(folder, settings.ort_threads)
+                self._runtime = prepared.runtime
                 if not (folder / "control-plan.json").is_file() or not control_loop.ready():
                     yield None
                     return
-                settings = project_settings(folder / MANIFEST_PATH)
                 env = _host_environment(ort_threads=settings.ort_threads)
-            yield folder, env, settings, self._cpu_clusters, _ORPHAN_GUARD, acceleration, bindings
+            yield folder, env, settings, self._cpu_clusters, _ORPHAN_GUARD, prepared
 
     def _accelerate(self, project: str, build: str) -> None:
         """Prepare a project's models for the board ahead of its first run."""
@@ -1335,26 +1337,28 @@ class Keeper:
         with workspace as folder:
             try:
                 self._unpack(project, build, workspace)
+                threads = project_settings(Path(folder) / MANIFEST_PATH).ort_threads
+                self._runtime = self._prepare_models(Path(folder), threads).runtime
             except (OmoError, HilError):
                 return  # Removed or replaced meanwhile. A start checks and reports it itself.
-            self._prepare_models(Path(folder))
 
-    def _prepare_models(self, folder, **options):
-        bindings = {} if bundles_enabled() else None
-        lines = prepare_project(folder, bindings=bindings, **options)
-        if bindings is not None:
-            self._runtime = self._model_runtime(bindings)
-        return lines, bindings
+    def _prepare_models(self, folder: Path, ort_threads: int, **options):
+        backend = project_backend()
+        bindings = bundle_bindings(backend)
+        # GPU choices are recorded per project but never exported as artifact directories.
+        choices = {} if backend == "gpu" else bindings
+        lines = prepare_project(folder, ort_threads=ort_threads, bindings=choices, **options)
+        return standby.PreparedModels(lines, bindings, self._model_runtime(choices))
 
-    def _model_runtime(self, bindings):
-        """Report this controller's bindings even when another deployment is preparing."""
+    def _model_runtime(self, choices):
+        """Report this controller's choices even when another deployment is preparing."""
         from .acceleration.runtime import describe_model_backends
 
-        if bindings is None:
+        if choices is None:
             return self._runtime
         runtime = dict(self._runtime)
         runtime.pop("model_backends", None)
-        models = describe_model_backends(bindings)
+        models = describe_model_backends(choices)
         if models:
             runtime["model_backends"] = models
         return runtime
@@ -1662,19 +1666,21 @@ class Keeper:
                     control_loop.wait(TIMEOUT + start_at - time.monotonic())
                 control_loop.require()
                 # The built-in sine generator never opens a project policy or model.
-                acceleration, bindings = [], None
                 if worker:
-                    acceleration, bindings = worker.acceleration, worker.bindings
-                elif not calibrating:
-                    acceleration, bindings = self._prepare_models(
-                        Path(workspace.name), wait=not physical, timeout=TIMEOUT + start_at - time.monotonic(),
+                    prepared = worker.prepared
+                elif calibrating:
+                    prepared = standby.PreparedModels([], None, self._runtime)
+                else:
+                    prepared = self._prepare_models(
+                        Path(workspace.name), settings.ort_threads, wait=not physical,
+                        timeout=TIMEOUT + start_at - time.monotonic(),
                     )
                 # Even the final build check can wait for the deployment lock.
                 if physical and self._store.current(project) != build:
                     raise Refused("Select the current deployed build before using real hardware")
-                return acceleration, bindings
+                return prepared
 
-            acceleration, bindings = self._prepare(finish_preparation, stream=stream)
+            prepared = self._prepare(finish_preparation, stream=stream)
             if physical:
                 self._physical(request, project, build)
             self._close_monitor()
@@ -1697,9 +1703,9 @@ class Keeper:
                     timing = hil_timing.HilTiming()
                     self._simulation.set_timing(timing)
                 run = self._launch(deployed, workspace, seconds, timeout, number, physical,
-                                   settings=settings, worker=worker, bindings=bindings)
+                                   settings=settings, worker=worker, prepared=prepared)
                 run.connection = self._connection
-                for line in acceleration:
+                for line in prepared.lines:
                     run.feed(line)
                 if timing is not None:
                     run.timing = timing
@@ -1743,7 +1749,7 @@ class Keeper:
 
     def _launch(
         self, deployed: dict, workspace: tempfile.TemporaryDirectory, seconds: float | None, timeout: float, number: int,
-        physical, *, settings: ProjectSettings, worker=None, bindings=None,
+        physical, *, settings: ProjectSettings, prepared: standby.PreparedModels, worker=None,
     ) -> _Run:
         folder = Path(workspace.name)
         idle_marker = self._simulation.idle_marker() if self._simulation is not None else None
@@ -1758,9 +1764,9 @@ class Keeper:
                 cpus, note = controller_cpus(settings.cpu_affinity, self._cpu_clusters)
             prefer = settings.cpu_affinity == "auto"
             env = _host_environment(ort_threads=settings.ort_threads)
-            if bindings is not None:
-                env["OMO_ACCELERATORS"] = selection_paths(bindings)
-            runtime = self._model_runtime(bindings)
+            if prepared.bindings is not None:
+                env["OMO_ACCELERATORS"] = selection_paths(prepared.bindings)
+            runtime = prepared.runtime
             inference = {**runtime["inference"], "intra_op_threads": int(env["OMO_ORT_THREADS"])}
             with ExitStack() as stack:
                 fds = ()
