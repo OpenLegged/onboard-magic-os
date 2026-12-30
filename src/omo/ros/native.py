@@ -7,7 +7,7 @@ from types import SimpleNamespace
 from .._errors import AdapterError
 
 
-def open_node(name, namespace="/", *, local=False):
+def open_node(name, namespace="/", *, local=False, bare_dds=False):
     # A missing SDK leaves a portable install. Never hide a broken binary,
     # invalid mapping or a partially initialized native node by switching I/O.
     try:
@@ -15,6 +15,9 @@ def open_node(name, namespace="/", *, local=False):
     except ModuleNotFoundError as exc:
         if exc.name != "omo._ros_native":
             raise
+        return None
+    # Select rclpy before opening any endpoints if this build only supports named peers.
+    if bare_dds and not hasattr(api, "bind_dds_reader"):
         return None
     return NativeNode(api, name, namespace, local)
 
@@ -59,9 +62,16 @@ class NativeNode:
     def _peers(self, topic, publishers):
         from rclpy.qos import DurabilityPolicy, ReliabilityPolicy
 
-        return [SimpleNamespace(node_name=name, node_namespace=ns, topic_type=kind, qos_profile=SimpleNamespace(
-            reliability=ReliabilityPolicy(r), durability=DurabilityPolicy(d), depth=depth))
-                for name, ns, kind, r, d, depth in self.api.graph(self.handle, topic, publishers)]
+        peers = []
+        for name, ns, kind, r, d, depth, *gid in self.api.graph(self.handle, topic, publishers):
+            qos = SimpleNamespace(reliability=ReliabilityPolicy(r), durability=DurabilityPolicy(d), depth=depth)
+            # Older extensions provide six columns and can still serve named nodes.
+            peers.append(SimpleNamespace(node_name=name, node_namespace=ns, topic_type=kind,
+                                         endpoint_gid=gid[0] if gid else None, qos_profile=qos))
+        return peers
+
+    def bind_dds_reader(self, index, gid):
+        self.api.bind_dds_reader(self.handle, index, gid)
 
     def get_publishers_info_by_topic(self, topic):
         return self._peers(topic, True)

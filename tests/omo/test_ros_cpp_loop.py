@@ -98,7 +98,11 @@ def _exercise():
 
             [endpoint] = _wait(resolved, topic)
             assert endpoint[:3] == (peer, "/", message_type)
-            assert len(endpoint) == 6 and all(type(n) is int for n in endpoint[3:])
+            assert len(endpoint) == 7 and all(type(n) is int for n in endpoint[3:6])
+            assert isinstance(endpoint[6], bytes) and len(endpoint[6]) in (16, 24) and any(endpoint[6][:16])
+            if publishers and suffix == "joints":
+                api.bind_dds_reader(rx, reader, endpoint[6].hex())
+                _reject(RuntimeError, api.bind_dds_reader, rx, reader, endpoint[6].hex())
         assert api.latest(rx, reader) is None
         assert api.poll(rx, 0) is None
 
@@ -132,6 +136,18 @@ def _exercise():
         assert second[0] >= received and second[3] == 2
         assert second[2]["name" if suffix == "joints" else "data"] == []
         assert first[2] == values
+        if suffix == "joints":
+            other = api.open_node(prefix + "_other", "/", True)
+            rejected = api.endpoint(other, False, message_type, topic, 1, True, False)
+            _wait(lambda writer=writer: api.count(tx, writer) == 2, topic)
+            [publisher] = _wait(partial(api.graph, other, topic, True), topic)
+            wrong = bytearray(publisher[6])
+            wrong[0] ^= 1
+            api.bind_dds_reader(other, rejected, wrong.hex())
+            api.publish(tx, writer, api.prepare(tx, writer, values))
+            _reject(RuntimeError, api.poll, other, 3_000_000_000)
+            assert api.poll(rx, 3_000_000_000) == reader
+            assert api.latest(other, rejected) is None
         assert api.remove_writer(tx, writer) is True
         _reject(RuntimeError, api.count, tx, writer)
 

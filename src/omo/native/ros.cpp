@@ -7,6 +7,7 @@
 #include <utility>
 #include <rosidl_typesupport_introspection_cpp/message_introspection.hpp>
 #include <chrono>
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <optional>
@@ -18,6 +19,7 @@
 #include "ros_fields.hpp"
 #include "ros_joint_command.hpp"
 #include "periodic.hpp"
+#include "ros_dds_gid.hpp"
 
 namespace {
 using omo_ros::Members;
@@ -81,7 +83,26 @@ int64_t ros_clock_ns() {
 using MessageType = std::string;
 #include "ros_reader.hpp"
 
+using EndpointGid = std::array<uint8_t, RMW_GID_STORAGE_SIZE>;
+
+// Keep the full RMW representation. A participant prefix is not an endpoint.
+EndpointGid parse_gid(const std::string& text) {
+    EndpointGid gid{};
+    if (text.size() != gid.size() * 2) throw std::runtime_error("DDS GID width differs from RMW");
+    auto digit = [](char c) {
+        if (c >= '0' && c <= '9') return c - '0';
+        if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+        throw std::runtime_error("invalid DDS GID");
+    };
+    for (size_t i = 0; i < gid.size(); ++i)
+        gid[i] = 16 * digit(text[2 * i]) + digit(text[2 * i + 1]);
+    if (gid == EndpointGid{}) throw std::runtime_error("zero DDS GID");
+    return gid;
+}
+
 struct Reader : ReaderBuffer {
+    std::optional<EndpointGid> expected_gid;
+    std::optional<EndpointGid> sample_gid;
     rcl_node_t* node;
     rcl_subscription_t sub = rcl_get_zero_initialized_subscription();
 
@@ -99,9 +120,20 @@ struct Reader : ReaderBuffer {
         // A repeated sensor packet cannot replace an accepted sample, even if
         // Python has not yet asked for that sample.
         void* target = staging ? staging->data : message.data;
-        const auto result = rcl_take(&sub, target, nullptr, nullptr);
+        rmw_message_info_t info{};
+        const auto result = rcl_take(&sub, target, expected_gid ? &info : nullptr, nullptr);
         if (result == RCL_RET_SUBSCRIPTION_TAKE_FAILED) return false;
         check(result);
+        if (expected_gid) {
+            EndpointGid actual{};
+            std::copy_n(info.publisher_gid.data, actual.size(), actual.begin());
+            if (!sample_gid) {
+                if (actual != *expected_gid && !omo_dds::resolve(node, info.publisher_gid, expected_gid->data()))
+                    throw std::runtime_error("DDS sample publisher GID mismatch");
+                sample_gid = actual;
+            }
+            if (*sample_gid != actual) throw std::runtime_error("DDS sample publisher changed");
+        }
         return accept(stream);
     }
 };
@@ -283,6 +315,18 @@ PyObject* count(PyObject* args) {
     return PyLong_FromSize_t(size);
 }
 
+PyObject* bind_dds_reader(PyObject* args) {
+    PyObject *obj, *value;
+    Py_ssize_t index;
+    if (!PyArg_ParseTuple(args, "OnO", &obj, &index, &value)) return nullptr;
+    auto& n = get(obj);
+    if (n.stream || n.polling) throw std::runtime_error("cannot bind active DDS reader");
+    auto& reader = *n.readers.at(index);
+    if (reader.sequence || reader.expected_gid) throw std::runtime_error("DDS reader already bound or used");
+    reader.expected_gid = parse_gid(ros_live::text(value));
+    Py_RETURN_NONE;
+}
+
 PyObject* graph(PyObject* args) {
     PyObject* obj;
     const char* topic;
@@ -297,9 +341,10 @@ PyObject* graph(PyObject* args) {
     for (size_t i = 0; rows && i < info.size; ++i) {
         const auto& p = info.info_array[i];
         const auto& q = p.qos_profile;
-        auto* row = Py_BuildValue("(sssiiK)", p.node_name, p.node_namespace, p.topic_type,
+        auto* row = Py_BuildValue("(sssiiKy#)", p.node_name, p.node_namespace, p.topic_type,
                                   static_cast<int>(q.reliability), static_cast<int>(q.durability),
-                                  static_cast<unsigned long long>(q.depth));
+                                  static_cast<unsigned long long>(q.depth),
+                                  reinterpret_cast<const char*>(p.endpoint_gid), static_cast<Py_ssize_t>(RMW_GID_STORAGE_SIZE));
         if (row) PyList_SET_ITEM(rows, i, row);
         else Py_CLEAR(rows);
     }
@@ -327,6 +372,7 @@ PyObject* nodes(PyObject* args) {
 #include "ros_module.hpp"
 PyMethodDef methods[] = {
 #include "ros_methods.inc"
+    {"bind_dds_reader", call<bind_dds_reader>, METH_VARARGS, nullptr},
     {"graph", call<graph>, METH_VARARGS, nullptr},
     {"nodes", call<nodes>, METH_VARARGS, nullptr},
     {nullptr, nullptr, 0, nullptr}

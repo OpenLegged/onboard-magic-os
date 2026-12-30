@@ -50,8 +50,8 @@ def _endpoint(role, spec, qos, differences, *, discover_qos=False):
           or match[1] != kind):
         raise AdapterError(f"{path}.type: expected package/{kind}/Type")
     if "source" in spec:
-        if direction != "read" or spec["source"] != "bare_dds" or "node" in spec:
-            raise AdapterError(f"{path}.source: expected bare_dds on a read input without node")
+        if service or spec["source"] != "bare_dds" or "node" in spec:
+            raise AdapterError(f"{path}.source: expected bare_dds on a topic without node")
     elif node is None:
         differences.append(f"{path}.node: unknown")
     elif not isinstance(node, str) or not _NAME.fullmatch(node) or _RESERVED.intersection(node.split("/")):
@@ -140,17 +140,9 @@ def describe(manifest: Manifest, *, joints_only=False) -> dict[str, Any]:
     }
 
 
-def require_named_inputs(io):
-    # Even an optional IMU excluded from a calibration snapshot must not
-    # silently turn a read-only profile into a control profile.
-    for spec in [io.get("joint_state"), io.get("imu"), *io.get("inputs", {}).values()]:
-        if spec and "source" in spec:
-            raise AdapterError("bare_dds inputs are read-only and cannot authorize output")
-
-
 def matches_source(ep, peer):
     if "source" in ep or "source" in peer:
-        return (ep.get("direction", "read") == "read" and ep.get("node") is None
+        return (ep.get("direction") != "call" and ep.get("node") is None
                 and peer.get("node") is None and ep.get("source") == peer.get("source") == "bare_dds")
     return ep.get("node") is not None and ep["node"] == peer.get("node")
 
@@ -209,6 +201,8 @@ def inspect_graph(node, report: dict) -> None:
                 if ep["writers"]:
                     differences.append(f"{role}: existing writer(s): {', '.join(ep['writers'])}")
                 peers = node.get_subscriptions_info_by_topic(name)
+                if ep.get("source") and len(peers) != 1:
+                    differences.append(f"{role}: expected exactly one DDS receiver, got {len(peers)}")
             elif len(peers) > 1:
                 differences.append(f"{role}: ambiguous source, {len(peers)} publishers")
             ep["observed"] = [_describe_peer(peer) for peer in peers]
