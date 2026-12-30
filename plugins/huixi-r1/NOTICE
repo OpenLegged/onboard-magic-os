@@ -1,0 +1,26 @@
+RhinoForge
+Copyright 2026 HUIXI-AI
+
+This product includes software developed by HUIXI-AI.
+
+The Huixi logo shown in the project README identifies the project organization.
+The Apache License 2.0 does not grant trademark rights beyond the uses stated
+in that license.
+
+InternVLA goal conditioning includes adaptations of InternNav token compression
+and positional encoding code. Copyright (c) 2025 Intern Robotics.
+The corresponding MIT license is included in LICENSES/InternNav-MIT.txt.
+
+LingBot action de-normalization adapts the LingBot-VLA-V2 Normalizer under
+Apache-2.0. Source revisions and modification scope are listed in
+THIRD_PARTY_NOTICES.md.
+
+OMO Huixi R1 plugin
+The Python REF adapter is adapted from HUIXI-AI/RhinoForge at
+12019de1ffce72973c0155cc9193f104812e6bba, specifically
+python/rpu_backend/adapters/wevisone_vl/pixel_ref.py and
+examples/wevisone_vl/benchmark_ref.py. Changes replace image-specific shapes,
+postprocessing and external Python bindings with runtime tensor discovery,
+resident OMO buffers and an independently implemented C++ bridge.
+The upstream notices above are preserved for attribution. This plugin includes
+no upstream model, third-party model code, operator bundle or vendor SDK.

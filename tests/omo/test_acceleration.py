@@ -14,9 +14,10 @@ from botlab.inference import OnnxSessionPool, controller_inference_info
 from omo import manage
 from omo._cli import main
 from omo.acceleration import runtime
-from omo.acceleration.prepare import prepare, verify
+from omo.acceleration.prepare import bundle, prepare, verify
 from tests.omo.test_accelerator_compilers import toolkit as toolkit
 from tests.omo.test_accelerator_drivers import attr
+from tests.omo.test_accelerator_drivers import hbm as hbm
 from tests.omo.test_accelerator_drivers import lite as lite
 
 pytest.importorskip("onnxruntime")
@@ -57,8 +58,122 @@ def test_cli_preparation_and_validation_do_not_select_a_backend(board, toolkit, 
                  "--samples", str(samples), "--options", '{"core_mask":5}']) == 0
     report = json.loads(capsys.readouterr().out)
     assert report["passed"] and report["samples"] == 3 and report["worst_relative_error"] == 0
+    assert report["max_absolute_error"] == 0
+    assert report["cpu_p95_ms"] >= report["cpu_median_ms"] >= 0
+    assert report["accel_p95_ms"] >= report["accel_median_ms"] >= 0
     lite.init_runtime.assert_called_once_with(core_mask=5)
     assert runtime.selected() == {}
+
+
+def _cli_bundle(board, capsys, target, fmt, subdir, backend, quant):
+    root, samples = board
+    artifact = samples.with_name("vendor policy" + fmt)
+    artifact.write_bytes(b"vendor model")
+    folder = root / target / subdir
+    assert main(["accelerate", "bundle", str(MODEL), "--artifact", str(artifact),
+                 "--samples", str(samples), "--out", str(folder)]) == 0
+    assert {p.name for p in folder.iterdir()} == {"manifest.json", "validation.npz", "model" + fmt}
+    spec, _, binary = runtime.load_artifact(folder)
+    assert spec == {
+        "version": 1, "backend": backend, "format": fmt, "target": target, "quant": quant,
+        "onnx_sha256": runtime.file_digest(MODEL), "artifact_sha256": runtime.file_digest(artifact),
+        "validation_sha256": runtime.file_digest(samples),
+        "inputs": [{"name": "obs", "shape": [1, 1], "dtype": "float32"}],
+        "outputs": [{"name": "action", "shape": [1, 1], "dtype": "float32"}],
+    }
+    assert json.loads(capsys.readouterr().out) == {"directory": str(folder), "cached": False, **spec}
+    assert binary.read_bytes() == artifact.read_bytes()
+    assert (folder / "validation.npz").read_bytes() == samples.read_bytes()
+    assert not runtime.verified(folder)
+    return folder
+
+
+@pytest.mark.parametrize("target,fmt,subdir", [("rdk-x5", ".bin", ""), ("rdk-s100", ".hbm", "actor")])
+def test_cli_bundle_copies_vendor_files_but_verification_stays_on_board(
+    board, hbm, capsys, target, fmt, subdir,
+):
+    folder = _cli_bundle(board, capsys, target, fmt, subdir, "bpu", "int8")
+    hbm.run.assert_not_called()
+
+    hbm.input_shapes = {"policy": {"obs": [1, 1]}}
+    hbm.output_names = {"policy": ["action"]}
+    hbm.output_shapes = {"policy": {"action": [1, 1]}}
+    hbm.run.side_effect = lambda feeds: {"action": feeds["policy"]["obs"]}
+    assert verify(MODEL, folder, samples=folder / "validation.npz")["samples"] == 3
+    assert runtime.verified(folder)
+
+
+@pytest.mark.parametrize("subdir", ["", "actor"])
+def test_cli_bundle_packages_huixi_ref_without_a_local_runtime(board, capsys, subdir):
+    _cli_bundle(board, capsys, "huixi-r1", ".ref", subdir, "huixi", "native")
+
+
+@pytest.mark.parametrize("fmt,destination", [
+    (".ref", "rdk-x5"), (".bin", "huixi-r1"), (".ref", "huixi-r1/rdk-x5"), (".ref", "huixi-r1/a/b"),
+    (".rknn", "rdk-x5"), (".bin", "rdk-s100"), (".hbm", "rdk-x5/policy"),
+    (".bin", "rdk-s100/rdk-x5"), (".bin", "rdk-x5/a/b"),
+])
+def test_bundle_rejects_unsupported_format_or_wrong_target(board, fmt, destination):
+    root, samples = board
+    artifact = samples.with_name("policy" + fmt)
+    artifact.write_bytes(b"vendor model")
+    with pytest.raises(ValueError, match="rdk-x5|RDK X5"):
+        bundle(MODEL, root / destination, artifact=artifact, samples=samples)
+    assert not root.exists()
+
+
+@pytest.mark.parametrize("invalid", ["wrong_name", "wrong_shape", "nonfinite", "object", "broken"])
+def test_bundle_never_publishes_invalid_samples(board, invalid):
+    root, samples = board
+    artifact = samples.with_name("policy.bin")
+    artifact.write_bytes(b"vendor model")
+    if invalid == "wrong_name":
+        np.savez(samples, x=np.ones((1, 1, 1), dtype=np.float32))
+    elif invalid == "wrong_shape":
+        np.savez(samples, obs=np.ones((1, 1), dtype=np.float32))
+    elif invalid == "nonfinite":
+        np.savez(samples, obs=np.full((1, 1, 1), np.nan, dtype=np.float32))
+    elif invalid == "object":
+        np.savez(samples, obs=np.array([[[object()]]], dtype=object))
+    else:
+        samples.write_bytes(b"invalid NPZ")
+    folder = root / "rdk-x5"
+    with pytest.raises(ValueError):
+        bundle(MODEL, folder, artifact=artifact, samples=samples)
+    assert not folder.exists()
+
+
+def test_bundle_enforces_board_limit_before_loading_compressed_samples(board, monkeypatch):
+    root, samples = board
+    artifact = samples.with_name("policy.bin")
+    artifact.write_bytes(b"vendor model")
+    np.savez_compressed(samples, obs=np.zeros((1024, 1, 1), dtype=np.float32))
+    assert samples.stat().st_size < 1024
+    monkeypatch.setattr("omo.acceleration.bundled._MAX_SAMPLES_BYTES", 1024)
+    with pytest.raises(ValueError, match="expands"):
+        bundle(MODEL, root / "rdk-x5", artifact=artifact, samples=samples)
+    assert not (root / "rdk-x5").exists()
+
+
+def test_bundle_rejects_empty_or_linked_artifact_and_preserves_existing_files(board):
+    root, samples = board
+    folder = root / "rdk-x5"
+    artifact = samples.with_name("policy.bin")
+    artifact.touch()
+    with pytest.raises(ValueError, match="non-empty regular file"):
+        bundle(MODEL, folder, artifact=artifact, samples=samples)
+    alias = artifact.with_name("alias.bin")
+    artifact.write_bytes(b"vendor model")
+    alias.symlink_to(artifact)
+    with pytest.raises(ValueError, match="non-empty regular file"):
+        bundle(MODEL, folder, artifact=alias, samples=samples)
+    folder.mkdir(parents=True)
+    existing = folder / "model.bin"
+    existing.write_bytes(b"original")
+    with pytest.raises(ValueError, match="empty --out"):
+        bundle(MODEL, folder, artifact=artifact, samples=samples)
+    assert existing.read_bytes() == b"original"
+    assert list(folder.iterdir()) == [existing]
 
 
 def test_only_user_selected_sha_uses_hardware_and_others_use_ort(board, toolkit, lite, monkeypatch):

@@ -33,7 +33,7 @@ def file_digest(path: Path) -> str:
     return hasher.hexdigest()
 
 
-def _manifest(folder: Path) -> tuple[dict, str]:
+def read_manifest(folder: Path) -> tuple[dict, str]:
     raw = (folder / "manifest.json").read_bytes()
     spec = json.loads(raw)
     if (not isinstance(spec, dict) or spec.get("version") != 1
@@ -54,7 +54,7 @@ def _checked_path(folder, spec):
 
 
 def load_artifact(folder: Path) -> tuple[dict, str, Path]:
-    spec, fingerprint = _manifest(folder)
+    spec, fingerprint = read_manifest(folder)
     return spec, fingerprint, _checked_path(folder, spec)
 
 
@@ -67,8 +67,8 @@ class Selection:
     original_onnx: bool = False
 
 
-def _selection(folder: Path) -> Selection:
-    spec, fingerprint = _manifest(folder)
+def load_selection(folder: Path) -> Selection:
+    spec, fingerprint = read_manifest(folder)
     record = json.loads((folder / "verified.json").read_bytes())
     if (not isinstance(record, dict) or record.get("passed") is not True
             or record.get("manifest_sha256") != fingerprint
@@ -79,7 +79,7 @@ def _selection(folder: Path) -> Selection:
 
 def verified(folder: Path) -> bool:
     try:
-        _selection(folder)
+        load_selection(folder)
     except (OSError, ValueError):
         return False
     return True
@@ -127,7 +127,7 @@ def selected(*, ort_threads: int | None = None) -> dict[str, Selection]:
         if not folder.is_absolute():
             raise ValueError("OMO_ACCELERATORS requires absolute artifact directories")
         try:
-            choice = _selection(folder)
+            choice = load_selection(folder)
         except (OSError, ValueError) as exc:
             raise ValueError(f"Cannot use accelerator {folder}: {exc}") from exc
         key = choice.spec["onnx_sha256"]
@@ -135,6 +135,14 @@ def selected(*, ort_threads: int | None = None) -> dict[str, Selection]:
             raise ValueError(f"Multiple accelerators selected for the same ONNX model: {key}")
         result[key] = choice
     return result
+
+
+def selection_paths(bindings: Mapping[str, Selection]) -> str:
+    """An OMO_ACCELERATORS value for one controller, never persisted in the service."""
+    paths = [str(choice.folder) for choice in bindings.values()]
+    if any(os.pathsep in path for path in paths):
+        raise ValueError(f"Accelerator paths cannot contain {os.pathsep!r}")
+    return os.pathsep.join(paths)
 
 
 def _entry_points(group: str, name: str | None = None) -> list[Any]:
@@ -413,6 +421,8 @@ def describe_model_backends(
         if not sel.original_onnx:
             info["artifact"] = "model" + spec["format"]
         provider = spec.get("provider") or _KNOWN_PROVIDERS.get(backend_name)
+        if backend_name == "huixi" and spec["format"] == ".ref":
+            provider = "HuixiRhinoRT"
         if provider:
             info["provider"] = provider
         result[key] = info
@@ -457,6 +467,14 @@ def _session_ports(kind: str, expected: list[dict], ports: Sequence[Any]) -> dic
     return _ports(kind, expected, actual)
 
 
+def check_runtime_identity(spec: dict) -> None:
+    if spec.get("backend") == "huixi" and "runtime_identity" in spec:
+        from .huixi_ref import cache_identity
+
+        if spec["runtime_identity"] != cache_identity():
+            raise ValueError("Huixi runtime changed, verify the REF again")
+
+
 class AcceleratorSession:
     """The small session interface shared by graph nodes and Model.predict: bound buffers only.
 
@@ -466,6 +484,7 @@ class AcceleratorSession:
     """
 
     def __init__(self, spec, path, options, *, onnx_bytes: bytes | None = None):
+        check_runtime_identity(spec)
         self._backend = create_backend(spec["backend"], options)
         meta = self._backend.describe()
         if (meta.get("backend") != spec["backend"]

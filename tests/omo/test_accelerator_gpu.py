@@ -382,6 +382,22 @@ def test_project_model_provider_still_wins_with_a_cached_gpu(board, device, depl
         assert info["providers"][0] == expected and "backend" not in info
 
 
+def test_run_reports_only_its_own_models_when_gpu_profiles_are_shared(service, board, device, tmp_path):
+    other = tmp_path / "another-project"
+    other.mkdir()
+    (other / "b.onnx").write_bytes(NEGATE_ONNX)
+    auto.prepare_project(other, ort_threads=2)
+    assert runtime.digest(NEGATE_ONNX) in runtime.selected(ort_threads=2)
+
+    prepared = service._prepare_models(board, 2)
+    assert prepared.bindings is None
+    assert list(prepared.runtime["model_backends"]) == [KEY]
+    (board / "a.onnx").unlink()
+    empty = service._prepare_models(board, 2, wait=False)
+    assert "model_backends" not in empty.runtime
+    assert len(device.workers) == 2
+
+
 def test_managed_deployment_warms_up_and_reports_the_same_choice_for_hil(tmp_path, device, monkeypatch):
     monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "1")
     script = f"""
@@ -436,11 +452,12 @@ def test_preloaded_worker_tracks_gpu_verification_and_engines(service, device, p
     upload(service, manifest, data)
     key = manifest["project"]["id"], manifest["build_id"]
     with service._preload_project(key) as spec:
-        folder, env, settings, _, _, lines = spec
-        assert gpu.LABELS[winner] in lines[0].split(" (")[0]
+        folder, env, settings, _, _, prepared = spec
+        assert prepared.bindings is None and "OMO_ACCELERATORS" not in env
+        assert gpu.LABELS[winner] in prepared.lines[0].split(" (")[0]
         assert service._runtime["model_backends"][KEY]["backend"] == winner
         assert env["OMO_ORT_THREADS"] == str(settings.ort_threads)
-        files = standby._identity(folder, settings.ort_threads)
+        files = standby._identity(folder, prepared.bindings, ort_threads=settings.ort_threads)
         choice = runtime.selected(ort_threads=settings.ort_threads)[KEY]
         assert choice.folder / "verified.json" in files
         assert choice.folder / "model.onnx" not in files
@@ -450,5 +467,5 @@ def test_preloaded_worker_tracks_gpu_verification_and_engines(service, device, p
             engine.write_bytes(b"changed engine")
         else:
             (choice.folder / "verified.json").unlink()
-        assert files != standby._identity(folder, settings.ort_threads)
+        assert files != standby._identity(folder, prepared.bindings, ort_threads=settings.ort_threads)
         assert len(device.workers) == 1

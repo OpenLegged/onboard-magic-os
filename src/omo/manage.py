@@ -15,6 +15,7 @@ says unasked is a notice: an event, such as a run that ended.
     projects.list/load      HIL project inventory and explicit build selection
     projects.stage/commit/cancel, blob.put   the shared HIL artifact protocol
     projects.remove         remove one inactive controller build
+    robot.probe             bounded, read-only ROS discovery and draft I/O checks
     robot.observe/close     attach/detach a read-only ROS monitor on a paired device
     robot.alive             renew this browser's live session
     robot.input             replace the running policy's driving-key snapshot
@@ -63,7 +64,8 @@ from botlab.hil.protocol import MAX_CHUNK_BYTES, HilError
 from . import __version__, authority, control_loop, plan_contract, standby, terminal
 from . import _clock as time
 from ._errors import AuthorityError, OmoError
-from .acceleration.auto import TIMEOUT, converts, gpu_enabled, prepare_project
+from .acceleration.auto import TIMEOUT, bundle_bindings, converts, prepare_project, project_backend
+from .acceleration.runtime import selection_paths
 from .adapter.manifest import DEFAULT_ORT_THREADS, MANIFEST_PATH, ProjectSettings, project_settings
 from .affinity import controller_command, controller_cpus, loading_cpus, placement
 from .bus import MANAGE_EVENT, MANAGE_REPLY, MANAGE_REQUEST
@@ -767,6 +769,7 @@ class Keeper:
         self._ops = {
             "status": self._status,
             "inspect": self._inspect,
+            "robot.probe": self._probe,
             **dict.fromkeys(UPLOAD_OPS, self._upload),
             "projects.list": lambda _: {"projects": self._store.list()},
             "projects.load": self._load,
@@ -993,7 +996,7 @@ class Keeper:
                 if not self._bus.is_current(connection) or self._expired(*asked):
                     continue
                 op = request["op"]
-                if op in ("start", "robot.observe"):
+                if op in ("start", "robot.observe", "robot.probe"):
                     # Never replay a queued start after a stop, even on reconnect.
                     self._bus.publish(REPLY, json.dumps({"id": request["id"], "ok": False,
                                        "error": "Project preparation in progress"}), expected_connection=connection)
@@ -1019,7 +1022,7 @@ class Keeper:
 
     def _answer(self, request: dict) -> None:
         if request["op"] not in {"ownership.approve", "status", "log", "projects.list", "inspect",
-                                 "robot.alive", "robot.input"}:
+                                 "robot.alive", "robot.input", "robot.probe"}:
             self._approval = None
         try:
             op = self._ops.get(request["op"])
@@ -1106,6 +1109,19 @@ class Keeper:
                 "ros": self._ros if ros is None else ros,
                 "topics": result["topics"]}
 
+    def _probe(self, request: dict) -> dict:
+        from .real.probe import run_probe
+
+        self._paired()
+        self._not_upgrading()
+        if self.running or self._monitor is not None:
+            raise Refused("Read-only discovery requires an idle device, without active capture")
+        if request.keys() != {"id", "op", "query"}:
+            raise Refused("Expected only a read-only probe query")
+        return {"probe": self._prepare(lambda: run_probe(
+            request["query"], env=_host_environment(), device=self._device, version=self._ros_version,
+        ))}
+
     def _status(self, request: dict) -> dict:
         with self._lock:
             run = self._run.record if self._run is not None else self._last
@@ -1119,7 +1135,7 @@ class Keeper:
                 "inspect": self._inspection is not None,
                 "hardware_output": False,
                 "hal_or_hardware_watchdog": "unknown",
-                **({"robot_debug": 1, "robot_sample": robot_sample.ENCODING} if paired else {}),
+                **({"robot_debug": 1, "robot_sample": robot_sample.ENCODING, "robot_probe": 1} if paired else {}),
                 **({"upgrade": self._upgrade.capability()} if paired and self._upgrade else {}),
                 **({"direct_link": DIRECT_LINK} if self._simulation is not None and self._channel is not None else {}),
                 **({"terminal": 1} if terminal.is_supported() else {}),
@@ -1213,13 +1229,14 @@ class Keeper:
             folder = Path(name)
             with placement(loading_cpus(self._cpu_clusters)):
                 self._unpack(*key, workspace, current=True)
-                acceleration = self._prepare_models(folder)
+                settings = project_settings(folder / MANIFEST_PATH)
+                prepared = self._prepare_models(folder, settings.ort_threads)
+                self._runtime = prepared.runtime
                 if not (folder / "control-plan.json").is_file() or not control_loop.ready():
                     yield None
                     return
-                settings = project_settings(folder / MANIFEST_PATH)
                 env = _host_environment(ort_threads=settings.ort_threads)
-            yield folder, env, settings, self._cpu_clusters, _ORPHAN_GUARD, acceleration
+            yield folder, env, settings, self._cpu_clusters, _ORPHAN_GUARD, prepared
 
     def _accelerate(self, project: str, build: str) -> None:
         """Prepare a project's models for the board ahead of its first run."""
@@ -1227,26 +1244,28 @@ class Keeper:
         with workspace as folder:
             try:
                 self._unpack(project, build, workspace)
-                self._prepare_models(Path(folder))
+                threads = project_settings(Path(folder) / MANIFEST_PATH).ort_threads
+                self._runtime = self._prepare_models(Path(folder), threads).runtime
             except (OmoError, HilError):
                 return  # Removed or replaced meanwhile. A start checks and reports it itself.
 
-    def _prepare_models(self, folder: Path) -> list[str]:
-        """Refresh the service snapshot after either kind of background preparation."""
-        if not gpu_enabled():
-            return prepare_project(folder)
-        threads = project_settings(folder / MANIFEST_PATH).ort_threads
-        lines = prepare_project(folder, ort_threads=threads)
-        self._runtime = self._gpu_runtime(threads)
-        return lines
+    def _prepare_models(self, folder: Path, ort_threads: int, **options):
+        backend = project_backend()
+        bindings = bundle_bindings(backend)
+        # GPU choices are recorded per project but never exported as artifact directories.
+        choices = {} if backend == "gpu" else bindings
+        lines = prepare_project(folder, ort_threads=ort_threads, bindings=choices, **options)
+        return standby.PreparedModels(lines, bindings, self._model_runtime(choices))
 
-    def _gpu_runtime(self, ort_threads: int) -> dict:
-        """Snapshot the current GPU choices without loading a driver in the service."""
-        from .acceleration.runtime import describe_model_backends, selected
+    def _model_runtime(self, choices):
+        """Report this controller's choices even when another deployment is preparing."""
+        from .acceleration.runtime import describe_model_backends
 
+        if choices is None:
+            return self._runtime
         runtime = dict(self._runtime)
         runtime.pop("model_backends", None)
-        models = describe_model_backends(selected(ort_threads=ort_threads))
+        models = describe_model_backends(choices)
         if models:
             runtime["model_backends"] = models
         return runtime
@@ -1508,20 +1527,21 @@ class Keeper:
                     control_loop.wait(TIMEOUT + start_at - time.monotonic())
                 control_loop.require()
                 # The built-in sine generator never opens a project policy or model.
-                acceleration = []
                 if worker:
-                    acceleration = worker.acceleration
-                elif not calibrating:
-                    acceleration = prepare_project(Path(workspace.name), wait=not physical,
-                                                   ort_threads=settings.ort_threads,
-                                                   timeout=TIMEOUT + start_at - time.monotonic())
+                    prepared = worker.prepared
+                elif calibrating:
+                    prepared = standby.PreparedModels([], None, self._runtime)
+                else:
+                    prepared = self._prepare_models(
+                        Path(workspace.name), settings.ort_threads, wait=not physical,
+                        timeout=TIMEOUT + start_at - time.monotonic(),
+                    )
                 # Even the final build check can wait for the deployment lock.
                 if physical and self._store.current(project) != build:
                     raise Refused("Select the current deployed build before using real hardware")
-                runtime = self._gpu_runtime(settings.ort_threads) if not calibrating and gpu_enabled() else self._runtime
-                return acceleration, runtime
+                return prepared
 
-            acceleration, runtime = self._prepare(finish_preparation, stream=stream)
+            prepared = self._prepare(finish_preparation, stream=stream)
             if physical:
                 self._physical(request, project, build)
             self._close_monitor()
@@ -1544,9 +1564,9 @@ class Keeper:
                     timing = hil_timing.HilTiming()
                     self._simulation.set_timing(timing)
                 run = self._launch(deployed, workspace, seconds, timeout, number, physical,
-                                   settings=settings, runtime=runtime, worker=worker)
+                                   settings=settings, worker=worker, prepared=prepared)
                 run.connection = self._connection
-                for line in acceleration:
+                for line in prepared.lines:
                     run.feed(line)
                 if timing is not None:
                     run.timing = timing
@@ -1590,7 +1610,7 @@ class Keeper:
 
     def _launch(
         self, deployed: dict, workspace: tempfile.TemporaryDirectory, seconds: float | None, timeout: float, number: int,
-        physical, *, settings: ProjectSettings, runtime: dict, worker=None,
+        physical, *, settings: ProjectSettings, prepared: standby.PreparedModels, worker=None,
     ) -> _Run:
         folder = Path(workspace.name)
         idle_marker = self._simulation.idle_marker() if self._simulation is not None else None
@@ -1605,6 +1625,9 @@ class Keeper:
                 cpus, note = controller_cpus(settings.cpu_affinity, self._cpu_clusters)
             prefer = settings.cpu_affinity == "auto"
             env = _host_environment(ort_threads=settings.ort_threads)
+            if prepared.bindings is not None:
+                env["OMO_ACCELERATORS"] = selection_paths(prepared.bindings)
+            runtime = prepared.runtime
             inference = {**runtime["inference"], "intra_op_threads": int(env["OMO_ORT_THREADS"])}
             with ExitStack() as stack:
                 fds = ()

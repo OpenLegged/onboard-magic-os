@@ -323,7 +323,7 @@ def _summary(report: dict) -> str:
     return f"{label} ({', '.join(times)})"
 
 
-def prepare_project(folder, models, root, ort_threads, *, wait, deadline, lock) -> list[str]:
+def prepare_project(folder, models, root, ort_threads, *, wait, deadline, lock, bindings=None) -> list[str]:
     """Measure models serially so they don't contend for the GPU while being timed."""
     cache, threads = _profile(root, ort_threads)
     reports = {key: _read(cache / key, key, verify=wait) for key in models}
@@ -348,6 +348,8 @@ def prepare_project(folder, models, root, ort_threads, *, wait, deadline, lock) 
                 except OSError as exc:
                     reason = f"GPU preparation failed: {exc}"
                 report = _read(out, key)
+            if bindings is not None and report and report["recommended"] != "cpu":
+                bindings[key] = _choice(out, report, report["recommended"], threads)
             status = _summary(report) if report else f"CPU ({reason})"
             lines.append(f"omo: {path.relative_to(folder)}: {status}")
     finally:

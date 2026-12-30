@@ -398,6 +398,50 @@ def prepared(helper: str):
     return prepare
 
 
+R1_PLUGIN = "omo_huixi_r1-0.1.0-py3-none-linux_aarch64.whl"
+
+
+def test_pack_huixi_puts_only_the_plugin_in_the_release_wheelhouse(monkeypatch, tmp_path):
+    def prepare(folder, tags, revision):
+        prepared(HELPER)(folder, tags, revision)
+        (folder / "install_release.py").write_bytes(Path(install_release.__file__).read_bytes())
+
+    monkeypatch.setattr(board, "prepare", prepare)
+    monkeypatch.setattr(board, "download_accelerator", lambda *a, **kw: pytest.fail("unexpected download"))
+    wheel = tmp_path / R1_PLUGIN
+    wheel.write_bytes(b"local plugin")
+    out = tmp_path / "r1.tar"
+    monkeypatch.setattr(sys, "argv", ["install_board.py", "--pack", str(out), "--platform",
+                                      "aarch64-3.10.12-2.35", "--accelerator", "huixi", "--plugin-wheel", str(wheel)])
+    assert board.main() == 0
+    with tarfile.open(out) as archive:
+        info = json.load(archive.extractfile("omo-upgrade.json"))
+        assert info["format"] == 1 and "npu" not in info and board.NPU_ARCHIVE not in archive.getnames()
+        assert [name for name in archive.getnames() if "huixi" in name] == [f"wheels/{wheel.name}"]
+        links = tmp_path / "wheels"
+        links.mkdir()
+        for name in archive.getnames():
+            if name.startswith("wheels/"):
+                (tmp_path / name).write_bytes(archive.extractfile(name).read())
+    assert (links / wheel.name).read_bytes() == wheel.read_bytes()
+    checks = install_release.manifest(install_release.dependencies(links))
+    assert info["wheelhouse_sha256"] == hashlib.sha256(checks.encode()).hexdigest()
+
+
+def test_pack_huixi_refuses_an_incompatible_installer_and_ambiguous_wheels(monkeypatch, tmp_path):
+    wheel = tmp_path / R1_PLUGIN
+    wheel.write_bytes(b"local plugin")
+    out = tmp_path / "r1.tar"
+    monkeypatch.setattr(board, "prepare", prepared(HELPER))
+    with pytest.raises(ValueError, match="cannot install the Huixi R1"):
+        board.pack(out, LINUX, accelerator="huixi", plugin_wheels=[wheel])
+    monkeypatch.setattr(board, "prepare", lambda *a: pytest.fail("unexpected download"))
+    for machine, wheels in (("x86_64", [wheel]), ("aarch64", [wheel, wheel]), ("aarch64", [tmp_path / "other.whl"])):
+        with pytest.raises(ValueError, match="one local omo_huixi_r1 wheel"):
+            board.pack(out, dict(LINUX, machine=machine), accelerator="huixi", plugin_wheels=wheels)
+    assert not out.exists()
+
+
 def test_pack_carries_the_npu_tools_as_one_checked_file(monkeypatch, tmp_path):
     monkeypatch.setattr(board, "prepare", prepared(HELPER))
     monkeypatch.setattr(board, "download_npu", fake_tools())

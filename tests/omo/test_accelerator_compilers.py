@@ -11,6 +11,7 @@ import pytest
 import yaml
 
 from omo.acceleration import compilers
+from omo.acceleration.prepare import prepare
 
 ort = pytest.importorskip("onnxruntime")
 TESTS = Path(__file__).resolve().parents[1]
@@ -123,11 +124,12 @@ def test_failed_rknn_releases_resources_without_artifact(toolkit, tmp_path, stag
     assert not list(tmp_path.iterdir())
 
 
-@pytest.mark.parametrize("march,fmt,tool", [
-    ("bayes-e", ".bin", "hb_mapper makertbin"),
-    ("nash-e", ".hbm", "hb_compile"),
+@pytest.mark.parametrize("march,fmt,tool,target", [
+    ("bayes-e", ".bin", "hb_mapper makertbin", "rdk-x5"),
+    ("nash-e", ".hbm", "hb_compile", "rdk-s100"),
+    ("nash-m", ".hbm", "hb_compile", "nash-m"),
 ])
-def test_bpu_compiler_isolates_openexplorer_workspace(monkeypatch, tmp_path, march, fmt, tool):
+def test_bpu_compiler_isolates_openexplorer_workspace(monkeypatch, tmp_path, march, fmt, tool, target):
     monkeypatch.setattr(compilers.shutil, "which", lambda command: command)
     mounts = []
 
@@ -150,13 +152,18 @@ def test_bpu_compiler_isolates_openexplorer_workspace(monkeypatch, tmp_path, mar
         return subprocess.CompletedProcess(argv, 0)
 
     monkeypatch.setattr(compilers.subprocess, "run", run)
-    artifact = compilers.create_compiler("bpu").compile(
-        MODEL, tmp_path, options={"docker_image": "registry:5000/oe:v1", "march": march},
-        calib_samples=CALIBRATION,
-    )
+    options = {"docker_image": "registry:5000/oe:v1", "march": march}
+    artifact = compilers.create_compiler("bpu").compile(MODEL, tmp_path, options=options, calib_samples=CALIBRATION)
     assert artifact.path.read_bytes() == b"HBM" and artifact.format == fmt
     assert artifact.backend == "bpu" and artifact.quant == "int8" and artifact.cosine_sim is None
     assert not mounts[0].exists()
+    samples = tmp_path / "calibration.npz"
+    np.savez(samples, obs=np.array([sample["obs"] for sample in CALIBRATION], dtype=np.float32))
+    output = tmp_path / "prepared"
+    for cached in (False, True):
+        spec = prepare(MODEL, output, backend="bpu", options=options, calibration=samples)
+        assert spec["cached"] is cached
+        assert spec["target"] == target
 
 
 @pytest.mark.parametrize("opts", [{}, {"docker_image": "--privileged"},

@@ -47,7 +47,7 @@ ACCELERATORS = {
     "qnn": "Qualcomm QNN ONNX Runtime execution provider",
     "cann": "Huawei Ascend CANN plugin wheel (--plugin-wheel required)",
     "bpu": "D-Robotics RDK BPU plugin wheel (--plugin-wheel required)",
-    "huixi": "Huixi NPU plugin wheel (--plugin-wheel required)",
+    "huixi": "Huixi R1 RPU plugin (supply the local omo_huixi_r1 wheel with --plugin-wheel)",
 }
 _ORT_ACCELERATOR_PACKAGES = {
     "openvino": "onnxruntime-openvino",
@@ -393,6 +393,11 @@ def pack(output: Path, board: dict, revision: str | None = None,
             raise ValueError(
                 f"Accelerator {accelerator!r} requires a vendor or plugin wheel; pass --plugin-wheel <path.whl>"
             )
+        if accelerator == "huixi":
+            if (board["machine"] != "aarch64" or len(plugin_wheels) != 1
+                    or not re.fullmatch(r"omo_huixi_r1-[\w.+!]+-py3-none-linux_aarch64\.whl", plugin_wheels[0].name)
+                    or not plugin_wheels[0].is_file() or plugin_wheels[0].is_symlink()):
+                raise ValueError("Huixi R1 requires one local omo_huixi_r1 wheel for Linux aarch64")
         version = _accelerator_version(accelerator, board, plugin_wheels)
         if not version:
             raise ValueError(f"The Rockchip NPU tools are built for aarch64 with Python 3.8 to 3.12, "
@@ -403,7 +408,13 @@ def pack(output: Path, board: dict, revision: str | None = None,
         folder.mkdir()
         prepare(folder, tags, revision)
         npu = None
-        if accelerator is not None:
+        if accelerator == "huixi":
+            # The plugin belongs to the release venv, not the independently switched NPU tools.
+            # Older installers would leave this wheel unused and still report success.
+            if b'omo_huixi_r1-*.whl' not in (folder / "install_release.py").read_bytes():
+                raise ValueError(f"OMO {revision or 'main'} cannot install the Huixi R1 plugin")
+            shutil.copyfile(plugin_wheels[0], folder / "wheels" / plugin_wheels[0].name)
+        elif accelerator is not None:
             # The package's own board_services.py installs the tools, from the same revision as OMO.
             if not installs_npu(folder / "board_services.py"):
                 raise ValueError(f"OMO {revision or 'main'} cannot install NPU tools from an upgrade "

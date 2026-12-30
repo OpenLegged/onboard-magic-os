@@ -239,6 +239,40 @@ def test_local_task_passes_project_settings_to_sender(tmp_path, monkeypatch, aff
                         f"{'big ' if affinity == 'auto' else ''}CPUs {expected}")
 
 
+@pytest.mark.parametrize("tree, expected", [
+    (b"nvidia,tegra234\0", "unset"), (b"hobot,rdk-x5\0", ""), (b"hx,r1\0", ""),
+])
+def test_local_task_only_reads_prepared_models_and_scopes_artifacts_to_the_child(
+        task, tmp_path, monkeypatch, tree, expected):
+    from omo.acceleration import auto
+
+    for name in ("OMO_ORT_THREADS", "OMO_ACCELERATORS", "OMO_ORT_PROVIDER"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setattr(auto, "DEVICE_TREE", tmp_path / "compatible")
+    auto.DEVICE_TREE.write_bytes(tree)
+    monkeypatch.setattr(auto, "cache_home", lambda: tmp_path / "cache")
+
+    def unpack(folder):
+        (folder / "policy.onnx").write_bytes(b"cold")
+        return ProjectSettings(ort_threads=2)
+
+    monkeypatch.setattr(task, "unpack", unpack)
+    monkeypatch.setattr(tasks, "command", lambda *args: [
+        sys.executable, "-I", "-c",
+        "import os; print('binding=' + os.getenv('OMO_ACCELERATORS', 'unset')); "
+        "print('threads=' + os.environ['OMO_ORT_THREADS']); print('omo-result: ' + __import__('sys').argv[1])",
+        json.dumps({"released": True, "stop_confirmed": True}),
+    ])
+    prepare = Mock(wraps=auto.prepare_project)
+    monkeypatch.setattr(tasks, "prepare_project", prepare)
+    assert task.run()["phase"] == "ended"
+    assert prepare.call_args.kwargs["wait"] is False
+    assert prepare.call_args.kwargs["ort_threads"] == 2
+    log = (task.directory / (task.state["id"] + ".log")).read_text()
+    assert "policy.onnx: CPU (" in log
+    assert log.splitlines()[-2:] == ["binding=" + expected, "threads=2"]
+
+
 def completed_handoff(**changes):
     return {"released": True, "stop_confirmed": False, "on_stop_completed": True,
             "lifecycle": {"on_stop": 1, "failed": None}, **changes}

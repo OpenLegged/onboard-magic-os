@@ -81,6 +81,33 @@ def server(monkeypatch):
     node.close_graph()
 
 
+def test_device_probe_discovers_ros1_subscriber_only_topics_and_fields(server, monkeypatch):
+    from omo.real import probe
+
+    monkeypatch.setattr(probe, "ros_version", lambda: 1)
+    monkeypatch.setattr(probe, "require_ros", lambda: object())
+    report = probe.probe({"action": "graph"}, "demo", 1)
+    assert report["nodes"] == ["/bench/driver"]
+    targets = next(row for row in report["topics"] if row["topic"] == "/bench/targets")
+    assert targets["publishers"] == []
+    assert targets["subscribers"] == [{
+        "node": "/bench/driver", "type": "example_msgs/msg/JointCommand",
+        "depth": None, "reliability": None, "durability": None,
+    }]
+    types = {
+        "example_msgs/msg/JointCommand": SimpleNamespace(__slots__=["joints"], _slot_types=["vendor/Row[]"]),
+        "vendor/msg/Row": SimpleNamespace(__slots__=["q"], _slot_types=["float64"]),
+    }
+    monkeypatch.setattr(probe, "message_types", lambda ros1: (types.__getitem__, None) if ros1 else None)
+    result = probe.probe({"action": "schema", "topic": "/bench/targets",
+                          "type": "example_msgs/msg/JointCommand"}, "demo", 1)
+    assert result["layouts"]["vendor/msg/Row"] == {"q": "float64"}
+    assert not server.probes
+    assert {call[0] for call in server.calls} == {
+        "getSystemState", "lookupNode", "getSubscriptions", "getPublications",
+    }
+
+
 def test_same_manifest_inspects_ros1_peers_without_a_command_writer(server):
     ros1_graph.check_master()
     report = describe(load_manifest(EXAMPLE))

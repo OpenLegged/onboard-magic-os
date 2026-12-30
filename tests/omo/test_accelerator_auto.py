@@ -51,6 +51,37 @@ def test_board_is_recognised_by_its_device_tree(board, tree, expected):
     assert auto.target() == expected
 
 
+@pytest.mark.parametrize("tree, board_target, project_backend", [
+    (RK3588, ("rknn", "rk3588"), None),
+    (b"hobot,rdk-x5\0", ("bpu", "bpu"), "bpu"),
+    (b"d-robotics,s100\0", ("bpu", "bpu"), "bpu"),
+    (b"hx,r1\0", ("huixi", "huixi-r1"), "huixi"),
+    (b"huixi,r1\0", ("huixi", "huixi-r1"), "huixi"),
+    (b"unknown\0", ("gpu", "nvidia"), "gpu"),
+])
+def test_board_routes_take_priority_over_a_visible_nvidia_device(board, tree, board_target, project_backend):
+    board[0].write_bytes(tree)
+    hardware.NVIDIA_DEVICE.touch()
+    assert auto.target() == board_target
+    assert auto.converts()
+    assert auto.project_backend() == project_backend
+    with auto._busy:
+        line, = auto.prepare_project(board[1], wait=False)
+    assert "CPU (" in line
+    assert ("GPU not verified" in line) == (project_backend == "gpu")
+
+
+@pytest.mark.parametrize("name, value", [
+    ("OMO_ACCELERATORS", ""), ("OMO_ACCELERATORS", "/manual"), ("OMO_ORT_PROVIDER", "CUDAExecutionProvider"),
+])
+def test_explicit_selection_bypasses_all_hardware_probes(board, monkeypatch, name, value):
+    monkeypatch.setenv(name, value)
+    monkeypatch.setattr(auto, "target", lambda: pytest.fail("unexpected hardware probe"))
+    assert auto.project_backend() is None
+    assert not auto.converts()
+    assert auto.prepare_project(board[1]) == []
+
+
 def test_new_model_is_converted_once_and_then_selected(board, monkeypatch):
     calls = []
 

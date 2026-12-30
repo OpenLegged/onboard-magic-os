@@ -90,8 +90,8 @@ allow-direct-references = true
 path = "src/omo/_version.py"
 
 [tool.hatch.build]
-# Never package binaries built by a developer's checkout.
-exclude = ["src/omo/*.so", "src/omo/*.pyd"]
+# Native plugins are built separately. Keep their tests and docs out of the core sdist too.
+exclude = ["src/omo/*.so", "src/omo/*.pyd", "/plugins/huixi-r1"]
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/omo"]
@@ -137,5 +137,5 @@ known-third-party = ["botlab"]
 
 [tool.pytest.ini_options]
 markers = ["e2e: browser end-to-end acceptance tests"]
-testpaths = ["tests"]
+testpaths = ["tests", "plugins/huixi-r1/tests"]
 addopts = ["-q", "-m", "not e2e"]

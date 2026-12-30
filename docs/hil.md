@@ -83,13 +83,21 @@ SSH 临时授权或直连令牌让网页连接设备。带启停动作的项目�
 
 板端默认在 `~/botlab/runs/` 下保留最近 20 次运行的 `<编号>.json`、`<编号>.log` 和对应的[逐帧耗时文件](#hil-板端日志)。运行记录包含项目、构建、版本、依赖信息、命名空间、退出原因和停止结果。设备详情中的「读取真机检查记录」仅在服务配置了 `--inspection` 时读取预先生成的摘要。实时数据需在真机调试工具箱中启动采集。
 
+### 项目助手的只读接口检查
+
+已配对的网页可在 `status.capabilities.robot_probe` 为 `1` 时，通过当前 OMO 管道发送 `robot.probe`。管理帧只接受 `id`、`op` 和 `query`。例如 `{"id":7,"op":"robot.probe","query":{"action":"graph","filter":"joint"}}`。成功时 `probe` 包含操作名、板端时间 `captured_at`（Unix 秒）、`output_enabled: false` 和相应结果。旧版服务没有该能力时，网页不得把历史记录当作现场图。
+
+查询限于设备空闲时，控制器运行、采集、升级或另一项准备工作进行中会拒绝。每次请求都在独立进程中执行，使用设备的 ROS 环境，超时 12 秒。请求和结果分别限制为 256 KiB 和 48 KiB。查询不接收命令行、工作目录、任意文件或连接参数，不执行项目代码或启停步骤。操作与各项限制见 [Sim2Real 只读发现](sim2real.md#22-只读发现采样与回放)。
+
 ## 板端模型推理
 
 连接后，BotLab 在「硬件」列表的设备地址下方显示「ROS 1」「ROS 2」或「未识别到 ROS」。管理请求 `status` 的 `ros_version` 返回当前服务加载的 ROS 主版本（`1` 或 `2`），使用本地进程通道时返回 `null`。`ros` 仍表示发行版名称，例如 `noetic` 或 `humble`。标签只反映 OMO 当前使用的环境。
 
 无 ROS 时，OMO 通过本地进程通道接收网页观测。有 ROS 1 或 ROS 2 时，OMO 通过 ROS 话题交换同样的观测与动作。两种情况下，项目、控制图、模型推理和动作计算都在控制器中执行。网页只需启动一次 HIL。
 
-OMO [按模型自动选择 NPU、BPU 或 NVIDIA GPU](acceleration.md)。Jetson 和 NVIDIA 独显会比较 CPU、CUDA 和 TensorRT 的输出与耗时。服务默认绑在小核上，控制器默认优先大核，运行日志以一行 `omo-affinity` 写明实际放置，见[板端控制器选核](sim2real.md#板端控制器选核)。要为单个项目的控制器固定选核，可在 `config/sim2real.yaml` 中设置 [`inference.cpu_affinity`](sim2real.md#板端控制器选核)。无法加速的模型使用 ONNX Runtime CPU，运行日志会写明原因。可在启动服务前设置以下环境变量。
+OMO 优先识别 Rockchip NPU、RDK BPU 和辉羲 R1 RPU，未匹配时再检测 NVIDIA Jetson 或独显。准备阶段[逐个模型对照 CPU 输出并比较推理耗时](acceleration.md)。NVIDIA 设备会分别测试可用的 CUDA 和 TensorRT。没有通过验证且快于 CPU 的后端时，模型使用 ONNX Runtime CPU。
+
+服务默认绑在小核上，控制器默认优先大核，运行日志以一行 `omo-affinity` 写明实际放置，见[板端控制器选核](sim2real.md#板端控制器选核)。要为单个项目的控制器固定选核，可在 `config/sim2real.yaml` 中设置 [`inference.cpu_affinity`](sim2real.md#板端控制器选核)。可在启动服务前设置以下环境变量。
 
 | 变量 | 含义 |
 | --- | --- |
