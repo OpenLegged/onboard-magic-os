@@ -41,7 +41,18 @@ inline bool resolve(const rcl_node_t* node, const rmw_gid_t& sample, const uint8
         dlsym(lib.get(), "dds_get_matched_publication_data"));
     auto release = reinterpret_cast<void (*)(dds_builtintopic_endpoint_t*)>(
         dlsym(lib.get(), "dds_builtintopic_free_endpoint"));
-    if (!participants || !list || !publication || !release) return false;
+    auto free_memory = reinterpret_cast<decltype(&dds_free)>(dlsym(lib.get(), "dds_free"));
+    auto delete_qos = reinterpret_cast<decltype(&dds_delete_qos)>(dlsym(lib.get(), "dds_delete_qos"));
+    if (!participants || !list || !publication || !(release || (free_memory && delete_qos))) return false;
+    // Cyclone 0.7 (ROS 2 Foxy) exports no dds_builtintopic_free_endpoint. Its
+    // rmw releases the public struct's members the way the newer helper does.
+    const auto discard = [&](dds_builtintopic_endpoint_t* endpoint) {
+        if (release) return release(endpoint);
+        free_memory(endpoint->topic_name);
+        free_memory(endpoint->type_name);
+        delete_qos(endpoint->qos);
+        free_memory(endpoint);
+    };
     size_t domain = 0;
     if (rcl_node_get_domain_id(node, &domain) != RCL_RET_OK) return false;
     bool matched = false;
@@ -54,7 +65,7 @@ inline bool resolve(const rcl_node_t* node, const rmw_gid_t& sample, const uint8
                 const bool same = std::equal(std::begin(key), std::end(key), expected)
                     && std::all_of(expected + sizeof(key), expected + RMW_GID_STORAGE_SIZE,
                                    [](uint8_t b) { return b == 0; });
-                release(endpoint);
+                discard(endpoint);
                 if (!same) return false;
                 matched = true;
             }
