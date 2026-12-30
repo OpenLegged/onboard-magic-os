@@ -19,6 +19,23 @@ import zipfile
 from email.parser import Parser
 from pathlib import Path
 
+# A two-element float32 Add(x, x), IR 7 / opset 13. No onnx package,
+# project files, accelerator or network needed. Keep native aborts isolated.
+ORT_CHECK = """
+import base64, resource
+resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+import numpy as np
+import onnxruntime as ort
+model = base64.b64decode("CAc6NwoOCgF4CgF4EgF5IgNBZGQSA29tb1oPCgF4EgoKCAgBEgQKAggCYg8KAXkSCgoICAESBAoCCAJCBAoAEA0=")
+options = ort.SessionOptions()
+options.intra_op_num_threads = options.inter_op_num_threads = 1
+session = ort.InferenceSession(model, options, providers=["CPUExecutionProvider"])
+x = np.array([1.5, -2.0], dtype=np.float32)
+y, = session.run(None, {"x": x})
+if not np.array_equal(y, x + x):
+    raise RuntimeError("Incorrect ONNX Runtime CPU result")
+"""
+
 BUILD = """
 from importlib import util
 
@@ -243,11 +260,23 @@ def clean_env() -> dict[str, str]:
     return env
 
 
+def check_ort(release: Path) -> None:
+    try:
+        subprocess.run([release / "bin/python", "-I", "-c", ORT_CHECK], check=True,
+                       cwd=release, env=clean_env(), timeout=30, stdout=sys.stderr)
+    except subprocess.TimeoutExpired as exc:
+        raise ValueError("ONNX Runtime CPU inference timed out after 30 seconds") from exc
+    except subprocess.CalledProcessError as exc:
+        raise ValueError(f"ONNX Runtime CPU inference failed (exit {exc.returncode}). "
+                         "Check CPU topology and the offline wheel versions.") from exc
+
+
 def verify(release: Path, *, rollback: bool = False) -> dict:
     def output(command):
         return subprocess.check_output(command, env=clean_env(), cwd=release, text=True)
 
     binaries = release / "bin"
+    check_ort(release)
     options = ["--rollback"] if rollback else []
     result = json.loads(output([binaries / "python", "-I", "-c", CHECK, *options]))
     if output([binaries / "omo", "--version"]).strip() != "omo " + result["version"]:

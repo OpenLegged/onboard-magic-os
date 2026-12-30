@@ -40,6 +40,12 @@
 
 Python 3.8 和 3.9 解析到 `websockets` 13.1 和 MuJoCo 3.2 或 3.3 系列。离线安装还要求目标架构、解释器 ABI 和 glibc 版本对应的二进制包齐全。OMO 本身是纯 Python；板端只在可选的 ROS 收发扩展可用时按目标 Python 的头文件重新编译，不能直接复制其他 Python 版本的扩展。
 
+**ARM64 的 ONNX Runtime 修复包。** SSH 首装和 `--pack` 以目标板平台为准。Linux ARM64 标准 CPython 3.8、glibc ≥ 2.27、默认 CPU 依赖解析为 ONNX Runtime 1.19.2 时，打包电脑用已验证的 `1.19.2+omo.1` 替换官方 wheel，再计算整包摘要。无需检测当前在线核心数。指定 `--accelerator` 的升级包和自动安装 RKNN 工具的 SSH 目标保留原解析。其他架构、Python 版本和依赖版本也保留原解析。
+
+默认由打包电脑从 [GitHub Releases](https://github.com/OpenLegged/onboard-magic-os/releases/tag/ort-1.19.2-omo.1) 下载修复包。无法直接访问 GitHub Releases 时，可将环境变量 `OMO_ORT_WHEEL` 指向已下载的 wheel 完整路径或 HTTPS 镜像地址。下载失败、文件缺失或与安装器内固定的 SHA-256 不符时停止打包。重新构建的归档可能因时间戳而摘要不同，更新摘要前需[重新验收](../tools/ort-cp38/validation.md)。板卡无需联网。
+
+板端安装脚本在切换环境前用独立进程执行 CPU 加法模型。进程崩溃、超时（30 秒）或结果错误时保留现有环境。此检查同样适用于复用和回滚。以 `current/release.json` 中的 `runtime.packages.onnxruntime` 确认发行版本，原生库仍报告 `1.19.2`。打包器从指定 OMO 修订版提取板端脚本，旧修订版不包含此推理检查。
+
 | 入口 | 用途 | 板内通信 |
 | --- | --- | --- |
 | `omo serve --device ID --direct-token-file 文件路径` | 安装器自动配置，同时支持回环 SSH 和私网直连，端口 `50060` | 支持 ROS 1 和 ROS 2，未安装 ROS 时使用本地进程通道 |
