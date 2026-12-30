@@ -7,8 +7,7 @@
 // The spec names the scene the page shows: its dimensions, where the robot is at each step the page
 // steps, and what its sensors read there. The page pairs, opens the pipe, asks the device to start
 // the deployed project, steps in lockstep for the spec's steps, asks it to stop, and is done at the
-// host's STOP. It then writes what it saw as
-// one JSON line to stdout and exits.
+// host's STOP and the matching management reply. It then writes one JSON line and exits.
 //
 // Vite normally resolves these extensionless TypeScript imports.
 import { readFileSync } from 'node:fs';
@@ -93,9 +92,10 @@ const sim = new OmoWireSim({
   onReceipt(receipt) {
     report.receipts.push({ accepted: receipt.accepted, sequence: receipt.sequence, reason: receipt.reason, kind: receipt.kind });
     // A deployed project runs until the page stops it: once the spec's steps were taken, the
-    // page asks the device to stop — as its Stop button does — and is done at the host's STOP.
+    // page asks the device to stop — as its Stop button does — and waits for both acknowledgements.
     if (receipt.kind === 'stop') {
-      setTimeout(finish, 150);
+      stopReceived = true;
+      finishIfStopped();
     } else if (!stopping && report.commands.length >= spec.steps) {
       stopping = true;
       send(encodeOmoControlFrame(OMO_MANAGE_REQUEST, JSON.stringify({ id: 2, op: 'stop' }), { seq: 2 }));
@@ -103,14 +103,21 @@ const sim = new OmoWireSim({
   },
   onFailure(error) { report.failures.push(String(error instanceof Error ? error.message : error)); },
   aside(frame) {
-    if (frame.type === 0x13) report.replies.push(frame.document);
-    else if (frame.type === 0x14) report.events.push(frame.document);
+    if (frame.type === 0x13) {
+      report.replies.push(frame.document);
+      finishIfStopped();
+    } else if (frame.type === 0x14) report.events.push(frame.document);
     else return false;
     return true;
   },
 });
 
 let stopping = false;
+let stopReceived = false;
+function finishIfStopped() {
+  // The service replies after the controller has exited. Process teardown has no fixed duration.
+  if (stopReceived && report.replies.some(reply => reply.id === 2)) finish();
+}
 
 let paired = false;
 socket.onmessage = (event) => {
