@@ -4,16 +4,16 @@
 
 请先按[板卡安装与配对指南](omo-assistant.md)操作。首次安装和升级用同一条 SSH 安装命令，板卡无需访问外网。安装后在 BotLab 选择连接方式。
 
-**第 1 步安装或升级。** 电脑从 [OMO 官方仓库](https://github.com/OpenLegged/onboard-magic-os) 按引导指定的版本（默认 `main`）下载并运行 [install_board.py](https://github.com/OpenLegged/onboard-magic-os/blob/main/scripts/install_board.py)。安装器通过 SSH 预检板卡，在电脑上构建 OMO wheel 与固定提交的 botlab-python wheel、下载板端依赖，再传到板卡离线安装，并配置设备和 `omo-hil.target` 下的 systemd 用户单元。板卡上装有 ROS 时，安装命令还要用 `--ros-setup` 给出机器人实际使用的 ROS 环境脚本的绝对路径，安装器不自动查找，见[安装指南](omo-assistant.md#1-把-omo-安装到板卡)。首次安装不启动服务，也不启用登录自启。安装器保留原自启设置，需替换运行中服务时会中止。已有设备请先看[升级与回退](#由板卡安装器管理的服务)。
+**第 1 步安装或升级。** 电脑从 [OMO 官方仓库](https://github.com/OpenLegged/onboard-magic-os) 按引导指定的版本（默认 `main`）下载并运行 [install_board.py](https://github.com/OpenLegged/onboard-magic-os/blob/main/scripts/install_board.py)。安装器通过 SSH 预检板卡，在电脑上构建 OMO wheel 与固定提交的 botlab-python wheel、下载板端依赖，再传到板卡离线安装，并配置设备和 `omo-hil.target` 下的 systemd 用户单元。板卡上装有 ROS 时，安装命令还要用 `--ros-setup` 给出机器人实际使用的 ROS 环境脚本的绝对路径，安装器不自动查找，见[安装指南](omo-assistant.md#1-把-omo-安装到板卡)。首次安装不启动服务，也不启用登录自启。安装器保留原自启设置；需要替换运行中服务的单元时，先自动停止服务再改写，同版本重装且单元未变时不停止。已有设备请先看[升级与回退](#由板卡安装器管理的服务)。
 
-首次安装默认生成设备 ID（`omo-` 后接 16 个随机十六进制字符）。可在「手动安装」区填写自定义 ID（默认收起，点标题展开），或在 Python 调用的 SSH 地址后加 `--device ID`；ROS 环境脚本的绝对路径也在手动安装区填写，或加 `--ros-setup /绝对路径/setup.bash`。要自定义直连令牌时加 `--token 令牌`，不加则首次安装用默认值 `botworld`。设备 ID 限 1–64 个 ASCII 字母、数字、下划线或连字符，不能以 `-` 开头。内部凭据由板卡自动生成和保留，不写入 BotLab 项目。
+首次安装默认生成设备 ID（`omo-` 后接 16 个随机十六进制字符）。可在「手动安装」区填写自定义 ID（默认收起，点标题展开），或在 Python 调用的 SSH 地址后加 `--device ID`；ROS 环境脚本的绝对路径也在手动安装区填写，或加 `--ros-setup /绝对路径/setup.bash`。要自定义直连令牌时加 `--token 令牌`，不加则首次安装用默认值 `botworld`。设备 ID 限 1–64 个 ASCII 字母、数字、下划线或连字符，不能以 `-` 开头。内部凭据由板卡自动生成和保留，不写入 BotLab 项目。升级时省略 `--device` 沿用原 ID；传不同的 ID 会替换它，见[升级与回退](#由板卡安装器管理的服务)。
 
 默认安装器在板卡创建符号链接 `~/.local/bin/omo`，指向 `~/.omo/runtime/current/bin/omo`。若已有同名文件或链接与目标冲突，预检会提示并保留原文件。安装器不修改 shell 配置。重新登录后可使用 `omo`。若找不到命令，在当前终端运行 `export PATH="$HOME/.local/bin:$PATH"`，或直接使用 `~/.local/bin/omo`。
 
 **第 2 步启动服务并连接。** 在「硬件 → 添加设备 → 安装引导」中展开默认收起的「手动安装」，选择以下任一方式。两者启动或复用同一个 `omo-hil-controller.service`。
 
 - **[局域网 / USB 直连](hil.md#局域网和-usb-直连)**　AI 助手默认用安装账号运行 `omo start --autostart`，手动安装的第 2 步通过 SSH 运行同一条命令。确认 `OMO: running` 和 `Boot autostart: yes` 后即可退出 SSH，板卡重启后也会自动启动 OMO。只想启动服务并保留原有设置时，使用 `omo start`。服务自动适应 USB 网卡接入和地址变化。
-- **SSH 隧道**　展开「SSH 隧道选项」，在电脑上运行网页给出的 SSH 命令并保持终端打开。命令先以 `omo start --autostart` 启动服务并启用常驻和开机自启，成功后建立端口转发，以 `board_services.py connect --origin` 临时授权当前网站；常驻和开机自启没有配置成功时不会建立隧道。核对终端中的网页来源，在「添加设备」填入设备 ID 和 `ws://127.0.0.1:50060`。更换来源后需关闭旧隧道并使用新网页提供的命令。
+- **SSH 隧道**　仅适用于支持隧道的旧版客户端。在电脑上运行[隧道命令](omo-assistant.md#备用方式ssh-隧道)并保持终端打开。命令在板上运行 `board_services.py connect --autostart --origin <网页来源>`：启动服务，按 `omo start --autostart` 的做法启用常驻和开机自启并核实后，才临时授权当前网站；自启没有配置成功时命令以非零退出，不授权网页。核对终端中的网页来源，在「添加设备」填入设备 ID 和 `ws://127.0.0.1:50060`。更换来源后需关闭旧隧道并更新 `--origin` 后重新执行命令。
 
 在板卡上，`omo status` 可查看服务状态、开机自启设置、设备 ID 和地址。`omo start` 和 `omo status` 都不显示令牌。使用直连时，用 `omo token` 查看当前的直连令牌。首次安装不带 `--token` 时使用公开默认值 `botworld`，共享网络请设置自定义令牌。查询状态和查看令牌都不会启动服务。只在新版 BotLab 中填入同一设备 ID、电脑可达的板卡私网 WS 地址和直连令牌。
 
@@ -23,7 +23,7 @@
 
 ### 免登录开机自启
 
-`omo start --autostart` 在服务就绪后启用 `omo-hil.target`，再为安装账号启用 [linger](https://www.freedesktop.org/software/systemd/man/latest/loginctl.html)。可用 `omo status` 核对两项设置。
+`omo start --autostart` 在服务就绪后启用 `omo-hil.target`，再为安装账号启用 [linger](https://www.freedesktop.org/software/systemd/man/latest/loginctl.html)。SSH 隧道命令 `board_services.py connect --autostart --origin <网页来源>` 在授权网页之前做同样的事，输出含 `Boot autostart: yes`；自启配不好时它以非零退出、不授权网页，报错与 `omo start --autostart` 一致。不带 `--autostart` 的 `omo start` 和 `connect` 只启动服务，不改这两项设置。可用 `omo status` 核对。
 
 - `Linger: yes` 表示 systemd 在开机时启动该账号的用户管理器，最后一个会话退出后也保持运行。这会影响该账号的其他用户服务。
 - `omo-hil.target: enabled` 表示用户管理器启动时会启动 OMO。仅有 `enabled-runtime` 时，设置会在重启后失效。开机自启只启动 OMO 服务，不会启动项目或恢复 SSH 隧道。
@@ -204,7 +204,7 @@ python -I -c 'from omo._pin import verify; print(verify()["source_sha256"])'
 python3 -I board_services.py install
 ```
 
-服务脚本把 `omo-hil-controller.service` 绑定到已验证的发行版本，自动设置 `--device`、`--listen 127.0.0.1:50060`、`--root ~/botlab` 和 `--direct-token-file ~/.omo/runtime/direct.token`（实际使用绝对路径）。脚本沿用 `~/.omo/runtime/ros.env` 记录的 ROS 环境。板卡上装有 ROS 时，安装时用 `--ros-setup /绝对路径/setup.bash` 指定机器人实际使用的 ROS 环境脚本，安装器不自动查找。网关、部署管理和通用仿真服务在同一进程内。升级时，安装器只会移除由它管理且已停止的旧网关和 Agent 单元，保留设备 ID、内部凭据和 `~/botlab` 项目目录。按[连接指南](omo-assistant.md)第 2 步从电脑建立 SSH 隧道或在板卡上查看直连信息。SSH 只转发端口不会授权网页访问设备。网页仿真断连不会自动切到真机。
+服务脚本把 `omo-hil-controller.service` 绑定到已验证的发行版本，自动设置 `--device`、`--listen 127.0.0.1:50060`、`--root ~/botlab` 和 `--direct-token-file ~/.omo/runtime/direct.token`（实际使用绝对路径）。脚本沿用 `~/.omo/runtime/ros.env` 记录的 ROS 环境。板卡上装有 ROS 时，安装时用 `--ros-setup /绝对路径/setup.bash` 指定机器人实际使用的 ROS 环境脚本，安装器不自动查找。网关、部署管理和通用仿真服务在同一进程内。升级时，安装器只会移除由它管理且已停止的旧网关和 Agent 单元，保留内部凭据和 `~/botlab` 项目目录；省略 `--device` 时沿用设备 ID。服务在运行且单元需要变更时，安装器先自动停止它。按[连接指南](omo-assistant.md)第 2 步从电脑建立 SSH 隧道或在板卡上查看直连信息。SSH 只转发端口不会授权网页访问设备。网页仿真断连不会自动切到真机。
 
 ## 部署与切换版本
 
@@ -302,13 +302,13 @@ python3 install_board.py --pack omo.tar --platform aarch64-3.10.12-2.35 --accele
 6. 损坏的推理库被拒绝：板上已是同版本时推理库根本不解包（见第 5 步），所以先把 `~/.omo/npu/version` 改成 `rknn 2.4.0 python 3.10` 模拟旧版本，再按第 2 步打一个包，解开后改动 `npu.tar.gz` 的任意一个字节，按原文件名重新打成 tar 上传。设备详情应显示失败，原因为 `The NPU tools in the package are damaged`；板上 `~/.omo/npu/version` 仍是改过的值，目录内容不变，服务仍在运行，`omo status` 为 `running`。最后把 `version` 改回 `rknn 2.5.0 python 3.10`。新版本启动失败并回滚到上一版推理库的路径由自动化测试覆盖（`tests/omo/test_board_services.py`），上板不复现。
 7. 旧版拒绝：在一块尚未升级的旧版 OMO 板上上传第 2 步的包，应报 `unsupported upgrade package format 2`，板上的 OMO 与推理库都不变。
 
-安装器在切换发行版本前预检服务配置和运行状态。若需替换运行中服务的配置，预检会提示 `OMO is active` 并中止安装。
+安装器在切换发行版本前做只读预检。`active` 列出正在运行的单元，`stops_service` 表示安装阶段是否需要停服。同版本重装且单元不变时，服务保持运行。普通升级需要改写单元时，`board_services.py install` 会同时停止 `omo-hil.target` 和控制器，确认退出并检查 50060 端口后再写入。停止失败或超时会中止安装，原单元仍绑定旧发行目录。此时 `current` 可能已指向新版，排查后请重跑安装。更改设备 ID 或直连令牌、迁移旧服务或服务仅部分运行时，请先手动停服。
 
-先在网页停止项目、核对结果并断开设备，关闭 SSH 隧道。记录设备 ID、项目和构建 ID，保留原有服务配置、设备凭据及项目目录。在电脑上用 `ssh user@board.local 'systemctl --user stop omo-hil.target'` 停止该板的服务，替换为已确认的 SSH 目标。升级时回到[两步安装指南](omo-assistant.md)，从空目录重新安装并连接。省略 `--device` 即可沿用原设备 ID，已记录的 ROS 环境同样沿用，无需再传 `--ros-setup`。板端保留已有内部凭据和直连令牌，旧安装缺少 `direct.token` 时会写入默认令牌 `botworld`；带不同的 `--token` 可替换直连令牌。安装器拒绝覆盖不同的设备 ID。
+先在网页停止项目、核对结果并断开设备，关闭 SSH 隧道。记录设备 ID、项目和构建 ID，保留原有服务配置、设备凭据及项目目录。升级时回到[两步安装指南](omo-assistant.md)，从空目录重新安装并连接：安装器自动停止运行中的服务，装完后按第 2 步重新启动。要改设备 ID 时，先在电脑上用 `ssh user@board.local 'systemctl --user stop omo-hil.target'` 手动停止该板的服务，再带 `--device 新ID` 重装：控制器单元改用新 ID，内部凭据、直连令牌和 `~/botlab` 不变，新 ID 与板上其它 BotLab Agent 冲突时仍拒绝，网页「添加设备」里保存的旧条目要按新 ID 重新添加。省略 `--device` 即可沿用原设备 ID，已记录的 ROS 环境同样沿用，无需再传 `--ros-setup`。板端保留已有内部凭据和直连令牌，旧安装缺少 `direct.token` 时会写入默认令牌 `botworld`；更换直连令牌前请手动停止服务，再带不同的 `--token` 重装。
 
 如果曾单独运行旧版 `--direct`，请先停止旧进程。`~/botlab-direct` 不会自动合并到 `~/botlab`，请从可信工作区重新部署并核对版本。
 
-需要回退时，同样先停止项目、断开设备、关闭隧道并停止 `omo-hil.target`。确认 `~/.omo/runtime/previous` 指向要恢复的有效版本。在电脑上从[官方 main](https://github.com/OpenLegged/onboard-magic-os/blob/main/scripts/install_release.py) 获取 `install_release.py`，并从备份或目标版本的源码中取得匹配的 `scripts/board_services.py`。通过 SCP 把两个文件传入板卡的独立工作目录。自动安装完成后会清理上传目录。在板卡工作目录中执行以下命令，服务脚本会沿用该板的设备 ID。
+需要回退时，同样先停止项目、断开设备并关闭隧道。确认 `~/.omo/runtime/previous` 指向要恢复的有效版本。在电脑上从[官方 main](https://github.com/OpenLegged/onboard-magic-os/blob/main/scripts/install_release.py) 获取 `install_release.py`，并从备份或目标版本的源码中取得匹配的 `scripts/board_services.py`。通过 SCP 把两个文件传入板卡的独立工作目录。自动安装完成后会清理上传目录。在板卡工作目录中执行以下命令：服务在运行时 `board_services.py install` 会先自动停止它，脚本沿用该板的设备 ID。
 
 ```bash
 python3 -I install_release.py --root ~/.omo/runtime rollback &&

@@ -561,7 +561,8 @@ def main() -> int:
                         help="write an upgrade package for BotLab to upload, without connecting to the board")
     parser.add_argument("--platform", type=platform_spec, metavar="MACHINE-PYTHON-GLIBC",
                         help="the board --pack is for, as BotLab shows it")
-    parser.add_argument("--device", help="Device ID. Keep the stored ID or generate one if omitted.")
+    parser.add_argument("--device", help="Device ID. Keep the stored ID or generate one if omitted; "
+                                         "a different ID replaces the stored one")
     parser.add_argument("--revision", help="install the OMO tag or commit tested with the browser")
     parser.add_argument("--accelerator", type=accelerator_spec, metavar="NAME",
                         help="with --pack: also put the board's inference tools or plugin in the package ("

@@ -2,15 +2,20 @@
 """Manage one Linux user service for both SSH and private-network OMO connections.
 
 Run preflight before install_release.py and install afterwards, using the same
-Python. To upgrade a running installation, finish the session first, then run
-systemctl --user stop omo-hil.target and repeat the installation. Installation
-preserves the target's login startup setting. Use start --autostart to enable
-the target and user lingering for unattended startup. Plain start and connect
-leave both settings unchanged. Only connect grants temporary SSH browser access.
-Status and token never start the controller or change its configuration.
-LAN and USB connections use the direct token: botworld on a new board unless
---token names another. An installed token is kept across upgrades and replaced
-only when --token names a different one. omo token shows it.
+Python. Preflight is read-only. An upgrade stops the running service through
+systemd before changing its units. An unchanged installation stays running.
+Stop omo-hil.target manually before changing the device ID or direct token.
+Omitting --device keeps the stored ID. A failed stop leaves the old units
+bound to their previous release even if current already points at the new one.
+Installation preserves the target's login startup setting. Use start
+--autostart to enable the target and user lingering for unattended startup;
+connect --autostart does the same before it authorizes the browser, and never
+authorizes it when that fails. Plain start and connect leave both settings
+unchanged. Only connect grants temporary SSH browser access. Status and token
+never start the controller or change its configuration. LAN and USB
+connections use the direct token: botworld on a new board unless --token names
+another. An installed token is kept across upgrades and replaced only when
+--token names a different one. omo token shows it.
 On a board with ROS the service loads the trusted setup.bash that --ros-setup
 names: the ROS environment script the robot's own software loads, given by
 absolute path. It is never looked for. Without the option an earlier record
@@ -457,6 +462,31 @@ def board_launcher(root: Path) -> Path | None:
     raise ValueError(f"An existing command occupies {launcher}. Move it before installing OMO.")
 
 
+def stop_services() -> None:
+    """Stop the running service and wait until it has exited, before anything is replaced.
+
+    The stop job lets the controller finish its handoff (TimeoutStopSec in the unit). A stop
+    that fails or does not finish raises: the caller has changed nothing yet."""
+    try:
+        systemctl("stop", TARGET, CONTROLLER, timeout=200)  # longer than TimeoutStopSec
+    except (ValueError, subprocess.SubprocessError) as exc:
+        raise ValueError(f"OMO could not be stopped: {exc} No unit was changed. "
+                         f"Check systemctl --user status {TARGET} and retry the installation.") from exc
+    # Stopping the target can return before its members finish stopping.
+    deadline = time.monotonic() + 20
+    while True:
+        units = unit_states(TARGET, CONTROLLER)
+        if len(units) != 2 or any(unit["ActiveState"] == "failed" for unit in units):
+            raise ValueError("Cannot confirm a clean OMO stop. No unit was changed.")
+        if all(unit["ActiveState"] == "inactive" and unit.get("MainPID", "0") == "0" for unit in units):
+            return
+        if time.monotonic() >= deadline:
+            raise ValueError(f"OMO is still stopping. No unit was changed. "
+                             f"Check systemctl --user status {TARGET} and retry the installation "
+                             "once it stopped.")
+        time.sleep(0.5)
+
+
 def manage(root: Path, args: argparse.Namespace) -> dict:
     env = root / "board.env"
     direct = root / "direct.token"
@@ -473,13 +503,14 @@ def manage(root: Path, args: argparse.Namespace) -> dict:
     launcher = board_launcher(root)
     need_link = launcher is not None and not launcher.is_symlink()
     internal = None
+    previous = None  # The device ID an earlier installation recorded
     if env.is_symlink() or env.exists():
-        stored_device, internal = credentials(env)
-        if device is not None and stored_device != device:
-            raise ValueError("This board already has a different device ID")
-        device = stored_device
+        previous, internal = credentials(env)
+        # --device names the ID this installation uses; omitted, the stored one.
+        device = previous if device is None else device
     elif device is None and args.op == "install":
         device = "omo-" + secrets.token_hex(8)
+    renamed = previous is not None and device != previous
     new_direct = not direct.exists() and not direct.is_symlink()
     stored = None if new_direct else direct_token(direct, internal)
     # --token names the direct token: a new board's, or a different one in place
@@ -507,22 +538,33 @@ def manage(root: Path, args: argparse.Namespace) -> dict:
     for name, state in states.items():
         if state not in ("inactive", "active", "failed"):
             raise ValueError(f"{name} is transitioning. Retry when stable.")
-    if "active" in states.values():
-        # A replaced token is read when the controller next starts: stop it first.
-        if changed or replace or set(states.values()) != {"active"}:
-            raise ValueError(f"OMO is active. Finish the session, run systemctl --user stop {TARGET} "
-                             "and retry the installation.")
-    else:
+    active = sorted(name for name, state in states.items() if state == "active")
+    # Automatic stop is limited to unit upgrades. Never change credentials
+    # or identity under a running session, or take over a partial/legacy set.
+    if active and (renamed or replace or set(active) != {TARGET, CONTROLLER}
+                   or set(states.values()) != {"active"}):
+        reason = f" and this installation changes the device ID from {previous} to {device}" if renamed else ""
+        raise ValueError(f"OMO is active{reason}. Finish the session, run systemctl --user stop {TARGET} "
+                         "and retry the installation.")
+    stops = bool(active) and changed
+    if stops and args.op == "install":
+        stop_services()
+    if not active or (stops and args.op == "install"):
         check_free(PORT)
     report = {"device": device, "gateway": ENDPOINT, "target": TARGET,
               "release": release.name, "changed": changed or need_link,
-              "ros_setup": ros.setup, "ros_setup_source": ros.source}
+              "ros_setup": ros.setup, "ros_setup_source": ros.source,
+              "active": active, "stops_service": stops,
+              "previous_device": previous if renamed else None}
     if args.op == "preflight":
         return report
     if internal is None:
         token = secrets.token_urlsafe(32)
         atomic_write(env, f"# device={device}\nBOTLAB_HIL_GATEWAY_TOKEN={token}\n"
                      f"BOTLAB_HIL_TOKEN={token}\n", create=True)
+    elif renamed:  # Stopped by hand above: the controller reads the ID when it starts.
+        atomic_write(env, f"# device={device}\nBOTLAB_HIL_GATEWAY_TOKEN={internal}\n"
+                     f"BOTLAB_HIL_TOKEN={internal}\n")
     if new_direct:
         atomic_write(direct, f"{chosen or DEFAULT_DIRECT_TOKEN}\n", create=True)
     elif replace:  # The service is stopped here: it reads the token when it next starts.
@@ -553,6 +595,12 @@ def manage(root: Path, args: argparse.Namespace) -> dict:
         launcher.symlink_to(root / "current/bin/omo")
     notes = list(ros.notes)
     # Never echo the token itself. The default needs no note: install_board.py names it.
+    if stops:
+        notes.append("OMO: the running OMO service was stopped for this installation. "
+                     "Start it again with omo start on the board or step 2 from the computer.")
+    if renamed:
+        notes.append(f"OMO: device ID changed from {previous} to {device}. "
+                     "Add the device again in BotLab with the new ID.")
     if replace:
         notes.append("OMO: direct token replaced with the one given with --token. "
                      "BotLab needs the new token for direct connections.")
@@ -1075,14 +1123,17 @@ def show_board_token(root: Path) -> None:
     print(f"Device ID: {device}\nDirect token: {token}")
 
 
-def connect_browser(root: Path, origin: str) -> None:
-    """Keep this SSH terminal and one device-specific browser grant alive together."""
+def connect_browser(root: Path, origin: str, *, autostart: bool = False) -> None:
+    """Keep this SSH terminal and one device-specific browser grant alive together.
+
+    With autostart, the service is started and the boot settings verified as omo start
+    --autostart does, before the browser is authorized; a failure raises first."""
     from botlab.hil.gateway import valid_browser_origin
     from botlab.hil.wsstream import connect_gateway
 
     if not valid_browser_origin(origin):
         raise ValueError("Expected an exact HTTPS origin or loopback HTTP origin without a path")
-    device, token, _ = start_service(root)
+    device, token, _ = start_service(root, autostart=autostart)
     # The SSH command runs in OMO's installed venv. No secret crosses the
     # tunnel, and the browser cannot enroll an agent or grant another origin.
     authorized = False
@@ -1112,7 +1163,8 @@ def main(argv=None) -> int:
     for name in ("preflight", "install"):
         cmd = commands.add_parser(name)
         cmd.add_argument("--root", type=Path, default=Path("~/.omo/runtime"))
-        cmd.add_argument("--device", help="Use this ID or keep the stored ID (random on first install)")
+        cmd.add_argument("--device", help="Use this ID or keep the stored ID (random on first install). "
+                                           "A different ID replaces the stored one; stop omo-hil.target first")
         cmd.add_argument("--ros-setup", help="ROS environment for the service: the absolute path of the "
                                              "setup.bash the robot's software loads. Pass it whenever the board "
                                              "has ROS; web HIL works without it. Omit to keep the one an earlier "
@@ -1151,12 +1203,15 @@ def main(argv=None) -> int:
     connect = commands.add_parser("connect", help="Start OMO as needed and authorize BotLab for this SSH session")
     connect.add_argument("--root", type=Path, default=Path("~/.omo/runtime"))
     connect.add_argument("--origin", required=True)
+    connect.add_argument("--autostart", action="store_true",
+                         help="Enable omo-hil.target and account lingering as omo start --autostart does, "
+                              "before authorizing the origin. May try sudo -n for loginctl enable-linger")
     args = parser.parse_args(argv)
     try:
         root = args.root.expanduser().resolve()
         if args.op == "connect":
             try:
-                connect_browser(root, args.origin)
+                connect_browser(root, args.origin, autostart=args.autostart)
             except KeyboardInterrupt:
                 return 0
         elif args.op == "upgrade":

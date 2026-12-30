@@ -71,6 +71,9 @@ def rig(tmp_path, monkeypatch):
         elif op == "start":
             for name in args:
                 services[name].update(ActiveState="active", MainPID=list(services).index(name) + 100)
+        elif op == "stop":
+            for name in args:
+                services[name].update(ActiveState="inactive", MainPID=0)
         else:
             pytest.fail(f"unexpected systemctl {op}")
         return ""
@@ -241,33 +244,89 @@ def test_active_install_and_reconnect_preserve_autostart_without_restart(rig, se
     assert rig.services[board.TARGET]["UnitFileState"] == setting
 
 
-def test_upgrade_requires_stopped_target_and_keeps_token(rig, capsys):
+def test_upgrade_stops_the_running_service_itself_and_keeps_token(rig, capsys):
     board.main(INSTALL)
     board.ensure_services(rig.root, "omo-lab")
     rig.services[board.TARGET]["UnitFileState"] = "enabled"
     rig.commands.clear()
+    rig.ports.clear()
     token = board.credentials(rig.env)[1]
     candidate = [*PREFLIGHT[:-1], "c" * 64]
-    with pytest.raises(SystemExit):
-        board.main(candidate)
-    assert "systemctl --user stop omo-hil.target" in capsys.readouterr().err
+    capsys.readouterr()
+    # Preflight only reads: the service keeps running, and the report says so.
+    assert board.main(candidate) == 0
+    report = json.loads(capsys.readouterr().out)
+    assert report["changed"] and report["stops_service"]
+    assert report["active"] == [board.CONTROLLER, board.TARGET]
+    assert not rig.commands and rig.ports == []
+    assert all(unit["ActiveState"] == "active" for unit in rig.services.values())
     assert (rig.root / "current").resolve() == rig.release
-    for unit in rig.services.values():
-        unit["ActiveState"] = "inactive"
-    board.main(candidate)
-    release = rig.release.parent / json.loads(capsys.readouterr().out)["release"]
+    release = rig.release.parent / report["release"]
     rig.release.rename(release)
     with pytest.raises(SystemExit):
-        board.main(INSTALL)  # broken current link
+        board.main(INSTALL)  # broken current link: stopped for nothing
+    assert not rig.commands
     (rig.root / "current").unlink()
     (rig.root / "current").symlink_to(release)
-    assert not rig.commands
-    board.main(INSTALL)
+    capsys.readouterr()
+    assert board.main(INSTALL) == 0
+    output = capsys.readouterr()
+    report = json.loads(output.out)
+    assert report["stops_service"] and report["active"] == [board.CONTROLLER, board.TARGET]
     assert str(release) in (rig.folder / board.CONTROLLER).read_text()
     assert token == board.credentials(rig.env)[1]
-    assert rig.commands == [("daemon-reload",)]
+    assert token not in output.out + output.err
+    # Stopped through systemd, then rewritten once; the boot setting is kept.
+    assert rig.commands == [("stop", board.TARGET, board.CONTROLLER), ("daemon-reload",)]
     assert rig.services[board.TARGET]["UnitFileState"] == "enabled"
     assert all(unit["ActiveState"] == "inactive" for unit in rig.services.values())
+    assert "OMO: the running OMO service was stopped for this installation" in output.err
+
+
+@pytest.mark.parametrize("failure", ["refused", "timeout", "stuck", "failed", "pid"])
+def test_upgrade_changes_nothing_when_the_service_cannot_stop(rig, capsys, monkeypatch, failure):
+    board.main(INSTALL)
+    board.ensure_services(rig.root, "omo-lab")
+    new = rig.root / "releases/new"
+    (new / "bin").mkdir(parents=True)
+    (new / "bin/omo").touch(mode=0o700)
+    (new / "release.json").write_text("{}")
+    (rig.root / "current").unlink()
+    (rig.root / "current").symlink_to(new)
+    saved = {file: file.read_bytes()
+             for file in (rig.env, rig.direct, rig.entry, rig.folder / board.TARGET, rig.folder / board.CONTROLLER)}
+    token = board.credentials(rig.env)[1]
+    systemctl = board.systemctl
+
+    def stopping(op, *args, timeout=25):
+        if op != "stop":
+            return systemctl(op, *args, timeout=timeout)
+        rig.commands.append((op, *args))
+        if failure in ("failed", "pid"):
+            rig.services[board.TARGET]["ActiveState"] = "inactive"
+            rig.services[board.CONTROLLER]["ActiveState"] = "failed" if failure == "failed" else "inactive"
+            return ""
+        if failure == "stuck":  # The stop job returned, but a member is still going.
+            rig.services[board.CONTROLLER]["ActiveState"] = "deactivating"
+            return ""
+        raise (subprocess.TimeoutExpired(args, timeout) if failure == "timeout"
+               else ValueError("systemctl --user stop failed. Check the systemd user manager."))
+
+    monkeypatch.setattr(board, "systemctl", stopping)
+    monkeypatch.setattr(board.time, "sleep", lambda _: None)
+    times = iter([0, 21])
+    monkeypatch.setattr(board.time, "monotonic", lambda: next(times))
+    rig.commands.clear()
+    capsys.readouterr()
+    with pytest.raises(SystemExit) as error:
+        board.main(INSTALL)
+    assert error.value.code == 2
+    output = capsys.readouterr()
+    assert "No unit was changed" in output.err and token not in output.err
+    # One stop attempt, nothing rewritten: the previous release keeps its units and may start.
+    assert rig.commands == [("stop", board.TARGET, board.CONTROLLER)]
+    assert all(file.read_bytes() == value for file, value in saved.items())
+    assert (rig.root / "current").resolve() == new
 
 
 @pytest.fixture()
@@ -369,7 +428,7 @@ def test_conflicts_cannot_be_taken_over(rig, monkeypatch, conflict):
     assert rig.env.is_symlink() if conflict == "token" else not rig.env.exists()
 
 
-@pytest.mark.parametrize("change", ["mode", "contents", "device", "unit", "missing"])
+@pytest.mark.parametrize("change", ["mode", "contents", "unit", "missing"])
 def test_reject_credential_or_unit_drift_without_restart_or_disclosure(rig, capsys, change):
     argv = INSTALL
     board.main(argv)
@@ -381,8 +440,6 @@ def test_reject_credential_or_unit_drift_without_restart_or_disclosure(rig, caps
         rig.env.write_text(rig.env.read_text() + "BAD=1")
     if change == "missing":
         rig.env.unlink()
-    if change == "device":
-        argv = ["install", "--device", "another-board"]
     if change == "unit":
         unit = rig.folder / board.CONTROLLER
         unit.write_text(unit.read_text() + "# edited")
@@ -391,6 +448,80 @@ def test_reject_credential_or_unit_drift_without_restart_or_disclosure(rig, caps
     output = capsys.readouterr()
     assert token not in output.out + output.err
     assert not rig.commands
+
+
+RENAMED = ["--device", "go2-lab"]
+
+
+def test_a_named_device_id_replaces_the_stored_one_and_keeps_the_credentials(rig, capsys):
+    board.main(OWN_TOKEN)
+    _, token = board.credentials(rig.env)
+    direct = rig.direct.read_bytes()
+    rig.commands.clear()
+    capsys.readouterr()
+    assert board.main([*PREFLIGHT[:1], *RENAMED, *PREFLIGHT[3:]]) == 0
+    report = json.loads(capsys.readouterr().out)
+    # Preflight reports the coming change and writes nothing.
+    assert report["device"] == "go2-lab" and report["previous_device"] == "omo-lab" and report["changed"]
+    assert not report["stops_service"] and not report["active"]
+    assert board.credentials(rig.env)[0] == "omo-lab" and rig.direct.read_bytes() == direct
+    assert not rig.commands and not (Path.home() / "botlab").exists()
+    assert board.main(["install", *RENAMED]) == 0
+    output = capsys.readouterr()
+    report = json.loads(output.out)
+    assert report["device"] == "go2-lab" and report["previous_device"] == "omo-lab"
+    assert not report["stops_service"]
+    assert '"--device" "go2-lab"' in (rig.folder / board.CONTROLLER).read_text()
+    assert board.credentials(rig.env) == ("go2-lab", token) and rig.direct.read_bytes() == direct
+    assert "OMO: device ID changed from omo-lab to go2-lab" in output.err
+    assert token not in output.out + output.err and direct.decode().strip() not in output.out
+    assert rig.commands == [("daemon-reload",)]
+    assert not (Path.home() / "botlab").exists()
+    # Omitted, or the same ID again: kept as before, with nothing to change.
+    rig.commands.clear()
+    for argv in (AUTO_PREFLIGHT, ["install"], [*PREFLIGHT[:1], *RENAMED, *PREFLIGHT[3:]], ["install", *RENAMED]):
+        assert board.main(argv) == 0
+        report = json.loads(capsys.readouterr().out)
+        assert report["device"] == "go2-lab" and report["previous_device"] is None
+        assert not report["changed"]
+    assert not rig.commands and board.credentials(rig.env) == ("go2-lab", token)
+
+
+def test_changing_the_device_id_while_running_still_needs_a_manual_stop(rig, capsys):
+    board.main(INSTALL)
+    board.ensure_services(rig.root, "omo-lab")
+    saved = {file: file.read_bytes() for file in (rig.env, rig.folder / board.CONTROLLER)}
+    rig.commands.clear()
+    for argv in ([*PREFLIGHT[:1], *RENAMED, *PREFLIGHT[3:]], ["install", *RENAMED]):
+        with pytest.raises(SystemExit):
+            board.main(argv)
+        output = capsys.readouterr()
+        assert ("OMO is active and this installation changes the device ID from omo-lab to go2-lab"
+                in output.err)
+        assert "systemctl --user stop omo-hil.target" in output.err
+    assert not rig.commands
+    assert all(unit["ActiveState"] == "active" for unit in rig.services.values())
+    assert all(file.read_bytes() == value for file, value in saved.items())
+    # Stopped by hand, the same installation goes through.
+    for unit in rig.services.values():
+        unit["ActiveState"] = "inactive"
+    assert board.main(["install", *RENAMED]) == 0
+    assert board.credentials(rig.env)[0] == "go2-lab" and rig.commands == [("daemon-reload",)]
+
+
+def test_a_new_device_id_that_another_agent_uses_is_refused(rig, capsys):
+    board.main(INSTALL)
+    rig.commands.clear()
+    pid = board.PROC / "321"
+    pid.mkdir(parents=True)
+    argv = ["python3", "-m", "botlab.hil.agent", "connect", "--device=go2-lab",
+            "--root", "/other", "--gateway", board.ENDPOINT]
+    (pid / "cmdline").write_bytes("\0".join(argv).encode())
+    for command in ([*PREFLIGHT[:1], *RENAMED, *PREFLIGHT[3:]], ["install", *RENAMED]):
+        with pytest.raises(SystemExit):
+            board.main(command)
+        assert "Another BotLab Agent" in capsys.readouterr().err
+    assert board.credentials(rig.env)[0] == "omo-lab" and not rig.commands
 
 
 def test_conflicting_manual_agent_can_be_retrying_with_free_ports(rig, capsys):
@@ -786,6 +917,118 @@ def test_autostart_never_persists_a_service_that_failed_readiness(rig, monkeypat
         board.main(["start", "--autostart"])
     assert rig.commands == [("start", board.TARGET, board.CONTROLLER)]
     assert not rig.session.logins
+
+
+TUNNEL = ["connect", "--autostart", "--origin", "https://botlab.example.com"]
+
+
+def test_connect_autostart_enables_both_settings_before_authorizing_the_origin(rig, capsys, monkeypatch):
+    from botlab.hil import wsstream
+
+    board.main(INSTALL)
+    device, token = board.credentials(rig.env)
+    rig.commands.clear()
+    capsys.readouterr()
+    events = []
+    origin = TUNNEL[-1]
+
+    def connect(endpoint, channel, identifier, secret):
+        # The grant comes only after both settings were verified.
+        events.append("grant")
+        assert (endpoint, channel, identifier, secret) == (board.ENDPOINT, "session", device, token)
+        assert all(unit["ActiveState"] == "active" for unit in rig.services.values())
+        assert rig.services[board.TARGET]["UnitFileState"] == "enabled" and rig.session.linger == "yes"
+
+        def recv(timeout=None):
+            if timeout is not None:
+                return "ready"
+            raise KeyboardInterrupt
+
+        return SimpleNamespace(websocket=SimpleNamespace(send=events.append, recv=recv),
+                               close=lambda: events.append("close"))
+
+    monkeypatch.setattr(wsstream, "connect_gateway", connect)
+    # Nothing is enabled and nobody may be asked for a password: the installing UID gets linger.
+    assert board.main(TUNNEL) == 0
+    output = capsys.readouterr()
+    assert events == ["grant", origin, "close"]
+    assert rig.commands == [("start", board.TARGET, board.CONTROLLER), ("enable", board.TARGET)]
+    assert sum("enable-linger" in cmd for cmd in rig.session.logins) == 1
+    assert all("--no-ask-password" in cmd for cmd in rig.session.logins if "enable-linger" in cmd)
+    for line in ("Linger: yes", "omo-hil.target: enabled", "Boot autostart: yes", f"Device ID: {device}",
+                 f"Gateway: {board.ENDPOINT}", f"BotLab: {origin}"):
+        assert line in output.out
+    assert token not in output.out + output.err
+    # Repeated on an enabled board: no restart, no change, the tunnel as usual.
+    rig.commands.clear()
+    rig.session.logins.clear()
+    events.clear()
+    capsys.readouterr()
+    assert board.main(TUNNEL) == 0
+    assert events == ["grant", origin, "close"]
+    assert not rig.commands and all("show-user" in cmd for cmd in rig.session.logins)
+    output = capsys.readouterr()
+    assert "Boot autostart: yes" in output.out and f"BotLab: {origin}" in output.out
+    # Without the option nothing is enabled, as before.
+    rig.services[board.TARGET]["UnitFileState"] = "disabled"
+    rig.session.linger = "no"
+    rig.session.logins.clear()
+    capsys.readouterr()
+
+    def plain(endpoint, channel, identifier, secret):
+        def recv(timeout=None):
+            if timeout is not None:
+                return "ready"
+            raise KeyboardInterrupt
+
+        return SimpleNamespace(websocket=SimpleNamespace(send=lambda _: None, recv=recv), close=lambda: None)
+
+    monkeypatch.setattr(wsstream, "connect_gateway", plain)
+    assert board.main(CONNECT) == 0
+    assert rig.session.linger == "no" and rig.services[board.TARGET]["UnitFileState"] == "disabled"
+    assert not rig.commands and all("show-user" in cmd for cmd in rig.session.logins)
+    output = capsys.readouterr()
+    assert "Boot autostart" not in output.out and f"BotLab: {CONNECT[-1]}" in output.out
+
+
+@pytest.mark.parametrize("failure", ["denied", "ineffective", "missing", "timeout", "malformed"])
+def test_connect_autostart_never_authorizes_without_verified_boot_settings(rig, capsys, monkeypatch, failure):
+    from botlab.hil import wsstream
+
+    monkeypatch.setattr(wsstream, "connect_gateway", lambda *args: pytest.fail("authorized anyway"))
+    board.main(INSTALL)
+    capsys.readouterr()
+
+    def loginctl(argv, **kwargs):
+        if failure == "missing":
+            raise FileNotFoundError()
+        if failure == "timeout":
+            raise subprocess.TimeoutExpired(argv, 3)
+        if "show-user" in argv:
+            return subprocess.CompletedProcess(argv, 0, "garbage" if failure == "malformed" else "Linger=no\n")
+        return subprocess.CompletedProcess(argv, int(failure == "denied"), stderr="private error")
+
+    monkeypatch.setattr(board.subprocess, "run", loginctl)
+    # The same failure, reported the way omo start --autostart reports it.
+    with pytest.raises(SystemExit) as started:
+        board.main(["start", "--autostart"])
+    expected = capsys.readouterr().err
+    assert started.value.code == 1
+    with pytest.raises(SystemExit) as error:
+        board.main(TUNNEL)
+    assert error.value.code == 1
+    output = capsys.readouterr()
+    assert output.err == expected
+    assert "private error" not in output.err
+    assert "BotLab:" not in output.out and "Device ID" not in output.out
+    assert "Boot autostart: yes" not in output.out
+    if failure in ("denied", "ineffective"):
+        assert f"sudo loginctl enable-linger {os.getuid()}" in output.err
+    else:
+        assert "loginctl show-user" in output.err
+    # The service is up, as omo start --autostart leaves it, but nothing was authorized.
+    assert rig.services[board.CONTROLLER]["ActiveState"] == "active"
+    assert rig.session.linger == "no" and rig.services[board.TARGET]["UnitFileState"] == "enabled"
 
 
 @pytest.mark.parametrize(("stdin", "stdout"), [(False, False), (False, True), (True, False), (True, True)])

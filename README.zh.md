@@ -19,7 +19,7 @@ OMO 把 BotLab 项目部署到 Linux 板卡上，运行项目的控制器、控�
 
 打开「硬件 → 添加设备 → 安装引导」，展开默认收起的「手动安装」，填写板卡的 SSH 地址。以下以 macOS 和 Linux 为例，请把 `user@board.local` 换成实际地址。Windows PowerShell、环境要求和排错见 [OMO 使用帮助（AI 助手专用）](docs/omo-assistant.md)（[English](docs/omo-assistant.en.md)）。
 
-**1. 在电脑的空目录中执行安装命令。** 优先复制安装引导指定版本的命令。下面的示例从 GitHub `main` 下载脚本，在电脑上准备安装包并通过 SSH 安装；板卡无需访问外网。首次安装自动生成设备 ID；可在命令末尾添加 `--device ID` 指定 ID。板卡装有 ROS 1 或 ROS 2 时加 `--ros-setup /绝对路径/setup.bash`，指定机器人实际使用的环境脚本（安装器不会自动查找）。要自定义直连令牌时加 `--token 令牌`；首次安装默认值 `botworld` 是公开的。OMO 是纯 Python，安装包不含 C++ 计算内核，板卡无需 C++ 编译器；仅当存在匹配的 C++ 工具链和 CPython `Python.h` 时，安装器才会编译并验证可选的 ROS 1/ROS 2 收发扩展，否则跳过。首次安装完成后服务保持停止。
+**1. 在电脑的空目录中执行安装命令。** 优先复制安装引导指定版本的命令。下面的示例从 GitHub `main` 下载脚本，在电脑上准备安装包并通过 SSH 安装；板卡无需访问外网。首次安装自动生成设备 ID；可在命令末尾添加 `--device ID` 指定 ID。升级时省略 `--device` 沿用原 ID，传不同的 ID 可在停止服务后更换，凭据和 `~/botlab` 保持不变。板卡装有 ROS 1 或 ROS 2 时加 `--ros-setup /绝对路径/setup.bash`，指定机器人实际使用的环境脚本（安装器不会自动查找）。要自定义直连令牌时加 `--token 令牌`；首次安装默认值 `botworld` 是公开的。OMO 是纯 Python，安装包不含 C++ 计算内核，板卡无需 C++ 编译器；仅当存在匹配的 C++ 工具链和 CPython `Python.h` 时，安装器才会编译并验证可选的 ROS 1/ROS 2 收发扩展，否则跳过。首次安装完成后服务保持停止。
 
 ```bash
 (curl -fL --connect-timeout 8 --max-time 30 -o install_board.py -H 'Accept: application/vnd.github.raw+json' 'https://api.github.com/repos/OpenLegged/onboard-magic-os/contents/scripts/install_board.py?ref=main' ||
@@ -40,10 +40,10 @@ ssh user@board.local '~/.local/bin/omo start --autostart'
 
 在新版 BotLab「添加设备」中填写设备 ID 和电脑可达的板卡私网地址（如 `ws://192.168.1.20:50060`），无需输入 Linux 账号密码或保持 SSH 隧道。新设备已预填默认令牌 `botworld`；若板卡使用其他令牌，请替换预填值。请按浏览器提示允许访问本地网络。`botworld` 是公开默认值，板卡所在网络有其他用户时，请在安装时用 `--token` 设置自己的令牌。
 
-**备用方式 · SSH 隧道**　若电脑无法直达板卡私网端口，但 SSH 允许端口转发，请在安装引导里展开「手动安装」和「SSH 隧道选项」，在电脑上执行网页生成的连接命令并保持终端打开。命令先在板上运行 `omo start --autostart` 启动服务，确认常驻和开机自启成功后才会建立转发，并通过 `board_services.py connect --origin` 授权当前网页来源。`--origin` 必须与正在使用的网页来源完全一致。以下以 `https://botlab.enkeebot.com` 为例。
+**备用方式 · SSH 隧道**　当前 BotLab 使用直连。若旧版客户端支持 SSH 隧道，可按实际环境修改下方命令，在电脑上执行并保持终端打开。命令在板上运行 `board_services.py connect --autostart`：启动服务，按 `omo start --autostart` 的做法启用常驻和开机自启，核实通过后才授权当前网页来源；自启配不好时以非零退出，不授权网页。`--origin` 必须与正在使用的网页来源完全一致。以下以 `https://botlab.enkeebot.com` 为例。
 
 ```bash
-ssh -t -o ExitOnForwardFailure=yes -o ServerAliveInterval=15 -L 127.0.0.1:50060:127.0.0.1:50060 user@board.local '~/.local/bin/omo start --autostart && ~/.omo/runtime/current/bin/python -I ~/.omo/runtime/board_services.py connect --origin https://botlab.enkeebot.com'
+ssh -t -o ExitOnForwardFailure=yes -o ServerAliveInterval=15 -L 127.0.0.1:50060:127.0.0.1:50060 user@board.local '~/.omo/runtime/current/bin/python -I ~/.omo/runtime/board_services.py connect --autostart --origin https://botlab.enkeebot.com'
 ```
 
 回到「添加设备」，只填终端显示的**设备 ID** 和 **WS 地址**（默认 `ws://127.0.0.1:50060`），保存后点「连接」。若浏览器提示，请允许 BotLab 访问本机回环地址。板端的 SSH 授权不会自动授予浏览器权限；Ctrl+C 会结束转发并撤销本次网页授权，板端服务可继续运行。

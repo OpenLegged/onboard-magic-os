@@ -89,7 +89,7 @@ lifecycle approvals and confirmation. Stop and disconnect before switching.
 After setup, run these commands on the board. If your shell cannot find
 `omo`, use `~/.local/bin/omo` instead.
 
-- `omo start --autostart` starts or reuses OMO and enables `omo-hil.target` and account-wide lingering. Check for `Boot autostart: yes`. OMO stays online after logout and starts at boot without running a project. Enabling lingering may use `sudo -n` for the installing UID. See [troubleshooting](omo-assistant.en.md#4-troubleshooting) if this needs administrator approval.
+- `omo start --autostart` starts or reuses OMO and enables `omo-hil.target` and account-wide lingering. Check for `Boot autostart: yes`. OMO stays online after logout and starts at boot without running a project. Enabling lingering may use `sudo -n` for the installing UID. See [troubleshooting](omo-assistant.en.md#4-troubleshooting) if this needs administrator approval. The SSH tunnel command `board_services.py connect --autostart --origin <origin>` does the same before it authorizes the browser, and authorizes nothing when that fails.
 - `omo start` starts the service if needed and lists the device ID and candidate addresses. It preserves the current boot settings.
 - `omo status` shows the service state, linger and boot settings, device ID and addresses without starting the service.
 - Only `omo token` displays the existing direct token: `botworld` unless the installer's `--token` named another. It leaves the service state unchanged.
