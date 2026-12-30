@@ -244,7 +244,7 @@ sender_watchdog:
 | `launch_to_first_publish_ms` | 从准备启动控制子进程到首次确认发布。这个起点早于运行记录的 `started_at`，网页收到运行状态还会有网络延迟 |
 | `armed_to_first_request_ms` | 完成接管到首个请求，包含启用发送端口与首次采样 |
 
-要定位启动慢的环节，先看 `phases_ms`。其中 `prepare` 包含板端验证项目和关闭观察进程，`host` 包含准备启动命令、加载 ROS 环境和启动 Python，`manifest` 是读取并检查设备配置。随后依次是 `policy`（计算进程启动至策略就绪，标定时省略）、`ros`（初始化 ROS 端口及发现输入）、`gc`（主动垃圾回收）和 `handoff`（接管控制权）。
+要定位启动慢的环节，先看 `phases_ms`。其中 `prepare` 包含板端验证项目和关闭观察进程，`host` 包含准备启动命令、加载 ROS 环境和启动 Python，`manifest` 是读取并检查设备配置。服务环境能加载所选 ROS 时，运行进程直接启动 Python。`policy`（计算进程启动至策略就绪，标定时省略）和 `ros`（初始化 ROS 端口及发现输入）并行计时，耗时有重叠。两者就绪后才进行 `gc`（主动垃圾回收）和 `handoff`（接管控制权）。
 
 `handoff` **已包含**顶层 `on_start_ms` 数组和 `phases_ms.inspect` 的耗时，失败时还可能包含回滚。数组按项目中 `lifecycle.on_start` 的顺序记录实际执行过的每条命令耗时，只记时长。用它分辨具体哪条命令耗时较长。`inspect` 包含接管后检查 ROS 通信、等待接收端和新鲜反馈。
 
@@ -255,6 +255,10 @@ sender_watchdog:
 ### 板端逐帧耗时
 
 真机运行或标定结束后，在板上查看 `~/botlab/runs/<运行编号>.timing.csv`。项目每次请求计算记一行，重复发布同一目标只增加 `writes`。标定每次生成正弦目标记一行。BotLab 日志中的 `omo-timing` 给出文件名、最后请求的步号 `last_step`、最后确认发布的步号 `last_sent` 和发布序号 `last_write`。
+
+多轮冷启动时，固定模型、线程数与回放输入，每组单独执行 `python scripts/first_frame.py --period-ms 20 1.timing.csv 2.timing.csv`，将 20 替换为实际控制周期。脚本分别统计各次首帧与所有后续已发布帧的最近秩分位数，按 `age_ms + first_output_ms` 统计首帧超周期比例。首帧缺失或未发布时拒绝计入。启动总耗时与策略准备耗时另看 `to_first_publish_ms`、`phases_ms.policy`。
+
+`measurement_setup_ms` 只计首帧按反馈选择可用测量项的时间。它和 `inference_ms` 都包含在 `compute_ms` 内，扣除两项后的 `remaining_policy_ms` 仍包含观测填充与调度开销。旧记录只能扣除推理耗时。工具不运行模型或发送指令。
 
 本地策略在组装 PD 指令帧时发生目标角裁剪，`omo-timing` 会增加 `q_des_clips`，按关节名汇总本次运行中发生裁剪的帧数。统计以发送器收到的有效策略回复为准。同一帧重复发布只计一次，未发生裁剪时省略此项。
 

@@ -74,11 +74,11 @@ class StepWire:
             count += size
         self._request = struct.Struct(f"<{count}d")
         self._joints = tuple((name, self._offset + 3 * i) for i, name in enumerate(self.names))
-        # One flag per PD joint, sequence, calls, expiry, worker start, compute, inference, CPU, targets.
+        # One flag per PD joint, sequence, calls, expiry, worker start, compute, inference, CPU, measurement setup, targets.
         width = 1 if mode == EFFORT else 7
         self._no_clips = bytes(0 if mode == EFFORT else len(self.names))
-        self._reply = struct.Struct(f"<{len(self._no_clips)}sQQ{5 + width * len(self.names)}d")
-        self._targets = tuple((name, 8 + width * i) for i, name in enumerate(self.names))
+        self._reply = struct.Struct(f"<{len(self._no_clips)}sQQ{6 + width * len(self.names)}d")
+        self._targets = tuple((name, 9 + width * i) for i, name in enumerate(self.names))
         self.request_size = self._request.size
         self.reply_size = self._reply.size
 
@@ -143,7 +143,7 @@ class StepWire:
                 raise AuthorityError("invalid policy command layout")
             targets = self._ordered(frame.targets, _target_name, "target")
             values = [frame.sequence, stats["calls"], frame.expires_at, stats["_worker_start"],
-                      stats["compute_ms"], stats["inference_ms"], stats["cpu_ms"]]
+                      stats["compute_ms"], stats["inference_ms"], stats["cpu_ms"], stats["measurement_setup_ms"]]
             if self.mode == EFFORT:
                 values.extend(target.tau for _, target in targets)
             else:
@@ -163,14 +163,15 @@ class StepWire:
 
     def unpack_reply(self, payload, session):
         data = _unpack(self._reply, payload, header=3)
-        flags, sequence, calls, expires_at, start, compute, inference, cpu = data[:8]
-        stats = dict(_worker_start=start, compute_ms=compute, inference_ms=inference, calls=calls, cpu_ms=cpu)
+        flags, sequence, calls, expires_at, start, compute, inference, cpu, setup = data[:9]
+        stats = dict(_worker_start=start, compute_ms=compute, inference_ms=inference, calls=calls, cpu_ms=cpu,
+                     measurement_setup_ms=setup)
         if flags != self._no_clips:
             if max(flags) > 1:
                 raise AuthorityError("invalid policy clip flags")
             stats["clipped_joints"] = tuple(name for name, flag in zip(self.names, flags, strict=True) if flag)
         if self.mode == EFFORT:
-            targets = tuple((name, Effort(tau)) for name, tau in zip(self.names, data[8:], strict=True))
+            targets = tuple((name, Effort(tau)) for name, tau in zip(self.names, data[9:], strict=True))
         else:
             targets = tuple((name, PositionPd(*data[i:i + 7])) for name, i in self._targets)
         frame = CommandFrame(session.target, session.generation, session.session, "omo", "run",

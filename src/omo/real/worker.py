@@ -149,6 +149,7 @@ def compute_worker(folder, fd, display_fd, keyboard_fd=None, *, prepared=None):
                         raise AuthorityError("policy session mismatch")
                     result = project.last_result
                     stats.update(calls=result.calls, inference_ms=result.inference_ms,
+                                 measurement_setup_ms=project.measurement_setup_ms if frame.sequence == 1 else 0.0,
                                  clipped_joints=project.output.clipped_joints)
                     channel.sendall(b"C" + wire.pack_reply(frame, stats))
                     try:

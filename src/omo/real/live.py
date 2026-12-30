@@ -382,6 +382,45 @@ def _send_loop(guard, port, alive, display, policy=None, sine=None, log=None):
         raise AuthorityError(guard.reason or "stop or on_stop unconfirmed")
 
 
+class _PolicyStart:
+    """The worker handshake runs beside ROS startup on its own thread.
+
+    The sender takes the finished context over, or closes it here when ROS did
+    not get ready: an unfinished handshake is cancelled and its process killed,
+    never left behind. The lease is read by this thread alone until then.
+    """
+
+    def __init__(self, startup, alive, folder, guard, cpus, prefer, **kwargs):
+        self.startup = startup
+        self.cancel = threading.Event()
+        self.policy = self.error = None
+        self.resources = ExitStack()
+        self.context = open_policy(folder, lambda: not self.cancel.is_set() and alive(), guard, cpus,
+                                   prefer=prefer, **kwargs)
+        self.thread = threading.Thread(target=self._handshake, daemon=True, name="omo-policy-start")
+
+    def _handshake(self):
+        try:
+            with self.startup.phase("policy"):
+                self.policy = self.resources.enter_context(self.context)
+        except BaseException as exc:
+            if not self.cancel.is_set():
+                self.error = exc  # A failed worker is reported before whatever ROS met.
+
+    def take(self):
+        """ROS is ready: wait for the worker before anything else is touched."""
+        self.thread.join()
+        if self.error is not None:
+            raise self.error
+        return self.policy
+
+    def close(self):
+        """Stop waiting for the worker, then close its context. Safe to call twice."""
+        self.cancel.set()
+        self.thread.join()
+        self.resources.close()
+
+
 def _prepare(folder, manifest, device, options):
     from .sine import Sine
 
@@ -468,15 +507,24 @@ def _drive(folder, manifest, device, options, alive, log=None):
     port = None
     try:
         with ExitStack() as stack:
-            policy = None
+            policy = starting = None
             if sine is None:
-                with startup.phase("policy"):
-                    kwargs = {key: options[key] for key in ("keyboard_fd", "warm_policy") if key in options}
-                    policy = stack.enter_context(
-                        open_policy(folder, alive, guard, options.get("policy_cpus"),
-                                     prefer=options.get("policy_prefer") is True, **kwargs))
-            with startup.phase("ros"):
-                port = stack.enter_context(RosPort(manifest, device, output=True))
+                kwargs = {key: options[key] for key in ("keyboard_fd", "warm_policy") if key in options}
+                starting = _PolicyStart(startup, alive, folder, guard, options.get("policy_cpus"),
+                                        options.get("policy_prefer") is True, **kwargs)
+                starting.thread.start()
+                stack.callback(starting.close)  # After ROS is gone, as before.
+            try:
+                with startup.phase("ros"):
+                    port = stack.enter_context(RosPort(manifest, device, output=True))
+            except BaseException as failure:
+                if starting is not None:
+                    starting.close()
+                    if starting.error is not None:
+                        raise starting.error from failure
+                raise
+            if starting is not None:
+                policy = starting.take()
             with startup.phase("gc"):
                 gc.collect()
 

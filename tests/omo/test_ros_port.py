@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import sys
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -14,6 +15,7 @@ from omo.adapter import load_manifest
 from omo.adapter.manifest import _validate_profile
 from omo.real import ros_port
 from omo.real.ros_port import RosPort, require_output, ros_command
+from omo.ros import runtime
 from tests.omo.conftest import EXAMPLE, control, direct_document, hide_ros, stop
 from tests.omo.support import Clock, _arm, _profile
 from tests.omo.test_real_graph import Graph, peer
@@ -576,6 +578,7 @@ def test_recorder_allowed_only_alongside_configured_driver(ros):
 
 
 def test_ros_environment_uses_board_setting_as_one_literal_argument(tmp_path, monkeypatch):
+    hide_ros(monkeypatch)  # The run process must source what this interpreter cannot load.
     argv = ["python", "-m", "omo.real.live", "project"]
     setup = tmp_path / "custom workspace; touch file"
     setup.touch()
@@ -586,6 +589,46 @@ def test_ros_environment_uses_board_setting_as_one_literal_argument(tmp_path, mo
     monkeypatch.setenv("OMO_ROS_SETUP", "relative/path")
     with pytest.raises(AdapterError):
         ros_command(argv)
+
+
+def test_run_command_starts_python_directly_when_this_environment_loads_ros(tmp_path, monkeypatch):
+    """The run process inherits this environment; a setup script would only repeat it."""
+    hide_ros(monkeypatch)
+    setup = tmp_path / "setup.bash"
+    setup.touch()
+    monkeypatch.setenv("OMO_ROS_SETUP", str(setup))
+    monkeypatch.setenv("ROS_DISTRO", "humble")
+    monkeypatch.setitem(sys.modules, "rclpy", object())
+    argv = [sys.executable, "-u", "-m", "omo.real.live", "drive", "project", "demo", "{}"]
+    assert ros_command(argv) == argv
+    # The selected version decides what must load, not merely some ROS.
+    monkeypatch.setenv("OMO_ROS_VERSION", "1")
+    command = ros_command(argv)
+    assert command[0] == "/bin/bash" and command[-len(argv):] == argv
+    monkeypatch.delenv("OMO_ROS_VERSION")
+    monkeypatch.setitem(sys.modules, "rclpy", None)
+    command = ros_command(argv)
+    assert command[0] == "/bin/bash" and command[-len(argv)-1] == str(setup)
+
+
+def test_ros_distro_alone_never_skips_the_setup_script(monkeypatch):
+    hide_ros(monkeypatch)
+    monkeypatch.setenv("ROS_DISTRO", "humble")
+    monkeypatch.setattr(Path, "is_file", lambda _: True)
+    command = ros_command(["python", "-m", "omo.real.live", "observe", "project", "demo"])
+    assert command[0] == "/bin/bash"
+    assert command[command.index("omo-ros") + 1] == "/opt/ros/humble/setup.bash"
+
+
+def test_broken_ros_runtime_keeps_the_setup_attempt(tmp_path, monkeypatch):
+    hide_ros(monkeypatch)
+    setup = tmp_path / "setup.bash"
+    setup.touch()
+    monkeypatch.setenv("OMO_ROS_SETUP", str(setup))
+    monkeypatch.setattr(runtime, "import_module", Mock(
+        side_effect=ModuleNotFoundError("incompatible ROS Python extension", name="rclpy._rclpy")))
+    command = ros_command(["python", "-m", "omo.real.live", "observe", "project", "demo"])
+    assert command[0] == "/bin/bash" and command[command.index("omo-ros") + 1] == str(setup)
 
 
 def test_local_time_does_not_refresh_a_republished_packet(ros):

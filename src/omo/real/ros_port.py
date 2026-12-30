@@ -13,13 +13,13 @@ from pathlib import Path
 from botlab.compat import zip
 
 from .. import _clock as time
-from .._errors import AdapterError, AuthorityError
+from .._errors import AdapterError, AuthorityError, OmoError
 from ..adapter import Manifest
 from ..contract import CONTROL, IDLE, POSITION_PD, STOP, InputStatus, RobotState
 from ..ros.bus import require_ros
 from ..ros.endpoints import RosEndpoints
 from ..ros.native import Publisher, open_node
-from ..ros.runtime import include_system_packages, ros_version
+from ..ros.runtime import _available_ros, include_system_packages, ros_version
 from .commands import CommandEncoder, _check_paths, _command_mapping
 from .freshness import InputTimes
 from .graph import (
@@ -43,8 +43,24 @@ _STATUS = (*_HEALTH, "stopped")
 _NO_VALUES = object()
 
 
+def _runtime_loads_ros():
+    """Whether this interpreter already loads the selected ROS runtime.
+
+    Run processes inherit this environment, so sourcing a setup script for them
+    would only repeat it. The runtime is imported to find out: ROS_DISTRO alone
+    names an installation without saying what this interpreter can load.
+    """
+    include_system_packages()
+    try:
+        return _available_ros() is not None
+    except OmoError:
+        return False  # A broken installation keeps the setup attempt and its report.
+
+
 def ros_command(argv):
     """Only source the board's ROS installation. Projects cannot name a script."""
+    if _runtime_loads_ros():
+        return argv
     setup = os.environ.get("OMO_ROS_SETUP")
     if not setup:
         distro = os.environ.get("ROS_DISTRO")

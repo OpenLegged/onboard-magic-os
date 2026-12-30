@@ -27,7 +27,7 @@ def _link(guard, channel):
 
 
 def _reply(policy, frame, start):
-    stats = dict(_worker_start=start, compute_ms=1.5, inference_ms=.25, calls=1, cpu_ms=1.)
+    stats = dict(_worker_start=start, compute_ms=1.5, inference_ms=.25, calls=1, measurement_setup_ms=0., cpu_ms=1.)
     return b"C" + policy.wire.pack_reply(frame, stats)
 
 
@@ -411,7 +411,7 @@ def test_pending_worker_result_is_diagnostic_only_after_expiry(rig):
     rig.clock.sleep(.125)
     _request(rig, policy)
     assert policy.log.current.late_ms == 0
-    stats = dict(_worker_start=rig.clock() + .003, compute_ms=12., inference_ms=2., calls=1, cpu_ms=4.)
+    stats = dict(_worker_start=rig.clock() + .003, compute_ms=12., inference_ms=2., calls=1, measurement_setup_ms=0., cpu_ms=4.)
     data = b"C" + policy.wire.pack_reply(rig.frame, stats)
     channel.recv.side_effect = [data[:7], data[7:]]
     rig.clock.sleep(.251)

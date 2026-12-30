@@ -56,6 +56,7 @@ class Step:
     max_pipe_ms: float | None = None
     display_drops: int = 0
     q_des_clips: int = 0
+    measurement_setup_ms: float | None = None
 
     def response(self, now, start, stats, state):
         # The worker shares the board's monotonic clock. No subtraction of
@@ -64,7 +65,7 @@ class Step:
         elapsed = (now - self.requested_at) * 1000
         if state != "unconsumed":
             self.reply_ms = elapsed
-        for key in ("compute_ms", "cpu_ms", "inference_ms", "calls"):
+        for key in ("compute_ms", "cpu_ms", "inference_ms", "calls", "measurement_setup_ms"):
             value = stats.get(key)
             if _number(value):
                 setattr(self, key, value)

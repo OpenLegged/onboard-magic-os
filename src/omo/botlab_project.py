@@ -9,6 +9,7 @@ from __future__ import annotations
 import math
 from collections.abc import Mapping
 from contextlib import ExitStack
+from time import monotonic
 from typing import TYPE_CHECKING
 
 import numpy as np
@@ -117,6 +118,7 @@ class CompiledProject:
         self._result = None
         self._events_sent = False
         self._step_index = 0
+        self.measurement_setup_ms = 0.0
         self._last_action = None
         # What a step reads without looking it up again: the period, the declared parameters
         # (their names and limits) and the callbacks ``ControllerInput`` takes.
@@ -343,7 +345,9 @@ class CompiledProject:
             # A rejected first sample can be retried with different inputs.
             self._measurement_plan.close()
             if not simulation and not self.observations.web:
+                before = monotonic()
                 self._prepare_measurements(state)
+                self.measurement_setup_ms = (monotonic() - before) * 1000
         try:
             step = session.compute_control(self._input(
                 index=self._step_index, last_action=self._last_action, fill_observations=self._fill,
@@ -418,6 +422,7 @@ class CompiledProject:
         self._result = None
         self._events_sent = False
         self._step_index = 0
+        self.measurement_setup_ms = 0.0
         self._last_action = None
         if hasattr(self, "output") and hasattr(self.output, "reset"):
             self.output.reset()

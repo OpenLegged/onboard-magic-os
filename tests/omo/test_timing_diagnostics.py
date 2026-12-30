@@ -287,7 +287,7 @@ def test_clip_counts_survive_eviction_and_ignore_republishes_and_display_drops(r
     for sequence, names in enumerate((["joint1"], ["joint1", "joint0"], []), 1):
         _request(rig, policy)
         frame = replace(rig.frame, sequence=sequence, expires_at=rig.clock() + guard.ttl)
-        stats = dict(_worker_start=rig.clock(), compute_ms=1., cpu_ms=.8, inference_ms=.4, calls=1,
+        stats = dict(_worker_start=rig.clock(), compute_ms=1., cpu_ms=.8, measurement_setup_ms=.2, inference_ms=.4, calls=1,
                      clipped_joints=names)
         channel.recv.return_value = b"C" + policy.wire.pack_reply(frame, stats)
         assert policy.poll(guard) == frame
@@ -302,7 +302,8 @@ def test_clip_counts_survive_eviction_and_ignore_republishes_and_display_drops(r
     data = (tmp_path / "8.timing.csv").read_text()
     assert "joint0" not in data and "joint1" not in data
     rows = csv.DictReader(data.splitlines())
-    assert rows.fieldnames[-1] == "q_des_clips"
+    assert rows.fieldnames[-2:] == ["q_des_clips", "measurement_setup_ms"]
+    assert log.first.measurement_setup_ms == .2
     assert [r["q_des_clips"] for r in rows] == ["2", "0"]
 
 

@@ -380,6 +380,22 @@ def test_launch_stamp_only_for_drive(monkeypatch):
     assert options["start_at"] == start <= options["launch_at"] <= time.monotonic()
 
 
+def test_launch_command_skips_the_shell_only_when_the_service_loads_ros(tmp_path, monkeypatch):
+    from tests.omo.conftest import hide_ros
+
+    hide_ros(monkeypatch)
+    setup = tmp_path / "setup.bash"
+    setup.touch()
+    monkeypatch.setenv("OMO_ROS_SETUP", str(setup))
+    monkeypatch.setitem(sys.modules, "rclpy", object())
+    calibration = dict(confirm_motion=True, calibration=dict(joint="joint1", amplitude=.01, frequency=1, duration=.09))
+    for options in (None, {"confirm_motion": True}, calibration):  # observation, run and calibration
+        command = monitor.command("dir", "demo", options)
+        assert "/bin/bash" not in command and command[:4] == [sys.executable, "-u", "-m", "omo.real.live"]
+    monkeypatch.setitem(sys.modules, "rclpy", None)
+    assert monitor.command("dir", "demo")[0] == "/bin/bash"
+
+
 def _startup(lines):
     raw, = [line.split(": ", 1)[1] for line in lines if line.startswith("omo-startup: ")]
     return json.loads(raw)
@@ -542,13 +558,16 @@ def test_project_runs_against_live_mock_ros_until_stop(project, rig, ros, monkey
     assert phases["policy"] > 0 and phases["ros"] > 0
     assert len(startup["on_start_ms"]) == 2  # exclude two restore commands
     assert phases["handoff"] >= sum(startup["on_start_ms"]) + phases["inspect"]
-    assert startup["to_first_request_ms"] >= phases["policy"] + phases["ros"] + phases["handoff"]
+    # The worker and ROS start together: the longer one, then the handoff.
+    assert startup["to_first_request_ms"] >= max(phases["policy"], phases["ros"]) + phases["handoff"]
     assert 0 <= startup["armed_to_first_request_ms"] < startup["to_first_request_ms"]
     assert "failed_phase" not in startup
     assert startup["to_first_publish_ms"] - startup["to_first_request_ms"] == pytest.approx(
         float(rows[0]["first_output_ms"]), abs=.0002)
     assert sum(int(r["writes"]) for r in rows) == 10
     assert len(rows) == summary["steps"]
+    assert 0 <= float(rows[0]["measurement_setup_ms"]) <= float(rows[0]["compute_ms"])
+    assert all(float(row["measurement_setup_ms"]) == 0 for row in rows[1:] if row["compute_ms"])
     assert all(float(rows[0][k]) >= 0 for k in (
         "compute_ms", "cpu_ms", "to_worker_ms", "from_worker_ms", "reply_ms", "first_output_ms", "send_ms",
         "max_sample_ms", "max_map_ms", "max_prepare_ms", "max_pack_ms", "max_json_ms", "max_pipe_ms"))
@@ -559,6 +578,184 @@ def test_project_runs_against_live_mock_ros_until_stop(project, rig, ros, monkey
     assert not outcome["stop_confirmed"] and outcome["released"]
     assert outcome.get("on_stop_completed", False) is not damp
     assert outcome.get("damping_sent", False) is damp
+
+
+def _parallel_start(project, tmp_path, monkeypatch):
+    """The project against the fictional driver, with every worker process it spawns."""
+    import subprocess
+    from types import SimpleNamespace
+
+    from omo.adapter import load_manifest
+    from omo.real import worker
+    from tests.omo.conftest import profile_path
+
+    board = Board(running=[BOTH[1]])
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("PYTHONPATH", controller_pythonpath())
+    monkeypatch.setattr(authority, "run_command", board.runner)
+    profile_path(project).write_text(yaml.safe_dump(sim2real_document(_profile().document)))
+    spawned, processes = threading.Event(), []
+    popen = subprocess.Popen
+
+    def record(*args, **kwargs):
+        process = popen(*args, **kwargs)
+        processes.append(process)
+        spawned.set()
+        return process
+
+    monkeypatch.setattr(worker, "subprocess", SimpleNamespace(Popen=record, DEVNULL=subprocess.DEVNULL))
+    monkeypatch.chdir(tmp_path)
+    return load_manifest(project), board, spawned, processes
+
+
+def test_policy_worker_and_ros_port_start_together_and_takeover_waits_for_both(
+        project, rig, ros, tmp_path, monkeypatch, capsys):
+    """The worker handshake runs beside ROS startup. Nothing is taken over before both are ready."""
+    from contextlib import contextmanager
+
+    from omo.real.worker import open_policy
+
+    manifest, board, spawned, processes = _parallel_start(project, tmp_path, monkeypatch)
+    marks, handshake, port_ready = {}, threading.Event(), threading.Event()
+    first_command = []
+    run, enter = board.runner, live.RosPort.__enter__
+
+    def command(argv, timeout):
+        first_command.append(time.monotonic())
+        return run(argv, timeout)
+
+    def ros_enter(self):
+        assert handshake.wait(5), "ROS started before the worker"
+        marks["ros"] = time.monotonic()
+        try:
+            return enter(self)
+        finally:
+            marks["ros"] = (marks["ros"], time.monotonic())
+            port_ready.set()
+
+    @contextmanager
+    def policy(*args, **kwargs):
+        marks["policy"] = time.monotonic()
+        handshake.set()
+        # ROS keeps loading while the worker loads: neither step waits for the other.
+        assert port_ready.wait(5), "ROS startup waited for the policy handshake"
+        with open_policy(*args, **kwargs) as link:
+            marks["policy"] = (marks["policy"], time.monotonic())
+            yield link
+
+    monkeypatch.setattr(authority, "run_command", command)
+    monkeypatch.setattr(live.RosPort, "__enter__", ros_enter)
+    monkeypatch.setattr(live, "open_policy", policy)
+    lease = Mock(side_effect=lambda: sum(isinstance(item, dict) for item in ros.calls) < 10)
+    lease.user_stop = True
+    live._drive(project, manifest, "demo", {"confirm_motion": True, "generation": 5}, lease, log=live.ControlLog())
+    assert spawned.is_set() and processes
+    lines = capsys.readouterr().out.splitlines()
+    startup = _startup(lines)
+    assert set(startup["phases_ms"]) == {"prepare", "host", "manifest", "policy", "ros", "gc", "handoff", "inspect"}
+    assert marks["policy"][0] < marks["ros"][1] and marks["ros"][0] < marks["policy"][1]  # the two overlap
+    assert min(first_command) >= max(marks["policy"][1], marks["ros"][1])  # takeover after both
+    assert startup["to_first_request_ms"] >= max(startup["phases_ms"]["policy"], startup["phases_ms"]["ros"])
+    assert "failed_phase" not in startup and 2 <= len(printed(lines)) < 10
+    assert ros.calls[0] == "publisher" and ros.calls[-1] == "destroy"
+    outcome = json.loads(lines[-1].split(": ", 1)[1])
+    assert not outcome["stop_confirmed"] and outcome["released"] and board.running == set(BOTH)
+    assert all(process.poll() is not None for process in processes)
+    assert not [t for t in threading.enumerate() if t.name == "omo-policy-start"]
+
+
+def test_policy_startup_failure_closes_ros_without_a_publisher(ros, tmp_path, monkeypatch, capsys):
+    from contextlib import contextmanager
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+    board = Board(running=BOTH)
+    monkeypatch.setattr(authority, "run_command", board.runner)
+    doc = _profile().document
+    doc["behaviors"]["hold"] = _first_calibration()["behaviors"]["hold"]
+    failed = threading.Event()
+    enter = live.RosPort.__enter__
+
+    def ros_enter(self):
+        # ROS is still starting when the worker fails, and finishes starting afterwards.
+        assert failed.wait(5)
+        return enter(self)
+
+    @contextmanager
+    def policy(*_, **__):
+        failed.set()
+        raise AuthorityError("policy unavailable")
+        yield  # pragma: no cover
+
+    monkeypatch.setattr(live.RosPort, "__enter__", ros_enter)
+    monkeypatch.setattr(live, "open_policy", policy)
+    with pytest.raises(AuthorityError, match="policy unavailable"):
+        live._drive(tmp_path, _validate_profile(doc), "demo", dict(confirm_motion=True, generation=4),
+                    Mock(return_value=True), log=live.ControlLog())
+    assert ros.destroyed and not ros.ros  # the port was closed
+    assert "publisher" not in ros.calls and board.calls == []  # no publisher, no takeover
+    lines = capsys.readouterr().out.splitlines()
+    startup = _startup(lines)
+    assert startup["failed_phase"] == "policy" and "policy" in startup["phases_ms"]
+    assert "gc" not in startup["phases_ms"] and "handoff" not in startup["phases_ms"]
+    assert "to_first_request_ms" not in startup and not printed(lines)
+    result = json.loads(lines[-1].partition("omo-result: ")[2])
+    assert result["control_output"] == "not_attempted"
+    assert not result["stop_confirmed"] and not result["released"]
+    assert not result.get("damping_sent") and not result.get("cancelled_before_control")
+    assert board.running == set(BOTH)  # untouched: no takeover, no restore
+
+
+@pytest.mark.parametrize("ready", [False, True])
+def test_ros_startup_failure_stops_the_worker_without_a_publisher(
+        project, rig, ros, tmp_path, monkeypatch, capsys, ready):
+    """ROS fails while the worker is still loading, or after it is ready: no process is left behind."""
+    from contextlib import contextmanager
+
+    from omo._errors import AdapterError
+    from omo.real.worker import open_policy
+
+    manifest, board, spawned, processes = _parallel_start(project, tmp_path, monkeypatch)
+    handshake = threading.Event()
+
+    def ros_enter(self):
+        assert spawned.wait(5)
+        if ready:
+            assert handshake.wait(5)
+        raise AdapterError("ros unavailable")
+
+    @contextmanager
+    def policy(*args, **kwargs):
+        with open_policy(*args, **kwargs) as link:
+            handshake.set()
+            yield link
+
+    monkeypatch.setattr(live.RosPort, "__enter__", ros_enter)
+    monkeypatch.setattr(live, "open_policy", policy)
+    with pytest.raises(AdapterError, match="ros unavailable"):
+        live._drive(project, manifest, "demo", {"confirm_motion": True, "generation": 5},
+                    Mock(return_value=True), log=live.ControlLog())
+    assert handshake.is_set() is ready
+    assert processes and all(process.poll() is not None for process in processes)  # killed and reaped
+    assert not [t for t in threading.enumerate() if t.name == "omo-policy-start"]
+    assert "publisher" not in ros.calls and board.calls == []
+    lines = capsys.readouterr().out.splitlines()
+    startup = _startup(lines)
+    assert startup["failed_phase"] == "ros" and "gc" not in startup["phases_ms"]
+    assert "to_first_request_ms" not in startup and not printed(lines)
+    result = json.loads(lines[-1].partition("omo-result: ")[2])
+    assert "control_output" not in result  # as before: there was never a port to speak of
+    assert not result["stop_confirmed"] and not result["released"]
+    assert board.calls == [] and board.running == {BOTH[1]}
+
+
+def test_cancelled_lease_during_startup_reports_as_before(project, rig, ros, tmp_path, monkeypatch, capsys):
+    manifest, board, spawned, processes = _parallel_start(project, tmp_path, monkeypatch)
+    with pytest.raises(AuthorityError, match="policy startup failed or cancelled"):
+        live._drive(project, manifest, "demo", {"confirm_motion": True, "generation": 5}, Mock(return_value=False))
+    assert all(process.poll() is not None for process in processes)
+    assert "publisher" not in ros.calls and board.calls == [] and ros.destroyed
+    result = json.loads(capsys.readouterr().out.splitlines()[-1].partition("omo-result: ")[2])
+    assert result["control_output"] == "not_attempted" and not result["released"]
 
 
 def test_disconnect_cancels_sender_before_a_new_browser_can_take_over(local, monkeypatch):

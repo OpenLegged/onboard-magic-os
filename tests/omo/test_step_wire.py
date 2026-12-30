@@ -16,7 +16,7 @@ NAMES = ("joint0", "joint1")
 ROLES = ("joint_state", "imu")
 SESSION = SimpleNamespace(target="bench", generation=5, session="token")
 STAMPS = (100.003, 100.004)
-STATS = dict(_worker_start=21.005, compute_ms=1.345678901234, inference_ms=.1, calls=2**53 + 1, cpu_ms=.91)
+STATS = dict(_worker_start=21.005, compute_ms=1.345678901234, inference_ms=.1, calls=2**53 + 1, cpu_ms=.91, measurement_setup_ms=.125)
 STATE = RobotState(
     "bench", 5, 1, STAMPS[0], IDLE,
     (JointSample("joint0", -.123456789123, .1, 0.), JointSample("joint1", 3., -2., .9)),
@@ -44,7 +44,7 @@ def test_command_roundtrip_requires_complete_named_targets_and_keeps_binary64(mo
     if mode == POSITION_PD:
         frame = replace(frame, targets=(("joint0", pd(.2, 7., .1, .05, .7, -2., 3.)), frame.targets[1]))
     payload = wire.pack_reply(replace(frame, targets=frame.targets[::-1]), {**STATS, "metrics": {"extra": 1}})
-    assert len(payload) == wire.reply_size == (9 * 8 if mode == EFFORT else 21 * 8 + len(NAMES))
+    assert len(payload) == wire.reply_size == (10 * 8 if mode == EFFORT else 22 * 8 + len(NAMES))
     assert wire.unpack_reply(payload, SESSION) == (frame, STATS)
 
 
