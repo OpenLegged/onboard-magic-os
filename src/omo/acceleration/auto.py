@@ -2,8 +2,8 @@
 
 A Rockchip board converts each new ONNX model once, compares it with the CPU result and
 keeps it by content digest. D-Robotics tools only run on a computer, so a BPU board uses
-the artifacts already placed in the cache. A model that cannot be accelerated runs on the
-CPU, and the run's log says why.
+verified artifacts from the board cache or a project bundle. A model that cannot be
+accelerated runs on the CPU, and the run's log says why.
 """
 
 from __future__ import annotations
@@ -22,7 +22,8 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from ..control_loop import all_cpus
-from .runtime import file_digest, verification_benchmark, verified
+from .hardware import rdk_target
+from .runtime import Selection, file_digest, verification_benchmark, verified
 
 DEVICE_TREE = Path("/proc/device-tree/compatible")
 # The browser waits 120 s for a start. Leave room for unpacking and opening the controller.
@@ -44,11 +45,11 @@ def target() -> tuple[str, str] | None:
     try:
         names = DEVICE_TREE.read_bytes().decode("ascii", "replace")
     except OSError:
-        return None
+        names = ""
     chip = re.search(r"rockchip,(rk3588|rk3576|rk3568|rk3566|rk3562)", names)
     if chip:
         return "rknn", chip[1]
-    if re.search(r"(?:d-robotics|horizon|hobot),", names, re.IGNORECASE):
+    if re.search(r"(?:d-robotics|horizon|hobot),", names, re.IGNORECASE) or rdk_target(names):
         return "bpu", "bpu"
     return None
 
@@ -58,10 +59,14 @@ def enabled() -> bool:
     return "OMO_ACCELERATORS" not in os.environ and os.environ.get("OMO_ORT_PROVIDER", "auto") == "auto"
 
 
+def bpu_enabled() -> bool:
+    """Only automatic BPU selection needs per-project bindings."""
+    return enabled() and target() == ("bpu", "bpu")
+
+
 def converts() -> bool:
-    """Whether this board makes its own artifacts."""
-    board = target() if enabled() else None
-    return board is not None and board[0] == "rknn"
+    """Whether to prepare models in the background on deployment and service start."""
+    return enabled() and target() is not None
 
 
 def cached() -> list[Path]:
@@ -140,7 +145,8 @@ def _convert_process(model: Path, out: Path, chip: str, deadline: float) -> str 
     return reason
 
 
-def prepare_project(folder: Path, *, wait: bool = True, timeout: float = TIMEOUT) -> list[str]:
+def prepare_project(folder: Path, *, wait: bool = True, timeout: float = TIMEOUT,
+                    bindings: dict[str, Selection] | None = None) -> list[str]:
     """Convert the project's new models. Returns one line per model for the run's log.
 
     ``wait=False`` only reports. A real robot's start must keep its heartbeat and never waits.
@@ -156,39 +162,46 @@ def prepare_project(folder: Path, *, wait: bool = True, timeout: float = TIMEOUT
         models.setdefault(file_digest(path), path)
     cache = cache_home() / chip
     deadline = time.monotonic() + timeout
+    if backend == "bpu":
+        from . import bpu_bundle
+
+        lines, choices = bpu_bundle.prepare_project(folder, models, cache, DEVICE_TREE,
+                                                    wait=wait, deadline=deadline, lock=_busy)
+        if bindings is not None:
+            bindings.update(choices)
+        return lines
     # The service may be converting another project. That does not concern a project that is ready.
     missing = any(not verified(cache / key) for key in models)
     held = wait and missing and _busy.acquire(timeout=max(0.0, timeout))
     try:
-        reasons = _convert_missing(models, cache, backend, chip, deadline, held)
+        reasons = _convert_missing(models, cache, chip, deadline, held)
     finally:
         if held:
             _busy.release()
     lines = []
-    accel_label = {"rknn": "NPU", "bpu": "BPU"}[backend]
     for key, path in models.items():
         if reasons.get(key):
             lines.append(f"omo: {path.relative_to(folder)}: CPU ({reasons[key]})")
             continue
-        rec, cpu_ms, accel_ms = verification_benchmark(cache / key)
-        if rec == "cpu":
-            detail = (
-                f"faster than {accel_label}: {cpu_ms:.3f} ms vs {accel_ms:.3f} ms"
-                if cpu_ms is not None and accel_ms is not None
-                else f"faster than {accel_label}"
-            )
-            lines.append(f"omo: {path.relative_to(folder)}: CPU ({detail})")
-        else:
-            lines.append(f"omo: {path.relative_to(folder)}: {accel_label}")
+        reason = cpu_reason(cache / key, "NPU")
+        status = f"CPU ({reason})" if reason else "NPU"
+        lines.append(f"omo: {path.relative_to(folder)}: {status}")
     return lines
 
 
-def _convert_missing(models, cache, backend, chip, deadline, convert_now) -> dict:
+def cpu_reason(folder: Path, label: str) -> str | None:
+    rec, cpu_ms, accel_ms = verification_benchmark(folder)
+    if rec != "cpu":
+        return None
+    if cpu_ms is None or accel_ms is None:
+        return f"faster than {label}"
+    return f"faster than {label}: {cpu_ms:.3f} ms vs {accel_ms:.3f} ms"
+
+
+def _convert_missing(models, cache, chip, deadline, convert_now) -> dict:
     missing = {key: path for key, path in models.items() if not verified(cache / key)}
     reasons = {}
-    if missing and backend != "rknn":
-        reasons = dict.fromkeys(missing, f"no verified artifact in {cache}, see docs/acceleration.md")
-    elif missing and not (npu_home() / "compiler").is_dir():
+    if missing and not (npu_home() / "compiler").is_dir():
         reasons = dict.fromkeys(missing, f"NPU tools are missing from {npu_home()}, install OMO again")
     elif missing and not convert_now:
         reasons = dict.fromkeys(missing, "not converted yet, run the project in simulation once")

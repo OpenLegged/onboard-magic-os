@@ -1,20 +1,56 @@
 # 控制器模型加速
 
-**模型默认在板卡的 NPU 或 BPU 上运行，控制服务默认绑在小核（如 RK3588 的 A55）上，控制器默认优先大核（如 A76）。** 无需设置，项目继续声明原始 ONNX，部署归档、构建 ID、网页协议和控制计划保持不变。
+**模型通过板端验证且测速推荐加速后，默认在 NPU 或 BPU 上运行。控制服务默认绑在小核（如 RK3588 的 A55）上，控制器默认优先大核（如 A76）。** 无需设置，项目继续声明原始 ONNX，部署归档、构建 ID、网页协议和控制计划保持不变。
 
 | 板卡 | 默认行为 |
 | --- | --- |
 | Rockchip RK3588 / RK3576 / RK356x | 部署后自动转换为 FP16 RKNN，与 CPU 结果对照通过后启用，按 ONNX 内容缓存在 `~/.omo/accelerators`。同一模型只转换一次，RK3588 上每个约需 6 秒 |
-| D-Robotics RDK | 自动使用 `~/.omo/accelerators/bpu` 中已验证的产物。厂商编译器只能在电脑上运行且需要校准数据，请按下文准备，产物目录以原始 ONNX 的 SHA-256 命名 |
+| D-Robotics RDK X5 / S100 | 支持[随项目部署预编译模型](#随项目部署-bpu-模型)。板端按芯片匹配、验证并缓存，也可使用管理员已验证的产物。板端不编译 ONNX |
 | 其他设备 | 使用 ONNX Runtime CPU |
 
 - **无法加速时**　形状不固定、转换失败或对照不通过的模型使用 CPU。运行日志逐个列出模型使用的硬件，例如 `omo: assets/models/policy.onnx: NPU` 或 `CPU (原因)`。
-- **自动对照的范围**　使用固定种子的随机输入，余弦相似度至少为 0.99，相对误差至多为 0.10，不能替代闭环仿真与真机验收。
-- **真机启动**　不等待转换。尚未转换的模型本次使用 CPU，先在仿真中运行一次即可。
+- **自动对照的范围**　随包 BPU 使用项目提供的验证样本，RKNN 使用固定种子的随机输入。余弦相似度至少为 0.99，相对误差至多为 0.10，不能替代闭环仿真与真机验收。
+- **真机启动**　不等待转换或验证。尚未准备好的模型本次使用 CPU，先在仿真中运行一次即可。
 - **小模型**　1.5 MB 左右的策略网络在 RK3588 的 NPU 上每次约 0.3 ms，与小核 CPU 相当。模型越大，NPU 的优势越明显。
 - **转换工具**　由 `install_board.py` 装入 `~/.omo/npu`，约占 1 GB：首次安装经 SSH 传入；板卡不联网时，网页上传的升级包带上 `--accelerator rknn` 也会一并装入或更新，见[升级与回退](install-release.md#由板卡安装器管理的服务)。驱动已加载但推理失败时，控制器会报错，不会改用 CPU 重试。
 - **启动时准备**　服务启动后在后台编译控制图的执行循环（每次安装一次，RK3588 上约 20 到 45 秒），再转换所有已部署项目当前版本中尚未转换的模型。仿真启动会等待正在进行的准备，与模型转换合计最多 80 秒。真机启动不等待。循环没有编译好时不启动控制器，直接说明原因（仍在编译，或编译失败的报错）。
 - **自选 CPU 核心**　可用 `taskset` 限定服务启动时允许的 CPU 范围。控制器在这个范围内默认优先大核；单个项目可通过 [`inference.cpu_affinity`](sim2real.md#板端控制器选核) 为 HIL 控制器和真机策略计算进程显式选择大核或小核。
+
+## 随项目部署 BPU 模型
+
+在 BotLab 中继续使用 `Model("assets/models/policy.onnx")`。电脑和目标板都需要支持随包验证的 OMO，板端控制器的 Python 环境还要能导入 `from hbm_runtime import HB_HBMRuntime`。只部署来自可信来源的模型。板型按[地瓜的设备标识](https://github.com/D-Robotics/rdk_model_zoo/blob/main/docs/release/platforms.json)区分，S100P 和 S600 不使用 S100 的产物。
+
+**已有预编译文件时**，在项目根目录按实际板型执行下面一条命令。也可以分别执行两条，让同一个项目支持两块板。命令从原始 ONNX 读取输入输出信息，复制二进制和样本，生成 `manifest.json`，不会调用编译器或替换非空目录。
+
+```bash
+omo accelerate bundle assets/models/policy.onnx --artifact ../build/policy.bin \
+  --samples ../build/validation.npz --out assets/models/accelerators/rdk-x5
+
+omo accelerate bundle assets/models/policy.onnx --artifact ../build/policy.hbm \
+  --samples ../build/validation.npz --out assets/models/accelerators/rdk-s100
+```
+
+```text
+assets/models/
+├── policy.onnx
+└── accelerators/
+    ├── rdk-x5/
+    │   ├── model.bin
+    │   ├── manifest.json
+    │   └── validation.npz
+    └── rdk-s100/
+        ├── model.hbm
+        ├── manifest.json
+        └── validation.npz
+```
+
+多个模型可在板型下再分一层，例如把 `--out` 分别设为 `assets/models/accelerators/rdk-x5/actor` 和 `assets/models/accelerators/rdk-x5/encoder`。名称只用于整理文件。OMO 按原始 ONNX 的 SHA-256 匹配。同一板型下相同 ONNX 只放一份，重复匹配时该模型使用 CPU。
+
+**只有 ONNX 时**，先在电脑上按[编译步骤](#1-在编译机准备产物)运行 `omo accelerate prepare`。把输出的 `model.bin` 或 `model.hbm`、`manifest.json` 以及独立的 `validation.npz` 放进对应目录即可。校准数据不用随包上传。验证样本应覆盖真实观测范围，按输入名保存为 float32 数组，首维为样本数。例如 `obs` 的形状为 `[1,384]`，则样本形状为 `[N,1,384]`。NPZ 文件及解压后总量均不超过 256 MiB。
+
+**首次部署**，在 BotLab 打开整个项目文件夹或包含这些文件的 `.botlab.zip`，部署并运行一次网页 HIL。选中项目版本后，OMO 在后台启动独立进程，将板上 BPU 的输出与 CPU ONNX 对照。通过后用首组验证样本比较推理耗时中位数。CPU 更快或两者相同时继续用 CPU，保留验证结果，后续启动不重复测速。也可在目标板上运行 `omo sim ./project --seconds 2`。查看运行日志的 `omo-inference`，确认实际使用 `HB_HBMRuntime`。板型未知、文件不匹配、缺少依赖或验证失败时，该模型使用 CPU，日志列出原因。真机启动只读已有结果，不等待验证。
+
+OMO 忽略项目里的 `verified.json`。板端只把通过验证的产物、清单和本机验证记录保存到 `~/.omo/accelerators/bpu/packaged/<板型>/<摘要>/`。更改 ONNX、二进制或样本后需更新对应文件和清单，重新部署验证。没有携带相应文件的项目不会使用这份缓存。更换驱动或运行库后，可在停止服务后移走对应缓存并重新运行 HIL。管理员预先验证且测速推荐加速的 `~/.omo/accelerators/bpu/<ONNX 的 SHA-256>/` 对同一 ONNX 优先，显式设置的加速目录或推理后端仍优先于自动选择。
 
 ## 选择或关闭
 
@@ -50,7 +86,7 @@ omo accelerate prepare vision.onnx --backend bpu --out vision-rdk \
   --options '{"march":"bayes-e","docker_image":"your-openexplorer-image:version"}'
 ```
 
-RDK 示例的镜像名需替换为实际镜像。S100 的 `march` 改成目标工具链支持的 `nash-e`。输出目录包括编译后的模型和 `manifest.json`。同一目录仅复用模型、后端、精度、编译参数和校准文件均一致的结果。更换工具链版本时使用新目录重新编译。把整个目录、原始 ONNX 和独立的验证样本复制到目标板。加速目录由设备管理员维护，放在项目、上传目录和临时运行目录之外，只使用可信的工具链和产物。
+RDK 示例的镜像名需替换为实际镜像。S100 的 `march` 改成目标工具链支持的 `nash-e`。输出目录包括编译后的模型和 `manifest.json`。同一目录仅复用模型、后端、精度、编译参数和校准文件均一致的结果。更换工具链版本时使用新目录重新编译。随包部署时按[项目目录约定](#随项目部署-bpu-模型)放置产物。手动部署时，把整个目录、原始 ONNX 和独立的验证样本复制到目标板。手动部署的加速目录由设备管理员维护，放在项目、上传目录和临时运行目录之外，只使用可信的工具链和产物。
 
 校准和验证文件都使用 NPZ。每个键是一个 ONNX 输入名，值为有限的 float32 数据。第一维是样本数，余下维度须与模型完全一致。所有输入的样本数须相同。若输入 `obs` 的形状为 `[1,384]`，则 100 个样本应保存为 `[100,1,384]`。使用真实观测，覆盖预计工作范围，验证集和校准集分开。可用 `numpy.savez("validation.npz", obs=observations)` 保存。
 

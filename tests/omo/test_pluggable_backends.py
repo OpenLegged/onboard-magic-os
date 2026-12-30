@@ -15,7 +15,7 @@ import pytest
 
 from omo import manage
 from omo import upgrade as upgrade_module
-from omo.acceleration import bpu, hardware, huixi, ort_ep, rknn, runtime
+from omo.acceleration import auto, bpu, hardware, huixi, ort_ep, rknn, runtime
 from omo.manage import Refused
 from omo.upgrade import Upgrade
 from scripts import build_plugin_catalog, install_board
@@ -37,6 +37,8 @@ def hw(tmp_path, monkeypatch):
         root=tmp_path,
         compat=tmp_path / "compatible",
         model=tmp_path / "model",
+        board_info=tmp_path / "boardinfo",
+        soc_info_name=tmp_path / "socinfo_name",
         dmi=tmp_path / "product_name",
         cpuinfo=tmp_path / "cpuinfo",
         npu=tmp_path / "npu",
@@ -49,11 +51,14 @@ def hw(tmp_path, monkeypatch):
     )
     paths.compat.write_bytes(b"")
     paths.model.write_bytes(b"")
+    paths.board_info.mkdir()
     paths.dmi.write_bytes(b"")
     paths.cpuinfo.write_bytes(b"")
     for name, path in {
         "DEVICE_TREE_COMPATIBLE": paths.compat,
         "DEVICE_TREE_MODEL": paths.model,
+        "BOARD_INFO": paths.board_info,
+        "SOC_INFO_NAME": paths.soc_info_name,
         "DMI_PRODUCT_NAME": paths.dmi,
         "CPUINFO": paths.cpuinfo,
         "NV_TEGRA_RELEASE": paths.nv_tegra,
@@ -64,6 +69,7 @@ def hw(tmp_path, monkeypatch):
         "HUIXI_DIR": paths.huixi_dir,
     }.items():
         monkeypatch.setattr(hardware, name, path)
+    monkeypatch.setattr(auto, "DEVICE_TREE", paths.compat)
     monkeypatch.setattr(hardware, "npu_home", lambda: paths.npu)
     monkeypatch.setattr(hardware, "_has_module", lambda name: False)
     monkeypatch.setattr(hardware, "_package_version", lambda *names: None)
@@ -127,6 +133,74 @@ def test_bpu_detection_for_drobotics_horizon_and_hobot_compatible(hw, monkeypatc
         "online_install": False,
         "version": "2.4.0",
     }]
+
+
+@pytest.mark.parametrize("soc,legacy,model,expected", [
+    (" X5\n", None, "", "rdk-x5"),
+    ("S100", None, "", "rdk-s100"),
+    (None, "X5M", "", "rdk-x5"),
+    (None, "X5H", "", "rdk-x5"),
+    ("(null)", "X5U", "", "rdk-x5"),
+    (None, None, "D-Robotics RDK X5 V0.1", "rdk-x5"),
+    (None, None, "D-Robotics RDK X5 V1.0", "rdk-x5"),
+    ("(null)", "", "D-Robotics RDK S100 V1P1", "rdk-s100"),
+])
+def test_rdk_target_without_compatible(hw, soc, legacy, model, expected):
+    hw.compat.unlink()
+    if soc is not None:
+        (hw.board_info / "soc_name").write_text(soc, encoding="ascii")
+    if legacy is not None:
+        hw.soc_info_name.write_text(legacy + "\n", encoding="ascii")
+    hw.model.write_bytes(model.encode("ascii") + b"\0")
+    assert hardware.rdk_target("") == expected
+    assert auto.target() == ("bpu", "bpu")
+
+
+@pytest.mark.parametrize("soc,legacy", [("unknown", "X5H"), ("X3", None), (None, "X5U-unknown")])
+def test_rdk_unknown_sysfs_identity_blocks_device_tree_fallback(hw, soc, legacy):
+    if soc:
+        (hw.board_info / "soc_name").write_text(soc, encoding="ascii")
+    if legacy:
+        hw.soc_info_name.write_text(legacy, encoding="ascii")
+    hw.model.write_bytes(b"D-Robotics RDK X5 V1.0\0")
+    assert hardware.rdk_target("hobot,x5\0") is None
+
+
+@pytest.mark.parametrize("compatible,expected", [
+    ("vendor,board\0d-robotics,rdk-x5\0", "rdk-x5"),
+    ("Horizon,rdk_s100\0hobot,s100", "rdk-s100"),
+    ("hobot,rdk-x3\0", None),
+    ("d-robotics,rdk-s100-extra\0", None),
+    ("hobot,x5\0horizon,s100\0", None),
+])
+def test_rdk_legacy_compatible_requires_one_exact_target(hw, compatible, expected):
+    hw.compat.write_bytes(compatible.encode("ascii"))
+    assert hardware.rdk_target(compatible) == expected
+    # Vendor recognition still permits the existing administrator-managed BPU path.
+    assert auto.target() == ("bpu", "bpu")
+
+
+def test_rdk_unknown_board_and_conflicting_device_tree_are_not_targets(hw):
+    assert hardware.rdk_target("") is None
+    assert auto.target() is None
+    assert hardware.rdk_target("other-hobot,x5\0") is None
+    hw.model.write_bytes(b"D-Robotics RDK X5 V1.0\0")
+    assert hardware.rdk_target("d-robotics,rdk-s100\0") is None
+
+
+@pytest.mark.parametrize("soc,variant,model,tag", [
+    ("S100P", "", "", ""),
+    ("S100", "RDK S100P", "", ""),
+    ("S100", "s100p", "", ""),
+    ("S100", "", "D-Robotics RDK S100P V1P1", ""),
+    ("S100", "", "", "hobot,rdk_s100p"),
+    ("S600", "", "", ""),
+])
+def test_rdk_other_s_series_never_selects_s100_artifact(hw, soc, variant, model, tag):
+    (hw.board_info / "soc_name").write_text(soc, encoding="ascii")
+    (hw.board_info / "board_type").write_text(variant, encoding="ascii")
+    hw.model.write_bytes(model.encode("ascii") + b"\0")
+    assert hardware.rdk_target(f"d-robotics,rdk-s100\0{tag}\0") is None
 
 
 @pytest.mark.parametrize("source", ["compatible", "tegra_release", "nvidia_device"])

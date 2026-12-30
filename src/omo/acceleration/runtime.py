@@ -33,7 +33,7 @@ def file_digest(path: Path) -> str:
     return hasher.hexdigest()
 
 
-def _manifest(folder: Path) -> tuple[dict, str]:
+def read_manifest(folder: Path) -> tuple[dict, str]:
     raw = (folder / "manifest.json").read_bytes()
     spec = json.loads(raw)
     if (not isinstance(spec, dict) or spec.get("version") != 1
@@ -54,7 +54,7 @@ def _checked_path(folder, spec):
 
 
 def load_artifact(folder: Path) -> tuple[dict, str, Path]:
-    spec, fingerprint = _manifest(folder)
+    spec, fingerprint = read_manifest(folder)
     return spec, fingerprint, _checked_path(folder, spec)
 
 
@@ -65,8 +65,8 @@ class Selection:
     options: dict
 
 
-def _selection(folder: Path) -> Selection:
-    spec, fingerprint = _manifest(folder)
+def load_selection(folder: Path) -> Selection:
+    spec, fingerprint = read_manifest(folder)
     record = json.loads((folder / "verified.json").read_bytes())
     if (not isinstance(record, dict) or record.get("passed") is not True
             or record.get("manifest_sha256") != fingerprint
@@ -77,7 +77,7 @@ def _selection(folder: Path) -> Selection:
 
 def verified(folder: Path) -> bool:
     try:
-        _selection(folder)
+        load_selection(folder)
     except (OSError, ValueError):
         return False
     return True
@@ -118,7 +118,7 @@ def selected() -> dict[str, Selection]:
         if not folder.is_absolute():
             raise ValueError("OMO_ACCELERATORS requires absolute artifact directories")
         try:
-            choice = _selection(folder)
+            choice = load_selection(folder)
         except (OSError, ValueError) as exc:
             raise ValueError(f"Cannot use accelerator {folder}: {exc}") from exc
         key = choice.spec["onnx_sha256"]
@@ -126,6 +126,14 @@ def selected() -> dict[str, Selection]:
             raise ValueError(f"Multiple accelerators selected for the same ONNX model: {key}")
         result[key] = choice
     return result
+
+
+def selection_paths(bindings: Mapping[str, Selection]) -> str:
+    """An OMO_ACCELERATORS value for one controller, never persisted in the service."""
+    paths = [str(choice.folder) for choice in bindings.values()]
+    if any(os.pathsep in path for path in paths):
+        raise ValueError(f"Accelerator paths cannot contain {os.pathsep!r}")
+    return os.pathsep.join(paths)
 
 
 def _entry_points(group: str, name: str | None = None) -> list[Any]:

@@ -524,7 +524,8 @@ def main(argv: list[str] | None = None) -> int:
         standalone = ((args.func is _cmd_ros_host and not args.managed)
                       or (args.func is _cmd_wire_host and args.local_fd is None))
         with acceleration.selection(getattr(args, "accelerators", None),
-                                    host_project=args.project if standalone else None):
+                                    host_project=args.project if standalone else None,
+                                    sim_project=args.project if args.func is _cmd_sim else None):
             return args.func(args)
     except OmoError as error:
         return _error(error)

@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import math
 import re
+import shutil
 import statistics
 import tempfile
 import time
@@ -18,10 +19,8 @@ from .compilers import create_compiler, inspect_onnx_ports
 from .runtime import AcceleratorSession, digest, file_digest, load_artifact
 
 
-def _samples(path, inputs):
+def _sample_arrays(path, inputs):
     """Each named array adds one sample axis before the complete model shape."""
-    import numpy as np
-
     with np.load(path, allow_pickle=False) as archive:
         if sorted(archive.files) != sorted(port["name"] for port in inputs):
             raise ValueError("NPZ must contain exactly the named ONNX inputs")
@@ -35,11 +34,58 @@ def _samples(path, inputs):
             batch[key] = values
     if len({len(data) for data in batch.values()}) != 1:
         raise ValueError("All inputs must have the same sample count")
-    return [dict(zip(batch, row, strict=True)) for row in zip(*batch.values(), strict=True)]
+    return batch
+
+
+def _sample_rows(batch):
+    for row in zip(*batch.values(), strict=True):
+        yield dict(zip(batch, row, strict=True))
 
 
 def _json(data):
     return json.dumps(data, sort_keys=True, allow_nan=False, indent=2) + "\n"
+
+
+def _publish(folder, out, recipe, fmt, inputs, outputs):
+    spec = {**recipe, "format": fmt, "inputs": inputs, "outputs": outputs,
+            "artifact_sha256": file_digest(folder / ("model" + fmt))}
+    (folder / "manifest.json").write_text(_json(spec), encoding="utf-8")
+    folder.rename(out)
+    return {"cached": False, "directory": str(out), **spec}
+
+
+def bundle(model: Path, out: Path, *, artifact: Path, samples: Path):
+    """Package an existing INT8 binary. Only the board can establish that it matches the ONNX."""
+    from .bpu_bundle import FORMATS, check_sample_size
+
+    fmt = artifact.suffix.lower()
+    if fmt not in FORMATS.values():
+        raise ValueError("BPU artifact must be an RDK X5 .bin or RDK S100 .hbm file")
+    targets = [part for part in out.resolve().parts[-2:] if part in FORMATS]
+    if len(targets) != 1 or FORMATS[targets[0]] != fmt:
+        raise ValueError("--out must be rdk-x5 for .bin or rdk-s100 for .hbm, optionally followed by a model name")
+    if out.is_symlink() or (out.exists() and (not out.is_dir() or any(out.iterdir()))):
+        raise ValueError("Specify a new or empty --out directory")
+    for path in (model, artifact, samples):
+        if path.is_symlink() or not path.is_file() or not path.stat().st_size:
+            raise ValueError(f"Expected a non-empty regular file: {path}")
+
+    onnx_sha256 = file_digest(model)
+    inputs, outputs = inspect_onnx_ports(model)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=out.parent) as work:
+        result = Path(work) / "bundle"
+        result.mkdir()
+        validation = result / "validation.npz"
+        shutil.copyfile(samples, validation)
+        check_sample_size(validation)
+        _sample_arrays(validation, inputs)
+        shutil.copyfile(artifact, result / ("model" + fmt))
+        if file_digest(model) != onnx_sha256:
+            raise ValueError("ONNX model changed during packaging")
+        recipe = {"version": 1, "onnx_sha256": onnx_sha256, "backend": "bpu", "quant": "int8",
+                  "target": targets[0], "validation_sha256": file_digest(validation)}
+        return _publish(result, out, recipe, fmt, inputs, outputs)
 
 
 def prepare(model, out, *, backend, quant=None, calibration=None, options=None):
@@ -57,7 +103,7 @@ def prepare(model, out, *, backend, quant=None, calibration=None, options=None):
         return {"cached": True, "directory": str(out), **spec}
 
     inputs, outputs = inspect_onnx_ports(model)
-    samples = _samples(calibration, inputs) if calibration else None
+    samples = list(_sample_rows(_sample_arrays(calibration, inputs))) if calibration else None
     compiler = create_compiler(backend)
     out.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=out.parent) as work:
@@ -77,11 +123,9 @@ def prepare(model, out, *, backend, quant=None, calibration=None, options=None):
         result = root / "bundle"
         result.mkdir()
         path.rename(result / ("model" + artifact.format))
-        spec = {**recipe, "format": artifact.format, "inputs": inputs, "outputs": outputs,
-                "artifact_sha256": file_digest(result / ("model" + artifact.format))}
-        (result / "manifest.json").write_text(_json(spec), encoding="utf-8")
-        result.rename(out)
-    return {"cached": False, "directory": str(out), **spec}
+        if backend == "bpu" and getattr(artifact, "target", None):
+            recipe["target"] = artifact.target
+        return _publish(result, out, recipe, artifact.format, inputs, outputs)
 
 
 def _compare(expected, actual):
@@ -129,7 +173,7 @@ def verify(model, folder, *, samples, options=None, min_cosine=0.99, max_relativ
         raise ValueError("Verification requires the original ONNX model for this artifact")
     if inspect_onnx_ports(model) != (spec["inputs"], spec["outputs"]):
         raise ValueError("Accelerator metadata differs from the ONNX ports")
-    feeds = _samples(samples, spec["inputs"])
+    feeds = _sample_arrays(samples, spec["inputs"])
     sess_options = ort.SessionOptions()
     sess_options.intra_op_num_threads = 1
     reference = ort.InferenceSession(content, sess_options=sess_options, providers=["CPUExecutionProvider"])
@@ -139,7 +183,7 @@ def verify(model, folder, *, samples, options=None, min_cosine=0.99, max_relativ
     accel_median_ms = None
     with closing(AcceleratorSession(spec, path, options or {})) as session:
         bound = session.bind({name: tuple(port.shape) for name, port in session._inputs.items()})
-        for inputs in feeds:
+        for inputs in _sample_rows(feeds):
             expected = reference.run(None, inputs)
             for name, buffer in bound.inputs.items():
                 buffer[...] = inputs[name].reshape(buffer.shape)
@@ -154,7 +198,7 @@ def verify(model, folder, *, samples, options=None, min_cosine=0.99, max_relativ
                 worst_cosine = min(worst_cosine, cosine)
                 worst_error = max(worst_error, error)
         if feeds:
-            sample_feed = feeds[0]
+            sample_feed = next(_sample_rows(feeds))
             for name, buffer in bound.inputs.items():
                 buffer[...] = sample_feed[name].reshape(buffer.shape)
             cpu_median_ms = _benchmark_median_ms(lambda: reference.run(None, sample_feed))
@@ -166,7 +210,8 @@ def verify(model, folder, *, samples, options=None, min_cosine=0.99, max_relativ
         else "accelerator"
     )
     report = {"passed": passed, "manifest_sha256": fingerprint, "options": options or {},
-              "samples": len(feeds), "min_cosine": min_cosine, "max_relative_error": max_relative_error,
+              "samples": len(next(iter(feeds.values()))),
+              "min_cosine": min_cosine, "max_relative_error": max_relative_error,
               "worst_cosine": worst_cosine, "worst_relative_error": worst_error,
               "cpu_median_ms": cpu_median_ms, "accel_median_ms": accel_median_ms,
               "recommended": recommended}

@@ -29,6 +29,7 @@ class CompiledArtifact:
     cosine_sim: float | None = None
     reason: str = ""
     sidecar_ports: Path | None = None
+    target: str | None = None
 
 
 @runtime_checkable
@@ -250,7 +251,10 @@ class BpuCompiler:
                 raise RuntimeError(f"Expected a single {fmt} artifact from OpenExplorer")
             path = _publish(produced[0], output_dir)
         return CompiledArtifact(path, fmt, self.name, "int8", inputs, outputs,
-                                reason=f"compiled for RDK {march} (int8)")
+                                reason=f"compiled for RDK {march} (int8)",
+                                # Keep other chip identifiers explicit so their output cannot
+                                # be mistaken for a legacy manifest without a target.
+                                target={"bayes-e": "rdk-x5", "nash-e": "rdk-s100"}.get(march, march))
 
 
 def discover_compilers() -> dict[str, Any]:
