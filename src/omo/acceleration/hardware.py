@@ -68,6 +68,13 @@ def _read_compatible(path: Path | None = None) -> str:
         return ""
 
 
+def huixi_target(compatible: str) -> str | None:
+    """Only a complete R1 device-tree identifier can select a project REF."""
+    if any(tag.lower() in ("hx,r1", "huixi,r1") for tag in compatible.split("\0")):
+        return "huixi-r1"
+    return None
+
+
 def rdk_target(compatible: str) -> str | None:
     """Match the board, never the available project files. S100P also reports SoC S100."""
     # RDK Model Zoo target aliases: D-Robotics/rdk_model_zoo docs/release/platforms.json.
@@ -265,13 +272,15 @@ def detect_accelerators(
             version=_package_version("onnxruntime-cann"),
         ))
 
-    # 7. Huixi NPU
-    if _HUIXI_RE.search(compat) or HUIXI_DEVICE.exists() or HUIXI_DIR.is_dir():
+    # 7. Huixi R1 RPU or a generic Huixi runtime
+    r1 = huixi_target(compat)
+    if r1 or _HUIXI_RE.search(compat) or HUIXI_DEVICE.exists() or HUIXI_DIR.is_dir():
         found.append(_entry(
             "huixi",
-            "Huixi NPU",
+            "Huixi R1 RPU" if r1 else "Huixi NPU",
             _has_entry_point("huixi"),
             online_install=False,
+            version=_package_version("omo-huixi-r1") if r1 else None,
         ))
 
     return found

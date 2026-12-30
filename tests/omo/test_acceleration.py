@@ -58,14 +58,14 @@ def test_cli_preparation_and_validation_do_not_select_a_backend(board, toolkit, 
                  "--samples", str(samples), "--options", '{"core_mask":5}']) == 0
     report = json.loads(capsys.readouterr().out)
     assert report["passed"] and report["samples"] == 3 and report["worst_relative_error"] == 0
+    assert report["max_absolute_error"] == 0
+    assert report["cpu_p95_ms"] >= report["cpu_median_ms"] >= 0
+    assert report["accel_p95_ms"] >= report["accel_median_ms"] >= 0
     lite.init_runtime.assert_called_once_with(core_mask=5)
     assert runtime.selected() == {}
 
 
-@pytest.mark.parametrize("target,fmt,subdir", [("rdk-x5", ".bin", ""), ("rdk-s100", ".hbm", "actor")])
-def test_cli_bundle_copies_vendor_files_but_verification_stays_on_board(
-    board, hbm, capsys, target, fmt, subdir,
-):
+def _cli_bundle(board, capsys, target, fmt, subdir, backend, quant):
     root, samples = board
     artifact = samples.with_name("vendor policy" + fmt)
     artifact.write_bytes(b"vendor model")
@@ -75,7 +75,7 @@ def test_cli_bundle_copies_vendor_files_but_verification_stays_on_board(
     assert {p.name for p in folder.iterdir()} == {"manifest.json", "validation.npz", "model" + fmt}
     spec, _, binary = runtime.load_artifact(folder)
     assert spec == {
-        "version": 1, "backend": "bpu", "format": fmt, "target": target, "quant": "int8",
+        "version": 1, "backend": backend, "format": fmt, "target": target, "quant": quant,
         "onnx_sha256": runtime.file_digest(MODEL), "artifact_sha256": runtime.file_digest(artifact),
         "validation_sha256": runtime.file_digest(samples),
         "inputs": [{"name": "obs", "shape": [1, 1], "dtype": "float32"}],
@@ -85,6 +85,14 @@ def test_cli_bundle_copies_vendor_files_but_verification_stays_on_board(
     assert binary.read_bytes() == artifact.read_bytes()
     assert (folder / "validation.npz").read_bytes() == samples.read_bytes()
     assert not runtime.verified(folder)
+    return folder
+
+
+@pytest.mark.parametrize("target,fmt,subdir", [("rdk-x5", ".bin", ""), ("rdk-s100", ".hbm", "actor")])
+def test_cli_bundle_copies_vendor_files_but_verification_stays_on_board(
+    board, hbm, capsys, target, fmt, subdir,
+):
+    folder = _cli_bundle(board, capsys, target, fmt, subdir, "bpu", "int8")
     hbm.run.assert_not_called()
 
     hbm.input_shapes = {"policy": {"obs": [1, 1]}}
@@ -95,7 +103,13 @@ def test_cli_bundle_copies_vendor_files_but_verification_stays_on_board(
     assert runtime.verified(folder)
 
 
+@pytest.mark.parametrize("subdir", ["", "actor"])
+def test_cli_bundle_packages_huixi_ref_without_a_local_runtime(board, capsys, subdir):
+    _cli_bundle(board, capsys, "huixi-r1", ".ref", subdir, "huixi", "native")
+
+
 @pytest.mark.parametrize("fmt,destination", [
+    (".ref", "rdk-x5"), (".bin", "huixi-r1"), (".ref", "huixi-r1/rdk-x5"), (".ref", "huixi-r1/a/b"),
     (".rknn", "rdk-x5"), (".bin", "rdk-s100"), (".hbm", "rdk-x5/policy"),
     (".bin", "rdk-s100/rdk-x5"), (".bin", "rdk-x5/a/b"),
 ])
@@ -135,7 +149,7 @@ def test_bundle_enforces_board_limit_before_loading_compressed_samples(board, mo
     artifact.write_bytes(b"vendor model")
     np.savez_compressed(samples, obs=np.zeros((1024, 1, 1), dtype=np.float32))
     assert samples.stat().st_size < 1024
-    monkeypatch.setattr("omo.acceleration.bpu_bundle._MAX_SAMPLES_BYTES", 1024)
+    monkeypatch.setattr("omo.acceleration.bundled._MAX_SAMPLES_BYTES", 1024)
     with pytest.raises(ValueError, match="expands"):
         bundle(MODEL, root / "rdk-x5", artifact=artifact, samples=samples)
     assert not (root / "rdk-x5").exists()

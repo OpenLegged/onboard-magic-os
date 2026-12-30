@@ -14,7 +14,7 @@ import pytest
 
 from omo import control_loop, manage, standby
 from omo._cli import main
-from omo.acceleration import auto, bpu_bundle, cli, hardware, runtime
+from omo.acceleration import auto, bundled, cli, hardware, runtime
 from omo.acceleration.prepare import bundle
 from tests.controller_sample import IDENTITY_ONNX, NEGATE_ONNX
 from tests.omo.deployment_fixture import controller_pythonpath
@@ -45,7 +45,7 @@ from pathlib import Path
 from omo.acceleration import prepare
 
 times = iter([1., .5])
-prepare._benchmark_median_ms = lambda fn: next(times)
+prepare._benchmark_ms = lambda fn: (next(times), 2.)
 
 class HB_HBMRuntime:
     model_names = ["policy"]
@@ -71,7 +71,7 @@ class HB_HBMRuntime:
 
 
 def pack(project, target="rdk-x5", name="", data=b"identity", onnx="renamed.onnx"):
-    vendor = project.parent / ("vendor" + bpu_bundle.FORMATS[target])
+    vendor = project.parent / ("vendor" + bundled.TARGETS[target].format)
     vendor.write_bytes(data)
     samples = project.parent / "samples.npz"
     np.savez_compressed(samples, obs=np.array([[[0.5]], [[-1.0]]], dtype=np.float32))
@@ -193,14 +193,14 @@ def test_existing_board_artifact_has_priority_over_project(board, monkeypatch):
     manual = auto.cache_home() / "bpu" / KEY
     shutil.copytree(choice.folder, manual)
     shutil.rmtree(choice.folder)
-    monkeypatch.setattr(bpu_bundle, "_verify", lambda *a: pytest.fail("unnecessary verification"))
+    monkeypatch.setattr(bundled, "_verify", lambda *a: pytest.fail("unnecessary verification"))
     assert prepare(board)[1][KEY].folder == manual
     assert runtime.selected()[KEY].folder == manual
 
 
 def test_board_without_matching_target_never_attempts_to_load_bundle(board, monkeypatch):
     pack(board, "rdk-s100")
-    monkeypatch.setattr(bpu_bundle, "_verify", lambda *a: pytest.fail("wrong chip"))
+    monkeypatch.setattr(bundled, "_verify", lambda *a: pytest.fail("wrong chip"))
     assert "no matching BPU bundle" in prepare(board)[0][0]
     auto.DEVICE_TREE.write_bytes(b"hobot,s100p\0")
     assert "unrecognized RDK" in prepare(board)[0][0]
@@ -226,7 +226,7 @@ def test_wrong_artifacts_never_reach_vendor_worker(board, monkeypatch, damage):
         (folder / "validation.npz").write_bytes(b"bad")
     else:
         file.write_bytes(b"not JSON")
-    monkeypatch.setattr(bpu_bundle, "_verify", lambda *a: pytest.fail("unexpected worker"))
+    monkeypatch.setattr(bundled, "_verify", lambda *a: pytest.fail("unexpected worker"))
     lines, choices = prepare(board)
     assert not choices and "CPU (" in lines[0] and not auto.cache_home().exists()
 
@@ -235,15 +235,15 @@ def test_sample_archive_limits_and_forged_array_size(tmp_path, monkeypatch):
     samples = tmp_path / "validation.npz"
     np.savez_compressed(samples, obs=np.zeros((1000, 1, 1), dtype=np.float32))
     with monkeypatch.context() as context:
-        context.setattr(bpu_bundle, "_MAX_SAMPLES_BYTES", 500)
+        context.setattr(bundled, "_MAX_SAMPLES_BYTES", 500)
         with pytest.raises(ValueError, match="expands"):
-            bpu_bundle.check_sample_size(samples)
+            bundled.check_sample_size(samples)
     with zipfile.ZipFile(samples) as z:
         truncated = z.read("obs.npy")[:-4]
     with zipfile.ZipFile(samples, "w") as z:
         z.writestr("obs.npy", truncated)
     with pytest.raises(ValueError, match="complete float32"):
-        bpu_bundle.check_sample_size(samples)
+        bundled.check_sample_size(samples)
 
 
 def test_timeout_does_not_publish_and_can_retry(board, monkeypatch):
@@ -257,8 +257,8 @@ def test_timeout_does_not_publish_and_can_retry(board, monkeypatch):
 
     killed = []
     with monkeypatch.context() as context:
-        context.setattr(bpu_bundle.subprocess, "Popen", lambda *a, **kw: SimpleNamespace(pid=456, communicate=timeout))
-        context.setattr(bpu_bundle.os, "killpg", lambda pid, sig: killed.append(pid))
+        context.setattr(bundled.subprocess, "Popen", lambda *a, **kw: SimpleNamespace(pid=456, communicate=timeout))
+        context.setattr(bundled.os, "killpg", lambda pid, sig: killed.append(pid))
         lines, choices = prepare(board)
         assert not choices and "timed out" in lines[0] and killed == [456]
     assert not list(auto.cache_home().rglob("verified.json"))
@@ -353,7 +353,7 @@ def test_physical_start_only_reads_previously_verified_results(local, board, mon
         assert prepare(board)[1][KEY]
     page, _ = local
     monkeypatch.setattr(manage, "converts", lambda: False)
-    monkeypatch.setattr(bpu_bundle, "_verify", lambda *a: pytest.fail("verification during real start"))
+    monkeypatch.setattr(bundled, "_verify", lambda *a: pytest.fail("verification during real start"))
     files = [(p.relative_to(board).as_posix(), p.read_bytes()) for p in board.rglob("*") if p.is_file()]
     monkeypatch.setattr(test_authority_lifecycle, "ARM", [*ARM, *files])
     monkeypatch.setattr(page.bus, "paired_browser", lambda conn: page.bus.is_current(conn))

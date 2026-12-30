@@ -152,7 +152,7 @@ def verify_archive(wheel: Path) -> None:
         required = {f"omo/docs/{name}" for name in DOCS}
         required.update({
             "omo/acceleration/__init__.py", "omo/acceleration/cli.py", "omo/acceleration/runtime.py",
-            "omo/acceleration/bpu_bundle.py", "omo/acceleration/hardware.py",
+            "omo/acceleration/bundled.py", "omo/acceleration/huixi_ref.py", "omo/acceleration/hardware.py",
             "omo/acceleration/auto.py", "omo/acceleration/prepare.py", "omo/acceleration/compilers.py", "omo/acceleration/bpu.py",
             "omo/acceleration/rknn.py", "omo/gateway.py", "omo/board_channel.py", "omo/network.py",
             "omo/__init__.py", "omo/_cli.py", "omo/__main__.py",
@@ -179,6 +179,11 @@ def verify_archive(wheel: Path) -> None:
             raise ValueError("the wheel must be portable: OMO ships no compiled kernel")
         if binaries:
             raise ValueError("portable wheel must not contain host binaries")
+        for name in names:
+            if (name.startswith("omo_huixi_r1/") or Path(name).name.startswith((
+                "librhinort.so", "libHxil.so", "librpu_api.so", "omo-r1-engine", "omo_huixi_r1-",
+            )) or name.endswith((".ref", "rhino_api.h", "hxilbuf.h"))):
+                raise ValueError("core wheel must not contain the Huixi plugin, REF or system SDK")
         if any(".wasm" in name for name in names):
             raise ValueError("core wheel must not contain WASM runtimes (including compressed copies)")
         if any(name.startswith(("omo/ui/", "botlab/ui/")) for name in names):

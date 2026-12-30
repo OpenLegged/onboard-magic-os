@@ -1,15 +1,16 @@
 # 控制器模型加速
 
-**模型通过板端验证且测速推荐加速后，默认在 NPU 或 BPU 上运行。控制服务默认绑在小核（如 RK3588 的 A55）上，控制器默认优先大核（如 A76）。** 无需设置，项目继续声明原始 ONNX，部署归档、构建 ID、网页协议和控制计划保持不变。
+**模型通过板端验证且测速推荐加速后，默认在 NPU、BPU 或 RPU 上运行。控制服务默认绑在小核（如 RK3588 的 A55）上，控制器默认优先大核（如 A76）。** 无需设置，项目继续声明原始 ONNX，部署归档、构建 ID、网页协议和控制计划保持不变。
 
 | 板卡 | 默认行为 |
 | --- | --- |
 | Rockchip RK3588 / RK3576 / RK356x | 部署后自动转换为 FP16 RKNN，与 CPU 结果对照通过后启用，按 ONNX 内容缓存在 `~/.omo/accelerators`。同一模型只转换一次，RK3588 上每个约需 6 秒 |
 | D-Robotics RDK X5 / S100 | 支持[随项目部署预编译模型](#随项目部署-bpu-模型)。板端按芯片匹配、验证并缓存，也可使用管理员已验证的产物。板端不编译 ONNX |
+| 辉羲 R1 | [随项目部署预编译 REF](#随项目部署辉羲-r1-rpu-模型)，由独立插件调用板上已有的 RhinoRT 和 HxIL。板端不编译 ONNX |
 | 其他设备 | 使用 ONNX Runtime CPU |
 
 - **无法加速时**　形状不固定、转换失败或对照不通过的模型使用 CPU。运行日志逐个列出模型使用的硬件，例如 `omo: assets/models/policy.onnx: NPU` 或 `CPU (原因)`。
-- **自动对照的范围**　随包 BPU 使用项目提供的验证样本，RKNN 使用固定种子的随机输入。余弦相似度至少为 0.99，相对误差至多为 0.10，不能替代闭环仿真与真机验收。
+- **自动对照的范围**　随包 BPU 和 RPU 使用项目提供的验证样本，RKNN 使用固定种子的随机输入。余弦相似度至少为 0.99，相对误差至多为 0.10，不能替代闭环仿真与真机验收。
 - **真机启动**　不等待转换或验证。尚未准备好的模型本次使用 CPU，先在仿真中运行一次即可。
 - **小模型**　1.5 MB 左右的策略网络在 RK3588 的 NPU 上每次约 0.3 ms，与小核 CPU 相当。模型越大，NPU 的优势越明显。
 - **转换工具**　由 `install_board.py` 装入 `~/.omo/npu`，约占 1 GB：首次安装经 SSH 传入；板卡不联网时，网页上传的升级包带上 `--accelerator rknn` 也会一并装入或更新，见[升级与回退](install-release.md#由板卡安装器管理的服务)。驱动已加载但推理失败时，控制器会报错，不会改用 CPU 重试。
@@ -52,11 +53,28 @@ assets/models/
 
 OMO 忽略项目里的 `verified.json`。板端只把通过验证的产物、清单和本机验证记录保存到 `~/.omo/accelerators/bpu/packaged/<板型>/<摘要>/`。更改 ONNX、二进制或样本后需更新对应文件和清单，重新部署验证。没有携带相应文件的项目不会使用这份缓存。更换驱动或运行库后，可在停止服务后移走对应缓存并重新运行 HIL。管理员预先验证且测速推荐加速的 `~/.omo/accelerators/bpu/<ONNX 的 SHA-256>/` 对同一 ONNX 优先，显式设置的加速目录或推理后端仍优先于自动选择。
 
+## 随项目部署辉羲 R1 RPU 模型
+
+控制器仍然使用 `Model("assets/models/policy.onnx")`。先在 R1 的控制器环境单独安装 基于 [RhinoForge](https://github.com/HUIXI-AI/RhinoForge) 的 `omo-huixi-r1` 插件。源码和构建步骤在 OMO 仓库的 `plugins/huixi-r1/README.md`。OMO 主包不含插件、SDK、运行库或模型，插件仅动态调用板上已有的系统库。请只用来源可信且与板上 RhinoRT 版本匹配的 REF。
+
+在电脑上准备同一策略的 ONNX、预编译 REF 和验证样本。REF 只支持单函数，具名输入和输出需与 ONNX 一一对应，形状静态、内存连续、数据类型为 float32。模型内部精度由编译方决定。样本使用与 BPU 相同的 NPZ 约定。比如 ONNX 输入 `obs` 为 `[1, 669]`，则保存 `obs` 为 `[N, 1, 669]` 的 float32 数组。应包含具有代表性的真实观测。
+
+```bash
+omo accelerate bundle assets/models/policy.onnx --artifact ../build/policy.ref \
+  --samples ../build/validation.npz --out assets/models/accelerators/huixi-r1
+```
+
+保留 ONNX 和输出目录内的 `model.ref`、`manifest.json`、`validation.npz`。多模型可在 `huixi-r1/` 下按模型各建一个目录。整个项目可通过 BotLab 文件夹或 ZIP 部署。同一项目可同时携带其他板型的模型。R1 由设备树完整标识 `hx,r1` 或 `huixi,r1` 匹配。
+
+首次部署后运行一次 HIL 或板端仿真。OMO 在独立进程逐样本、逐输出对照 CPU ONNX，要求最差余弦相似度至少 0.99、最大相对 L2 误差至多 0.10。使用首组输入预热 3 次，测量 9 次，记录中位数、P95 和最大绝对误差。只有通过精度检查且 RPU 中位耗时更短才选择 `HuixiRhinoRT`。RPU 耗时包含进程通信。验证失败、缺少插件或当前环境无可用缓存时，真机启动使用 CPU。已选定的推理会话发生故障会直接报错。
+
+板端缓存目录为 `~/.omo/accelerators/huixi/packaged/huixi-r1/<摘要>/`。缓存匹配 ONNX、REF、样本和端口信息，并检查内核版本、驱动版本、系统库及插件内容。更换后需重新验证。验证通过但 CPU 更快时也缓存测速结论。OMO 忽略项目提供的 `verified.json`。未随项目携带对应 REF 时，不会从此目录自动选用它。真机启动只读已有结果，不启动验证。
+
 ## 选择或关闭
 
 | 目的 | 设置 |
 | --- | --- |
-| 自动使用 NPU 或 BPU | 不作任何设置。板端设置 `OMO_ORT_PROVIDER` 后不再自动加速 |
+| 自动使用 NPU、BPU 或 RPU | 不作任何设置。板端设置 `OMO_ORT_PROVIDER` 后不再自动加速 |
 | 只加速一个模型 | 启动时加 `--accelerator /opt/omo/models/vision`。参数指向下面验证过的目录 |
 | 加速多个模型 | 每个目录分别传一次 `--accelerator`，或在服务环境中设置 `OMO_ACCELERATORS=/opt/omo/models/vision:/opt/omo/models/actor` |
 | 本次只用 CPU | `--no-accelerators` 忽略环境中的加速目录，关闭可选 CPU 调优，强制 `CPUExecutionProvider` |
