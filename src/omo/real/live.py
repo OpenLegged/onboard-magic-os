@@ -509,7 +509,7 @@ def _drive(folder, manifest, device, options, alive, log=None):
         with ExitStack() as stack:
             policy = starting = None
             if sine is None:
-                kwargs = {key: options[key] for key in ("keyboard_fd", "warm_policy") if key in options}
+                kwargs = {key: options[key] for key in ("keyboard_fd", "warm_policy", "start_motion") if key in options}
                 starting = _PolicyStart(startup, alive, folder, guard, options.get("policy_cpus"),
                                         options.get("policy_prefer") is True, **kwargs)
                 starting.thread.start()

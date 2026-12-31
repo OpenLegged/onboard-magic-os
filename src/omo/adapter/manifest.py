@@ -584,7 +584,7 @@ def _validate_profile(document: Any, *, path: Path | None = None, control: Proje
     schema = SCHEMA.copy()
     if isinstance(io, dict) and "inputs" in io and io["imu"] is None:
         schema["calibration"] = "joint_calibration"
-    _check_object({key: value for key, value in document.items() if key not in ("lifecycle", "inference")},
+    _check_object({key: value for key, value in document.items() if key not in ("lifecycle", "inference", "real_motion")},
                   schema, "", pending)
     # Optional *sections*. An incomplete bound inside a supplied section
     # stays pending, including a null endpoint in a range.

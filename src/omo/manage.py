@@ -1546,6 +1546,7 @@ class Keeper:
                                     self._stream_event, _host_environment(), self._stream_frame)
             heartbeat(self._monitor.process)
             return {"stream": stream, "robot_model": 1,
+                    "real_motion": self._monitor.manifest.document.get("real_motion"),
                     "blocked": self._monitor.blocked, "motion": self._monitor.motion,
                     "sender_watchdog": self._monitor.manifest.document["protection"]["sender_watchdog"],
                     "calibration_motion": self._monitor.calibration_motion,
@@ -1601,12 +1602,15 @@ class Keeper:
 
     def _physical(self, request, project, build):
         self._paired()
-        self._reject_motion_override(request)
+        from .real.motion import select
+        if "parameters" in request:
+            self._reject_motion_override(request)
         monitor = self._monitor
         if (not monitor or monitor.connection != self._connection or monitor.selection != (project, build)
                 or request.get("stream") != monitor.stream or request.get("device") != self._device
                 or "seconds" in request or "timeout" in request):
             raise Refused("Select the observed device and build for a new real session")
+        motion = select(monitor.manifest.document, request)
         calibrating = "calibration" in request
         blocked = monitor.calibration_blocked if calibrating else monitor.blocked
         if blocked:
@@ -1621,6 +1625,8 @@ class Keeper:
             raise Refused("Motion was not confirmed for this session")
         options = {"confirm_motion": request["confirm_motion"], "stream": monitor.stream,
                    "stop_mode": monitor.stop_mode}
+        if motion is not None:
+            options["start_motion"] = motion
         if calibrating:
             from .real.ros_port import require_output
             from .real.sine import Sine
@@ -1867,6 +1873,7 @@ class Keeper:
             "mode": "real" if physical else "simulation",
             **({"stream": physical["stream"], "calibration": physical.get("calibration"),
                 "stop_mode": physical["stop_mode"]} if physical else {}),
+            **({"start_motion": physical["start_motion"]} if physical and "start_motion" in physical else {}),
             "namespace": namespace,
             "version": __version__,
             "runtime": {**runtime, "inference": inference},

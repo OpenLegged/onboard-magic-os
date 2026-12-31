@@ -29,7 +29,7 @@ from .manifest import (
 from .project import resources
 from .routes import compile_routes, expand_groups
 
-_TOP = {"io", "lifecycle", "calibration", "inference", "sender_watchdog", "selfcheck"}
+_TOP = {"real_motion", "io", "lifecycle", "calibration", "inference", "sender_watchdog", "selfcheck"}
 _IO = {"inputs", "outputs", "command_hz", "vendor_map", "services", "clocks"}
 _MEASUREMENTS = {"position": "rad", "velocity": "rad/s", "effort": "Nm"}
 _IMU = {"orientation", "angular_velocity", "linear_acceleration"}
@@ -137,8 +137,10 @@ def _is_imu(alias, spec):
 
 def check_keys(document):
     """Collect independent typos before doing any project I/O or handoff."""
+    from ..real.motion import choices
     errors = []
     doc = _keys(document, "", _TOP, errors)
+    choices(doc)
     for name, keys in (
         ("inference", {"ort_threads", "cpu_affinity"}),
         ("sender_watchdog", {"health_s", "ttl_s", "target_timeout_s"}),

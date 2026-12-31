@@ -41,6 +41,7 @@ class _Session:
     generation: int
     session: str
     ttl: float | None
+    start_motion: dict | None = None
 
     clock = staticmethod(time.monotonic)
 
@@ -116,7 +117,9 @@ def compute_worker(folder, fd, display_fd, keyboard_fd=None, *, prepared=None):
         try:
             session = _Session(**json.loads(src.readline()))
             with DevicePolicy(folder, live=True, prepared=prepared) as policy, _reports(display) as steps:
+                from .motion import apply
                 project = policy.controller.project
+                apply(project, policy.controller.manifest.document, session.start_motion)
                 keyboard = None
                 if keyboard_fd is not None:
                     keys = DriveKeys(keyboard_fd, project.session.command_plans())
@@ -199,13 +202,13 @@ def _channels(folder, cpus, keyboard_fd, prefer, warm_policy):
 
 
 @contextmanager
-def open_policy(folder, alive, guard, cpus=None, *, keyboard_fd=None, prefer=False, warm_policy=None):
+def open_policy(folder, alive, guard, cpus=None, *, keyboard_fd=None, prefer=False, warm_policy=None, start_motion=None):
     """Bind the immutable session and compare joint order before taking control.
 
     ``prefer``: ``cpus`` are what ``auto`` found. The worker, which has no stderr of its
     own, keeps what it inherited where they are not allowed; that is said here instead."""
     with _channels(folder, cpus, keyboard_fd, prefer, warm_policy) as (local, reports, process):
-        session = _Session(guard.target, guard.generation, guard.session, guard.ttl)
+        session = _Session(guard.target, guard.generation, guard.session, guard.ttl, start_motion)
         local.sendall(json.dumps(asdict(session)).encode() + b"\n")
         local.settimeout(.05)
         until = time.monotonic() + 60

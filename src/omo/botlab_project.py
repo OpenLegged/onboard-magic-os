@@ -391,6 +391,19 @@ class CompiledProject:
             guard.reset(round(state.stamp / self._period))
         return state.stamp
 
+    def set_start_motion(self, spec, value):
+        """Bind once before the first measurement, without a scene reset."""
+        param = self._declared.get("motion_id")
+        if self._step_index or not param or param["default"] != spec["default"]:
+            raise ProjectNotSupported("real_motion requires matching motion_id defaults before startup")
+        labels = {item["value"]: item["label"] for item in param.get("options", ())}
+        for item in spec["options"]:
+            label = labels.get(item["value"])
+            allowed = label.values() if isinstance(label, dict) else (label,)
+            if item["label"] not in allowed:
+                raise ProjectNotSupported("real_motion does not match the deployed motion_id options")
+        self._run.set_parameter("motion_id", value)
+
     def _check_parameters(self):
         state, declared = self._state, self._declared
         if self.observations.web and declared and state.parameters is None:
