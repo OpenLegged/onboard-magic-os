@@ -60,13 +60,15 @@ function sample(step) {
     sensors[nodes['obs-height-scan']] = [{ kind: 'float', dims: [reading.scan.length], data: Float32Array.from(reading.scan), sampleSeq: step + 1 }];
   }
   return {
-    ...(spec.preview ? { simData: { ctrl: new Float64Array(spec.nu), actuator_force: new Float64Array(spec.nu) } } : {}),
+    ...(spec.preview ? { parameters: { stage }, simData: { ctrl: new Float64Array(spec.nu), actuator_force: new Float64Array(spec.nu) } } : {}),
     time: spec.time + step * spec.period, qpos: Float64Array.from(spec.qpos), qvel: Float64Array.from(spec.qvel),
     ...(step > 0 ? { controls: [{ type: 'keys', pressed: ['KeyW'] }] } : {}),
     ...(Object.keys(sensors).length ? { sensors } : {}),
   };
 }
 
+let stage = 0;
+let manageSeq = 1;
 let resolvePreview;
 let preview;
 const Preview = spec.preview ? (await import(new URL('omoPreview.ts', hil))).OmoPreview : null;
@@ -110,22 +112,28 @@ const sim = new OmoWireSim({
       awaited.stop = true;
       settle();
     } else if (!stopping && report.commands.length >= spec.steps) {
-      if (spec.preview && !report.preview) {
+      if (spec.preview) {
         if (!preview) {
           const run = report.replies.find(reply => reply.id === 1)?.run;
           if (!run) return;
+          report.preview = [];
           preview = new Preview(run, params => new Promise(resolve => {
             resolvePreview = resolve;
-            send(encodeOmoControlFrame(OMO_MANAGE_REQUEST, JSON.stringify({ id: 3, op: 'hil.preview', ...params }), { seq: 2 }));
+            send(encodeOmoControlFrame(OMO_MANAGE_REQUEST, JSON.stringify({ id: manageSeq + 2, op: 'hil.preview', ...params }), { seq: ++manageSeq }));
           }), error => report.failures.push(String(error)));
         }
         const result = preview.read('front', [1, 2, 3], performance.now());
-        if (!result && !report.failures.length && report.commands.length < 300) return;
-        report.preview = result && Array.from(result);
+        if (stage === 0 && result?.[0] === 1 || stage === 1 && result?.[2] === 1 || stage === 2 && !result) {
+          report.preview.push(result ? Array.from(result) : null);
+          if (stage < 2) {
+            stage++;
+            return;
+          }
+        } else if (!report.failures.length && report.commands.length < 3000) return;
         preview.close();
       }
       stopping = true;
-      send(encodeOmoControlFrame(OMO_MANAGE_REQUEST, JSON.stringify({ id: 2, op: 'stop' }), { seq: spec.preview ? 3 : 2 }));
+      send(encodeOmoControlFrame(OMO_MANAGE_REQUEST, JSON.stringify({ id: 2, op: 'stop' }), { seq: ++manageSeq }));
     }
   },
   onFailure(error) { report.failures.push(String(error instanceof Error ? error.message : error)); },
@@ -133,7 +141,7 @@ const sim = new OmoWireSim({
     if (frame.type === 0x13) {
       report.replies.push(frame.document);
       if (frame.document.ok === false) { report.failures.push(frame.document.error); finish(1); return true; }
-      if (frame.document.id === 3) resolvePreview(frame.document);
+      if (frame.document.id >= 3) resolvePreview(frame.document);
       if (frame.document.id === 2) {
         awaited.reply = true;
         settle();

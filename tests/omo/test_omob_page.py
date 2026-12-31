@@ -165,17 +165,20 @@ PAIRED_HARNESS = Path(__file__).with_name("omob_paired_page.mjs")
 
 
 PREVIEW = """from botlab import Controller, Robot, Sensor, project
-project("Preview", control_hz=50, physics_hz=200)
+project("Preview", control_hz=50, physics_hz=200, parameters={{"stage": {{"default": 0, "range": [0, 2]}}}})
 robot = Robot("robot.xml", config={config!r})
 front = Sensor(robot, name="front", config={{"outputMode": "rgbd", "width": 2, "height": 1}})
 
 class Preview(Controller):
     def step(self, observation, frame):
-        front.preview_rgb([1., 0., 0., 0., 1., 0.])
+        stage = self._sim.parameters.get("stage")
+        front.preview_rgb(None if stage == 2 else [1. - stage, 0., stage, 0., 1., 0.])
         return [0., 0.]
 
 def create_controller(sim):
-    return Preview(robot)
+    controller = Preview(robot)
+    controller._sim = sim
+    return controller
 """
 
 
@@ -256,7 +259,7 @@ def test_botlab_page_runs_a_deployed_project_through_the_paired_service(tmp_path
     assert all(receipt["accepted"] for receipt in report["receipts"])
     assert report["receipts"][-1]["kind"] == "stop"
     if preview:
-        assert report["preview"] == [1, 0, 0, 0, 1, 0]
+        assert report["preview"] == [[1, 0, 0, 0, 1, 0], [0, 0, 1, 0, 1, 0], None]
     else:
         assert_display_rate(report["telemetry"][1:taken + 1])
     start = [reply for reply in report["replies"] if reply.get("id") == 1]

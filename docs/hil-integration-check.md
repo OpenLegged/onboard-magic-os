@@ -29,7 +29,7 @@ uv run --no-sync pytest tests/omo/test_golden_replay.py tests/omo/test_browser_c
 
 ## 173 补充验证
 
-在 Linux x86_64 上以 BotLab `f38a07c4`、botlab-python `9490f0e` 运行配对测试。自定义控制器在控制步发布两像素 RGB，网页端用实际的 `OmoPreview` 和 `OmoWireSim` 模块从配对 WebSocket 读回红、绿两像素。页面最后收齐 STOP 回执、停止回复与 run.ended。独立的 Vitest 用例覆盖慢读取、图像替换、清除和连接失效。未验证 Chrome 实际绘制。
+在 Linux x86_64 上以 BotLab `f38a07c4`、botlab-python `9490f0e` 运行配对测试。自定义控制器在控制步发布两像素 RGB，网页端用实际的 `OmoPreview` 和 `OmoWireSim` 模块从配对 WebSocket 读回红、绿两像素，再由页面更改参数，确认首像素切换为蓝色并最终清除预览。页面最后收齐 STOP 回执、停止回复与 run.ended。独立的 Vitest 用例覆盖慢读取、图像替换、清除和连接失效。未验证 Chrome 实际绘制。
 
 `hil.preview` 是独立的管理请求，使用当前 `project_id`、`build_id`、`run_id` 与 `sensor`，仅在运行声明 `rgb_preview: true` 时使用。响应字段 `rgb` 为 null 时显示原图，否则为 RGB8 HWC 的 Base64 数据，同行提供整数 `height` 和 `width`。单帧最多 76800 像素。与控制帧共用传输连接，网络拥塞仍会影响可用带宽。
 
