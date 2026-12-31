@@ -101,7 +101,7 @@ def _bindings(io, group, errors):
             _keys(spec, path, {"node", "type", "service"}, errors)
             continue
         if group == "outputs":
-            keys = _BINDING | {"joint", "joints", "units", "constants", "encoder"}
+            keys = _BINDING | {"joint", "joints", "units", "constants", "encoder", "source"}
             fields = {*COMMAND_FIELDS, "stamp", "name", "id", "items", "sequence", "frame_id", "meas_stamp"}
             units = set(COMMAND_FIELDS)
         elif "sensor" in spec:
@@ -196,7 +196,7 @@ def _endpoints(io):
             path = f"io.{group}.{alias}"
             service = group == "services"
             required = {"node", "type", "service"} if service else _ADDRESS
-            if group == "inputs" and "source" in spec:
+            if not service and "source" in spec:
                 required = {"topic", "type"}
             _require(all(_text(spec.get(k)) for k in required), path, f"expected {', '.join(sorted(required))}")
             qos = None if service else spec.setdefault("qos", {})

@@ -6,6 +6,7 @@ import math
 import os
 import re
 import threading
+from collections.abc import Sequence
 from dataclasses import dataclass
 from functools import partial
 from pathlib import Path
@@ -29,7 +30,6 @@ from .graph import (
     describe,
     inspect_graph,
     matches_source,
-    require_named_inputs,
 )
 from .mapped_inputs import InputMap
 from .reader import message_types, ros_qos
@@ -86,7 +86,6 @@ def _positive(obj, path):
 
 def require_output(manifest: Manifest, device_id: str, *, calibration=False) -> Manifest:
     """Resolve one operation without modifying the project or inventing hardware feedback."""
-    require_named_inputs(manifest.document["io"])
     manifest = manifest.for_live(device_id, calibration=calibration)
     doc = manifest.document
     io = doc["io"]
@@ -162,8 +161,21 @@ def _discover_publishers(node, topic, deadline):
         time.sleep(min(.04, remaining))
 
 
+def _binding(peer, qos):
+    gid = getattr(peer, "endpoint_gid", None)
+    # rclpy exposes the graph GID as a sequence of octets, native as bytes.
+    if isinstance(gid, Sequence) and not isinstance(gid, bytes):
+        try:
+            gid = bytes(gid)
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise AdapterError("invalid DDS endpoint identity") from exc
+    if not isinstance(gid, bytes) or len(gid) not in (16, 24) or not any(gid[:16]):
+        raise AdapterError("missing DDS endpoint identity")
+    return {"gid": gid.hex(), "reliability": qos["reliability"], "durability": qos["durability"]}
+
+
 def _match(endpoint, peers):
-    if endpoint["direction"] == "write":
+    if endpoint["direction"] == "write" and not endpoint.get("source"):
         # A recorder or topic echo is not a second controller. Only the
         # configured driver can satisfy the command subscription.
         peers = [peer for peer in peers if _node_name(peer) == endpoint["node"]]
@@ -187,6 +199,8 @@ def _match(endpoint, peers):
         raise AdapterError(f"{endpoint['name']}: unrecognized ROS QoS")
     if endpoint["qos"] and any(k in endpoint["qos"] and endpoint["qos"][k] != v for k, v in qos.items()):
         raise AdapterError(f"{endpoint['name']}: QoS differs from sim2real.yaml")
+    if "_binding" in endpoint and _binding(peers[0], qos) != endpoint["_binding"]:
+        raise AdapterError(f"{endpoint['name']}: DDS endpoint changed")
     return {**qos, "depth": 1, **(endpoint["qos"] or {})}
 
 
@@ -223,6 +237,7 @@ class RosPort:
         elif output:
             manifest = require_output(manifest, device_id, calibration=manifest.live_mode == "calibration")
         self.manifest, self.device_id = manifest, device_id
+        self.dds_peers = {}
         self._corrections = manifest.corrections_for(device_id)
         self.io = manifest.document["io"]
         self.output, self.timeout = output or damping_only, timeout
@@ -276,7 +291,8 @@ class RosPort:
 
                 node = self._node = open_ros1_node(name)
             else:
-                node = self._node = open_node(name) or self._ros.create_node(
+                bare_dds = any(ep.get("source") for ep in self.endpoints.values())
+                node = self._node = open_node(name, bare_dds=bare_dds) or self._ros.create_node(
                     name, enable_rosout=False, start_parameter_services=False, use_global_arguments=False,
                 )
             self._transport = RosEndpoints(node)
@@ -342,6 +358,12 @@ class RosPort:
         encoded = any("encoder" in part for part in spec.get("bindings", {}).values())
         return command, make_command_builder(command, spec.get("fields"), reuse_rows=not encoded)
 
+    def _bind_peer(self, ep, peer, qos):
+        # Only the runtime endpoint copy carries this identity, never the project.
+        binding = _binding(peer, qos)
+        ep["_binding"] = self.dds_peers[ep["name"]] = binding
+        return binding["gid"]
+
     def _subscribe(self, get_message):
         deadline = time.monotonic() + self.timeout
         self._inputs = {}
@@ -354,11 +376,16 @@ class RosPort:
                 peers = _discover_publishers(self._node, ep["name"], deadline)
                 qos = _match(ep, peers)
                 message_type = ep["type"] if self._transport.native else get_message(ep["type"])
+                gid = None
+                if ep.get("source") and (self.output or self._transport.native):
+                    gid = self._bind_peer(ep, peers[0], qos)
                 if self._transport.native:
                     index = self._transport.subscribe(message_type, ep["name"], None, ros_qos(qos, ros1=self._ros1))
                     self._subscriptions[role] = index
                     if self._ros1:
                         self._node.bind_input(index, ep, ep["node"])
+                    elif gid is not None:
+                        self._node.bind_dds_reader(index, gid)
             except (ImportError, AttributeError, ValueError, TypeError, RuntimeError) as exc:
                 if role != "imu" or self.output:
                     raise
@@ -714,7 +741,11 @@ class RosPort:
         publishers, builders = {}, {}
         for key, (command, build) in commands.items():
             ep = self.endpoints[key]
-            qos = _match(ep, self._node.get_subscriptions_info_by_topic(ep["name"]))
+            peers = self._node.get_subscriptions_info_by_topic(ep["name"])
+            qos = _match(ep, peers)
+            if ep.get("source"):
+                # The receiver may only appear once on_start has run.
+                self._bind_peer(ep, peers[0], qos)
             pub = self._transport.publisher(command, ep["name"], ros_qos(qos, ros1=self._ros1))
             publishers[key], builders[key] = pub, pub.prepare if self._transport.native else build
             if self._ros1:

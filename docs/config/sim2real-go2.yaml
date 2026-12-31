@@ -1,10 +1,10 @@
-# Go2 离线映射示例。节点、话题、频率和项目关节名需要现场核对。
+# Go2 离线映射示例。网络、话题、频率和项目关节名需要现场核对。
 # 此处未提供设备标定或控制权交接流程。
 io:
   command_hz: 500
   inputs:
     lowstate:
-      node: /bench/go2_driver
+      source: bare_dds
       topic: /lowstate
       type: unitree_go/msg/LowState
       fields:
@@ -15,7 +15,7 @@ io:
           linear_acceleration: imu_state.accelerometer
   outputs:
     lowcmd:
-      node: /bench/go2_driver
+      source: bare_dds
       topic: /lowcmd
       type: unitree_go/msg/LowCmd
       encoder: unitree_go.lowcmd.v1
