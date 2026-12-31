@@ -15,6 +15,7 @@ class StartupTiming:
         self.launch = options.get("launch_at", now)
         self.start = options.get("start_at", self.launch)
         self.phases = {"prepare": self.launch - self.start, "host": now - self.launch}
+        self.windows = {}
         self.commands = []
         self.failed = self.armed_at = None
 
@@ -30,6 +31,8 @@ class StartupTiming:
         finally:
             end = time.monotonic()
             self.phases[name] = end - before
+            if name in ("policy", "ros"):
+                self.windows[name] = before, end
             if name == "handoff" and not self.failed:
                 self.armed_at = end
 
@@ -50,6 +53,10 @@ class StartupTiming:
             "phases_ms": {key: ms(value) for key, value in self.phases.items()},
             "on_start_ms": [ms(value) for value in self.commands],
         }
+        if "policy" in self.windows and "ros" in self.windows:
+            a, b = self.windows["policy"]
+            c, d = self.windows["ros"]
+            result["policy_ros_overlap_ms"] = ms(max(0., min(b, d) - max(a, c)))
         if self.failed:
             result["failed_phase"] = self.failed
         if first is not None:

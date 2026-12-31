@@ -25,5 +25,20 @@ uv run --no-sync pytest tests/omo/test_golden_replay.py tests/omo/test_browser_c
 ## 仍需实测
 
 - 在同一小场景对照原生、浏览器仿真与真实板卡 HIL 的逐帧记录。Node 测试没有运行浏览器渲染器，也没有接入板卡。
-- 相机输入覆盖网页到控制器的方向。处理后 RGB 回传、慢显示端丢旧帧与断线恢复仍需独立验证。
 - 在 Linux ARM64 Python 3.10 板卡上按[离线安装指南](install-release.md)记录 ABI、glibc、包摘要与源码摘要，断网验证安装、控制运行时、服务和完整的 HIL 运行，记录推理次数与耗时。
+
+## 173 补充验证
+
+在 Linux x86_64 上以 BotLab `f38a07c4`、botlab-python `9490f0e` 运行配对测试。自定义控制器在控制步发布两像素 RGB，网页端用实际的 `OmoPreview` 和 `OmoWireSim` 模块从配对 WebSocket 读回红、绿两像素。页面最后收齐 STOP 回执、停止回复与 run.ended。独立的 Vitest 用例覆盖慢读取、图像替换、清除和连接失效。未验证 Chrome 实际绘制。
+
+`hil.preview` 是独立的管理请求，使用当前 `project_id`、`build_id`、`run_id` 与 `sensor`，仅在运行声明 `rgb_preview: true` 时使用。响应字段 `rgb` 为 null 时显示原图，否则为 RGB8 HWC 的 Base64 数据，同行提供整数 `height` 和 `width`。单帧最多 76800 像素。与控制帧共用传输连接，网络拥塞仍会影响可用带宽。
+
+### 板端冷启动比较
+
+同一设备、线程数、项目、推理提供方和输入条件下，按变更分别采集基线与候选版的成功运行日志，失败和取消单列，不能混入统计。不要仅为采集时序启动未确认安全的真机。运行
+
+```sh
+python -m scripts.compare_startup --before tmp/before/*.log --after tmp/after/*.log
+```
+
+报告按组输出各阶段和首条发布的 p50、p95、p99。host 包含进程启动开销，不能直接当作 source ROS 耗时。policy_ros_overlap_ms 为策略与 ROS 初始化时间窗口的交集。旧版缺少该字段时不推算。总时间取实际首条发布时刻与开始时刻之差。单个周期内的观测准备与推理时间另用 `scripts/first_frame.py` 分析。

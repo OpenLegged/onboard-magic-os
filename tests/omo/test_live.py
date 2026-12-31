@@ -654,6 +654,7 @@ def test_policy_worker_and_ros_port_start_together_and_takeover_waits_for_both(
     startup = _startup(lines)
     assert set(startup["phases_ms"]) == {"prepare", "host", "manifest", "policy", "ros", "gc", "handoff", "inspect"}
     assert marks["policy"][0] < marks["ros"][1] and marks["ros"][0] < marks["policy"][1]  # the two overlap
+    assert 0 < startup["policy_ros_overlap_ms"] <= min(startup["phases_ms"][k] for k in ("ros", "policy"))
     assert min(first_command) >= max(marks["policy"][1], marks["ros"][1])  # takeover after both
     assert startup["to_first_request_ms"] >= max(startup["phases_ms"]["policy"], startup["phases_ms"]["ros"])
     assert "failed_phase" not in startup and 2 <= len(printed(lines)) < 10
