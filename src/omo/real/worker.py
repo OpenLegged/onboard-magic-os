@@ -23,6 +23,7 @@ from .._errors import AuthorityError
 from ..affinity import controller_command
 from ..botlab_project import CompiledProject
 from ..contract import STOP
+from . import warmup
 from .keyboard import DriveKeys
 from .policy import DevicePolicy
 from .sender import measurement_time
@@ -116,6 +117,7 @@ def compute_worker(folder, fd, display_fd, keyboard_fd=None, *, prepared=None):
 
         try:
             session = _Session(**json.loads(src.readline()))
+            warm = warmup.enabled()  # An explicit opt-in; a bad value stops here.
             with DevicePolicy(folder, live=True, prepared=prepared) as policy, _reports(display) as steps:
                 from .motion import apply
                 project = policy.controller.project
@@ -127,9 +129,15 @@ def compute_worker(folder, fd, display_fd, keyboard_fd=None, *, prepared=None):
                         keyboard = keys
                 layout = _layout(policy.controller.manifest)
                 wire = StepWire(mode=project.output.mode, **layout)
-                gc.collect()  # finish project loading before the first timed step
-                notice({"ready": True, "mode": project.output.mode, "keyboard": keyboard is not None,
-                        "inference": shared_session_pool().session_info(), **layout})
+                pool = shared_session_pool()
+                # Before ready, so the warmup is startup, never a step.
+                warmed = warmup.run(pool, channel=channel) if warm else None
+                gc.collect()  # finish project loading, and the warmup, before the first timed step
+                ready = {"ready": True, "mode": project.output.mode, "keyboard": keyboard is not None,
+                         "inference": pool.session_info(), **layout}
+                if warmed is not None:
+                    ready["warmup"] = warmed
+                notice(ready)
                 while data := src.read(wire.request_size):
                     requested, state, stamps, age = wire.unpack_request(data, session)
                     start = time.monotonic()
@@ -237,6 +245,8 @@ def open_policy(folder, alive, guard, cpus=None, *, keyboard_fd=None, prefer=Fal
             # session metadata before takeover, off the timed step path.
             if reply.get("inference"):
                 print("omo-inference:", json.dumps(reply["inference"]), file=sys.stderr)
+            if reply.get("warmup"):
+                print("omo-warmup:", json.dumps(reply["warmup"]), file=sys.stderr)
             if process is not None and prefer and cpus:
                 where = os.sched_getaffinity(process.pid)
                 if set(cpus) - where:
