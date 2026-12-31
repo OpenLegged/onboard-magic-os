@@ -49,6 +49,8 @@ class DevicePolicy:
         self.period_s = 1 / self.controller.control_hz
         self._guard = self._stamps = self._start = None
         self._count = 0
+        self.motion_request = None
+        self.motion_status = None
         self.reason = None
 
     def bind(self, guard: Supervisor):
@@ -110,7 +112,13 @@ class DevicePolicy:
                                     for t, prev in zip(stamps, self._stamps, strict=True)):
                 return self._stop(guard, "policy requires new joint and IMU samples")
             state = replace(state, generation=guard.generation, sequence=self._count + 1)
-            proposal = self.controller.compute(state)
+            switch = self.controller.transition
+            if switch is None:
+                proposal = self.controller.compute(state)
+            else:
+                params = switch.begin(state, self._count + 1, self.motion_request, now)
+                proposal = self.controller.compute(state, parameters=params)
+                self.motion_status = switch.accepted(proposal, self.controller.project.last_result.metrics)
             end = guard.clock()
             if not math.isfinite(end) or end < now:
                 return self._stop(guard, "invalid policy clock")

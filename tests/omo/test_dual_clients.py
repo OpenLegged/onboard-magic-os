@@ -27,6 +27,8 @@ from tests.omo.test_board_ownership import ADDRESS
 from tests.omo.test_board_ownership import token_file as token_file
 from tests.omo.test_live import DRIVE, STREAM
 from tests.omo.test_manage import deploy_as_the_page, soon
+from tests.omo.test_real_policy import project as project
+from tests.omo.test_real_supervisor import rig as rig
 
 
 class Page:
@@ -361,3 +363,111 @@ def test_motion_choices_bound_to_paired_observation(board, fields, value):
     target = dict(run_id=reply["run"]["id"], stream=STREAM)
     assert not page.ask("robot.input", **target, motion_id=0)["ok"]
     assert page.ask("stop", user_stop=True, **target)["ok"]
+
+
+def test_switch_bound_to_live_owner_and_stop_preempts_pending(board, monkeypatch):
+    from tests.omo.test_transition import SPEC
+
+    _, (owner, other) = board
+    profile = _profile().document
+    profile['calibration']['device_id'] = DEVICE
+    profile['real_motion'] = SPEC
+    selection = deploy(owner, profile, approve=True)
+    selection.pop('seconds')
+    owner.observe(dict(selection, stream=STREAM))
+    reply = owner.ask('start', mode='real', device=DEVICE, confirm_motion=True, stream=STREAM, **selection)
+    assert reply['run']['motion_switch'] is True
+    run = owner.keeper._run
+    request = dict(selection, device_id=DEVICE, run_id=run.record['id'], seq=1, frame=5, motion_id=2)
+    busy(other.ask('robot.motion', **request))
+    assert not owner.ask('robot.motion', **request)['ok']
+    run.record['motion_status'] = dict(frame=5, effective_frame=1, seq=0, state='active', motion_id=0)
+    send = Mock(return_value=True)
+    monkeypatch.setattr(run.keyboard, 'motion', send)
+    for change in (dict(run_id=0), dict(device_id='other'), dict(project_id='other'), dict(build_id='other'),
+                   dict(seq=0), dict(frame=6), dict(motion_id=1), dict(motion_id=0), dict(motion_id=False)):
+        run.motion_tick = monotonic()
+        assert not owner.ask('robot.motion', **{**request, **change})['ok']
+    run.motion_tick = monotonic() - 1
+    assert not owner.ask('robot.motion', **request)['ok']
+    send.assert_not_called()
+    run.motion_tick = monotonic()
+    assert owner.ask('robot.motion', **request)['ok']
+    assert not owner.ask('robot.motion', **request)['ok']
+    send.assert_called_once()
+    assert owner.ask('status')['run']['motion_status']['state'] == 'pending'
+    assert owner.ask('stop')['run']['released']
+    assert not owner.ask('robot.motion', **request)['ok']
+
+
+def test_encrypted_switch_reaches_isolated_policy_and_reports_effective_frame(board, project, rig, monkeypatch):
+    """Real management, IPC and policy, with measured samples instead of a ROS driver."""
+    from tests.omo.test_transition import SPEC, setup
+
+    setup(project, rig)
+    _, (owner, _) = board
+    profile = _profile().document
+    profile['calibration']['device_id'] = DEVICE
+    profile['real_motion'] = SPEC
+    selection = deploy(owner, profile, approve=True)
+    selection.pop('seconds')
+    owner.observe(dict(selection, stream=STREAM))
+    # The driver has no access to a device. It runs the selected test policy
+    # against a fixed measured state, returning its real display reports.
+    driver = '''
+import os, select, sys, time
+from pathlib import Path
+from types import SimpleNamespace
+from omo.adapter import load_manifest
+from omo.real.worker import open_policy
+from omo.wire import robot_sample
+from omo.contract import IDLE, ImuSample, InputStatus, JointSample, RobotState
+folder = Path(sys.argv[1])
+guard = SimpleNamespace(clock=time.monotonic, target="demo", generation=1, session="fixture", ttl=.1,
+                        manifest=load_manifest(folder))
+joints = tuple(JointSample(name, 0., 0., 0.) for name in ("joint0", "joint1"))
+inputs = tuple(InputStatus(name, True) for name in guard.manifest.input_roles)
+imu = ImuSample((1., 0., 0., 0.), (0., 0., 0.), (0., 0., 9.81))
+with open_policy(folder, lambda: True, guard, keyboard_fd=int(sys.argv[2]),
+                 start_motion={"label":"short", "value":0}) as link:
+    for i in range(300):
+        if select.select([0], [], [], 0)[0] and not os.read(0, 4096):
+            break
+        time.sleep(max(0, link.due-time.monotonic()))
+        stamp = 100 + i*.02
+        state = RobotState("demo", 1, i+1, stamp, IDLE, joints, inputs, imu)
+        link.request(guard, (state, None, (stamp, stamp), .001), guard.clock())
+        while (frame := link.poll(guard)) is None:
+            assert not link.end, link.end
+            time.sleep(.001)
+        report = link.report(frame.sequence)
+        if report:
+            print(robot_sample.line(dict(joints={}, command={"targets": {}}, telemetry=report)), flush=True)
+print('omo-restoring')
+print('omo-result: {"stop_confirmed":true,"released":true}')
+'''
+    monkeypatch.setattr(monitor, 'command', lambda folder, device, options:
+                        [sys.executable, '-u', '-c', driver, str(project), str(options['keyboard_fd'])])
+    reply = owner.ask('start', mode='real', device=DEVICE, confirm_motion=True, stream=STREAM, **selection)
+    assert reply['ok'], reply
+    fields = dict(selection, device_id=DEVICE, run_id=reply['run']['id'])
+
+    def wait_for(seq, motion):
+        deadline = monotonic() + 15
+        while monotonic() < deadline:
+            owner.ask('robot.alive', stream=STREAM)
+            record = owner.ask('status')['run']
+            assert record['state'] == 'running', record
+            current = record.get('motion_status')
+            if current and current['seq'] == seq and current['state'] == 'active':
+                assert current['motion_id'] == motion and 0 < current['effective_frame'] <= current['frame']
+                return current['frame']
+            threading.Event().wait(.02)
+        pytest.fail('no motion acknowledgement')
+
+    frame = wait_for(0, 0)
+    for seq, motion in enumerate((2, 0), 1):
+        response = owner.ask('robot.motion', **fields, frame=frame, seq=seq, motion_id=motion)
+        assert response['ok'], response
+        frame = wait_for(seq, motion)
+    assert owner.ask('stop')['run']['released']

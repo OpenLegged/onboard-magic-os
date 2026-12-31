@@ -8,8 +8,8 @@ def choices(document):
     if "real_motion" not in document:
         return None
     spec = document["real_motion"]
-    if (not isinstance(spec, dict) or set(spec) != {"default", "options"}
-            or type(spec["default"]) is not int or not isinstance(spec["options"], list)):
+    if (not isinstance(spec, dict) or set(spec) - {"default", "options", "transition"}
+            or type(spec.get("default")) is not int or not isinstance(spec.get("options"), list)):
         raise ManifestError("real_motion requires an integer default and discrete options")
     seen = set()
     for item in spec["options"]:
@@ -21,6 +21,8 @@ def choices(document):
         seen.add(item["value"])
     if spec["default"] not in seen:
         raise ManifestError("real_motion must allow the project default")
+    from .transition import validate
+    validate(spec)
     return spec
 
 

@@ -107,6 +107,7 @@ class ReplayController:
     def __init__(self, directory, *, manifest=None, prepared=None):
         self.manifest = _bind_profile(directory, manifest) if manifest is not None else None
         # The warm worker owns its opened project even if profile checks fail here.
+        self.transition = None
         self._owns_project = prepared is None
         if prepared is not None and Path(prepared._directory).resolve() != Path(directory).resolve():
             raise AdapterError("prepared project does not match the device profile directory")
@@ -193,6 +194,7 @@ class ReplayController:
             validity_s=2 / self.control_hz,
             # Live control can reuse a sensor pair. The sender separately
             # verifies the spacing of actual writes on its own clock.
+            **({"transition": self.transition} if self.transition is not None else {}),
             slew_time=self._sequence / self.control_hz if live else None,
         )
         _check(frame, self._gate, state.stamp, sources=self._sources)

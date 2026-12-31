@@ -391,6 +391,12 @@ class CompiledProject:
             guard.reset(round(state.stamp / self._period))
         return state.stamp
 
+    def check_motion_clock(self, frames):
+        clock = self._declared.get("motion_frame")
+        if (not clock or clock.get("default") != 0 or clock.get("min") != 0
+                or "max" not in clock or clock["max"] < frames - 1 or "options" in clock):
+            raise ProjectNotSupported("motion_frame must cover every reference frame starting at zero")
+
     def set_start_motion(self, spec, value):
         """Bind once before the first measurement, without a scene reset."""
         param = self._declared.get("motion_id")

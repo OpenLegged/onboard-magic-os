@@ -499,6 +499,8 @@ class _Run:
         self.record = record
         self.process = process
         self.keyboard = None
+        self.motion_tick = 0.0
+        self.motion_choices = ()
         self.worker = None
         self.log = log
         self.handoff: authority.Authority | None = None
@@ -850,6 +852,7 @@ class Keeper:
             "robot.close": self._detach,
             "robot.alive": self._alive,
             "robot.input": self._input,
+            "robot.motion": self._motion,
             "hil.preview": self._preview,
             "ros.topics": self._ros_topics,
             "ownership.approve": self._approve,
@@ -1469,6 +1472,29 @@ class Keeper:
         if "parameters" in request or "motion_id" in request:
             raise Refused("This device does not support real motion selection or switching")
 
+    def _motion(self, request):
+        from .real.keyboard import INPUT_TTL
+        self._paired()
+        with self._lock:
+            run = self._run
+            if (not run or run.connection != self._connection or not run.motion_choices or not run.keyboard
+                    or run.ended_by or run.exited.is_set() or run.record.get("restoring")
+                    or request.get("device_id") != self._device or request.get("project_id") != run.record["project"]
+                    or request.get("build_id") != run.record["build_id"] or request.get("run_id") != run.record["id"]
+                    or any(type(request.get(k)) is not int or not 0 <= request[k] < 2**53
+                           for k in ("run_id", "motion_id", "seq", "frame"))):
+                raise Refused("No matching live session with motion switching enabled")
+            status = run.record.get("motion_status")
+            target, seq, frame = request["motion_id"], request["seq"], request["frame"]
+            if (not status or status["state"] not in ("active", "rejected") or seq <= status["seq"]
+                    or target not in run.motion_choices or target == status["motion_id"]
+                    or not 0 < frame <= status["frame"] or time.monotonic() - run.motion_tick >= INPUT_TTL):
+                raise Refused("Motion request unavailable, repeated or stale. Stop and reselect.")
+            if not run.keyboard.motion(run.motion_tick, seq, target, frame):
+                raise Refused("Motion request channel unavailable")
+            run.record = {**run.record, "motion_status": dict(status, state="pending", seq=seq)}
+            return {"accepted": True}
+
     def _input(self, request):
         """A snapshot never renews the lease or changes the selected deployment."""
         self._paired()
@@ -1627,6 +1653,9 @@ class Keeper:
                    "stop_mode": monitor.stop_mode}
         if motion is not None:
             options["start_motion"] = motion
+            spec = monitor.manifest.document["real_motion"]
+            if "transition" in spec:
+                options["switch_choices"] = [row["value"] for row in spec["options"]]
         if calibrating:
             from .real.ros_port import require_output
             from .real.sine import Sine
@@ -1812,6 +1841,7 @@ class Keeper:
                     from .real.monitor import heartbeat
                     self._paired()
                     options = {**physical, "generation": number}
+                    options.pop("switch_choices", None)
                     if cpus:
                         options["policy_cpus"] = cpus
                         if prefer:
@@ -1887,6 +1917,9 @@ class Keeper:
         if note:
             run.feed(note)
         run.keyboard = keyboard
+        if physical and "switch_choices" in physical:
+            run.motion_choices = physical["switch_choices"]
+            run.record["motion_switch"] = True
         run.worker = worker
         if worker:
             run.feed(f"omo-standby: ready compute process {worker.process.pid}")
@@ -2050,8 +2083,17 @@ class Keeper:
             for line in run.process.stdout:
                 if physical and line.startswith(robot_sample.PREFIX):
                     with suppress(Exception):
-                        self._stream_frame(run.connection, robot_sample.frame(
-                            run.record["stream"], robot_sample.body(line)))
+                        data = robot_sample.body(line)
+                        if run.motion_choices:
+                            telemetry = robot_sample.head(data)[0].get("telemetry", {})
+                            status = telemetry.get("motion_status")
+                            if status:
+                                with self._lock:
+                                    old = run.record.get("motion_status")
+                                    if not old or (status["seq"] >= old["seq"] and status["frame"] > old["frame"]):
+                                        run.motion_tick = telemetry["drive_tick"]
+                                        run.record = {**run.record, "motion_status": status}
+                        self._stream_frame(run.connection, robot_sample.frame(run.record["stream"], data))
                     continue
                 if physical and line.strip() == "omo-restoring":
                     run.record = {**run.record, "restoring": True}

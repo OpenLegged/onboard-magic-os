@@ -348,10 +348,12 @@ class OutputLayout:
         return tuple(names)
 
     def frame(self, state: RobotState, result, *, session, sequence, validity_s,
-              controller="omo", task="run", slew_time=None) -> CommandFrame:
+              controller="omo", task="run", slew_time=None, transition=None) -> CommandFrame:
         if not math.isfinite(validity_s) or validity_s <= 0:
             raise AdapterError("command validity must be positive and finite")
         targets = self.targets(result.control, result.substep_pd)
+        if transition is not None:
+            targets = transition.checked_targets(targets)
         self._slew.accept(targets, state.stamp if slew_time is None else slew_time)
         return CommandFrame(
             state.target_id, state.generation, session, controller, task, sequence,

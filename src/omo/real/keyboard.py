@@ -13,7 +13,7 @@ KEYS = ("KeyW", "KeyS", "KeyA", "KeyD", "KeyQ", "KeyE",
         "ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight")
 _BITS = {code: 1 << i for i, code in enumerate(KEYS)}
 _AXES = {"target_velocity", "target_lateral_velocity", "target_yaw_rate"}
-_SAMPLE = struct.Struct("!dIH")  # echoed monotonic seconds, reset generation, held keys
+_SAMPLE = struct.Struct("!dIHQQQ")  # echoed monotonic seconds, reset generation, held keys
 
 
 def _drive_keys(data):
@@ -46,6 +46,12 @@ class KeyboardSender:
         self.reader.close()
         self.writer.close()
 
+    def motion(self, tick, seq, target, frame):
+        try:
+            return self.writer.write(_SAMPLE.pack(tick, 0, 0, seq, target, frame)) == _SAMPLE.size
+        except (BrokenPipeError, ValueError):
+            return False
+
     def receive(self, request, now):
         seq, tick = request.get("seq"), request.get("tick")
         pressed, reset = request.get("pressed"), request.get("reset")
@@ -66,7 +72,7 @@ class KeyboardSender:
             self._reset += 1
         mask = sum(_BITS[k] for k in set(pressed))
         try:
-            return self.writer.write(_SAMPLE.pack(tick, self._reset, mask)) == _SAMPLE.size
+            return self.writer.write(_SAMPLE.pack(tick, self._reset, mask, 0, 0, 0)) == _SAMPLE.size
         except (BrokenPipeError, ValueError):
             return False
 
@@ -83,6 +89,7 @@ class DriveKeys:
         self._install = set_input_snapshot
         self._parse = parse_input_snapshot
         self.fd = fd
+        self.motion = None
         allowed = set()
         self.nodes = []
         for plan in plans:
@@ -117,16 +124,21 @@ class DriveKeys:
         return self.keys, tick
 
     def install(self, now):
-        latest = None
+        latest = self.motion = None
         while True:
             try:
                 data = os.read(self.fd, _SAMPLE.size * 256)
             except BlockingIOError:
                 break
             if not data or len(data) % _SAMPLE.size:
+                self.motion = None
                 self._clear()
                 return self._install(())
-            latest = _SAMPLE.unpack_from(data, len(data) - _SAMPLE.size)
+            for tick, generation, mask, seq, target, frame in _SAMPLE.iter_unpack(data):
+                if seq:
+                    self.motion = tick, seq, target, frame
+                else:
+                    latest = tick, generation, mask
         if self._pressed and now - self._tick >= INPUT_TTL:
             self._clear()
         if latest is not None:

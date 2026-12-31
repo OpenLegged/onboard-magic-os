@@ -69,8 +69,10 @@ def _reports(channel):
                 item = steps.get()
                 if item is None:
                     return
-                sequence, result, drive = item
+                sequence, result, drive, *motion = item
                 report = CompiledProject.step_telemetry(result)
+                if motion and motion[0] is not None:
+                    report["motion_status"] = motion[0]
                 if drive is not None:
                     report["drive_keys"], report["drive_tick"] = drive
                 protocol.send(channel, {"step": sequence, "report": report})
@@ -122,10 +124,15 @@ def compute_worker(folder, fd, display_fd, keyboard_fd=None, *, prepared=None):
                 from .motion import apply
                 project = policy.controller.project
                 apply(project, policy.controller.manifest.document, session.start_motion)
+                spec = policy.controller.manifest.document.get("real_motion")
+                if spec and "transition" in spec:
+                    from .transition import Transition
+                    policy.controller.transition = Transition(spec, session.start_motion, project,
+                                                             _layout(policy.controller.manifest)["names"])
                 keyboard = None
                 if keyboard_fd is not None:
                     keys = DriveKeys(keyboard_fd, project.session.command_plans())
-                    if keys.keys:
+                    if keys.keys or policy.controller.transition is not None:
                         keyboard = keys
                 layout = _layout(policy.controller.manifest)
                 wire = StepWire(mode=project.output.mode, **layout)
@@ -144,6 +151,8 @@ def compute_worker(folder, fd, display_fd, keyboard_fd=None, *, prepared=None):
                     cpu = time.thread_time()
                     previous = keyboard.install(start) if keyboard is not None else None
                     try:
+                        if keyboard is not None:
+                            policy.motion_request = keyboard.motion
                         frame = policy._propose(session, None, None, requested_at=requested, measured=(state, stamps, age))
                     finally:
                         if previous is not None:
@@ -165,7 +174,7 @@ def compute_worker(folder, fd, display_fd, keyboard_fd=None, *, prepared=None):
                     channel.sendall(b"C" + wire.pack_reply(frame, stats))
                     try:
                         drive = keyboard.report(result.metrics, start) if keyboard is not None else None
-                        steps.put_nowait((frame.sequence, result, drive))
+                        steps.put_nowait((frame.sequence, result, drive, policy.motion_status))
                     except queue.Full:
                         pass
         except Exception as exc:
