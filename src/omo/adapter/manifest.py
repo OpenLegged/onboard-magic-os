@@ -141,6 +141,14 @@ def _resolve_imu(fields):
 
 
 @dataclass(frozen=True)
+class KeyboardTeleop:
+    """Explicit live keyboard permissions. An empty declaration disables input."""
+
+    axes: tuple[str, ...] = ()
+    actions: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
 class Manifest:
     path: Path | None
     document: dict[str, Any]
@@ -150,11 +158,12 @@ class Manifest:
     live_mode: str | None = None
     live_device: str | None = None
     live_corrections: DeviceCalibration | None = None
+    keyboard: KeyboardTeleop | None = None
 
     @property
     def settings(self) -> ProjectSettings:
         """Run settings from this validated profile, including the bound damping plan."""
-        return _settings(self.lifecycle, *_inference(self.document))
+        return _settings(self.lifecycle, *_inference(self.document), self.keyboard)
 
     def corrections_for(self, device: str) -> DeviceCalibration:
         """Bind each known correction once without changing the declared values."""
@@ -392,6 +401,46 @@ class ProjectSettings:
     lifecycle: Lifecycle | None = None
     ort_threads: int = DEFAULT_ORT_THREADS
     cpu_affinity: str = "auto"
+    keyboard: KeyboardTeleop | None = None
+
+
+def normalize_teleop_key(value: str, path: str) -> str:
+    """Use the SDK's key vocabulary without loading the policy runtime."""
+    from botlab._errors import BotLabError
+    from botlab._host import _normalized_key_code
+
+    try:
+        code = _normalized_key_code(value, path)
+    except BotLabError as exc:
+        raise _fail(path, f"invalid keyboard code {value!r}") from exc
+    # The viewer owns Backspace. BotLab excludes Ctrl, Alt and Meta shortcuts.
+    _require(code != "Backspace" and not code.startswith(("Control", "Alt", "Meta")),
+             path, f"{code} is unavailable for teleop")
+    return code
+
+
+def _parse_keyboard(document: dict) -> KeyboardTeleop | None:
+    if "teleop" not in document:
+        return None
+    teleop = document["teleop"]
+    _require(isinstance(teleop, dict) and teleop.keys() == {"keyboard"},
+             "teleop", "expected a keyboard mapping")
+    keyboard = teleop["keyboard"]
+    _require(isinstance(keyboard, dict) and keyboard.keys() <= {"axes", "actions"},
+             "teleop.keyboard", "expected a mapping with optional axes and actions")
+    for name, items in keyboard.items():
+        path = f"teleop.keyboard.{name}"
+        _require(isinstance(items, list), path, "expected a list")
+        seen = set()
+        for i, value in enumerate(items):
+            field = f"{path}[{i}]"
+            _require(_text(value) and value == value.strip(), field, "expected non-empty text without surrounding spaces")
+            _require(value not in seen, field, f"duplicate entry {value!r}")
+            seen.add(value)
+            if name == "actions":
+                code = normalize_teleop_key(value, field)
+                _require(code == value, field, f"use the KeyboardEvent.code {code!r}")
+    return KeyboardTeleop(tuple(keyboard.get("axes", ())), tuple(keyboard.get("actions", ())))
 
 
 def _inference(document: dict) -> tuple[int, str]:
@@ -408,10 +457,10 @@ def _inference(document: dict) -> tuple[int, str]:
     return threads, affinity
 
 
-def _settings(plan: Lifecycle | None, threads: int, affinity: str) -> ProjectSettings:
+def _settings(plan: Lifecycle | None, threads: int, affinity: str, keyboard: KeyboardTeleop | None) -> ProjectSettings:
     if plan is not None and not (plan.on_start or plan.on_stop):
         plan = None
-    return ProjectSettings(plan, threads, affinity)
+    return ProjectSettings(plan, threads, affinity, keyboard)
 
 
 def project_settings(path: Path) -> ProjectSettings:
@@ -432,12 +481,13 @@ def project_settings(path: Path) -> ProjectSettings:
             return validate_manifest(document, path=path).settings
         check_keys(document)
         threads, affinity = _inference(document)
+        keyboard = _parse_keyboard(document)
         plan = _parse_lifecycle(document)
         if plan is not None and plan.damping is not None:
             raise ManifestError("io: damping requires a device profile")
     except ManifestError as exc:
         raise _located(path, exc) from exc
-    return _settings(plan, threads, affinity)
+    return _settings(plan, threads, affinity, keyboard)
 
 
 def project_lifecycle(path: Path) -> Lifecycle | None:
@@ -565,6 +615,7 @@ def _validate_profile(document: Any, *, path: Path | None = None, control: Proje
     source = document
     _inference(document)
     lifecycle = _parse_lifecycle(document)
+    keyboard = _parse_keyboard(document)
     document = deepcopy(document)
     io = document.get("io")
     if isinstance(io, dict) and ("inputs" in io or "outputs" in io):
@@ -584,7 +635,7 @@ def _validate_profile(document: Any, *, path: Path | None = None, control: Proje
     schema = SCHEMA.copy()
     if isinstance(io, dict) and "inputs" in io and io["imu"] is None:
         schema["calibration"] = "joint_calibration"
-    _check_object({key: value for key, value in document.items() if key not in ("lifecycle", "inference")},
+    _check_object({key: value for key, value in document.items() if key not in ("lifecycle", "inference", "teleop")},
                   schema, "", pending)
     # Optional *sections*. An incomplete bound inside a supplied section
     # stays pending, including a null endpoint in a range.
@@ -599,7 +650,8 @@ def _validate_profile(document: Any, *, path: Path | None = None, control: Proje
     _cross_check(document)
     if control is None and lifecycle is not None and lifecycle.damping is not None:
         lifecycle = _bind_damping(lifecycle, source, document, control)
-    return Manifest(path=path, document=document, pending=tuple(pending), control=control, lifecycle=lifecycle)
+    return Manifest(path=path, document=document, pending=tuple(pending), control=control, lifecycle=lifecycle,
+                    keyboard=keyboard)
 
 
 def _check(value: Any, schema: Any, path: str, pending: list[str]) -> None:

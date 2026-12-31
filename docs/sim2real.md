@@ -20,7 +20,7 @@
 | [`controller.py`](https://github.com/OpenLegged/onboard-magic-os/blob/main/examples/arm/controller.py) | 唯一的 `Robot` 绑定模型和机器人预设，控制图定义观测、动作和控制逻辑 |
 | [`config/runtime.yaml`](https://github.com/OpenLegged/onboard-magic-os/blob/main/examples/arm/config/runtime.yaml) | 项目名、策略频率 `control_hz`、物理频率 `physics_hz` 等运行参数 |
 | [`*.preset.yaml`](https://github.com/OpenLegged/onboard-magic-os/blob/main/examples/arm/arm.preset.yaml) | 模型原生关节名和顺序、默认姿态、工作增益、动作缩放与[各端共用的限位](#23-预设中的控制限制) |
-| [`config/sim2real.yaml`](config/sim2real.yaml) | 原厂 ROS 映射和发送频率、启停步骤、单机标定，以及可选的推理和发送超时设置 |
+| [`config/sim2real.yaml`](config/sim2real.yaml) | 原厂 ROS 映射和发送频率、启停步骤、单机标定，以及可选的推理、发送超时和真机遥控设置 |
 
 例如，双关节项目在 `controller.py` 中按项目相对路径声明资源。
 
@@ -46,7 +46,7 @@ physics_hz: 200
 
 ### 2.1 机型配置清单
 
-`config/sim2real.yaml` 仅允许以下六个顶层字段。按实际操作填写，省略未使用的可选项。重复键、未知字段和错误类型会导致校验失败。按报错中的字段路径修改，拼写相近时可能给出建议。
+`config/sim2real.yaml` 仅允许下表列出的顶层字段。按实际操作填写，省略未使用的可选项。重复键、未知字段和错误类型会导致校验失败。按报错中的字段路径修改，拼写相近时可能给出建议。
 
 | 顶层字段 | 内容 |
 | --- | --- |
@@ -54,8 +54,31 @@ physics_hz: 200
 | `lifecycle` | 有序列表 `on_start`、`on_stop` 和可选的 `command_timeout_s`。真机输出须显式声明两个列表 |
 | `calibration` | 仅含 `device_id` 和按需填写的 `joints`、`imu`。标定版本自动计算 |
 | `inference` | 可选的 `ort_threads` 和 `cpu_affinity`，供板端 HIL 和真机策略使用 |
+| `teleop` | 可选的[真机键盘遥控权限](#真机键盘遥控权限)，只影响配对网页对真机策略的控制 |
 | `sender_watchdog` | 可分别启用 `ttl_s`、`health_s`、`target_timeout_s`。[未填写的时限不启用](#43-真机输出保护) |
 | `selfcheck` | 可省略或写 `[]`。非空自检列表尚未实现，校验会报错 |
+
+#### 真机键盘遥控权限
+
+项目在 `robot.commands()` 中绑定按键，通常从 [`config/keyboard.yaml`](project-setup.md) 读取绑定表。用 `config/sim2real.yaml` 的 `teleop.keyboard` 选出真机允许使用的轴和动作。网页仿真和 HIL 仍按原项目运行。
+
+**省略整个 `teleop` 时沿用原有行为。** OMO 只开放 `target_velocity`、`target_lateral_velocity` 和 `target_yaw_rate` 三个轴上绑定的 W、S、A、D、Q、E 和方向键。没有直接开放的方向键可代替对应的 W、S、A、D。默认不开放离散动作。
+
+**填写 `teleop` 后，以下配置会取代默认权限。** 假设项目用 W/S 控制 `forward_velocity`，A/D 控制 `yaw_rate`，X 和 Z 分别绑定两个动作。以下配置只开放 W、S、A、D 和 X，Z 和方向键都不会转发。
+
+```yaml
+teleop:
+  keyboard:
+    axes: [forward_velocity, yaw_rate]
+    actions: [KeyX]
+```
+
+- `axes` 填项目命令轴的参数名。每个轴开放对应键盘 `bindings` 中的增减键。
+- `actions` 填离散 `mappings` 中的单键动作键码，使用完整的 `KeyboardEvent.code`，如 `KeyX` 或 `Space`。单字母、显示标签和动作数值都不能代替键码。更改动作绑定后要同步核对这里的授权。
+- 两个列表各自可省略，省略的列表为空。可用 `teleop: {keyboard: {}}` 关闭真机键盘遥控。`teleop: {}`、空值、重复项和首尾有空格的名称会报错。
+- 不要使用项目复活键、查看器的 Backspace 复位键或 Ctrl、Alt、Meta 修饰键。OMO 在启动策略时根据实际控制计划核对权限，不能通过重复使用同一按键带动未授权的命令。
+
+修改后重新部署项目。连接、启用时机和输入超时见[真机运行时的键盘控制](real-ros-port.md#真机运行时的键盘控制)。
 
 #### 按项目名称绑定 ROS 话题
 

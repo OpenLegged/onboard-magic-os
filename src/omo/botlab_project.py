@@ -133,6 +133,10 @@ class CompiledProject:
         return str(self._run.manifest.get("name") or "")
 
     @property
+    def respawn_key(self) -> str | None:
+        return (self._run.manifest.get("respawn") or {}).get("keyboard", {}).get("key")
+
+    @property
     def robot_sources(self) -> tuple[str, ...]:
         return tuple(item["source"] for item in self.robot_resources)
 

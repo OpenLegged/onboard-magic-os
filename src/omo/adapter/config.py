@@ -29,7 +29,7 @@ from .manifest import (
 from .project import resources
 from .routes import compile_routes, expand_groups
 
-_TOP = {"io", "lifecycle", "calibration", "inference", "sender_watchdog", "selfcheck"}
+_TOP = {"io", "lifecycle", "calibration", "inference", "sender_watchdog", "selfcheck", "teleop"}
 _IO = {"inputs", "outputs", "command_hz", "vendor_map", "services", "clocks"}
 _MEASUREMENTS = {"position": "rad", "velocity": "rad/s", "effort": "Nm"}
 _IMU = {"orientation", "angular_velocity", "linear_acceleration"}
@@ -141,6 +141,7 @@ def check_keys(document):
     doc = _keys(document, "", _TOP, errors)
     for name, keys in (
         ("inference", {"ort_threads", "cpu_affinity"}),
+        ("teleop", {"keyboard"}),
         ("sender_watchdog", {"health_s", "ttl_s", "target_timeout_s"}),
         ("calibration", {"device_id", "joints", "imu", "sine_max_velocity"}),
         ("lifecycle", {"on_start", "on_stop", "command_timeout_s"}),
@@ -148,6 +149,8 @@ def check_keys(document):
     ):
         if name in doc:
             _keys(doc[name], name, keys, errors)
+    if isinstance(doc.get("teleop"), dict) and "keyboard" in doc["teleop"]:
+        _keys(doc["teleop"]["keyboard"], "teleop.keyboard", {"axes", "actions"}, errors)
     if isinstance(doc.get("lifecycle"), dict):
         for section in ("on_start", "on_stop"):
             steps = doc["lifecycle"].get(section)

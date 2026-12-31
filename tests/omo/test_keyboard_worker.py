@@ -5,6 +5,8 @@ from dataclasses import replace
 import pytest
 
 from omo import _clock as time
+from omo._errors import AuthorityError
+from omo.adapter import load_manifest
 from omo.contract import JointSample
 from omo.real.keyboard import KeyboardSender
 from omo.real.worker import open_policy
@@ -38,12 +40,12 @@ def create_controller(sim):
 
 
 @contextmanager
-def drive(project, guard, *, startup=False):
+def drive(project, guard, *, startup=False, source=CONTROLLER):
     # A measured joint switches this test project between startup and running.
     phase = 'metrics["startup_phase"] = robot.joint_position().at(0) + 4' if startup else ''
-    (project / "controller.py").write_text(CONTROLLER.format(phase=phase))
+    (project / "controller.py").write_text(source.format(phase=phase))
     guard.clock = time.monotonic
-    with closing(KeyboardSender()) as sender, open_policy(
+    with closing(KeyboardSender(load_manifest(project).keyboard)) as sender, open_policy(
         project, lambda: True, guard, keyboard_fd=sender.reader.fileno()
     ) as link:
         assert link.keyboard
@@ -51,7 +53,8 @@ def drive(project, guard, *, startup=False):
         def step(*keys, reset=False, position=0.):
             time.sleep(max(0., link.due - guard.clock()))
             tick = guard.clock()
-            assert sender.send(list(keys), tick, reset=reset)
+            if not sender.awaiting_keys:
+                assert sender.send(list(keys), tick, reset=reset)
             # The SDK ramps on measurement time, independent of IPC jitter.
             stamp = STATE.stamp + link.sequence * .02
             joints = (JointSample("joint0", position, 0., 0.), JointSample("joint1", 0., 0., 0.))
@@ -69,6 +72,7 @@ def drive(project, guard, *, startup=False):
             while report is None and guard.clock() < deadline:
                 report = link.report(frame.sequence)
             assert report and tick <= report["drive_tick"] <= guard.clock()
+            sender.bind(report["drive_keys"])
             metrics = report["metrics"]
             assert [t.q_des for _, t in frame.targets] == pytest.approx(
                 [metrics["command_vx"], metrics["command_yaw"]]
@@ -76,6 +80,29 @@ def drive(project, guard, *, startup=False):
             return report
 
         yield step
+
+
+def test_live_project_selects_custom_axes_and_discrete_actions(project, rig):
+    source = CONTROLLER.replace("target_velocity", "forward_velocity").replace("KeyW", "KeyI")
+    source = source.replace("    {phase}", '''
+    action = robot.commands(keyboard=dict(mappings=[dict(key="KeyX", value=1), dict(key="KeyZ", value=2)]))
+    metrics["action"] = action.at(0)
+    ''')
+    with (project / "config/sim2real.yaml").open("a") as stream:
+        stream.write("\nteleop:\n  keyboard:\n    axes: [forward_velocity]\n    actions: [KeyX]\n")
+    with drive(project, rig.guard, source=source) as step:
+        assert set(step()["drive_keys"]) == {"KeyI", "KeyS", "KeyX"}
+        assert step("KeyI", "KeyX")["metrics"] == pytest.approx(dict(command_vx=.03, command_yaw=0., action=1.))
+        assert step("KeyI")["metrics"]["action"] == 0.
+        assert step(reset=True)["metrics"] == dict(command_vx=0., command_yaw=0., action=0.)
+
+
+def test_unbound_action_fails_before_worker_ready(project, rig):
+    with (project / "config/sim2real.yaml").open("a") as stream:
+        stream.write("\nteleop: {keyboard: {actions: [KeyR]}}\n")
+    with pytest.raises(AuthorityError, match=r"teleop.keyboard.actions.*KeyR"):
+        with drive(project, rig.guard):
+            pytest.fail("the worker must reject an unbound action before takeover")
 
 
 def test_keyboard_drives_bound_axes_and_reset_clears_ramps(project, rig):

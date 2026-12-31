@@ -15,7 +15,7 @@ from omo.adapter import (
     project_lifecycle,
     validate_manifest,
 )
-from omo.adapter.manifest import ManifestError, project_settings, read_yaml
+from omo.adapter.manifest import KeyboardTeleop, ManifestError, project_settings, read_yaml
 from tests.omo.conftest import (
     EXAMPLE,
     TEMPLATE,
@@ -204,6 +204,51 @@ def test_each_sender_watchdog_timeout_is_independent(arm, key):
     manifest = validate_manifest(arm, path=ARM_PATH)
     assert manifest.ready
     assert manifest.for_live("demo").required_protection == {"sender_watchdog": {key: 0.25}}
+
+
+@pytest.mark.parametrize(("config", "expected"), [
+    ({}, None),
+    ({"teleop": {"keyboard": {}}}, KeyboardTeleop()),
+    ({"teleop": {"keyboard": {"axes": [], "actions": []}}}, KeyboardTeleop()),
+    ({"teleop": {"keyboard": {"axes": ["forward_velocity", "yaw_rate"]}}},
+     KeyboardTeleop(axes=("forward_velocity", "yaw_rate"))),
+    ({"teleop": {"keyboard": {"actions": ["KeyX", "Digit4", "Space"]}}},
+     KeyboardTeleop(actions=("KeyX", "Digit4", "Space"))),
+    ({"teleop": {"keyboard": {"axes": ["height"], "actions": ["KeyX"]}}},
+     KeyboardTeleop(axes=("height",), actions=("KeyX",))),
+])
+def test_teleop_settings_distinguish_omitted_from_disabled(tmp_path, arm, config, expected):
+    path = profile_path(tmp_path)
+    path.write_text(yaml.safe_dump(config))
+    assert project_settings(path).keyboard == expected
+    profile = validate_manifest({**arm, **config}, path=ARM_PATH)
+    assert profile.ready
+    assert profile.for_live("demo").settings.keyboard == expected
+
+
+@pytest.mark.parametrize(("teleop", "problem"), [
+    (None, "teleop"), ([], "teleop"), ({}, "teleop"),
+    ({"gamepad": {}}, "teleop.gamepad"),
+    ({"keyboard": None}, "teleop.keyboard"),
+    ({"keyboard": []}, "teleop.keyboard"),
+    ({"keyboard": {"axis": []}}, "teleop.keyboard.axis"),
+    ({"keyboard": {"axes": "height"}}, "teleop.keyboard.axes"),
+    ({"keyboard": {"actions": None}}, "teleop.keyboard.actions"),
+    ({"keyboard": {"axes": ["height", "height"]}}, "teleop.keyboard.axes[1]"),
+    ({"keyboard": {"actions": ["KeyX", "KeyX"]}}, "teleop.keyboard.actions[1]"),
+    *(({"keyboard": {"axes": [v]}}, "teleop.keyboard.axes[0]")
+      for v in (1, False, None, [], {}, "", " ", "height ", " height")),
+    *(({"keyboard": {"actions": [v]}}, "teleop.keyboard.actions[0]")
+      for v in (None, True, "x", "1", "KeyX ", "KEYX", "KeyInvalid", "Backspace",
+                "ControlLeft", "ControlRight", "AltLeft", "AltRight", "MetaLeft", "MetaRight")),
+])
+def test_teleop_rejects_invalid_entries_with_field_path(tmp_path, arm, teleop, problem):
+    path = profile_path(tmp_path)
+    path.write_text(yaml.safe_dump({"teleop": teleop}))
+    with pytest.raises(ManifestError, match=re.escape(problem)):
+        project_settings(path)
+    with pytest.raises(ManifestError, match=re.escape(problem)):
+        validate_manifest({**arm, "teleop": teleop}, path=ARM_PATH)
 
 
 @pytest.mark.parametrize("threads", [1, 4, 64])
