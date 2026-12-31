@@ -33,7 +33,7 @@ classifiers = [
 dependencies = [
   "PyYAML>=6.0",
   "rfc8785>=0.1.4,<0.2",
-  "botlab-python @ git+https://github.com/OpenLegged/botlab-python@5fac86673a14de570b27fc4164d14edb44cbf0ce",
+  "botlab-python @ git+https://github.com/OpenLegged/botlab-python@a0a07588a6d6b97710fd02a4d5e6d7785e867eed",
 ]
 
 [project.urls]
