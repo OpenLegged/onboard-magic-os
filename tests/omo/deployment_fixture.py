@@ -57,6 +57,8 @@ def sim2real_document(profile):
                         for key, value in source["clocks"].items()}
 
     doc = {"io": io, "lifecycle": profile["lifecycle"]}
+    if "real_motion" in profile:
+        doc["real_motion"] = profile["real_motion"]
     if "inference" in profile:
         doc["inference"] = profile["inference"]
     calibration = profile.get("calibration")

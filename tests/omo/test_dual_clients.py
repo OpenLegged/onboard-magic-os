@@ -334,3 +334,30 @@ def test_start_claims_control_before_project_preparation(observed, monkeypatch, 
     else:
         assert reply["ok"], reply
         assert second.ask("stop")["run"]["released"]
+
+
+@pytest.mark.parametrize("fields,value", [({}, 0), ({"motion_id": 2}, 2)])
+def test_motion_choices_bound_to_paired_observation(board, fields, value):
+    _, (page, _) = board
+    profile = _profile().document
+    profile["calibration"]["device_id"] = DEVICE
+    profile["real_motion"] = {
+        "default": 0, "options": [{"value": 0, "label": "short"}, {"value": 2, "label": "long"}],
+    }
+    selection = deploy(page, profile, approve=True)
+    selection.pop("seconds")
+    selection["stream"] = STREAM
+    reply = page.ask("robot.observe", **selection)
+    assert reply["ok"] and reply["real_motion"] == profile["real_motion"]
+    while not page.samples:
+        assert page._read() is None
+    start = dict(mode="real", device=DEVICE, confirm_motion=True, **selection)
+    for changes in ({"motion_id": 1}, {"motion_id": False}, {"device": "different"},
+                    {"stream": STREAM[::-1] + "x"}, {"build_id": "0" * 64}):
+        assert not page.ask("start", **{**start, **changes})["ok"]
+        assert page.keeper._run is None
+    reply = page.ask("start", **start, **fields)
+    assert reply["ok"] and reply["run"]["start_motion"]["value"] == value, reply
+    target = dict(run_id=reply["run"]["id"], stream=STREAM)
+    assert not page.ask("robot.input", **target, motion_id=0)["ok"]
+    assert page.ask("stop", user_stop=True, **target)["ok"]
