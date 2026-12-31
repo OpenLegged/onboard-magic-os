@@ -149,3 +149,21 @@ Q1 报告的推理首帧差距（11.97 对 1.22 ms）约为本机的 100 倍，�
 - 只处理 `shared_session_pool()` 里的会话。经 `Model.predict` 或其他路径加载的模型不在此列。
 - 图级检查是白名单：含非标准域算子（如 `com.microsoft` 的 `Gelu`）或控制流的模型即使无状态也不会预热，日志以 `cannot verify a deterministic, stateless CPU graph` 说明。
 - 开启后 `open_policy` 的 stderr 多一行。现有测试在 `OMO_POLICY_WARMUP` 未设置的前提下断言 stderr 恰好一行；不要在跑测试的环境里全局设置它。
+
+## 2026-12-31 RK3588 补验（按本轮指定设备）
+
+Orange Pi 5 Plus、Linux ARM64、Python 3.10、CPUExecutionProvider 单线程。隔离网络，使用真实策略子进程和虚拟关节输入。每组先冷后暖，各启动独立进程；每档运行 30 帧，共 10 对。模型为两输入的循环累加器，检查每步调用一次、循环状态及全部目标。复现单组：
+
+```sh
+OMO_WARMUP_REPORT=tmp/bench/1 python -m pytest -s tests/omo/test_benchmark_warmup.py -k real_worker
+python -m scripts.benchmark_warmup --cold tmp/bench/1/cold.json --warm tmp/bench/1/warm.json
+```
+
+各组中位数，单位 ms，顺序为关闭 / 开启：
+
+- 策略就绪 1188.2239 / 1197.4102；预热阶段本身 1.0545。进程就绪差还包含调度和加载波动。
+- 首帧测量准备 0.5788 / 0.5822，模型推理 0.1140 / 0.0802，计算总计 3.4263 / 3.3770。逐组扣除准备与推理后的其余计算 2.7225 / 2.7077，仍占主要部分。
+- 首帧从请求到回复 4.5364 / 4.5099，两组超过 20 ms 均为 0/10；600 帧按冷热配对，全部目标逐值一致。
+- 先在每轮的后 29 帧取计算耗时分位数，再跨轮取中位数：p50 为 0.3473 / 0.3503，p95 为 0.5174 / 0.7150，p99 为 0.8044 / 0.9286。
+
+此模型上首帧推理略降，未见后续延迟改善，保持默认关闭。时间终点是工作进程回复，未测试执行器发布。此数据仅适用于 RK3588 上的测试模型；原始 Q1 Boxing 工况仍无复测数据。
