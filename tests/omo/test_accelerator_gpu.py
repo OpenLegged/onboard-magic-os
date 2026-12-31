@@ -242,14 +242,19 @@ def test_model_threads_hardware_runtime_and_device_visibility_invalidate_cache(b
     assert list(runtime.selected()) == [runtime.digest(NEGATE_ONNX)]
 
 
-@pytest.mark.parametrize("name,value", [
-    ("OMO_ORT_PROVIDER", CPU), ("OMO_ORT_PROVIDER", CUDA), ("OMO_ACCELERATORS", ""),
-])
-def test_explicit_controller_policy_wins_over_auto_cache(board, device, monkeypatch, name, value):
+def test_explicit_controller_policy_wins_over_auto_cache(board, device, monkeypatch):
     auto.prepare_project(board)
     assert runtime.selected()
-    monkeypatch.setenv(name, value)
+    monkeypatch.setenv("OMO_ACCELERATORS", "")
     assert not auto.converts() and not runtime.selected() and auto.prepare_project(board) == []
+
+
+@pytest.mark.parametrize("provider", [CPU, CUDA])
+def test_pinned_ort_provider_keeps_the_verified_gpu_choice(board, device, monkeypatch, provider):
+    lines = auto.prepare_project(board)
+    monkeypatch.setenv("OMO_ORT_PROVIDER", provider)
+    assert auto.converts() and runtime.selected()[KEY].spec["backend"] == "tensorrt"
+    assert auto.prepare_project(board) == lines and device.workers == [board / "a.onnx"]
 
 
 def test_engine_tampering_rejected_at_open_and_repaired_in_simulation(board, device):

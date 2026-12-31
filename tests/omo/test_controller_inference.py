@@ -136,6 +136,30 @@ def test_pool_uses_configured_threads_and_reports_actual_session_once(monkeypatc
     assert pool.session_info() == {}
 
 
+@pytest.mark.parametrize("provider, options, fallbacks, parsed_options, parsed_fallbacks", [
+    ("TensorrtExecutionProvider", '{"trt_fp16_enable":true,"trt_engine_cache_enable":true}',
+     "CUDAExecutionProvider,CPUExecutionProvider",
+     {"trt_fp16_enable": True, "trt_engine_cache_enable": True}, ["CUDAExecutionProvider", CPU]),
+    ("QNNExecutionProvider", '{"backend_path":"libQnnHtp.so"}', "CPUExecutionProvider",
+     {"backend_path": "libQnnHtp.so"}, [CPU]),
+])
+def test_provider_options_and_fallbacks_reach_the_controller(
+    monkeypatch, provider, options, fallbacks, parsed_options, parsed_fallbacks,
+):
+    monkeypatch.setenv("OMO_ORT_PROVIDER", provider)
+    monkeypatch.setenv("OMO_ORT_PROVIDER_OPTIONS", options)
+    monkeypatch.setenv("OMO_ORT_FALLBACK_PROVIDERS", fallbacks)
+    monkeypatch.setenv("BOTLAB_HIL_GATEWAY_TOKEN", "do-not-leak")
+    env = manage._host_environment()
+    assert (env["OMO_ORT_PROVIDER"], env["OMO_ORT_PROVIDER_OPTIONS"], env["OMO_ORT_FALLBACK_PROVIDERS"]) == (
+        provider, options, fallbacks)
+    assert "BOTLAB_HIL_GATEWAY_TOKEN" not in env
+    # The controller parses what the gateway passed: the contract's TensorRT and QNN examples.
+    info = controller_inference_info(available=[provider, "CUDAExecutionProvider", CPU])
+    assert info["provider"] == provider
+    assert info["provider_options"] == parsed_options and info["fallback_providers"] == parsed_fallbacks
+
+
 def test_deployed_control_plan_reports_inference_on_its_normal_telemetry_path(deployed, monkeypatch):
     from contextlib import closing
 
