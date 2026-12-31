@@ -7,8 +7,8 @@
 // The spec names the scene the page shows: its dimensions, where the robot is at each step the page
 // steps, and what its sensors read there. The page pairs, opens the pipe, asks the device to start
 // the deployed project, steps in lockstep for the spec's steps, asks it to stop, and is done at the
-// host's STOP. It then writes what it saw as
-// one JSON line to stdout and exits.
+// host's STOP, the device's reply to that stop and the run's end told as an event — whichever of
+// the three comes last. It then writes what it saw as one JSON line to stdout and exits.
 //
 // Vite normally resolves these extensionless TypeScript imports.
 import { readFileSync } from 'node:fs';
@@ -30,6 +30,12 @@ const spec = JSON.parse(readFileSync(specFile, 'utf8'));
 const report = { commands: [], receipts: [], failures: [], telemetry: [], subscriptions: [], states: 0, replies: [], events: [] };
 let shown = 0;  // the step the page shows
 let nodes = {};  // kind of sensor -> its node id, as the reset subscribed it
+// What the page waits for once it asked the device to stop. The host's STOP comes first — the
+// controller process ends only once the host has its receipt — and the device's reply to the stop
+// and the run's end told as an event follow once that process has ended, from two of the service's
+// threads in either order. On a loaded machine that is a second or more past the STOP, so each is
+// waited for by name, not for a time.
+const awaited = { stop: false, reply: false, ended: false };
 
 function base64(text) {
   return Uint8Array.from(Buffer.from(text, 'base64'));
@@ -93,9 +99,12 @@ const sim = new OmoWireSim({
   onReceipt(receipt) {
     report.receipts.push({ accepted: receipt.accepted, sequence: receipt.sequence, reason: receipt.reason, kind: receipt.kind });
     // A deployed project runs until the page stops it: once the spec's steps were taken, the
-    // page asks the device to stop — as its Stop button does — and is done at the host's STOP.
+    // page asks the device to stop — as its Stop button does. The host's STOP is the first of
+    // the signals it waits for before it is done; the stop's reply and the run's end are the
+    // others, taken in `aside`.
     if (receipt.kind === 'stop') {
-      setTimeout(finish, 150);
+      awaited.stop = true;
+      settle();
     } else if (!stopping && report.commands.length >= spec.steps) {
       stopping = true;
       send(encodeOmoControlFrame(OMO_MANAGE_REQUEST, JSON.stringify({ id: 2, op: 'stop' }), { seq: 2 }));
@@ -103,9 +112,19 @@ const sim = new OmoWireSim({
   },
   onFailure(error) { report.failures.push(String(error instanceof Error ? error.message : error)); },
   aside(frame) {
-    if (frame.type === 0x13) report.replies.push(frame.document);
-    else if (frame.type === 0x14) report.events.push(frame.document);
-    else return false;
+    if (frame.type === 0x13) {
+      report.replies.push(frame.document);
+      if (frame.document.id === 2) {
+        awaited.reply = true;
+        settle();
+      }
+    } else if (frame.type === 0x14) {
+      report.events.push(frame.document);
+      if (frame.document.event === 'run.ended') {
+        awaited.ended = true;
+        settle();
+      }
+    } else return false;
     return true;
   },
 });
@@ -133,6 +152,10 @@ socket.onmessage = (event) => {
 };
 
 let done = false;
+// Done at every signal the stop was waited for, whichever came last.
+function settle() {
+  if (awaited.stop && awaited.reply && awaited.ended) finish();
+}
 function finish(code = 0) {
   if (done) return;
   done = true;
@@ -142,6 +165,7 @@ function finish(code = 0) {
   });
 }
 setTimeout(() => {
-  report.failures.push('the page was still waiting after 60 s');
+  const waiting = Object.keys(awaited).filter((signal) => !awaited[signal]);
+  report.failures.push(`the page was still waiting after 60 s${waiting.length ? ` for ${waiting.join(', ')}` : ''}`);
   finish(2);
 }, 60000).unref();
