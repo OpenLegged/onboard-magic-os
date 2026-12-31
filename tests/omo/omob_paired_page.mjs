@@ -150,11 +150,6 @@ const sim = new OmoWireSim({
 });
 
 let stopping = false;
-let stopReceived = false;
-function finishIfStopped() {
-  // The service replies after the controller has exited. Process teardown has no fixed duration.
-  if (stopReceived && report.replies.some(reply => reply.id === 2)) finish();
-}
 
 let paired = false;
 socket.onmessage = (event) => {
