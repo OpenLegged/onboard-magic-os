@@ -850,6 +850,7 @@ class Keeper:
             "robot.close": self._detach,
             "robot.alive": self._alive,
             "robot.input": self._input,
+            "hil.preview": self._preview,
             "ros.topics": self._ros_topics,
             "ownership.approve": self._approve,
             "reset": self._reset,
@@ -1871,6 +1872,7 @@ class Keeper:
             "runtime": {**runtime, "inference": inference},
             "ros": self._ros,
             "simulation": simulation,
+            **({"rgb_preview": True} if not physical and self._channel is not None else {}),
             "pid": process.pid,
             "started_at": time.time(),
         }
@@ -1898,7 +1900,23 @@ class Keeper:
                 numbers.append(self._last["id"])
         return max(numbers) + 1
 
-    def _reset(self, request: dict) -> dict:
+    def _preview(self, request):
+        from .preview import read
+
+        self._paired()
+        run = self._hil_run(request)
+        sensor = request.get("sensor")
+        if not isinstance(sensor, str) or not sensor or len(sensor.encode()) > 256 or "\n" in sensor:
+            raise Refused("Expected an RGB sensor ID")
+        if not run.record.get("rgb_preview") or run.connection != self._connection:
+            raise Refused("No RGB preview for this connection")
+        folder = run.worker.folder if run.worker else run.workspace.name
+        try:
+            return read(folder, sensor)
+        except (OSError, ValueError) as exc:
+            raise Refused(f"RGB preview unavailable: {exc}") from exc
+
+    def _hil_run(self, request):
         project, build = _build(request)
         number = request.get("run_id")
         with self._lock:
@@ -1907,6 +1925,11 @@ class Keeper:
                     or type(number) is not int or number != run.record["id"]
                     or project != run.record["project"] or build != run.record["build_id"]):
                 raise Refused("the requested controller is not running")
+        return run
+
+    def _reset(self, request: dict) -> dict:
+        run = self._hil_run(request)
+        number = run.record["id"]
         if run.record["mode"] == "real":
             raise Refused("Stop the real controller before resetting")
         if self._channel is None:

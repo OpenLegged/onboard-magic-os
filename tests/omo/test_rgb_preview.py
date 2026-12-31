@@ -1,4 +1,4 @@
-"""Contract with the pinned native host. These frames never traverse the HIL wire."""
+"""Contract with the pinned native host and the independent HIL preview reader."""
 
 import numpy as np
 from botlab import open_headless
@@ -62,3 +62,26 @@ cameraXyaxes: [0, -1, 0, 0, 0, 1]
         assert np.all(run.latest_rgb_preview("right") == 0.75)
         run.reset()
         assert run.latest_rgb_preview("right") is None
+
+
+def test_preview_reader_pulls_latest_without_buffering(tmp_path):
+    from omo.preview import read, serve
+
+    class Session:
+        calls = 0
+        frame = None
+
+        def latest_rgb_preview(self, sensor):
+            self.calls += 1
+            return self.frame if sensor == "left" else None
+
+    session = Session()
+    with serve(tmp_path, session):
+        for i in range(256):
+            session.frame = np.full((1, 1, 3), i / 255)
+        assert not session.calls
+        assert read(tmp_path, "left") == {"height": 1, "width": 1, "rgb": "////"}
+        assert read(tmp_path, "right") == {"rgb": None}
+        session.frame = None
+        assert read(tmp_path, "left") == {"rgb": None}
+    assert read(tmp_path, "left") == {"rgb": None}

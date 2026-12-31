@@ -86,6 +86,7 @@ class CompiledProject:
         self._gravity_guard = load_gravity_guard(directory)
         try:
             self._run = open_project(directory)
+            self.directory = self._run.directory
         except BotLabError as exc:
             raise AdapterError(str(exc)) from exc
         from botlab._control import ControllerInput

@@ -938,6 +938,10 @@ def run_direct(project, service_fd: int, page_fd: int, *, timeout: float, second
                 loading.control_again()
             describe(host)
             print(f"adapter: {adapter.target_id} on the page link the service handed over", flush=True)
+            if host.project.session.has_custom_controller:
+                from .preview import serve
+                with serve(host.project.directory, host.project.session):
+                    return run(host, seconds, terminate=True)
             return run(host, seconds, terminate=True)
     finally:
         _hand_back(port, page, sim, link, timing)
