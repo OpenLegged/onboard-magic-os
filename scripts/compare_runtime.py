@@ -71,6 +71,31 @@ def compare_step(web, native, atol):
     return None
 
 
+def step_problem(sample, side, previous, controllers):
+    """Defects of one recorded step on its own, so an equal defect on both sides cannot pass.
+
+    A reset step may restart the index from 0; every other step must increase it. The web
+    recording is the reference: lacking a declared controller it cannot verify the native run
+    (NO_INPUT), while the native run lacking or adding one is a regression.
+    """
+    index = sample["index"]
+    if index < 0:
+        return dict(category=PROTOCOL, field="index", trace=side, expected=">= 0", actual=index)
+    if previous is not None and index <= previous and not (sample["reset"] and index == 0):
+        return dict(category=PROTOCOL, field="index", trace=side, expected=f"> {previous}", actual=index)
+    if "output" not in sample:
+        return dict(category=NO_INPUT if side == "web" else REGRESSION, field="output", trace=side)
+    output = sample["output"]
+    if not isinstance(output, dict):
+        return dict(category=PROTOCOL, field="output", trace=side)
+    absent = [name for name in controllers if name not in output]
+    undeclared = [key for key in output if key not in controllers]
+    if absent or undeclared:
+        return dict(category=NO_INPUT if side == "web" else REGRESSION, field="output", trace=side,
+                    absent=absent, undeclared=undeclared)
+    return None
+
+
 def compare_trace(web, native, atol):
     for trace in (web, native):
         if trace.get("format") != FORMAT or type(trace.get("version")) is not int or trace["version"] != 1:
@@ -86,12 +111,17 @@ def compare_trace(web, native, atol):
     for trace in (web, native):
         if not isinstance(trace["controllers"], list) or not trace["controllers"]:
             return dict(category=NO_INPUT, field="controllers")
+        if any(not isinstance(name, str) or not name.strip() for name in trace["controllers"]):
+            return dict(category=PROTOCOL, field="controllers")
+        if len(set(trace["controllers"])) != len(trace["controllers"]):
+            return dict(category=NO_INPUT, field="controllers", reason="duplicate")
         if not isinstance(trace["steps"], list):
             return dict(category=PROTOCOL, field="steps")
+    controllers, previous = web["controllers"], {"web": None, "native": None}
     for i, step in enumerate(web["steps"]):
         if i >= len(native["steps"]):
             return dict(category=NO_INPUT, field="steps", step=i)
-        for sample in (step, native["steps"][i]):
+        for side, sample in (("web", step), ("native", native["steps"][i])):
             if not isinstance(sample, dict):
                 return dict(category=PROTOCOL, step=i, field="steps")
             if type(sample.get("reset")) is not bool or type(sample.get("index")) is not int:
@@ -101,6 +131,10 @@ def compare_trace(web, native, atol):
                     return dict(category=NO_INPUT, step=i, field=key)
             if sample["dt"] <= 0:
                 return dict(category=PROTOCOL, step=i, field="dt")
+            found = step_problem(sample, side, previous[side], controllers)
+            if found:
+                return dict(found, step=i)
+            previous[side] = sample["index"]
         found = compare_step(step, native["steps"][i], atol)
         if found:
             return dict(found, step=i)
