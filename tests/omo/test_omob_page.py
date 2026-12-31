@@ -164,13 +164,29 @@ def assert_display_rate(entries):
 PAIRED_HARNESS = Path(__file__).with_name("omob_paired_page.mjs")
 
 
-def test_botlab_page_runs_a_deployed_project_through_the_paired_service(tmp_path, monkeypatch):
+PREVIEW = """from botlab import Controller, Robot, Sensor, project
+project("Preview", control_hz=50, physics_hz=200)
+robot = Robot("robot.xml", config={config!r})
+front = Sensor(robot, name="front", config={{"outputMode": "rgbd", "width": 2, "height": 1}})
+
+class Preview(Controller):
+    def step(self, observation, frame):
+        front.preview_rgb([1., 0., 0., 0., 1., 0.])
+        return [0., 0.]
+
+def create_controller(sim):
+    return Preview(robot)
+"""
+
+
+@pytest.mark.parametrize("preview", [False, True])
+def test_botlab_page_runs_a_deployed_project_through_the_paired_service(tmp_path, monkeypatch, preview):
     """BotLab's own page code against the paired service: the HIL handshake and pipe over the
     gateway, the page's scene described, the project started from the page — and the run's
     controller process taking the page link over, computing every period on the state the page
     showed for it, until its STOP."""
     engine = checkout()
-    folder = write_arm_project(tmp_path / "arm", controller=CONTROLLER)
+    folder = write_arm_project(tmp_path / "arm", controller=PREVIEW if preview else CONTROLLER)
     monkeypatch.setenv("PYTHONPATH", str(Path(serve.__file__).resolve().parents[2]))
     monkeypatch.setenv("BOTLAB_HIL_GATEWAY_TOKEN", TOKEN)
     started = queue.Queue()
@@ -193,7 +209,7 @@ def test_botlab_page_runs_a_deployed_project_through_the_paired_service(tmp_path
     try:
         with closing(CompiledProject(folder)) as model:
             spec = tmp_path / "scene.json"
-            spec.write_text(json.dumps(what_the_page_shows(model)))
+            spec.write_text(json.dumps(dict(what_the_page_shows(model), preview=preview)))
             # The page's management, as the page's own device code does it: deploy over this link...
             with session_socket(url), browser_socket(url) as ws, closing(WireBus()) as page:
                 open_pipe(ws)
@@ -239,11 +255,14 @@ def test_botlab_page_runs_a_deployed_project_through_the_paired_service(tmp_path
     assert [receipt["sequence"] for receipt in report["receipts"] if receipt["kind"] == "control"] == list(range(1, taken + 1))
     assert all(receipt["accepted"] for receipt in report["receipts"])
     assert report["receipts"][-1]["kind"] == "stop"
-    assert_display_rate(report["telemetry"][1:taken + 1])
+    if preview:
+        assert report["preview"] == [1, 0, 0, 0, 1, 0]
+    else:
+        assert_display_rate(report["telemetry"][1:taken + 1])
     start = [reply for reply in report["replies"] if reply.get("id") == 1]
     assert start and start[0]["ok"] and start[0]["run"]["state"] == "running", report["replies"]
     stop = [reply for reply in report["replies"] if reply.get("id") == 2]
     assert stop and stop[0]["ok"] and stop[0]["run"]["ended"] == "stopped", report["replies"]
     assert [event["event"] for event in report["events"]] == ["run.ended"]
     assert report["events"][0]["run"]["stop_confirmed"] is True
-    assert nodes, subscription
+    assert nodes or preview, subscription

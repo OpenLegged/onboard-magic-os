@@ -53,12 +53,16 @@ function sample(step) {
     sensors[nodes['obs-height-scan']] = [{ kind: 'float', dims: [reading.scan.length], data: Float32Array.from(reading.scan), sampleSeq: step + 1 }];
   }
   return {
+    ...(spec.preview ? { simData: { ctrl: new Float64Array(spec.nu), actuator_force: new Float64Array(spec.nu) } } : {}),
     time: spec.time + step * spec.period, qpos: Float64Array.from(spec.qpos), qvel: Float64Array.from(spec.qvel),
     ...(step > 0 ? { controls: [{ type: 'keys', pressed: ['KeyW'] }] } : {}),
     ...(Object.keys(sensors).length ? { sensors } : {}),
   };
 }
 
+let resolvePreview;
+let preview;
+const Preview = spec.preview ? (await import(new URL('omoPreview.ts', hil))).OmoPreview : null;
 const socket = new WebSocket(url, { headers: { Origin: origin } });
 socket.binaryType = 'arraybuffer';
 socket.onopen = () => send(encodeHilMessage({ op: 'hello' }));
@@ -97,14 +101,30 @@ const sim = new OmoWireSim({
       stopReceived = true;
       finishIfStopped();
     } else if (!stopping && report.commands.length >= spec.steps) {
+      if (spec.preview && !report.preview) {
+        if (!preview) {
+          const run = report.replies.find(reply => reply.id === 1)?.run;
+          if (!run) return;
+          preview = new Preview(run, params => new Promise(resolve => {
+            resolvePreview = resolve;
+            send(encodeOmoControlFrame(OMO_MANAGE_REQUEST, JSON.stringify({ id: 3, op: 'hil.preview', ...params }), { seq: 2 }));
+          }), error => report.failures.push(String(error)));
+        }
+        const result = preview.read('front', [1, 2, 3], performance.now());
+        if (!result && !report.failures.length && report.commands.length < 300) return;
+        report.preview = result && Array.from(result);
+        preview.close();
+      }
       stopping = true;
-      send(encodeOmoControlFrame(OMO_MANAGE_REQUEST, JSON.stringify({ id: 2, op: 'stop' }), { seq: 2 }));
+      send(encodeOmoControlFrame(OMO_MANAGE_REQUEST, JSON.stringify({ id: 2, op: 'stop' }), { seq: spec.preview ? 3 : 2 }));
     }
   },
   onFailure(error) { report.failures.push(String(error instanceof Error ? error.message : error)); },
   aside(frame) {
     if (frame.type === 0x13) {
       report.replies.push(frame.document);
+      if (frame.document.ok === false) { report.failures.push(frame.document.error); finish(1); return; }
+      if (frame.document.id === 3) resolvePreview(frame.document);
       finishIfStopped();
     } else if (frame.type === 0x14) report.events.push(frame.document);
     else return false;
