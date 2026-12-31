@@ -189,7 +189,14 @@ def test_botlab_page_runs_a_deployed_project_through_the_paired_service(tmp_path
     controller process taking the page link over, computing every period on the state the page
     showed for it, until its STOP."""
     engine = checkout()
-    folder = write_arm_project(tmp_path / "arm", controller=PREVIEW if preview else CONTROLLER)
+    # Keep the camera and scan inputs in the paired run, with a real model call
+    # whose telemetry must cross the same link as the command.
+    policy = CONTROLLER.replace("import PolicyController", "import Model, PolicyController").replace(
+        "front.rgb().at(4)", 'Model("identity.onnx")(front.rgb().at(4))',
+    )
+    folder = write_arm_project(tmp_path / "arm", controller=PREVIEW if preview else policy)
+    if not preview:
+        (folder / "identity.onnx").write_bytes((Path(__file__).parents[1] / "assets/identity.onnx").read_bytes())
     monkeypatch.setenv("PYTHONPATH", str(Path(serve.__file__).resolve().parents[2]))
     monkeypatch.setenv("BOTLAB_HIL_GATEWAY_TOKEN", TOKEN)
     started = queue.Queue()
@@ -261,7 +268,12 @@ def test_botlab_page_runs_a_deployed_project_through_the_paired_service(tmp_path
     if preview:
         assert report["preview"] == [[1, 0, 0, 0, 1, 0], [0, 0, 1, 0, 1, 0], None]
     else:
-        assert_display_rate(report["telemetry"][1:taken + 1])
+        entries = report["telemetry"][1:taken + 1]
+        assert_display_rate(entries)
+        assert any(entries)
+        for entry in entries:
+            if entry is not None:
+                assert entry["calls"] == 1 and 0 < entry["inference_ms"] <= entry["compute_ms"], entry
     start = [reply for reply in report["replies"] if reply.get("id") == 1]
     assert start and start[0]["ok"] and start[0]["run"]["state"] == "running", report["replies"]
     stop = [reply for reply in report["replies"] if reply.get("id") == 2]

@@ -8,6 +8,7 @@ import socket
 from contextlib import closing, contextmanager
 from dataclasses import replace
 from pathlib import Path
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
@@ -69,28 +70,29 @@ def released(monkeypatch):
     return log
 
 
+def _tensor(name, dims):
+    return onnx.helper.make_tensor_value_info(name, onnx.TensorProto.FLOAT, dims)
+
+
+def _save(path, inputs, outputs, nodes):
+    graph = onnx.helper.make_graph(nodes, path.stem, inputs, outputs)
+    model = onnx.helper.make_model(graph, opset_imports=[onnx.helper.make_opsetid("", 13)])
+    model.ir_version = 9
+    onnx.checker.check_model(model)
+    onnx.save(model, str(path))
+
+
 @pytest.fixture(scope="module")
 def models(tmp_path_factory):
     """Two tiny float32 models: a recurrent state that sums its inputs, and a dynamic input."""
     folder = tmp_path_factory.mktemp("warmup")
-
-    def tensor(name, dims):
-        return onnx.helper.make_tensor_value_info(name, onnx.TensorProto.FLOAT, dims)
-
-    def save(name, inputs, outputs, nodes):
-        graph = onnx.helper.make_graph(nodes, name, inputs, outputs)
-        model = onnx.helper.make_model(graph, opset_imports=[onnx.helper.make_opsetid("", 13)])
-        model.ir_version = 9
-        onnx.checker.check_model(model)
-        onnx.save(model, str(folder / f"{name}.onnx"))
-
-    save("accum", [tensor("obs", [1, 1]), tensor("state_in", [1, 1])],
-         [tensor("action", [1, 1]), tensor("state", [1, 1])], [
-             onnx.helper.make_node("Add", ["obs", "state_in"], ["action"]),
-             onnx.helper.make_node("Add", ["state_in", "obs"], ["state"]),
-         ])
-    save("dynamic", [tensor("obs", ["batch", 1])], [tensor("action", ["batch", 1])],
-         [onnx.helper.make_node("Identity", ["obs"], ["action"])])
+    _save(folder / "accum.onnx", [_tensor("obs", [1, 1]), _tensor("state_in", [1, 1])],
+           [_tensor("action", [1, 1]), _tensor("state", [1, 1])], [
+               onnx.helper.make_node("Add", ["obs", "state_in"], ["action"]),
+               onnx.helper.make_node("Add", ["state_in", "obs"], ["state"]),
+           ])
+    _save(folder / "dynamic.onnx", [_tensor("obs", ["batch", 1])], [_tensor("action", ["batch", 1])],
+           [onnx.helper.make_node("Identity", ["obs"], ["action"])])
     return folder
 
 
@@ -255,6 +257,48 @@ def test_run_skips_a_session_that_is_not_cpu_only(monkeypatch, released):
     record = warmup.run(pool)
     assert record["status"] == "skipped" and released == []
     assert record["sessions"] == {"gpu": {"status": "skipped", "reason": f"not CPU-only: ['CUDAExecutionProvider', '{CPU}']"}}
+
+
+class Raw:
+    """What a binding of the right type may wrap when it is not onnxruntime.InferenceSession."""
+
+    def get_providers(self):
+        return [CPU]
+
+    def get_inputs(self):
+        return [SimpleNamespace(name="obs", shape=[1, 1])]
+
+    def get_session_options(self):
+        return ort.SessionOptions()
+
+
+def test_run_skips_graphs_it_cannot_verify_and_wrappers_it_cannot_look_through(tmp_path, released):
+    from botlab._runtime._processors._ort_binding import _OrtSession, bound_session
+
+    pool = OnnxSessionPool()
+    pool.get("policy", str(IDENTITY))
+    # Random output is stateless in ORT but not deterministic: refused by the graph check.
+    noisy = tmp_path / "noisy.onnx"
+    _save(noisy, [_tensor("obs", [1, 1])], [_tensor("action", [1, 1])], [
+        onnx.helper.make_node("RandomNormal", [], ["noise"], mean=0., scale=1., shape=[1, 1],
+                              dtype=onnx.TensorProto.FLOAT),
+        onnx.helper.make_node("Add", ["obs", "noise"], ["action"]),
+    ])
+    pool.get("noisy", str(noisy))
+    # The pool's own mapping: ORT built from a path keeps no bytes to verify the graph with,
+    # and the right binding type around something that is not an InferenceSession.
+    pool._sessions["path"] = bound_session(ort.InferenceSession(str(IDENTITY), providers=[CPU]))
+    pool._sessions["raw"] = _OrtSession(Raw())
+
+    record = warmup.run(pool)
+
+    assert {key: item["status"] for key, item in record["sessions"].items()} == {
+        "policy": "warmed", "noisy": "skipped", "path": "skipped", "raw": "skipped"}
+    refused = "cannot verify a deterministic, stateless CPU graph"
+    assert record["sessions"]["noisy"]["reason"] == refused
+    assert record["sessions"]["path"]["reason"] == refused
+    assert record["sessions"]["raw"]["reason"] == "unsupported ONNX session wrapper"
+    assert released == ["released"]
 
 
 def test_a_project_without_models_reports_nothing_to_warm():
