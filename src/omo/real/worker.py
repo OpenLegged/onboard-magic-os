@@ -119,7 +119,8 @@ def compute_worker(folder, fd, display_fd, keyboard_fd=None, *, prepared=None):
                 project = policy.controller.project
                 keyboard = None
                 if keyboard_fd is not None:
-                    keys = DriveKeys(keyboard_fd, project.session.command_plans())
+                    keys = DriveKeys(keyboard_fd, project.session.command_plans(),
+                                     policy.controller.manifest.keyboard, project.respawn_key)
                     if keys.keys:
                         keyboard = keys
                 layout = _layout(policy.controller.manifest)

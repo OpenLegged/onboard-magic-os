@@ -1802,7 +1802,7 @@ class Keeper:
                         if prefer:
                             options["policy_prefer"] = True
                     if "calibration" not in physical:
-                        keyboard = KeyboardSender()
+                        keyboard = KeyboardSender(settings.keyboard)
                         reader = keyboard.reader.fileno()
                         if worker:
                             fds = stack.enter_context(worker.policy(reader))
@@ -2012,8 +2012,11 @@ class Keeper:
             for line in run.process.stdout:
                 if physical and line.startswith(robot_sample.PREFIX):
                     with suppress(Exception):
-                        self._stream_frame(run.connection, robot_sample.frame(
-                            run.record["stream"], robot_sample.body(line)))
+                        body = robot_sample.body(line)
+                        if run.keyboard is not None and run.keyboard.awaiting_keys:
+                            sample, _ = robot_sample.head(body)
+                            run.keyboard.bind(sample.get("telemetry", {}).get("drive_keys"))
+                        self._stream_frame(run.connection, robot_sample.frame(run.record["stream"], body))
                     continue
                 if physical and line.strip() == "omo-restoring":
                     run.record = {**run.record, "restoring": True}

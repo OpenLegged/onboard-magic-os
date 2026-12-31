@@ -59,6 +59,8 @@ def sim2real_document(profile):
     doc = {"io": io, "lifecycle": profile["lifecycle"]}
     if "inference" in profile:
         doc["inference"] = profile["inference"]
+    if "teleop" in profile:
+        doc["teleop"] = profile["teleop"]
     calibration = profile.get("calibration")
     if calibration:
         doc["calibration"] = {key: calibration[key] for key in ("device_id", "joints", "imu", "sine_max_velocity")
