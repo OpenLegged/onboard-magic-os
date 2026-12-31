@@ -62,8 +62,12 @@ def target() -> tuple[str, str] | None:
 
 
 def enabled() -> bool:
-    """An explicit artifact list, an empty one (--no-accelerators) or a pinned ORT provider wins."""
-    return "OMO_ACCELERATORS" not in os.environ and os.environ.get("OMO_ORT_PROVIDER", "auto") == "auto"
+    """Only an explicit artifact list or an empty one (--no-accelerators) turns the automatic choice off.
+
+    A pinned ``OMO_ORT_PROVIDER`` binds the models that stay on ONNX Runtime. The board's own
+    RKNN, BPU, Huixi and GPU choices are still made.
+    """
+    return "OMO_ACCELERATORS" not in os.environ
 
 
 def project_backend() -> str | None:

@@ -265,12 +265,19 @@ def test_timeout_does_not_publish_and_can_retry(board, monkeypatch):
     assert prepare(board)[1][KEY]
 
 
-@pytest.mark.parametrize("setting,value", [("OMO_ACCELERATORS", ""), ("OMO_ORT_PROVIDER", "CPUExecutionProvider")])
-def test_board_override_skips_bundled_models(board, monkeypatch, setting, value):
+def test_board_override_skips_bundled_models(board, monkeypatch):
     pack(board)
-    monkeypatch.setenv(setting, value)
+    monkeypatch.setenv("OMO_ACCELERATORS", "")
     assert not auto.converts() and prepare(board) == ([], {})
     assert not auto.cache_home().exists()
+
+
+def test_pinned_ort_provider_still_prepares_bundled_models(board, monkeypatch):
+    pack(board)
+    monkeypatch.setenv("OMO_ORT_PROVIDER", "CPUExecutionProvider")
+    assert auto.converts() and auto.project_backend() == "bpu"
+    lines, choices = prepare(board)
+    assert lines == ["omo: renamed.onnx: BPU"] and choices[KEY].spec["backend"] == "bpu"
 
 
 def test_omo_sim_loads_the_verified_bpu_and_restores_environment(board, hbm, deployed, capsys):

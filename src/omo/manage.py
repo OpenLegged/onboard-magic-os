@@ -660,7 +660,8 @@ def _host_environment(*, ort_threads: int | None = None) -> dict[str, str]:
              "DYLD_LIBRARY_PATH", "VIRTUAL_ENV", "AMENT_PREFIX_PATH", "COLCON_PREFIX_PATH",
              "CMAKE_PREFIX_PATH", "CYCLONEDDS_URI", "FASTRTPS_DEFAULT_PROFILES_FILE",
              "CUDA_VISIBLE_DEVICES", "NVIDIA_VISIBLE_DEVICES", "CUDA_DEVICE_ORDER",
-             "OMO_ORT_PROVIDER", "OMO_ORT_THREADS", "OMO_ORT_CPU_OPT", "OMO_ACCELERATORS", "OMO_ROS_VERSION"}
+             "OMO_ORT_PROVIDER", "OMO_ORT_PROVIDER_OPTIONS", "OMO_ORT_FALLBACK_PROVIDERS",
+             "OMO_ORT_THREADS", "OMO_ORT_CPU_OPT", "OMO_ACCELERATORS", "OMO_ROS_VERSION"}
     prefixes = ("ROS_", "RMW_", "MUJOCO_", "OMP_", "OPENBLAS_", "LC_")
     env = {k: v for k, v in os.environ.items() if k in names or k.startswith(prefixes)}
     restore_device_environment(env)

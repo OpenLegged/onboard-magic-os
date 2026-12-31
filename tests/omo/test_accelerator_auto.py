@@ -71,9 +71,7 @@ def test_board_routes_take_priority_over_a_visible_nvidia_device(board, tree, bo
     assert ("GPU not verified" in line) == (project_backend == "gpu")
 
 
-@pytest.mark.parametrize("name, value", [
-    ("OMO_ACCELERATORS", ""), ("OMO_ACCELERATORS", "/manual"), ("OMO_ORT_PROVIDER", "CUDAExecutionProvider"),
-])
+@pytest.mark.parametrize("name, value", [("OMO_ACCELERATORS", ""), ("OMO_ACCELERATORS", "/manual")])
 def test_explicit_selection_bypasses_all_hardware_probes(board, monkeypatch, name, value):
     monkeypatch.setenv(name, value)
     monkeypatch.setattr(auto, "target", lambda: pytest.fail("unexpected hardware probe"))
@@ -105,12 +103,34 @@ def test_ready_project_does_not_wait_for_another_projects_conversion(board):
         assert auto.prepare_project(board[1], timeout=0.0) == ["omo: models/a.onnx: NPU"]
 
 
-@pytest.mark.parametrize("name, value", [("OMO_ACCELERATORS", ""), ("OMO_ORT_PROVIDER", "CPUExecutionProvider")])
-def test_operator_can_turn_it_off(board, monkeypatch, name, value):
+def test_operator_can_turn_it_off(board, monkeypatch):
     artifact(auto.cache_home() / "rk3588" / runtime.digest(b"a"), runtime.digest(b"a"))
     assert runtime.selected()
-    monkeypatch.setenv(name, value)
+    monkeypatch.setenv("OMO_ACCELERATORS", "")
     assert auto.prepare_project(board[1]) == [] and runtime.selected() == {}
+
+
+@pytest.mark.parametrize("provider", ["CPUExecutionProvider", "TensorrtExecutionProvider"])
+@pytest.mark.parametrize("tree, project_backend", [
+    (RK3588, None), (b"hobot,rdk-x5\0", "bpu"), (b"hx,r1\0", "huixi"), (b"unknown\0", "gpu"),
+])
+def test_pinned_ort_provider_leaves_board_acceleration_on(board, monkeypatch, tree, project_backend, provider):
+    board[0].write_bytes(tree)
+    hardware.NVIDIA_DEVICE.touch()
+    monkeypatch.setenv("OMO_ORT_PROVIDER", provider)
+    assert auto.enabled()
+    assert auto.converts() and auto.project_backend() == project_backend
+    with auto._busy:
+        line, = auto.prepare_project(board[1], wait=False)
+    assert "CPU (" in line and ("GPU not verified" in line) == (project_backend == "gpu")
+
+
+def test_pinned_ort_provider_keeps_the_verified_artifact_selected(board, monkeypatch):
+    folder = auto.cache_home() / "rk3588" / runtime.digest(b"a")
+    artifact(folder, runtime.digest(b"a"))
+    monkeypatch.setenv("OMO_ORT_PROVIDER", "CPUExecutionProvider")
+    assert auto.cached() == [folder] and list(runtime.selected()) == [runtime.digest(b"a")]
+    assert auto.prepare_project(board[1]) == ["omo: models/a.onnx: NPU"]
 
 
 def test_why_a_model_stays_on_the_cpu_is_reported(board, monkeypatch, tmp_path):
