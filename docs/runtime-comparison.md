@@ -2,13 +2,16 @@
 
 安装开发依赖后，在 OMO 根目录运行 `uv run --no-sync python -m scripts.compare_runtime processors`。工具复用测试里的原生计划执行器，按 50 Hz 回放网页已录制的处理器输入。输出 JSON，浮点数绝对容差为 1e-9，相对容差为零。首次偏离时输出节点、步骤、输出下标、预期值、实际值及单例重跑命令。没有浏览器输入的类型列在 `not_executed` 中。它们不计入执行数。
 
-网页录制样本有变更时，先检查声明与协议版本，运行以下命令生成供审查的更新。diff 的退出码 1 表示有差异。核对后再更新样本，执行回放。工具不写回仓库，不会自动合并。
+网页样本有变更时，用以下命令回放候选文件并生成本地审查补丁。输入须为可信的 BotLab 处理器样本。每次选用新的补丁文件名，避免把上次的成功结果当作本次结果。
 
 ```sh
 mkdir -p tmp
-diff -u --label a/tests/fixtures/processors.json --label b/tests/fixtures/processors.json \
-  tests/fixtures/processors.json "$BOTLAB_CHECKOUT/src/domain/python/golden/processors.json" >tmp/processors.patch
+python -m scripts.compare_runtime review \
+  --golden "$BOTLAB_CHECKOUT/src/domain/python/golden/processors.json" \
+  --patch tmp/processors.patch
 ```
+
+缺输入、已有类型的样本数减少、声明或协议不兼容、缺少实现、数值不一致时返回非零，不生成新补丁。通过时输出样本数、步数、待补输入类型数和是否存在变更。补丁可能包含配置、输入和输出，仅供本地审查。请核对差异并单独运行跨端测试，脚本不修改仓库或自动合并。
 
 ## 对照两份已有的轨迹
 

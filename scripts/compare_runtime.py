@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+import difflib
 import json
 import math
 import tempfile
@@ -143,21 +144,28 @@ def compare_trace(web, native, atol):
     return None
 
 
-def processors(case_index):
+def processors(case_index, candidate=None):
     from botlab._contract import SUPPORTED_NODE_TYPES
 
-    from scripts.processor_replay import CASES, GOLDEN, REGISTRY, neutral_inputs, replay
+    from scripts.processor_replay import GOLDEN, REGISTRY, neutral_inputs, replay
 
-    if GOLDEN["version"] != 1:
+    golden = GOLDEN if candidate is None else candidate
+    if golden["version"] != 1:
         return {"first": {"category": PROTOCOL, "field": "version"}}
-    cases = range(len(CASES)) if case_index is None else [case_index]
-    report = dict(cases=0, steps=0, not_executed=GOLDEN["pendingTypes"], first=None)
+    records = golden["cases"]
+    if not isinstance(records, list) or not records:
+        return {"first": {"category": NO_INPUT}}
+    cases = range(len(records)) if case_index is None else [case_index]
+    report = dict(cases=0, steps=0, not_executed=golden["pendingTypes"], first=None)
     for index in cases:
-        if not 0 <= index < len(CASES):
+        if not 0 <= index < len(records):
             raise ValueError("case outside recorded range")
-        case = CASES[index]
+        case = records[index]
         node = case["type"]
         where = dict(case=index, node=node, reproduce=f"python -m scripts.compare_runtime processors --case {index}")
+        if not case["steps"] or any(len(step["inputs"]) != len(case["inputDims"]) for step in case["steps"]):
+            report["first"] = dict(where, category=NO_INPUT)
+            break
         if node not in SUPPORTED_NODE_TYPES or node not in REGISTRY:
             report["first"] = dict(where, category=DECLARATION if node not in SUPPORTED_NODE_TYPES else RUNTIME_MISSING)
             break
@@ -172,11 +180,41 @@ def processors(case_index):
     return report
 
 
+def review(candidate_path, patch):
+    """Only propose a local fixture update after replay. Never apply or merge."""
+    from collections import Counter
+
+    from scripts.processor_replay import FIXTURE, GOLDEN
+
+    data = candidate_path.read_text(encoding="utf-8")
+    candidate = json.loads(data)
+    report = processors(None, candidate)
+    if report["first"]:
+        return {"first": {"category": report["first"]["category"]}}
+    existing = Counter(row["type"] for row in GOLDEN["cases"])
+    offered = Counter(row["type"] for row in candidate["cases"])
+    removed = sorted((existing - offered).keys())
+    if removed:
+        return {"first": {"category": NO_INPUT}, "missing_types": removed}
+    lines = FIXTURE.read_text(encoding="utf-8").splitlines(True)
+    if not data.endswith("\n"):
+        data += "\n"
+    diff = difflib.unified_diff(lines, data.splitlines(True),
+                                fromfile="a/tests/fixtures/processors.json", tofile="b/tests/fixtures/processors.json")
+    with patch.open("x", encoding="utf-8") as output:
+        output.writelines(diff)
+    return {"first": None, "cases": report["cases"], "steps": report["steps"],
+            "pending_count": len(report["not_executed"]), "changed": patch.stat().st_size > 0}
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="mode", required=True)
     golden = commands.add_parser("processors")
     golden.add_argument("--case", type=int)
+    update = commands.add_parser("review")
+    update.add_argument("--golden", type=Path, required=True)
+    update.add_argument("--patch", type=Path, required=True)
     trace = commands.add_parser("trace")
     trace.add_argument("--web", type=Path, required=True)
     trace.add_argument("--native", type=Path, required=True)
@@ -185,13 +223,15 @@ def main(argv=None):
     try:
         if args.mode == "processors":
             report = processors(args.case)
+        elif args.mode == "review":
+            report = review(args.golden, args.patch)
         else:
             web, native = (json.loads(p.read_text(encoding="utf-8")) for p in (args.web, args.native))
             found = compare_trace(web, native, 1e-6)
             if found and not args.private:
                 found = {k: found[k] for k in ("category", "step") if k in found}
             report = {"first": found}
-    except (OSError, ValueError, AttributeError, TypeError, KeyError) as error:
+    except (OSError, ValueError, AttributeError, TypeError, KeyError, AssertionError, IndexError) as error:
         parser.error(f"cannot read runtime data ({type(error).__name__})")
     print(json.dumps(report, ensure_ascii=False, allow_nan=False, indent=2))
     return int(report["first"] is not None)

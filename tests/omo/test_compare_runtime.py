@@ -198,3 +198,25 @@ def test_missing_entire_native_output_is_a_regression():
     del native["steps"][1]["output"]
     assert compare.compare_trace(trace(), native, 1e-6) == dict(
         category=compare.REGRESSION, step=1, field="output", trace="native")
+
+
+def test_review_only_proposes_replayed_cases(tmp_path, monkeypatch):
+    from scripts import processor_replay as replay
+
+    golden = {"version": 1, "cases": [replay.CASES[0]], "pendingTypes": []}
+    fixture, incoming, patch = (tmp_path / name for name in ("original", "incoming", "proposal"))
+    monkeypatch.setattr(replay, "GOLDEN", golden)
+    monkeypatch.setattr(replay, "FIXTURE", fixture)
+    fixture.write_text(json.dumps(golden) + "\n")
+    incoming.write_text(json.dumps(golden, indent=2))
+    assert compare.review(incoming, patch)["changed"]
+    assert patch.read_text().startswith("--- a/tests/fixtures/processors.json")
+    with pytest.raises(FileExistsError):
+        compare.review(incoming, patch)
+    bad = deepcopy(golden)
+    bad["cases"][0]["steps"][0]["outputs"][0][0] += 1
+    incoming.write_text(json.dumps(bad))
+    blocked = tmp_path / "blocked"
+    assert compare.review(incoming, blocked)["first"]["category"] == compare.REGRESSION
+    assert not blocked.exists()
+    assert fixture.read_text() == json.dumps(golden) + "\n"
