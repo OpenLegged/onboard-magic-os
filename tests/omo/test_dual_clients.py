@@ -202,6 +202,9 @@ def test_only_the_starter_controls_until_stop_or_disconnect(observed, monkeypatc
     status = other.ask("status")
     assert status["capabilities"]["control_busy"] is True and status["run"] is None
     busy(other.ask("log"))
+    assert other.ask("robot.recordings")["ok"]
+    busy(other.ask("robot.recording.read", recording_id="a" * 32, format="npz", offset=0))
+    busy(other.ask("robot.recording.delete", recording_id="a" * 32))
     selection = {key: start[key] for key in ("project_id", "build_id")}
     busy(other.ask("start", **start))
     busy(other.ask("stop"))

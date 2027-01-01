@@ -9,6 +9,7 @@ import os
 import queue
 import select
 import socket
+import struct
 import subprocess
 import sys
 import threading
@@ -41,6 +42,7 @@ class _Session:
     generation: int
     session: str
     ttl: float | None
+    record: bool = False
 
     clock = staticmethod(time.monotonic)
 
@@ -93,6 +95,20 @@ def _reports(channel):
             raise AuthorityError("policy report thread did not exit")
         if failures:
             raise AuthorityError("policy report failed") from failures[0]
+
+
+# Auxiliary policy-order data travel in the decision reply only when requested.
+# The asynchronous display pipe can drop steps. Do not reconstruct actions from
+# targets after joint reordering, torque limiting or sender conditioning.
+_ACTION_COUNT = struct.Struct("<H")
+_MAX_ACTIONS = 4096
+
+
+def _decision(payload, action):
+    # Grouped policies and custom callbacks may have no single action vector.
+    if getattr(action, "ndim", None) != 1 or not 0 < len(action) <= _MAX_ACTIONS:
+        return b"C" + payload
+    return b"A" + _ACTION_COUNT.pack(len(action)) + payload + action.astype("<f4", copy=False).tobytes()
 
 
 def compute_worker(folder, fd, display_fd, keyboard_fd=None, *, prepared=None):
@@ -150,7 +166,8 @@ def compute_worker(folder, fd, display_fd, keyboard_fd=None, *, prepared=None):
                     result = project.last_result
                     stats.update(calls=result.calls, inference_ms=result.inference_ms,
                                  clipped_joints=project.output.clipped_joints)
-                    channel.sendall(b"C" + wire.pack_reply(frame, stats))
+                    payload = wire.pack_reply(frame, stats)
+                    channel.sendall(_decision(payload, result.action) if session.record else b"C" + payload)
                     try:
                         drive = keyboard.report(result.metrics, start) if keyboard is not None else None
                         steps.put_nowait((frame.sequence, result, drive))
@@ -198,13 +215,13 @@ def _channels(folder, cpus, keyboard_fd, prefer, warm_policy):
 
 
 @contextmanager
-def open_policy(folder, alive, guard, cpus=None, *, keyboard_fd=None, prefer=False, warm_policy=None):
+def open_policy(folder, alive, guard, cpus=None, *, keyboard_fd=None, prefer=False, warm_policy=None, record=False):
     """Bind the immutable session and compare joint order before taking control.
 
     ``prefer``: ``cpus`` are what ``auto`` found. The worker, which has no stderr of its
     own, keeps what it inherited where they are not allowed; that is said here instead."""
     with _channels(folder, cpus, keyboard_fd, prefer, warm_policy) as (local, reports, process):
-        session = _Session(guard.target, guard.generation, guard.session, guard.ttl)
+        session = _Session(guard.target, guard.generation, guard.session, guard.ttl, record)
         local.sendall(json.dumps(asdict(session)).encode() + b"\n")
         local.settimeout(.05)
         until = time.monotonic() + 60
@@ -260,6 +277,7 @@ class PolicyLink:
         self.waiting = False
         self.buffer = bytearray()
         self.telemetry = {}
+        self.raw_action = None
         self.end = self.log = self._last = self._report = None
 
     def report(self, sequence):
@@ -361,10 +379,22 @@ class PolicyLink:
         buf.extend(data)
         if len(buf) > protocol.MAX_FRAME_BYTES:
             raise AuthorityError("policy response exceeds the gateway frame size")
-        if buf.startswith(b"C"):
-            if len(buf) < 1 + self.wire.reply_size:
+        if buf.startswith(b"C") or (self.session.record and buf.startswith(b"A")):
+            offset, count = 1, 0
+            if buf[0] == ord("A"):
+                offset += _ACTION_COUNT.size
+                if len(buf) < offset:
+                    return None
+                count, = _ACTION_COUNT.unpack_from(buf, 1)
+                if not 0 < count <= _MAX_ACTIONS:
+                    raise AuthorityError("invalid recorded action length")
+            end = offset + self.wire.reply_size
+            if len(buf) < end + count * 4:
                 return None
-            reply = self.wire.unpack_reply(memoryview(buf)[1:], self.session)
+            if len(buf) != end + count * 4:
+                raise AuthorityError("invalid policy payload length")
+            reply = self.wire.unpack_reply(memoryview(buf)[offset:end], self.session)
+            self.raw_action = struct.unpack_from(f"<{count}f", buf, end) if count else None
         elif buf.startswith(b"{"):
             if not buf.endswith(b"\n"):
                 return None
