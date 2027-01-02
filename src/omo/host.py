@@ -11,6 +11,7 @@ but requires a fresh generation before another session.
 
 from __future__ import annotations
 
+import gc
 import itertools
 import math
 import secrets
@@ -140,6 +141,7 @@ class ControlHost:
             self._skipped = 0
             self._began: float | None = None  # the adapter's clock when the run began
             self._timings: Timings | None = None  # the run's, on this host's clock
+            self._gc_frozen = False  # whether gc.freeze() holds what the session began with
             if self._state == STANDBY:
                 self._reset_all()
         except BaseException:
@@ -200,6 +202,7 @@ class ControlHost:
         self._skipped = 0
         self._told = None  # the states and keys the page last heard of
         self._timings = Timings(1 / self._project.control_hz, history=record_timings and not self._web_hil)
+        self._freeze_gc()
         self._state = RUNNING
         return self._session
 
@@ -306,8 +309,11 @@ class ControlHost:
         """End the run, recording stop acknowledgement separately from release."""
         self._require(RUNNING, "stop")
         self._state = STOPPING
-        receipt = self._send_stop()
-        self._state = STANDBY if self.stop_confirmed else FAULT
+        try:
+            receipt = self._send_stop()
+            self._state = STANDBY if self.stop_confirmed else FAULT
+        finally:
+            self._unfreeze_gc()
         return receipt
 
     def recover(self) -> None:
@@ -341,6 +347,7 @@ class ControlHost:
             except ResetRequested as request:
                 # New policy state and simulation generation, same managed
                 # process. The keeper retains control until this run exits.
+                self._unfreeze_gc()  # what the reset drops is collected, then frozen afresh
                 self._reset_all()
                 self.steps = self.accepted = self.rejected = 0
                 self._begin_session(record_timings=seconds is not None)
@@ -360,6 +367,7 @@ class ControlHost:
             self._state = STANDBY if self.stop_confirmed else FAULT
         else:
             raise HostError(f"cannot interrupt while the host is {self._state}")
+        self._unfreeze_gc()
         return self._summary(self._reason or "stopped by an interrupt")
 
     def _summary(self, reason: str | None) -> RunSummary:
@@ -381,6 +389,7 @@ class ControlHost:
             if self._state == RUNNING:
                 self.stop()
         finally:
+            self._unfreeze_gc()
             self._project.close()
             self._state = DISCONNECTED
 
@@ -435,6 +444,24 @@ class ControlHost:
         self._sequence = 0
         return self.adapter.state()
 
+    def _freeze_gc(self) -> None:
+        """Collect the load/reset garbage before the loop — a full collection inside
+        it stalled a 200 Hz run on the board — then freeze what survives, as Instagram
+        does, so the automatic collections inside it never rescan the modules and models
+        the session began with. The controller's own cycles are still collected."""
+        if self._gc_frozen:
+            gc.unfreeze()
+            self._gc_frozen = False
+        gc.collect()
+        gc.freeze()
+        self._gc_frozen = True
+
+    def _unfreeze_gc(self) -> None:
+        """Thaw what :meth:`_freeze_gc` froze: a session's end, fault or close never leaves it frozen."""
+        if self._gc_frozen:
+            gc.unfreeze()
+            self._gc_frozen = False
+
     def _reset_all(self) -> None:
         self._project.reset(reset_physics=not self.adapter.remote)
         if self._web_hil:
@@ -462,7 +489,10 @@ class ControlHost:
         period: PeriodReport | None = None,
     ) -> TickReport:
         self._state = STOPPING
-        self._send_stop()
+        try:
+            self._send_stop()
+        finally:
+            self._unfreeze_gc()
         self._state = FAULT
         self._reason = reason
         return TickReport(step, stamp, sequence, receipt, period, reason)

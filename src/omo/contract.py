@@ -6,8 +6,10 @@ transport carries it, and the adapter runs :func:`check_frame` at its single
 actuator entry before anything reaches a motor. Normal and stop frames go
 through the same function, so a stop is not a second, unchecked path.
 
-Plain data and plain Python — no ROS, no MuJoCo, no numpy. A transport
-encodes it however it wants; whatever it decodes is checked here again.
+Plain data and plain Python — no ROS, no MuJoCo. The one thing over NumPy is
+:class:`FloatVector`, a column of floats the page's wire hands over without
+boxing a float. A transport encodes it however it wants; whatever it decodes is
+checked here again.
 """
 
 from __future__ import annotations
@@ -17,6 +19,8 @@ import operator
 from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Union
+
+import numpy as np
 
 CONTROL = "control"
 STOP = "stop"
@@ -206,6 +210,64 @@ SIM_DATA_SHAPES = {
 }
 
 
+class FloatVector:
+    """One column of floats as the page's wire read it: a detached, read-only
+    NumPy array that equals the tuple of the floats in it.
+
+    The wire used to box every qpos, qvel and sim_data value into a Python
+    float, for the observation program to unbox them into its float64 buffers
+    at once. Given to NumPy, this is the column itself — ``np.copyto`` and
+    ``place[:] = column`` copy it in C, with no float boxed; read as a
+    sequence, it is the tuple it equals, and that is what it pickles as.
+    """
+
+    __slots__ = ("_array", "_tuple")
+
+    def __init__(self, array) -> None:
+        self._array = array
+        self._tuple = None  # the column as a tuple, made the first time it is read as one
+
+    def _as_tuple(self) -> tuple:
+        if self._tuple is None:
+            self._tuple = tuple(self._array.tolist())
+        return self._tuple
+
+    def __array__(self, dtype=None, copy=None):
+        array = np.asarray(self._array, dtype=dtype) if dtype is not None else self._array
+        return np.array(array, copy=True) if copy else array
+
+    def __len__(self) -> int:
+        return len(self._array)
+
+    def __getitem__(self, index):
+        if isinstance(index, slice):
+            return tuple(self._array[index].tolist())
+        return float(self._array[operator.index(index)])
+
+    def __iter__(self):
+        return iter(self._as_tuple())
+
+    def __eq__(self, other):
+        if type(other) is FloatVector:
+            return self._array.shape == other._array.shape and bool(np.array_equal(self._array, other._array))
+        if isinstance(other, tuple):
+            return len(other) == len(self._array) and self._as_tuple() == other
+        if isinstance(other, np.ndarray):
+            return bool(np.array_equal(self._array, other))
+        return NotImplemented
+
+    def __hash__(self) -> int:
+        return hash(self._as_tuple())
+
+    def __repr__(self) -> str:
+        return repr(self._as_tuple())
+
+    def __reduce__(self):
+        # A plain pickle reads this back as a builtin tuple. The page link's own reader
+        # admits no global at all, so a RobotState never lets one get that far (``__getstate__``).
+        return tuple, (self._as_tuple(),)
+
+
 @dataclass(frozen=True)
 class RobotState:
     """The robot as the adapter sees it. ``generation`` changes on every
@@ -242,6 +304,20 @@ class RobotState:
     measurements: dict[str, tuple[float, ...]] | None = None
     # Realtime only: the sequence of the command in effect when this state was sampled.
     last_applied_command_seq: int | None = None
+
+    def __getstate__(self):
+        """As pickle writes a state: every column as the plain tuple it equals. The page
+        link's state is handed between processes through an unpickler that admits this
+        module's classes and nothing else, and a reducer's callable is a global."""
+        state = self.__dict__.copy()
+        for name in ("qpos", "qvel"):
+            if type(state[name]) is FloatVector:
+                state[name] = state[name]._as_tuple()
+        fields = state["sim_data"]
+        if fields is not None and any(type(values) is FloatVector for values in fields.values()):
+            state["sim_data"] = {name: values._as_tuple() if type(values) is FloatVector else values
+                                 for name, values in fields.items()}
+        return state
 
 
 @dataclass(frozen=True)

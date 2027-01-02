@@ -52,6 +52,9 @@ _WRITE_TIMEOUT = 30.0
 #: A ping goes out after this many seconds without a frame, and the link
 #: ends when no Pong follows within the second many more.
 KEEPALIVE = (20.0, 20.0)
+#: Linux only. The acknowledgment of what was read goes out at once instead of in the
+#: kernel's delayed ACK, which waits up to 40 ms for something to piggyback on.
+_QUICKACK = getattr(socket, "TCP_QUICKACK", None)
 _OPEN, _CLOSING, _CLOSED, _DETACHED = "open", "closing", "closed", "detached"
 _TOKEN = re.compile(r"[!#$%&'*+\-.^_`|~0-9A-Za-z]+")
 _HEAD_END = re.compile(rb"\r?\n\r?\n")
@@ -223,6 +226,18 @@ def _close_code(payload: bytes) -> tuple[int | None, str]:
         raise Protocol("a Close frame whose reason is not UTF-8") from error
 
 
+def _quickack(sock) -> None:
+    """Ask for the acknowledgment of what came at once. Linux grants it for the moment only and
+    clears it as the connection goes, so it is asked again after every read: in a 200 Hz
+    request-response loop a peer left waiting on a delayed ACK is held for up to 40 ms a beat."""
+    if _QUICKACK is None:
+        return
+    try:
+        sock.setsockopt(socket.IPPROTO_TCP, _QUICKACK, 1)
+    except OSError:
+        pass  # not TCP: nothing is delayed there
+
+
 class Framer:
     """Frames in and out of one TCP socket. One reader at a time; the writes
     are serialized. The socket never blocks: a read takes what is there and
@@ -269,6 +284,7 @@ class Framer:
             else:
                 if not chunk:
                     raise Closed(None, "the peer closed the connection")
+                _quickack(self.socket)
                 self.buffer += chunk
                 return
 
@@ -680,6 +696,7 @@ class Server:
         connection = None
         try:
             sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            _quickack(sock)
             framer = Framer(sock, self._max_size)
             try:
                 request = _handshake(framer, self._open_timeout)

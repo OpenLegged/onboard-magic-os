@@ -16,7 +16,15 @@ import numpy as np
 from botlab.compat import zip
 
 from ._errors import AdapterError
-from .contract import ACTIVE, IDLE, MUJOCO_CTRL, SIM_DATA_SHAPES, SIMULATION_INPUTS, RobotState
+from .contract import (
+    ACTIVE,
+    IDLE,
+    MUJOCO_CTRL,
+    SIM_DATA_SHAPES,
+    SIMULATION_INPUTS,
+    FloatVector,
+    RobotState,
+)
 from .hil_subscription import HilSubscription
 
 if TYPE_CHECKING:
@@ -48,6 +56,8 @@ def _unit_quaternion(values):
 
 
 def _finite_coordinates(values):
+    if type(values) is FloatVector:
+        return bool(np.isfinite(values._array).all())
     return all(map(math.isfinite, values))
 
 
@@ -229,10 +239,11 @@ class Observations:
         for name, place, size, _start in columns:
             values = fields[name]
             # The length is compared here: the copy would spread a single value over the place.
-            if type(values) is not tuple or len(values) != size:
+            # A FloatVector is copied in C: nothing of it is boxed on the way.
+            if type(values) not in (tuple, FloatVector) or len(values) != size:
                 raise AdapterError(f"simulation requires finite sim_data.{name}[{size}]")
             try:
-                place[:] = values
+                place[:] = values._array if type(values) is FloatVector else values
             except (TypeError, ValueError):
                 raise AdapterError(f"simulation requires finite sim_data.{name}[{size}]") from None
         bad = self._check64(buffer)
@@ -242,8 +253,7 @@ class Observations:
                     raise AdapterError(f"simulation requires finite sim_data.{name}[{size}]")
         for name, size in extras:  # present but not read: checked as it comes
             values = fields[name]
-            if (type(values) is not tuple or len(values) != size
-                    or not all(map(math.isfinite, values))):
+            if type(values) not in (tuple, FloatVector) or len(values) != size or not _finite_coordinates(values):
                 raise AdapterError(f"simulation requires finite sim_data.{name}[{size}]")
 
     def _settle_sim_data(self, keys):
@@ -340,8 +350,8 @@ class Observations:
             for joint, entry in zip(state.joints, self._joint_entries, strict=True):
                 data.qpos[entry.qpos], data.qvel[entry.dof] = joint.position, joint.velocity
             return data
-        np.copyto(program.qpos, state.qpos)
-        np.copyto(program.qvel, state.qvel)
+        np.copyto(program.qpos, state.qpos._array if type(state.qpos) is FloatVector else state.qpos)
+        np.copyto(program.qvel, state.qvel._array if type(state.qvel) is FloatVector else state.qvel)
         data = self._data
         if self._data_program is not program:
             qpos, qvel = program.qpos.view(), program.qvel.view()

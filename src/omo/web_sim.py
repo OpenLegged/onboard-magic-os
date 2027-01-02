@@ -683,6 +683,7 @@ class WebSimulation:
             self._command_count += 1
             # Sent again, not computed: the state the controller has now is still the one it answered.
             repeated = realtime and self._last is not None and frame.output is self._last.output
+            recorded_timing = False  # raised only where a row is open and self._timing is not None
             if realtime and frame.kind != STOP:
                 self._session = frame.session
                 self._last = frame
@@ -693,6 +694,7 @@ class WebSimulation:
                     # A row per computed control: a repeat sends the same target again, it is no step.
                     self._timing.command(frame, state, info.control_period, telemetry or self._step_record(),
                                          time.monotonic())
+                    recorded_timing = True
             else:
                 self._pending = frame
                 self._sent_at = state.stamp if not realtime else now
@@ -706,7 +708,11 @@ class WebSimulation:
                     if self._timing is not None:
                         self._timing.command(frame, state, info.control_period, telemetry or self._step_record(),
                                              time.monotonic())
+                        recorded_timing = True
             self.page.publish(COMMAND, text, expected_connection=self._link)
+            if recorded_timing:
+                # What the publish cost the board is the row's send_ms, and its waits count from here.
+                self._timing.sent(time.monotonic())
             if realtime and frame.kind != STOP and not repeated:
                 self._busy = False
                 self._deliver_if_due()

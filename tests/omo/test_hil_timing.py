@@ -137,6 +137,53 @@ def test_detach_or_invalid_physics_closes_only_pending_control(event, status):
     assert row.status == status and row.receipt_ms is None and row.period_ms is None
 
 
+def test_the_board_s_send_is_measured_apart_and_the_waits_count_from_its_end(monkeypatch, tmp_path):
+    """Encoding, sealing and the socket are the board's work, not the round trip's. The row keeps
+    them in ``send_ms``, and from the moment the control had left, the pending elapsed and the
+    receipt and state waits all count from there — through the handoff, the summary and the file."""
+    bus, page = MemoryBus(), Page()
+    relay = web_sim.WebSimulation(bus, page)
+    timing = HilTiming()
+    relay.set_timing(timing)
+    now = 0
+    monkeypatch.setattr(web_sim, "time", SimpleNamespace(monotonic=lambda: now))
+    publish = page.publish
+
+    def sending(topic, text, **kwargs):
+        nonlocal now
+        publish(topic, text, **kwargs)
+        if topic == COMMAND:  # the encode, the AES-GCM seal and ``sendall`` take the board 3 ms
+            now += .003
+
+    page.publish = sending
+    page.handshake()
+    now = .025
+    bus.publish(COMMAND, transport.encode_frame(FRAME, telemetry=TELEMETRY))
+    bus.spin(.01)
+    row = timing.rows[-1]
+    assert row.send_ms == pytest.approx(3) and row.receipt_ms is None and row.state_wait_ms is None
+    assert relay.timing_snapshot()[0]["pending"] == dict(generation=1, sequence=1, paused=False, elapsed_ms=0,
+                                                         receipt=False, state=False)
+    now = .033
+    page.publish(RECEIPT, transport.encode_receipt(ACK))
+    page.spin(.01)
+    assert row.receipt_ms == pytest.approx(5)  # the wire and the browser: 3 of the 8 ms were the board's
+    now = .043
+    page.publish(STATE, transport.encode_state(NEXT))
+    page.spin(.01)
+    # 25 to decide + 3 to send + 15 to the next state: the period keeps every part of the step.
+    assert (row.state_to_command_ms, row.state_wait_ms, row.period_ms) == pytest.approx((25, 15, 43))
+    assert row.status == "completed"
+    kept = HilTiming()
+    kept.restore(local._unpack(local._pack(timing.export())))
+    assert astuple(kept.rows[-1]) == astuple(row) and kept.rows[-1].send_ms == pytest.approx(3)
+    path = tmp_path / "3.timing.csv"
+    stats = kept.save(path)  # the summary is what save reports
+    assert stats["send_ms"] == dict(count=1, median=3, p99=3, max=3)
+    saved, = csv.DictReader(path.read_text().splitlines())
+    assert (saved["send_ms"], saved["status"]) == ("3.0", "completed")
+
+
 REALTIME = replace(BROWSER, wire="omob/1", protocol_minor=1, clock_modes=("lockstep", "realtime"),
                    default_clock_mode="realtime")
 CLOCK = {"plans": [], "fields": [], "clock": {"mode": "realtime", "state_rate_hz": 50, "command_timeout_s": .1}}
