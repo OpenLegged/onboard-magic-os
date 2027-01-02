@@ -114,6 +114,48 @@ def test_the_lifecycle_runs_from_standby_and_back(tmp_path):
         assert host.start() != session
 
 
+def noting_gc(seen, state):
+    """Stand in for ``gc`` inside the host: each call is noted with the host's state."""
+    def note(call):
+        return lambda: seen.append((call, state()))
+    return SimpleNamespace(collect=note("collect"), freeze=note("freeze"), unfreeze=note("unfreeze"))
+
+
+def test_start_collects_then_freezes_before_running_no_tick_touches_gc_and_stop_and_close_thaw(monkeypatch, tmp_path):
+    # On the board a full collection inside the loop stalled a 200 Hz run and let commands
+    # expire, so it belongs before the loop, while still in standby. What survives is then
+    # frozen (Instagram's pattern) so the automatic collections inside the loop never rescan
+    # the modules and models the session began with — and a frozen interpreter never outlives
+    # its session: stop and close thaw it; a tick and a reset between sessions touch nothing.
+    seen = []
+    with ControlHost(write_arm_project(tmp_path / "arm")) as host:
+        monkeypatch.setattr(host_module, "gc", noting_gc(seen, lambda: host.state))
+        host.start()
+        for _ in range(3):
+            host.tick()
+        host.stop()
+        host.reset()
+        host.start()
+    assert seen == [
+        ("collect", STANDBY), ("freeze", STANDBY),  # start: collected, then frozen, before RUNNING
+        ("unfreeze", STANDBY),  # stop
+        ("collect", STANDBY), ("freeze", STANDBY),  # start again: the ticks and reset in between called nothing
+        ("unfreeze", STANDBY),  # close, stopping the running host
+    ]
+
+
+def test_a_fault_thaws_the_gc_and_closing_the_faulted_host_has_nothing_left_to_thaw(monkeypatch, tmp_path):
+    monkeypatch.setattr(host_module, "SimAdapter", Blind)
+    seen = []
+    with ControlHost(write_arm_project(tmp_path / "arm")) as host:
+        monkeypatch.setattr(host_module, "gc", noting_gc(seen, lambda: host.state))
+        host.start()
+        host.tick()  # its invalid IMU faults the run at the first step
+        assert (host.state, host._gc_frozen) == (FAULT, False)
+        assert [call for call, _ in seen] == ["collect", "freeze", "unfreeze"]
+    assert [call for call, _ in seen] == ["collect", "freeze", "unfreeze"]
+
+
 def test_each_step_turns_the_plan_output_into_one_named_command(recording, tmp_path):
     with ControlHost(write_arm_project(tmp_path / "arm")) as host:
         host.start()

@@ -32,6 +32,7 @@ class Step:
     period_ms: float | None = None
     paused: bool = False
     status: str = "pending"
+    send_ms: float | None = None
 
 
 #: A row's values as a plain tuple. ``astuple`` copies each value deeply, which the control thread cannot afford.
@@ -53,7 +54,8 @@ def summary(rows):
         realtime_factor=round(target / elapsed, 4) if elapsed else None,
         compute_overruns=sum(r.compute_ms is not None and r.compute_ms > r.target_ms for r in active),
     )
-    for key in ("compute_ms", "inference_ms", "state_to_command_ms", "receipt_ms", "state_wait_ms", "period_ms"):
+    for key in ("compute_ms", "inference_ms", "state_to_command_ms", "receipt_ms", "state_wait_ms", "period_ms",
+                "send_ms"):
         spread = Spread.of([v for r in active if (key != "inference_ms" or r.calls)
                             and (v := getattr(r, key)) is not None])
         if spread.count:
@@ -96,6 +98,14 @@ class HilTiming:
             values.get("compute_ms"), values.get("inference_ms"), values.get("calls"),
         )
         self.rows.append(self._current)
+
+    def sent(self, now: float) -> None:
+        # The control is on the wire. Encoding, sealing and the socket were the board's own cost,
+        # kept in send_ms; from here the receipt and state waits measure the round trip alone.
+        row = self._current
+        if row is not None and row.send_ms is None:
+            row.send_ms = (now - self._sent_at) * 1000
+            self._sent_at = now
 
     def receipt(self, accepted, now, *, sequence=None):
         # The relay has already checked the full address, sequence and stamp.

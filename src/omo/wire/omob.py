@@ -46,7 +46,14 @@ from ..bus import (
     RESET,
     STATE,
 )
-from ..contract import SIMULATION_INPUTS, CommandFrame, InputStatus, Receipt, RobotState
+from ..contract import (
+    SIMULATION_INPUTS,
+    CommandFrame,
+    FloatVector,
+    InputStatus,
+    Receipt,
+    RobotState,
+)
 
 #: What an OMOB v1 frame begins with: the magic ``0x424F4D4F`` as the little-endian header writes it.
 MAGIC = b"OMOB"
@@ -115,15 +122,38 @@ def _count(value) -> bool:
 
 
 def _floats(values):
-    """A section's values as the contract's tuple of floats — ``None`` without one, or with a
-    value that is not finite. The check is the column's sum: a NaN or an infinity reaches it
-    whatever else the column holds, and float32 values cannot overflow it."""
+    """A section's values as the contract's column of floats — ``None`` without one, or with a
+    value that is not finite. The column is checked in C and kept as the array
+    :class:`~omo.contract.FloatVector` wraps: its own copy, so it holds nothing of the frame
+    it came in, and no element is boxed into a Python float on the hot path."""
     if values is None:
         return None
-    column = values.tolist()
-    if not math.isfinite(sum(column)):
+    if values.dtype == np.float32:
+        if not math.isfinite(float(values.sum(dtype=np.float64))):
+            return None
+    elif not bool(np.isfinite(values).all()):
         return None
-    return tuple(column)
+    array = values.copy()
+    array.flags.writeable = False
+    return FloatVector(array)
+
+
+def _column(values):
+    """A section's values as the JSON wire's text carries them: a tuple of floats, or ``None``
+    — ``null`` on the wire — for a column that is not finite."""
+    column = _floats(values)
+    return None if column is None else tuple(column)
+
+
+def _finite(values) -> bool:
+    """Whether a column is finite as it came: a list or a tuple value by value, with no array
+    made of it, an array in one call."""
+    if isinstance(values, (list, tuple)):
+        try:
+            return all(map(math.isfinite, values))
+        except TypeError:  # not a number: not a finite one either
+            return False
+    return values.ndim == 1 and bool(np.isfinite(values).all())
 
 
 def _broken(detail: str) -> ValueError:
@@ -340,10 +370,10 @@ def _command_text(command, telemetry=None) -> str:
     document = {}
     if output is not None:
         if output.ctrl is not None:
-            document["ctrl"] = _floats(output.ctrl)
+            document["ctrl"] = _column(output.ctrl)
         if output.substep_pd:
             document["substepPd"] = {
-                field: [int(value) for value in values] if field.endswith("Indices") else _floats(values)
+                field: [int(value) for value in values] if field.endswith("Indices") else _column(values)
                 for field, values in output.substep_pd.items()
             }
     return json.dumps({
@@ -488,7 +518,9 @@ class _CommandShape:
     the output's columns change; the strings, the descriptors and every other field are the
     codec's bytes of the first one, copied. The frame is read with the codec's own structure
     definitions, and proved against the codec on a second command of the layout before it is used:
-    what it patches is what the codec encodes, byte for byte.
+    what it patches is what the codec encodes, byte for byte. A column is written by the
+    ``struct.Struct`` of its own, made once with the layout: a command makes no array and no
+    bytes of its columns.
 
     A link keeps one per layout of the session in hand (``_layout``): a command that carries
     telemetry is another layout from one that does not, and in a run they alternate — at the
@@ -522,17 +554,19 @@ class _CommandShape:
         self._expiry_at = codec.FIXED_META_AT + _offsets(codec.COMMAND_FIXED_STRUCT)[4]
         _, count, str_off, str_len, desc_off = codec.COMMON_META_STRUCT.unpack_from(base, codec.META_FLAGS_AT)
         strings = base[str_off:str_off + str_len]
-        self._columns = []  # (the column of the output, the dtype the codec gave it, where it lies)
+        self._columns = []  # (the column of the output, its packer, the dtype the codec gave it, where it lies, how many values it holds)
         for index in range(count):
             fields = codec.DESCRIPTOR_STRUCT.unpack_from(base, desc_off + index * codec.DESCRIPTOR_BYTES)
             name = bytes(strings[fields[0]:fields[0] + fields[1]]).decode("utf-8")
             if name == "ctrl" and fields[2] == codec.OMOB_F32LE:
-                self._columns.append(("ctrl", "<f4", fields[8]))
+                field, dtype, code = "ctrl", "<f4", "f"
             elif name.startswith(_PD_PREFIX) and fields[2] in (codec.OMOB_F32LE, codec.OMOB_I32LE):
-                self._columns.append((name[len(_PD_PREFIX):], "<f4" if fields[2] == codec.OMOB_F32LE else "<i4",
-                                      fields[8]))
+                field = name[len(_PD_PREFIX):]
+                dtype, code = ("<f4", "f") if fields[2] == codec.OMOB_F32LE else ("<i4", "i")
             else:
                 return  # a section this does not patch: the codec encodes this layout
+            length = fields[4]  # the descriptor's one dimension
+            self._columns.append((field, struct.Struct(f"<{length}{code}"), dtype, fields[8], length))
         self.frame = base
         self._prove(codec, frame, telemetry, stamp)
 
@@ -569,12 +603,20 @@ class _CommandShape:
         output = frame.output
         if output is not None:
             columns = output.get("substep_pd", output.get("substepPd"))
-            for field, dtype, at in self._columns:
+            for field, packer, dtype, at, length in self._columns:
                 values = output["ctrl"] if field == "ctrl" else columns[field]
-                array = np.asarray(values, dtype=dtype)
-                if field == "tauFf" and (array.ndim != 1 or not np.isfinite(array).all()):
+                if field == "tauFf" and not _finite(values):
                     raise ValueError("[omo] invalid substepPd.tauFf")
-                out[at:at + 4 * len(values)] = array.tobytes()
+                try:
+                    packer.pack_into(out, at, *values)
+                except (OverflowError, struct.error):
+                    # What the packer refuses — a float64 past float32, which the codec writes as
+                    # the infinity NumPy casts it to; a float where an index goes — is the codec's
+                    # own conversion, over whatever the packer wrote before it refused.
+                    array = np.asarray(values, dtype=dtype)
+                    if field == "tauFf" and (array.ndim != 1 or not np.isfinite(array).all()):
+                        raise ValueError("[omo] invalid substepPd.tauFf") from None
+                    out[at:at + 4 * length] = array.tobytes()
         return out
 
 

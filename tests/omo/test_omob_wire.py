@@ -10,11 +10,13 @@ import io
 import json
 import math
 import os
+import pickle
 import socket
 import threading
 import time
 from dataclasses import replace
 from pathlib import Path
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
@@ -40,9 +42,11 @@ from omo.contract import (
     AdapterInfo,
     CommandFrame,
     Effort,
+    FloatVector,
     Receipt,
     RobotState,
 )
+from omo.web_sim import WebSimulation
 from omo.wire import WireBus, omob, ws
 from omo.wire.bus import encode
 from omo.wire.page import MAX_RECORD, PageLink
@@ -426,6 +430,150 @@ def test_a_state_with_parameters_no_reset_declared_is_not_read_as_one():
     assert [item.name for item in state.inputs if not item.valid] == [transport.UNREADABLE]
 
 
+# -- the page's columns: read as arrays, equal to their tuples ---------------------
+
+
+def test_a_state_s_columns_are_read_as_vectors_that_equal_their_tuples():
+    sent = page_state(sequence=3, status=ACTIVE, session="s", qpos=(0.125, -0.25, 1e-7), qvel=(0.5, 0.0),
+                      sim_data={"ctrl": (0.25, 0.5), "xquat": (1.0, 0.0, 0.0, 0.0)})
+    [state] = Link().sent((STATE, sent))
+    qpos = (f32(0.125), -0.25, f32(1e-7))
+    sim_data = {"ctrl": (0.25, 0.5), "xquat": (1.0, 0.0, 0.0, 0.0)}
+    for column in (state.qpos, state.qvel, *state.sim_data.values()):
+        assert type(column) is FloatVector
+        assert column._array.dtype in (np.float32, np.float64) and not column._array.flags.writeable
+        assert column._array.base is None  # its own copy: it holds nothing of the frame it came in
+    # Either way round, and wherever a tuple of them meets another: as the tuples always did.
+    assert state.qpos == qpos and qpos == state.qpos and state.sim_data == sim_data
+    assert (state.qpos, state.sim_data) == (qpos, sim_data)
+    assert replace(state, qpos=qpos, qvel=(0.5, 0.0), sim_data=sim_data) == state
+    assert hash(state.qpos) == hash(qpos) and repr(state.qpos) == repr(qpos)
+    assert (len(state.qpos), state.qpos[1], state.qpos[1:], list(state.qvel)) == (
+        3, -0.25, (-0.25, f32(1e-7)), [0.5, 0.0])
+
+
+def test_a_column_is_copied_into_a_buffer_in_c_with_no_float_boxed(monkeypatch):
+    [state] = Link().sent((STATE, page_state(sim_data={"ctrl": (0.25, 0.5)})))
+    expected = (f32(0.1), -0.25, f32(1e-7))
+
+    def boxed(*_):
+        pytest.fail("the column was read float by float")
+
+    monkeypatch.setattr(FloatVector, "__iter__", boxed)
+    monkeypatch.setattr(FloatVector, "_as_tuple", boxed)
+    assert np.asarray(state.qpos) is state.qpos._array  # NumPy is handed the array itself
+    qpos, place = np.zeros(3), np.zeros(5)
+    np.copyto(qpos, state.qpos)  # the observation program's qpos
+    place[1:4] = state.qpos  # a sim_data field's place in the program's buffer
+    assert qpos.tolist() == [*expected] and place.tolist() == [0.0, *expected, 0.0]
+
+
+def test_a_decoded_state_fills_the_observation_program_exactly_as_its_tuples_do():
+    """Through the real observation program: the columns go into its float64 buffers in C, and
+    what it computes from them is what it computes from the same values as tuples."""
+    pytest.importorskip("mujoco")
+    from omo.observations import Observations
+    from tests.omo.test_observation_checks import good_state, nodes, run, scene
+
+    model = scene()
+    [state] = Link().sent((STATE, good_state(model)))
+    assert all(type(column) is FloatVector for column in (state.qpos, state.qvel, *state.sim_data.values()))
+    as_tuples = replace(state, qpos=tuple(state.qpos), qvel=tuple(state.qvel),
+                        sim_data={name: tuple(values) for name, values in state.sim_data.items()})
+    from_vectors, from_tuples = (Observations(model, None, nodes(), web=True) for _ in range(2))
+    filled = run(from_vectors, lambda: from_vectors.fill(state, None, None, simulation=True))
+    assert filled == run(from_tuples, lambda: from_tuples.fill(as_tuples, None, None, simulation=True))
+    for name in ("qpos", "qvel"):
+        assert getattr(from_vectors._data, name).tobytes() == getattr(from_tuples._data, name).tobytes()
+    # The sim_data columns, each in its place in the program's one buffer.
+    assert from_vectors._sim_last[1][0].tobytes() == from_tuples._sim_last[1][0].tobytes()
+    assert from_vectors._data.fields["xquat"] == (0.5,) * from_vectors.model.nbody * 4
+
+
+def test_a_state_read_as_vectors_is_written_again_as_its_tuples_are():
+    """On to a JSON host, and on to another page of BotLab's wire: the same bytes as ever."""
+    [state] = Link().sent((STATE, page_state(sensors=None, sim_data={"ctrl": (0.25, 0.5)})))
+    as_tuples = replace(state, qpos=tuple(state.qpos), qvel=tuple(state.qvel), sim_data={"ctrl": (0.25, 0.5)})
+    assert transport.encode_state(state) == transport.encode_state(as_tuples)
+    link = Link()
+    assert link.page.encode(STATE, state) == link.page.encode(STATE, as_tuples)
+
+
+def test_a_state_crosses_the_page_link_s_hand_over_as_plain_tuples():
+    from omo import local
+
+    [state] = Link().sent((STATE, page_state(sim_data={"ctrl": (0.25, 0.5)})))
+    # As the endpoint is handed over: its state and its latest one, as the page's wire read them.
+    carried = local._unpack(local._pack({"state": state, "latest": state}))
+    for read in carried.values():
+        assert read == state
+        assert type(read.qpos) is type(read.qvel) is type(read.sim_data["ctrl"]) is tuple
+    assert pickle.loads(pickle.dumps(state)) == state  # a plain reader too
+    # Nothing else is let in. A column on its own names the builtin tuple as its reducer, and
+    # the strict reader admits this module's classes only: still refused, as any global is.
+    with pytest.raises(pickle.UnpicklingError, match="unexpected type"):
+        local._unpack(local._pack(state.qpos))
+
+
+@pytest.mark.parametrize("field", ["qpos", "qvel", "sim_data"])
+@pytest.mark.parametrize("value", [math.nan, math.inf, -math.inf])
+def test_a_column_with_a_value_that_is_not_finite_is_not_read_as_one(field, value):
+    change = {field: (value, 0.0) if field != "sim_data" else {"ctrl": (0.25, value)}}
+    [state] = Link().sent((STATE, page_state(**change)))
+    assert [item.name for item in state.inputs if not item.valid] == [transport.UNREADABLE]
+    if field == "sim_data":
+        assert "ctrl" not in state.sim_data  # the column is dropped; the rest of the state is read
+
+
+def test_a_heartbeat_is_told_from_the_last_sample_without_a_truth_value_asked():
+    """``WebSimulation`` reads what the page sends on BotLab's wire: a heartbeat that repeats
+    the last sample is taken, and one that changed physics without a step is refused — column
+    by column, with no NumPy truth value asked for."""
+    ours, theirs = socket.socketpair()
+    near, far = socket.socketpair()
+    page, adapter, host = WireBus(), WireBus(), WireBus()
+    page.attach(ours)
+    adapter.attach(near)
+    host.attach(far)
+    seen = []
+    host.subscribe(STATE, lambda text: seen.append(transport.decode_state(text)))
+    sim = WebSimulation(adapter, page, timeout=5.0)
+    spinning = [threading.Thread(target=bus.spin_forever, daemon=True) for bus in (page, adapter, host)]
+    page_link = omob.OmobLink(omob.load())
+
+    def send(*messages):
+        theirs.sendall(b"".join(bytes(frame) for topic, message in messages for frame in page_link.encode(topic, message)))
+
+    def shown(qpos):
+        return lambda: seen and seen[-1].qpos == qpos
+
+    browser = AdapterInfo.browser(nq=1, nv=1, nu=1, control_period=0.02, timestep=0.005)
+    initial = RobotState("sim", 1, 0, 0.0, "idle", (), SIMULATION_INPUTS, qpos=(0.0,), qvel=(0.0,),
+                         sim_data={"ctrl": (0.25,)})
+    try:
+        for thread in spinning:
+            thread.start()
+        send((INFO, transport.encode_info(browser)), (STATE, initial))
+        soon(shown((0.0,)))
+        sim.check_ready()
+        assert type(sim.state.qpos) is FloatVector and type(sim.state.sim_data["ctrl"]) is FloatVector
+        # The same heartbeat again: nothing changed without a step.
+        for _ in range(3):
+            send((STATE, initial))
+        soon(lambda: len(seen) >= 4)
+        assert all(item.valid for item in seen[-1].inputs) and sim.status()["reason"] is None
+        # The same clock, other physics.
+        send((STATE, replace(initial, qpos=(0.5,), sim_data={"ctrl": (0.75,)})))
+        soon(shown((0.5,)))
+        assert [item.name for item in seen[-1].inputs if not item.valid] == [transport.UNREADABLE]
+        assert sim.status()["reason"] == "simulation sample changed without a step"
+    finally:
+        for bus in (page, adapter, host):
+            bus.close()
+        for thread in spinning:
+            thread.join(5)
+
+
 # -- what the host sends --------------------------------------------------------
 
 
@@ -676,6 +824,75 @@ def test_a_command_whose_numbers_the_frame_cannot_hold_is_refused_as_the_codec_r
         replace(frame, sequence=0xFFFFFFFF), TELEMETRY)
     with pytest.raises(OmoError, match="u32"):
         encoded(link, replace(frame, sequence=0x100000000), TELEMETRY)
+
+
+OVERFLOW = [1e39, -1e39, 3.4028235e38, 1e-45, 0.1 + 0.2]  # past float32: the codec writes NumPy's infinities
+
+
+@pytest.mark.parametrize("output", [
+    {"ctrl": CTRL},
+    {"ctrl": [1], "substepPd": PD},
+    {"substepPd": {**PD, "tauFf": [0.125, -0.25]}},
+    {"ctrl": OVERFLOW, "substepPd": {**PD, "ctrlIndices": [0.0, 1.0]}},  # and a float where an index goes
+])
+def test_a_command_s_columns_are_packed_straight_into_the_frame_as_the_codec_writes_them(monkeypatch, output):
+    """Each column of a settled layout is written by the ``struct.Struct`` made for it: no array
+    and no bytes made per command, and byte for byte what the codec makes — including what only
+    its NumPy cast can hold, which falls back to that cast."""
+    monkeypatch.setattr(omob.time, "time", lambda: STAMP)
+    link = omob.OmobLink(omob.load())
+    first = CommandFrame("sim", 1, SESSION, "omo", "run", 1, 0.06, mode="botlab", output=output)
+    columns = output.get("substepPd", {})
+    index_fields = omob.load().frames.PD_INDEX_FIELDS
+    # One Struct per column, of the codec's own order and lengths: a float or an int each.
+    formats = [("ctrl", f"<{len(output['ctrl'])}f")] if "ctrl" in output else []
+    formats += [(field, f"<{len(columns[field])}{'i' if field in index_fields else 'f'}")
+                for field in omob.load().frames.PD_VALUE_FIELDS + index_fields if field in columns]
+    with np.errstate(over="ignore"):
+        assert encoded(link, first, None)[0] == codec_frame(first, None)  # the codec's own frame
+        assert [(field, packer.format) for field, packer, _, _, _ in link._shape._columns] == formats
+        shape = link._shape
+        for step in (2, 3):
+            varying = {
+                key: ([value * step for value in values] if key == "ctrl" else
+                      {field: [value + step for value in column] for field, column in values.items()})
+                for key, values in output.items()}
+            frame = replace(first, sequence=step, output=varying)
+            expected = codec_frame(frame, None)
+            assert shape.encode(frame, STAMP) == expected
+            assert encoded(link, frame, None)[0] == expected
+            # What was written is what the frame still holds: the plain lists the gate reads.
+            assert frame.output is varying and type(frame.output.get("ctrl", [])) is list
+            assert all(type(column) is list for column in frame.output.get("substepPd", {}).values())
+
+
+def test_a_command_of_a_settled_layout_makes_no_array_of_its_columns(monkeypatch):
+    monkeypatch.setattr(omob.time, "time", lambda: STAMP)
+    link = omob.OmobLink(omob.load())
+    output = {"ctrl": CTRL, "substepPd": {**PD, "tauFf": [0.125, -0.25]}}
+    frame = CommandFrame("sim", 1, SESSION, "omo", "run", 1, 0.06, mode="botlab", output=output)
+    encoded(link, frame, None)  # the layout is made of the codec's own frame
+    expected = codec_frame(replace(frame, sequence=2), None)
+
+    def no_array(*_, **__):
+        pytest.fail("a command of a settled layout made an array of its columns")
+
+    with monkeypatch.context() as guarded:
+        guarded.setattr(omob, "np", SimpleNamespace(asarray=no_array, array=no_array, isfinite=no_array))
+        assert encoded(link, replace(frame, sequence=2), None)[0] == expected
+
+
+def test_feedforward_the_wire_cannot_hold_is_refused_as_the_codec_refuses_it(monkeypatch):
+    monkeypatch.setattr(omob.time, "time", lambda: STAMP)
+    link = omob.OmobLink(omob.load())
+    frame = CommandFrame("sim", 1, SESSION, "omo", "run", 1, 0.1, mode="botlab", output={"substepPd": PD})
+    encoded(link, frame, None)  # the layout, made with the codec's own frame
+    for values in ([1e39, 0.5], [math.nan, 1.0], [math.inf, -0.5]):
+        beyond = replace(frame, output={"substepPd": {**PD, "tauFf": values}})
+        with np.errstate(over="ignore"), pytest.raises(OmoError, match="substepPd.tauFf"):
+            encoded(link, beyond, None)
+        with np.errstate(over="ignore"), pytest.raises(ValueError, match="tauFf"):
+            codec_frame(beyond, None)
 
 
 def test_a_command_that_promised_telemetry_must_be_followed_by_it():

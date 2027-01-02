@@ -40,6 +40,7 @@ from botlab.hil.protocol import MAX_FRAME_BYTES
 from .._errors import OmoError
 from ..bus import INFO, STATE
 from .omob import OmobLink, load, missing, speaks_omob
+from .ws import _quickack
 
 _LENGTH = struct.Struct("!I")
 _decode_json = json.JSONDecoder().decode
@@ -574,14 +575,15 @@ class WireBus:
 
 
 def _unlag(stream) -> None:
-    """Send each message as soon as it is written. Nagle's algorithm holds
-    the second of two small writes until the first is acknowledged — and a
-    peer that only reads, waiting for that second one, has nothing to
+    """Send each message as soon as it is written, and acknowledge what is read as soon as it
+    came. Nagle's algorithm holds the second of two small writes until the first is
+    acknowledged — and a peer that only reads, waiting for that second one, has nothing to
     acknowledge it with. A receipt must not trail the state before it."""
     try:
         stream.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
     except OSError:
         pass  # not TCP: nothing is held back there
+    _quickack(stream)
 
 
 def _shut(stream) -> None:
