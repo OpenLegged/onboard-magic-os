@@ -156,13 +156,19 @@ def test_calibration_uses_native_receipts_for_pacing_and_display(managed, monkey
     alive = Mock(deadline=1., user_stop=False,
                  side_effect=lambda: interrupts < 2 and (not cancel or api.stream_submit.call_count < 2))
     monkeypatch.setattr(live.time, "sleep", lambda _: pytest.fail("native writer owns calibration timing"))
+    recorder = Mock()
     if error:
         with pytest.raises(AuthorityError, match=error):
-            live._send_loop(guard, port, alive, display, sine=sine, log=log)
+            live._send_loop(guard, port, alive, display, sine=sine, log=log, recorder=recorder)
     else:
-        live._send_loop(guard, port, alive, display, sine=sine, log=log)
+        live._send_loop(guard, port, alive, display, sine=sine, log=log, recorder=recorder)
         assert guard.reason == ("completed" if end == "completed" else "requested")
 
+    # Only confirmed targets, including the final in-flight receipt at cancellation.
+    entries = recorder.append.call_args_list
+    assert [call.args[1] for call in entries] == [view.sent for view in views]
+    assert [call.kwargs["write_sequence"] for call in entries] == [1, 3, 4][:len(views)]
+    assert [call.kwargs["step"] for call in entries] == list(range(1, len(views) + 1))
     api.stream_start.assert_called_once()
     assert api.stream_start.call_args.args[2]["duration_s"] == sine.duration_s
     assert api.stream_start.call_args.args[2]["imu_index"] is None

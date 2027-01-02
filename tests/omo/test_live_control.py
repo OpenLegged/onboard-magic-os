@@ -260,7 +260,13 @@ def test_one_observation_per_step_with_independent_write_slots(managed, monkeypa
     port.stop.side_effect = lambda frame: guard.finish_commands(frame, port.detach_writer)
     log = live.ControlLog()
     shown = []
-    live._send_loop(guard, port, lambda: clock() < .060, shown.append, policy=policy, log=log)
+    recorder = Mock()
+    live._send_loop(guard, port, lambda: clock() < .060, shown.append, policy=policy, log=log, recorder=recorder)
+    rows = [call.kwargs for call in recorder.append.call_args_list]
+    assert [r["step"] for r in rows] == [1, 2, 3]
+    assert [r["write_sequence"] for r in rows] == [1 + i * (write_hz // 50) for i in range(3)]
+    assert [r["requested_at"] for r in rows] == requests
+    assert [r["published_at"] for r in rows] == pytest.approx([t + .001 for t in requests])
     assert [entry.sequence for entry in shown if entry is not live._RESTORING] == [1, 2, 3]
     assert guard.released and not guard.stop_confirmed
     assert requests == pytest.approx([0., .02, .04])
@@ -334,8 +340,16 @@ def test_native_stream_prepares_once_per_decision_and_accounts_for_every_write(m
     port.stop = stop
     log = live.ControlLog()
     alive = Mock(deadline=1., side_effect=lambda: clock() < (.080 if complete else .060))
-    live._send_loop(guard, port, alive, views.append, policy=policy, log=log)
+    recorder = Mock()
+    live._send_loop(guard, port, alive, views.append, policy=policy, log=log, recorder=recorder)
 
+    rows = [call.kwargs for call in recorder.append.call_args_list]
+    assert [r["step"] for r in rows] == [1, 2, 3]
+    assert [r["write_sequence"] for r in rows] == [1, 11, 21]
+    sent = [r for r in log.rows if r.writes]
+    assert [r["requested_at"] for r in rows] == [r.requested_at for r in sent]
+    assert [r["published_at"] for r in rows] == pytest.approx(
+        [r.requested_at + r.first_output_ms / 1000 for r in sent])
     assert [v.sequence for v in views if isinstance(v, live._Display)] == [1, 2, 3]
     assert not receipts
     assert guard.released and not guard.stop_confirmed and port.publish_attempted

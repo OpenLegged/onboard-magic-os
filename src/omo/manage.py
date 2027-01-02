@@ -18,6 +18,7 @@ says unasked is a notice: an event, such as a run that ended.
     robot.probe             bounded, read-only ROS discovery and draft I/O checks
     robot.observe/close     attach/detach a read-only ROS monitor on a paired device
     robot.model[.read]      model inventory and file chunks for that observation
+    robot.recordings        list on-board trajectories; robot.recording.read/delete use board IDs
     robot.alive             renew this browser's live session
     robot.input             replace the running policy's driving-key snapshot
     ros.topics              list the active ROS graph's topics without writing to it
@@ -79,6 +80,7 @@ from .hil.store import (
     dispatch_upload,
 )
 from .ownership_approval import ApprovalRequired, PendingApproval, require_approved
+from .real import recording_store
 from .wire import robot_sample
 
 #: The topic a request travels on, and the two the device answers on.
@@ -715,7 +717,7 @@ class DeviceControl:
 
     _LOCAL = frozenset({
         "status", "inspect", "projects.list", "ros.topics", "robot.observe",
-        "robot.model", "robot.model.read", "robot.alive", "robot.close", "terminal.close",
+        "robot.model", "robot.model.read", "robot.recordings", "robot.alive", "robot.close", "terminal.close",
     })
 
     def __init__(self, upgrade=None):
@@ -851,6 +853,9 @@ class Keeper:
             "robot.close": self._detach,
             "robot.alive": self._alive,
             "robot.input": self._input,
+            "robot.recordings": self._recordings,
+            "robot.recording.read": self._recordings,
+            "robot.recording.delete": self._recordings,
             "ros.topics": self._ros_topics,
             "ownership.approve": self._approve,
             "reset": self._reset,
@@ -1131,7 +1136,8 @@ class Keeper:
 
     def _answer(self, request: dict) -> None:
         if request["op"] not in {"ownership.approve", "status", "log", "projects.list", "inspect",
-                                 "robot.alive", "robot.input", "robot.probe", "robot.model", "robot.model.read"}:
+                                 "robot.alive", "robot.input", "robot.probe", "robot.model", "robot.model.read",
+                                 "robot.recordings", "robot.recording.read"}:
             self._approval = None
         try:
             answer = self._dispatch(self._connection, request)
@@ -1249,7 +1255,8 @@ class Keeper:
                 "inspect": self._inspection is not None,
                 "hardware_output": False,
                 "hal_or_hardware_watchdog": "unknown",
-                **({"robot_debug": 1, "robot_sample": robot_sample.ENCODING, "robot_probe": 1} if paired else {}),
+                **({"robot_debug": 1, "robot_sample": robot_sample.ENCODING, "robot_probe": 1,
+                    "robot_recording": 1} if paired else {}),
                 **({"upgrade": self._upgrade.capability()} if paired and self._upgrade else {}),
                 **({"direct_link": DIRECT_LINK} if self._simulation is not None and self._channel is not None else {}),
                 **({"terminal": 1} if terminal.is_supported() else {}),
@@ -1519,6 +1526,12 @@ class Keeper:
             archives.move_to_end(key)
             return deployed
 
+    def _recordings(self, request):
+        self._paired()
+        if request["op"] != "robot.recordings" and self.running:
+            raise Refused("Stop the active controller before accessing recording files")
+        return recording_store.handle(self._runs / "recordings", self._device, request)
+
     def _observe(self, request):
         from .real.monitor import Monitor, heartbeat
         self._paired()
@@ -1526,6 +1539,7 @@ class Keeper:
             raise Refused("Stop the active controller first")
         self._not_upgrading()
         selection = _build(request)
+        record = recording_store.requested(request)
         stream = _text(request, "stream", re.compile(r"[A-Za-z0-9_-]{16,64}"), "stream")
         if not self._bus.takes_frames:
             raise Refused("Real debugging requires a page that speaks OMOB")
@@ -1535,10 +1549,14 @@ class Keeper:
             self._prepare(lambda: self._unpack(*selection, workspace, current=True, profile_only=True),
                           stream=stream)
             self._paired()
+            metadata = (recording_store.prepare(self._runs / "recordings", self._device, *selection, "observe")
+                        if record else None)
             self._monitor = Monitor(workspace, self._device, selection, stream, self._connection,
-                                    self._stream_event, _host_environment(), self._stream_frame)
+                                    self._stream_event, _host_environment(), self._stream_frame,
+                                    recording=metadata)
             heartbeat(self._monitor.process)
             return {"stream": stream, "robot_model": 1,
+                    **({"recording_id": metadata["recording_id"]} if metadata else {}),
                     "blocked": self._monitor.blocked, "motion": self._monitor.motion,
                     "sender_watchdog": self._monitor.manifest.document["protection"]["sender_watchdog"],
                     "calibration_motion": self._monitor.calibration_motion,
@@ -1631,9 +1649,10 @@ class Keeper:
         physical = None
         if request.get("mode") == "real" and self._device:
             physical = self._physical(request, project, build)
+            record = recording_store.requested(request)
             physical["start_at"] = start_at
         elif (request.get("mode", "simulation") != "simulation"
-              or any(k in request for k in ("checks", "confirm_motion", "calibration", "stream"))):
+              or any(k in request for k in ("checks", "confirm_motion", "calibration", "stream", "record"))):
             raise Refused("the web service only starts simulations")
         with self._lock:
             if self._run is not None:
@@ -1705,6 +1724,10 @@ class Keeper:
             prepared = self._prepare(finish_preparation, stream=stream)
             if physical:
                 self._physical(request, project, build)
+                if record:
+                    metadata = recording_store.prepare(self._runs / "recordings", self._device,
+                                                       project, build, "calibration" if calibrating else "policy")
+                    physical["recording"] = dict(metadata, run_id=number, project_digest=deployed["project_digest"])
             self._close_monitor()
             if lifecycle is not None and not physical:
                 if lifecycle.damping:
@@ -1857,6 +1880,7 @@ class Keeper:
             "seconds": seconds,
             "state": "running",
             "mode": "real" if physical else "simulation",
+            **({"recording_id": physical["recording"]["recording_id"]} if physical and "recording" in physical else {}),
             **({"stream": physical["stream"], "calibration": physical.get("calibration"),
                 "stop_mode": physical["stop_mode"]} if physical else {}),
             "namespace": namespace,

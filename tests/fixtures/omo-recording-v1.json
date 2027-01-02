@@ -1,0 +1,31 @@
+{
+  "list": {
+    "recordings": [
+      {
+        "recording_id": "12121212121212121212121212121212",
+        "project_id": "arm",
+        "build_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "kind": "policy",
+        "created_at": 1800000000,
+        "samples": 2,
+        "duration_s": 0.02,
+        "dropped": 1,
+        "hz": 50,
+        "status": "partial",
+        "error": "Recording queue overflow",
+        "npz_size": 5,
+        "csv_size": 35
+      }
+    ]
+  },
+  "read": {
+    "recording_id": "12121212121212121212121212121212",
+    "format": "csv",
+    "offset": 0,
+    "size": 35,
+    "data": "c3RlcCxyZXF1ZXN0ZWRfYXQKMSwxMDAuMAoyLDEwMC4wMgo="
+  },
+  "remove": {
+    "recording_id": "12121212121212121212121212121212"
+  }
+}

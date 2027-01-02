@@ -23,11 +23,13 @@ PULSE = struct.Struct("!d")
 USER_STOP = -1.0
 
 
-def command(folder, device, options=None):
+def command(folder, device, options=None, *, recording=None):
     args = [sys.executable, "-u", "-m", "omo.real.live",
             "observe" if options is None else "drive", str(folder), device]
     if options is not None:
         args.append(json.dumps({**options, "launch_at": time.monotonic()}, allow_nan=False))
+    elif recording is not None:
+        args.append(json.dumps(recording, allow_nan=False))
     return ros_command(args)
 
 
@@ -47,7 +49,7 @@ def _eligibility(manifest, device, *, calibration):
 
 
 class Monitor:
-    def __init__(self, workspace, device, selection, stream, connection, publish, env, publish_frame):
+    def __init__(self, workspace, device, selection, stream, connection, publish, env, publish_frame, *, recording=None):
         self.workspace = workspace
         self.selection, self.stream, self.connection = selection, stream, connection
         self._publish, self._publish_frame = publish, publish_frame
@@ -65,7 +67,9 @@ class Monitor:
         corrections = manifest.corrections_for(device)
         self.calibration_coordinates = corrections.joint_coordinates
         self.calibration_version = (corrections.joint_profile or {}).get("version")
-        self.process = subprocess.Popen(command(folder, device), cwd=folder.parent,
+        self.recording = recording
+        args = command(folder, device, recording=recording) if recording else command(folder, device)
+        self.process = subprocess.Popen(args, cwd=folder.parent,
                                         stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                         stderr=subprocess.STDOUT, text=True, errors="replace", env=env)
         self.thread = threading.Thread(target=self._read, daemon=True)
@@ -113,7 +117,8 @@ class Monitor:
         self.closed = True
         self.process.stdin.close()
         try:
-            self.process.wait(timeout=.4)
+            # A recording is finalized only after the read-only ROS port closes.
+            self.process.wait(timeout=6. if self.recording else .4)
         except subprocess.TimeoutExpired:
             self.process.kill()  # reader only, owns no output or controller handoff
         self.thread.join(timeout=1)

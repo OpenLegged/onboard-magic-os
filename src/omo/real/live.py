@@ -147,7 +147,7 @@ class _Display:
 _RESTORING = object()
 
 
-def _send_loop(guard, port, alive, display, policy=None, sine=None, log=None):
+def _send_loop(guard, port, alive, display, policy=None, sine=None, log=None, recorder=None):
     sender = None
 
     def publish(frame):
@@ -171,9 +171,14 @@ def _send_loop(guard, port, alive, display, policy=None, sine=None, log=None):
     before = after = None
     stream = None
     requested_state = requested_times = queued_view = None
+    queued_record = None
 
     def on_written(sent, published_at):
         state, sequence, telemetry, reference, times = queued_view
+        if recorder is not None:
+            step, requested_at, action = queued_record
+            recorder.append(state, sent, times, step=step, requested_at=requested_at,
+                            published_at=published_at, write_sequence=stream.first, raw_action=action)
         elapsed = sine.elapsed if sine is not None else published_at - guard.first_control_at
         display(_Display(state, sent, elapsed, sender.period_s, reference, sequence, telemetry, True, times))
 
@@ -237,7 +242,7 @@ def _send_loop(guard, port, alive, display, policy=None, sine=None, log=None):
 
     try:
         port.enable(guard)
-        sender = Sender(guard, send_checked=publish if log is not None else port.send, stop=stop)
+        sender = Sender(guard, send_checked=publish if log is not None or recorder is not None else port.send, stop=stop)
         if policy is not None:
             policy.log = log
         if policy is not None or sine is not None:
@@ -297,8 +302,8 @@ def _send_loop(guard, port, alive, display, policy=None, sine=None, log=None):
                     requested_times = times
                     if log is not None and times is not None:
                         log.current.skew_ms = times.skew_ms
-                    if stream is not None:
-                        # A static target and its display refer to this request.
+                    if stream is not None or recorder is not None:
+                        # Preserve the actual policy input, not the later send-time snapshot.
                         # The native receiver tracks live health and header fields.
                         requested_state = measured[0]
                 end = policy.end
@@ -323,6 +328,9 @@ def _send_loop(guard, port, alive, display, policy=None, sine=None, log=None):
                     last_step = policy.sequence if policy is not None else 0
                     queued_view = (requested_state, last_step, policy.telemetry if policy else None,
                                    frame if sine is not None else None, requested_times)
+                    if recorder is not None:
+                        # The receipt can race with the next request. Freeze this decision now.
+                        queued_record = (frame.sequence, source.requested_at, policy.raw_action if policy else None)
                     port.send(command)
                 if policy is not None:
                     wait(policy.deadline if policy.waiting else policy.due)
@@ -348,6 +356,11 @@ def _send_loop(guard, port, alive, display, policy=None, sine=None, log=None):
             if guard.phase not in ("armed", "active"):
                 break
             if sent and sent.kind == CONTROL:
+                if recorder is not None and (policy is None or policy.sequence != last_step):
+                    recorder.append(requested_state, sent, requested_times,
+                                    step=policy.sequence if policy else sent.sequence,
+                                    requested_at=source.requested_at, published_at=after,
+                                    write_sequence=sent.sequence, raw_action=policy.raw_action if policy else None)
                 elapsed = sine.elapsed if sine is not None else guard.clock() - guard.first_control_at
                 # A retransmission can have a different drive envelope. Keep actual changes,
                 # every new decision, and regular measurements even on slow policies.
@@ -398,6 +411,27 @@ def _prepare(folder, manifest, device, options):
                        confirmation_s=manifest.lifecycle.command_timeout_s)
     sine = Sine(manifest, options["calibration"]) if "calibration" in options else None
     return manifest, guard, consent, sine
+
+
+def _open_recording(stack, folder, metadata, manifest):
+    """Arm storage before takeover. Drain the writer after releasing all hardware."""
+    if metadata is None:
+        return None
+    from .recording import Recording
+
+    # The verified workspace and recording storage are siblings under runs/.
+    directory = Path(folder).parent / "recordings"
+    recorder = Recording(directory, dict(metadata, recorder_pid=os.getpid()), manifest)
+
+    def finish():
+        try:
+            recorder.close()
+        except Exception as exc:
+            # Never replace the actual lifecycle result with an archive error.
+            print("omo-recording: " + type(exc).__name__, flush=True)
+
+    stack.callback(finish)
+    return recorder
 
 
 def _drive(folder, manifest, device, options, alive, log=None):
@@ -468,10 +502,16 @@ def _drive(folder, manifest, device, options, alive, log=None):
     port = None
     try:
         with ExitStack() as stack:
+            metadata = options.get("recording")
+            if metadata and sine is not None:
+                metadata = dict(metadata, excitation=options["calibration"])
+            recorder = _open_recording(stack, folder, metadata, manifest)
             policy = None
             if sine is None:
                 with startup.phase("policy"):
                     kwargs = {key: options[key] for key in ("keyboard_fd", "warm_policy") if key in options}
+                    if recorder is not None:
+                        kwargs["record"] = True
                     policy = stack.enter_context(
                         open_policy(folder, alive, guard, options.get("policy_cpus"),
                                      prefer=options.get("policy_prefer") is True, **kwargs))
@@ -487,7 +527,7 @@ def _drive(folder, manifest, device, options, alive, log=None):
             with startup.phase("handoff"):
                 guard.acquire_and_arm(inspect, consent, check=alive.check, startup=startup)
             try:
-                _send_loop(guard, port, alive, display, policy, sine, log)
+                _send_loop(guard, port, alive, display, policy, sine, log, recorder)
             except Exception:
                 if guard.first_control_at is None and not guard.cancelled_before_control:
                     startup.failed = "first_publish"
@@ -531,15 +571,31 @@ def main(args):
     if args[0] == "observe":
         manifest = load_manifest(folder)
         freshness = Freshness()
-        with RosPort(manifest, device) as port:
+        with ExitStack() as stack:
+            metadata = json.loads(args[3]) if len(args) > 3 else None
+            recorder = _open_recording(stack, folder, metadata, manifest)
+            port = stack.enter_context(RosPort(manifest, device))
+            rates = manifest.document["io"]["rates"] or {}
+            period = 1 / max(30, rates.get("control_hz") or 30) if recorder else 1 / 30
+            next_view = time.monotonic()
+            step = 0
             while alive():
+                started = time.monotonic()
                 read = port.read()
-                sample = packet(read.state, read.calibrated, read.warnings, read.available, read.joint_coordinates)
-                if port.input_times is not None:
-                    sample["freshness"] = freshness.report(port.input_times)
-                sample["_observed"] = time.monotonic()
-                print(robot_sample.line(sample), flush=True)
-                time.sleep(1 / 30)
+                now = time.monotonic()
+                if recorder is not None and read.available:
+                    step += 1
+                    recorder.append(read.state, None, port.input_times, step=step,
+                                    requested_at=now, published_at=None, write_sequence=None)
+                if recorder is None or now >= next_view:
+                    sample = packet(read.state, read.calibrated, read.warnings, read.available, read.joint_coordinates)
+                    if port.input_times is not None:
+                        sample["freshness"] = freshness.report(port.input_times)
+                    sample["_observed"] = now
+                    print(robot_sample.line(sample), flush=True)
+                    # Preserve the display cadence even when e.g. 50 Hz does not divide by 30.
+                    next_view = max(next_view + 1 / 30, now)
+                time.sleep(max(0., started + period - time.monotonic()) if recorder else period)
     elif args[0] == "drive":
         _drive(folder, None, device, json.loads(args[3]), alive, log=ControlLog())
 
